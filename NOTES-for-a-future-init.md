@@ -121,6 +121,12 @@ Leaks in an init are invisible in a 5-second test and fatal in a month.
 - Configuration file formats invented for elegance. `key = value`, one directive
   per line, no nesting. It is boring and it is the reason the parser fits in one
   file.
+- Threads. A single-threaded loop with no locks deletes an entire bug class
+  (deadlock, lock ordering, lost wakeups, memory ordering) and — less obviously —
+  it is what makes differential testing possible at all: with two threads the
+  transcripts interleave differently on every run and nothing can be diffed.
+  An init does a few dozen forks per second at most; parallelism among children
+  is an event-loop problem, not a thread-pool problem.
 - A plugin system for service types. Five types (process, bgprocess, scripted,
   internal, triggered) cover everything real; a sixth is a sign of a design
   problem, not a feature request.

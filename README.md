@@ -1,8 +1,13 @@
 # dinit-c23
 
-A pure C23, Linux-only port of [dinit](https://github.com/davmac314/dinit) — the
-service manager and init system — validated case-by-case against the upstream
-C++ build using dinit's own test suites.
+An independent, pure C23, Linux-only reimplementation of
+[dinit](https://github.com/davmac314/dinit) — the service manager and init
+system — validated case-by-case against the upstream C++ build using dinit's
+own test suites.
+
+The C implementation is Copyright (c) 2026 hanyu14421 and released under
+Apache-2.0; upstream attribution and the original licence are retained as
+Apache-2.0 section 4 requires of a derived work.
 
 Upstream: `master` at 0.23.1pre · Licence: Apache-2.0 (see `LICENSE`, `NOTICE`)
 

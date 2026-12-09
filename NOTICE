@@ -1,16 +1,24 @@
 dinit-c23
 =========
 
-This project is a C23 port of dinit, the service manager and init system by
-Davin McCall and contributors.
+An independent C reimplementation of dinit's architecture and behaviour,
+written by studying the upstream C++ sources.
 
 Upstream: https://github.com/davmac314/dinit
-Upstream version ported: master at 0.23.1pre
+Upstream version used as the behavioural reference: master at 0.23.1pre
 Upstream licence: Apache License 2.0 (see LICENSE)
 
-Files in this repository are derivative works of the corresponding upstream
-C++ sources: the logic and structure follow the original, translated to C23
-with Linux-only system interfaces. Copyright in the original work remains with
-the dinit authors; see the SPDX headers at the top of each source file.
+No upstream source file was copied verbatim: the language, the event loop and
+the service bookkeeping are rewritten in C on top of Linux epoll / signalfd /
+timerfd. What is carried over deliberately is the behaviour, because the whole
+point of the project is that two transcripts diff clean: the service state
+machine, dependency scheduling, restart and timeout decisions, and the strings
+on the command line interface.
 
-Modifications relative to upstream are documented in CONVERSION-REPORT.md.
+Copyright in the original work remains with the dinit authors. The C
+implementation in this repository is Copyright (c) 2026 hanyu14421 and is
+licensed under the same Apache License 2.0, as Apache-2.0 section 4 requires of
+a work derived from it. Attribution is kept in every source file's SPDX header.
+
+Modifications and the full list of behavioural differences are documented in
+CONVERSION-REPORT.md.

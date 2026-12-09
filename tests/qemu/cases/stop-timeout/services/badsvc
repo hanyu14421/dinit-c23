@@ -1,0 +1,3 @@
+type = process
+command = /nonexistent/definitely-not-here
+stop-timeout = 2

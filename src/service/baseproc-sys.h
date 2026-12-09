@@ -1,0 +1,167 @@
+#ifndef BPSYS_INCLUDED
+#define BPSYS_INCLUDED 1
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+/* This header implements a namespace, bp_sys, which wraps various system calls used by
+ * baseproc-service.cc.
+ *
+ * When running tests, another header is substituted in place of this one. The substitute provides
+ * mocks/stubs for the functions, to avoid calling the real functions and thus allow for unit-level
+ * testing.
+ *
+ * In C23 the namespace is replaced by a struct of function pointers, bp_sys, plus inline wrappers
+ * that call the real system functions by default. Tests can substitute the function pointers.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2017-2024 The dinit authors.
+ * Converted to C23 for the dinit-c23 project.
+ */
+
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
+
+/* bp_sys function table. Default entries point to the real system calls. */
+typedef struct bp_sys {
+    int (*pipe2)(int pipefd[2], int flags);
+    pid_t (*fork)(void);
+    int (*fcntl)(int fd, int cmd, ...);
+    int (*open)(const char *pathname, int flags, ...);
+    int (*openat)(int dirfd, const char *pathname, int flags, ...);
+    int (*close)(int fd);
+    int (*fstatat)(int dirfd, const char *pathname, struct stat *statbuf, int flags);
+    int (*kill)(pid_t pid, int sig);
+    pid_t (*getpgid)(pid_t pid);
+    int (*tcsetpgrp)(int fd, pid_t pgrp);
+    pid_t (*getpgrp)(void);
+    ssize_t (*read)(int fd, void *buf, size_t count);
+    ssize_t (*write)(int fd, const void *buf, size_t count);
+    ssize_t (*writev)(int fd, const struct iovec *iov, int iovcnt);
+    int (*waitid)(idtype_t idtype, id_t id, siginfo_t *infop, int options);
+    ssize_t (*readlinkat)(int dirfd, const char *pathname, char *buf, size_t bufsiz);
+    int (*dup)(int oldfd);
+    char *(*getenv)(const char *name);
+    char ***environ_ptr;
+} bp_sys_t;
+
+extern bp_sys_t bp_sys;
+
+/* Inline wrappers that delegate to the current bp_sys table. */
+static inline int bp_sys_pipe2(int pipefd[2], int flags)
+{
+    return bp_sys.pipe2(pipefd, flags);
+}
+
+static inline pid_t bp_fork(void)
+{
+    return bp_sys.fork();
+}
+
+static inline int bp_fcntl(int fd, int cmd, ...)
+{
+    /* TODO: varargs forwarding for fcntl commands requiring an argument. */
+    return bp_sys.fcntl(fd, cmd);
+}
+
+static inline int bp_open(const char *pathname, int flags, ...)
+{
+    /* TODO: mode argument forwarding when O_CREAT is set. */
+    return bp_sys.open(pathname, flags);
+}
+
+static inline int bp_openat(int dirfd, const char *pathname, int flags, ...)
+{
+    /* TODO: mode argument forwarding when O_CREAT is set. */
+    return bp_sys.openat(dirfd, pathname, flags);
+}
+
+static inline int bp_close(int fd)
+{
+    return bp_sys.close(fd);
+}
+
+static inline int bp_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags)
+{
+    return bp_sys.fstatat(dirfd, pathname, statbuf, flags);
+}
+
+static inline int bp_kill(pid_t pid, int sig)
+{
+    return bp_sys.kill(pid, sig);
+}
+
+static inline pid_t bp_getpgid(pid_t pid)
+{
+    return bp_sys.getpgid(pid);
+}
+
+static inline int bp_tcsetpgrp(int fd, pid_t pgrp)
+{
+    return bp_sys.tcsetpgrp(fd, pgrp);
+}
+
+static inline pid_t bp_getpgrp(void)
+{
+    return bp_sys.getpgrp();
+}
+
+static inline ssize_t bp_read(int fd, void *buf, size_t count)
+{
+    return bp_sys.read(fd, buf, count);
+}
+
+static inline ssize_t bp_write(int fd, const void *buf, size_t count)
+{
+    return bp_sys.write(fd, buf, count);
+}
+
+static inline ssize_t bp_writev(int fd, const struct iovec *iov, int iovcnt)
+{
+    return bp_sys.writev(fd, iov, iovcnt);
+}
+
+static inline int bp_waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options)
+{
+    return bp_sys.waitid(idtype, id, infop, options);
+}
+
+static inline ssize_t bp_readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz)
+{
+    return bp_sys.readlinkat(dirfd, pathname, buf, bufsiz);
+}
+
+static inline int bp_dup(int oldfd)
+{
+    return bp_sys.dup(oldfd);
+}
+
+static inline char *bp_getenv(const char *name)
+{
+    return bp_sys.getenv(name);
+}
+
+static inline char ***bp_environ_ptr(void)
+{
+    return bp_sys.environ_ptr;
+}
+
+#define bp_environ (*bp_environ_ptr())
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  /* BPSYS_INCLUDED */

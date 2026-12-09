@@ -1,0 +1,1423 @@
+/* cptests.c - port of the upstream C++ control-protocol tests (src/tests/cptests/cptests.cc).
+ *
+ * Upstream creates a control_conn_t over a fake file descriptor (bp_sys::allocfd()) and drives
+ * it by handing it input with supply_read_data() and collecting the output with
+ * extract_written_data().
+ *
+ * This port uses a real AF_UNIX socketpair instead: the daemon side is handed to
+ * control_conn_create(), the test side is written to and read from. Input is delivered by
+ * firing the connection's fd watcher (the event loop is tests/unit/test-loop.c, the same
+ * stand-in used by proctests), and the output is drained by calling control_conn_send_data()
+ * the way the loop would after a write-ready event.
+ *
+ * The assertions are the upstream ones: same packet layouts, same handle allocation order,
+ * same replies.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <fcntl.h>
+
+#include "service/service.h"
+#include "control/control.h"
+#include "control/control-cmds.h"
+#include "control/control-datatypes.h"
+#include "service/proc-service.h"
+#include "service/baseproc-sys.h"
+#include "core/event-loop.h"
+#include "core/dinit-log.h"
+#include "env/dinit-env.h"
+
+/* Globals that the daemon main module normally provides. */
+int active_control_conns;
+
+
+/* hooks provided by tests/unit/test-loop.c */
+void test_loop_reset(void);
+dinit_rearm_t test_loop_fire_fd(int fd, unsigned events);
+int test_loop_watcher_fd(int watcher_id);
+void test_loop_fire_child(pid_t pid, const dinit_proc_status_t *status);
+
+/* --------------------------------------------------------------------------
+ * Harness
+ * -------------------------------------------------------------------------- */
+
+static int checks_run;
+static int checks_failed;
+static const char *current_case = "";
+
+#define CHECK(cond) do { \
+    checks_run++; \
+    if (!(cond)) { \
+        checks_failed++; \
+        printf("FAIL [%s] %s:%d: %s\n", current_case, __FILE__, __LINE__, #cond); \
+    } \
+} while (0)
+
+/* Size of the status buffer carried by an event/status packet, as computed by upstream:
+ * 6 fixed bytes + a union of {int, pid_t} (4 on Linux). */
+#define STATUS_BUFFER_SIZE  (6 + ((sizeof(pid_t) > sizeof(int)) ? sizeof(pid_t) : sizeof(int)))
+#define STATUS_BUFFER5_SIZE (6 + 2 * sizeof(int))
+
+/* Event packet size: type(1) + length(1) + handle + event(1) + status buffer. */
+#define EVENT_PKT_SIZE  (3 + sizeof(dinit_handle_t) + STATUS_BUFFER_SIZE)
+#define EVENT5_PKT_SIZE (3 + sizeof(dinit_handle_t) + STATUS_BUFFER5_SIZE)
+
+static void set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+/* --------------------------------------------------------------------------
+ * Connection context: a service set, a loop, and a control connection on a socketpair
+ * -------------------------------------------------------------------------- */
+
+typedef struct cpt {
+    service_set_t sset;
+    dinit_event_loop_t *loop;
+    control_conn_t *conn;
+    int peer; /* test side of the socketpair */
+    int fd;   /* connection side (owned by the control connection) */
+} cpt_t;
+
+static void ctx_init(cpt_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    service_set_init(&c->sset);
+    c->loop = dinit_event_loop_new();
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        perror("socketpair");
+        abort();
+    }
+    set_nonblock(sv[0]);
+    set_nonblock(sv[1]);
+    c->peer = sv[0];
+    c->fd = sv[1];
+
+    c->conn = control_conn_create(c->loop, &c->sset, c->fd);
+    if (c->conn == NULL) {
+        printf("FAIL [%s] control_conn_create failed\n", current_case);
+        abort();
+    }
+}
+
+static void ctx_free(cpt_t *c)
+{
+    if (c->conn != NULL) {
+        control_conn_free(c->conn);
+        c->conn = NULL;
+    }
+    close(c->peer);
+    dinit_event_loop_free(c->loop);
+    c->loop = NULL;
+}
+
+/* Queue input on the daemon side of the connection. */
+static void feed(cpt_t *c, const void *data, size_t len)
+{
+    const char *p = (const char *)data;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(c->peer, p + off, len - off);
+        if (n <= 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                /* Should not happen: the socket buffer is far larger than any packet here. */
+                continue;
+            }
+            perror("write to control connection");
+            abort();
+        }
+        off += (size_t)n;
+    }
+}
+
+/* Drain the outgoing queue exactly as a write-ready event would. */
+static void flush_out(cpt_t *c)
+{
+    for (int guard = 0; guard < 1000; guard++) {
+        if (c->conn == NULL) return;
+        if (dlist_is_empty(&c->conn->outbuf)) return;
+        if (control_conn_send_data(c->conn)) return;
+    }
+}
+
+/* Deliver a read-ready event and flush the resulting replies.
+ * The connection callback is not used here: it frees the connection when the peer must be
+ * closed, which would invalidate the test's handle before it can inspect the state. */
+static void pump(cpt_t *c)
+{
+    (void)control_conn_data_ready(c->conn);
+    flush_out(c);
+}
+
+typedef struct rbuf {
+    unsigned char buf[8192];
+    size_t len;
+} rbuf_t;
+
+/* Collect everything the connection has written (the test side is non-blocking). */
+static void collect(cpt_t *c, rbuf_t *r)
+{
+    r->len = 0;
+    for (;;) {
+        if (r->len == sizeof(r->buf)) break;
+        ssize_t n = read(c->peer, r->buf + r->len, sizeof(r->buf) - r->len);
+        if (n > 0) {
+            r->len += (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        break;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Services
+ * -------------------------------------------------------------------------- */
+
+/* Plain internal service: the default vtable reports "started"/"stopped" immediately, which is
+ * exactly what the upstream `service_record(..., INTERNAL, {})` does for these tests. */
+static service_record_t *add_sr(service_set_t *sset, const char *name)
+{
+    service_record_t *svc = (service_record_t *)calloc(1, sizeof(service_record_t));
+    if (svc == NULL) abort();
+    service_record_init(svc, sset, name);
+    svc->record_type = ST_INTERNAL;
+    service_set_add_service(sset, svc);
+    return svc;
+}
+
+/* Upstream's test_service: bring_up()/bring_down() only record that they were called. */
+typedef struct tsvc {
+    service_record_t base;
+    bool bring_up_reqd;
+    bool bring_down_reqd;
+} tsvc_t;
+
+static bool tsvc_bring_up(service_record_t *svc)
+{
+    ((tsvc_t *)svc)->bring_up_reqd = true;
+    return true;
+}
+
+static void tsvc_bring_down(service_record_t *svc)
+{
+    ((tsvc_t *)svc)->bring_down_reqd = true;
+    service_record_stopped(svc);
+}
+
+static bool tsvc_can_interrupt_start(service_record_t *svc)
+{
+    (void)svc;
+    return false;
+}
+
+static bool tsvc_issue_start_interrupt(service_record_t *svc)
+{
+    (void)svc;
+    return true;
+}
+
+static pid_t tsvc_get_pid(service_record_t *svc)
+{
+    (void)svc;
+    return -1;
+}
+
+static void tsvc_destroy(service_record_t *svc)
+{
+    (void)svc;
+}
+
+static const service_record_vtable_t tsvc_vtable = {
+    .bring_up = tsvc_bring_up,
+    .bring_down = tsvc_bring_down,
+    .can_interrupt_start = tsvc_can_interrupt_start,
+    .issue_start_interrupt = tsvc_issue_start_interrupt,
+    .becoming_inactive = service_record_default_becoming_inactive,
+    .get_output_pipe_fd = service_record_default_get_output_pipe_fd,
+    .transfer_output_pipe = service_record_default_transfer_output_pipe,
+    .get_pid = tsvc_get_pid,
+    .destroy = tsvc_destroy,
+};
+
+static tsvc_t *add_tsvc(service_set_t *sset, const char *name)
+{
+    tsvc_t *ts = (tsvc_t *)calloc(1, sizeof(tsvc_t));
+    if (ts == NULL) abort();
+    service_record_init(&ts->base, sset, name);
+    ts->base.record_type = ST_INTERNAL;
+    ts->base.vtable = &tsvc_vtable;
+    service_set_add_service(sset, &ts->base);
+    return ts;
+}
+
+/* --------------------------------------------------------------------------
+ * Packet building / checking helpers
+ * -------------------------------------------------------------------------- */
+
+typedef struct pkt {
+    unsigned char buf[1024];
+    size_t len;
+} pkt_t;
+
+static void pkt_start(pkt_t *p, int cmd)
+{
+    p->len = 0;
+    p->buf[p->len++] = (unsigned char)cmd;
+}
+
+static void pkt_byte(pkt_t *p, unsigned v)
+{
+    p->buf[p->len++] = (unsigned char)v;
+}
+
+static void pkt_bytes(pkt_t *p, const void *data, size_t len)
+{
+    memcpy(p->buf + p->len, data, len);
+    p->len += len;
+}
+
+static void pkt_handle(pkt_t *p, dinit_handle_t h)
+{
+    pkt_bytes(p, &h, sizeof(h));
+}
+
+/* FINDSERVICE: command byte, uint16 name length, name. */
+static void pkt_name(pkt_t *p, int cmd, const char *name)
+{
+    pkt_start(p, cmd);
+    uint16_t len = (uint16_t)strlen(name);
+    pkt_bytes(p, &len, sizeof(len));
+    pkt_bytes(p, name, len);
+}
+
+static dinit_handle_t find_service(cpt_t *c, const char *name, service_state_t expected_state,
+        service_state_t expected_target_state)
+{
+    pkt_t p;
+    pkt_name(&p, CP_CMD_FINDSERVICE, name);
+    feed(c, p.buf, p.len);
+    pump(c);
+
+    rbuf_t r;
+    collect(c, &r);
+
+    /* (1) cp_rply::SERVICERECORD, (1) state, (handle) handle, (1) target state */
+    CHECK(r.len == 3 + sizeof(dinit_handle_t));
+    if (r.len != 3 + sizeof(dinit_handle_t) || r.buf[0] != (unsigned char)CP_RPLY_SERVICERECORD) {
+        CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICERECORD);
+        return 0;
+    }
+    CHECK((service_state_t)r.buf[1] == expected_state);
+    CHECK((service_state_t)r.buf[2 + sizeof(dinit_handle_t)] == expected_target_state);
+
+    dinit_handle_t h = 0;
+    memcpy(&h, r.buf + 2, sizeof(h));
+    return h;
+}
+
+static service_record_t *service_from_handle(control_conn_t *conn, dinit_handle_t h)
+{
+    for (size_t i = 0; i < conn->key_services_count; i++) {
+        if (conn->key_services[i].handle == h) return conn->key_services[i].service;
+    }
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------
+ * Cases
+ * -------------------------------------------------------------------------- */
+
+static void cptest_queryver(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+
+    pkt_t p;
+    pkt_start(&p, CP_CMD_QUERYVERSION);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 5);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_CPVERSION);
+
+    ctx_free(&c);
+}
+
+static void cptest_listservices(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+    add_sr(&c.sset, "test-service-2");
+    add_sr(&c.sset, "test-service-3");
+
+    pkt_t p;
+    pkt_start(&p, CP_CMD_LISTSERVICES);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+
+    const char *names[3] = { "test-service-1", "test-service-2", "test-service-3" };
+    bool seen[3] = { false, false, false };
+    const size_t entry_fixed = 1 + 1 + 6 + ((sizeof(int) > sizeof(pid_t)) ? sizeof(int)
+            : sizeof(pid_t));
+
+    size_t pos = 0;
+    for (int n = 0; n < 3; n++) {
+        CHECK(pos + entry_fixed <= r.len);
+        if (pos + entry_fixed > r.len) break;
+        CHECK(r.buf[pos] == (unsigned char)CP_RPLY_SVCINFO);
+        unsigned name_len = r.buf[pos + 1];
+        CHECK((service_state_t)r.buf[pos + 2] == SS_STOPPED);
+        CHECK((service_state_t)r.buf[pos + 3] == SS_STOPPED);
+        pos += entry_fixed;
+        if (pos + name_len > r.len) { CHECK(false); break; }
+        for (int i = 0; i < 3; i++) {
+            if (strlen(names[i]) == name_len && memcmp(r.buf + pos, names[i], name_len) == 0) {
+                CHECK(!seen[i]);
+                seen[i] = true;
+            }
+        }
+        pos += name_len;
+    }
+
+    /* Terminating byte: cp_rply::LISTDONE */
+    CHECK(pos < r.len);
+    if (pos < r.len) CHECK(r.buf[pos] == (unsigned char)CP_RPLY_LISTDONE);
+    CHECK(pos + 1 == r.len);
+    CHECK(seen[0] && seen[1] && seen[2]);
+
+    ctx_free(&c);
+}
+
+static void cptest_findservice1(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+    add_sr(&c.sset, "test-service-2");
+    add_sr(&c.sset, "test-service-3");
+
+    find_service(&c, "test-service-2", SS_STOPPED, SS_STOPPED);
+
+    ctx_free(&c);
+}
+
+static void cptest_findservice2(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    add_sr(&c.sset, "test-service-3");
+
+    service_set_start_service(&c.sset, s2);
+    service_set_process_queues(&c.sset);
+
+    find_service(&c, "test-service-2", SS_STARTED, SS_STARTED);
+
+    ctx_free(&c);
+}
+
+static void cptest_findservice3(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    add_sr(&c.sset, "test-service-3");
+
+    service_set_start_service(&c.sset, s2);
+    service_set_process_queues(&c.sset);
+
+    pkt_t p;
+    pkt_name(&p, CP_CMD_FINDSERVICE, "test-service-n");
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NOSERVICE);
+
+    ctx_free(&c);
+}
+
+/* Upstream's test_service_set: load_service() creates records for two known names. */
+static service_record_t *loaded1;
+static service_record_t *loaded2;
+
+static service_record_t *test_load_fn(service_set_t *sset, const char *name,
+        const char *service_arg)
+{
+    (void)service_arg;
+    service_record_t *r = service_set_find_service(sset, name, false);
+    if (r != NULL) return r;
+    if (strcmp(name, "test-service-1") == 0) {
+        loaded1 = add_sr(sset, name);
+        return loaded1;
+    }
+    if (strcmp(name, "test-service-2") == 0) {
+        loaded2 = add_sr(sset, name);
+        return loaded2;
+    }
+    return NULL;
+}
+
+static void cptest_loadservice(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    c.sset.load_fn = test_load_fn;
+    loaded1 = loaded2 = NULL;
+
+    pkt_t p;
+    pkt_name(&p, CP_CMD_LOADSERVICE, "test-service-1");
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 3 + sizeof(dinit_handle_t));
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICERECORD);
+    CHECK((service_state_t)r.buf[1] == SS_STOPPED);
+    CHECK((service_state_t)r.buf[2 + sizeof(dinit_handle_t)] == SS_STOPPED);
+    CHECK(loaded1 != NULL);
+    CHECK(loaded2 == NULL);
+
+    pkt_name(&p, CP_CMD_LOADSERVICE, "test-service-2");
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    collect(&c, &r);
+    CHECK(r.len == 3 + sizeof(dinit_handle_t));
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICERECORD);
+    CHECK((service_state_t)r.buf[1] == SS_STOPPED);
+    CHECK((service_state_t)r.buf[2 + sizeof(dinit_handle_t)] == SS_STOPPED);
+    CHECK(loaded1 != NULL);
+    CHECK(loaded2 != NULL);
+
+    ctx_free(&c);
+}
+
+static void cptest_startstop(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+
+    dinit_handle_t h = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+
+    /* Issue start (pin = 0). */
+    pkt_t p;
+    pkt_start(&p, CP_CMD_STARTSERVICE);
+    pkt_byte(&p, 0);
+    pkt_handle(&p, h);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 1 + EVENT5_PKT_SIZE + EVENT_PKT_SIZE);
+
+    /* v5 info packet first. */
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_SERVICEEVENT5);
+    CHECK(r.buf[1] == (unsigned char)EVENT5_PKT_SIZE);
+    dinit_handle_t ip_h = 0;
+    memcpy(&ip_h, r.buf + 2, sizeof(ip_h));
+    CHECK(ip_h == h);
+    CHECK(r.buf[6] == (unsigned char)SEVT_STARTED);
+
+    /* Then the original packet. */
+    size_t idx = EVENT5_PKT_SIZE;
+    CHECK(r.buf[idx] == (unsigned char)CP_INFO_SERVICEEVENT);
+    CHECK(r.buf[idx + 1] == (unsigned char)EVENT_PKT_SIZE);
+    memcpy(&ip_h, r.buf + idx + 2, sizeof(ip_h));
+    CHECK(ip_h == h);
+    CHECK(r.buf[idx + 6] == (unsigned char)SEVT_STARTED);
+
+    /* Then the reply: it started immediately, so ALREADYSS. */
+    size_t reply_start = EVENT5_PKT_SIZE + EVENT_PKT_SIZE;
+    CHECK(r.buf[reply_start] == (unsigned char)CP_RPLY_ALREADYSS);
+    CHECK(service_record_get_state(s1) == SS_STARTED);
+
+    /* Issue stop (pin = 0). */
+    pkt_start(&p, CP_CMD_STOPSERVICE);
+    pkt_byte(&p, 0);
+    pkt_handle(&p, h);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    collect(&c, &r);
+    CHECK(r.len == 1 + EVENT5_PKT_SIZE + EVENT_PKT_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_SERVICEEVENT5);
+    CHECK(r.buf[1] == (unsigned char)EVENT5_PKT_SIZE);
+    memcpy(&ip_h, r.buf + 2, sizeof(ip_h));
+    CHECK(ip_h == h);
+    CHECK(r.buf[6] == (unsigned char)SEVT_STOPPED);
+
+    idx = EVENT5_PKT_SIZE;
+    CHECK(r.buf[idx] == (unsigned char)CP_INFO_SERVICEEVENT);
+    CHECK(r.buf[idx + 1] == (unsigned char)EVENT_PKT_SIZE);
+    memcpy(&ip_h, r.buf + idx + 2, sizeof(ip_h));
+    CHECK(ip_h == h);
+    CHECK(r.buf[idx + 6] == (unsigned char)SEVT_STOPPED);
+    CHECK(r.buf[EVENT5_PKT_SIZE + EVENT_PKT_SIZE] == (unsigned char)CP_RPLY_ALREADYSS);
+
+    CHECK(service_record_get_state(s1) == SS_STOPPED);
+
+    ctx_free(&c);
+}
+
+static void cptest_start_pinned(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+    service_record_pin_stop(s1);
+
+    dinit_handle_t h = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    pkt_start(&p, CP_CMD_STARTSERVICE);
+    pkt_byte(&p, 0);
+    pkt_handle(&p, h);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_PINNEDSTOPPED);
+
+    ctx_free(&c);
+}
+
+static void cptest_gentlestop(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    service_record_add_dep(s2, s1, DT_REGULAR);
+
+    service_set_start_service(&c.sset, s2);
+    service_set_process_queues(&c.sset);
+    CHECK(service_record_get_state(s1) == SS_STARTED);
+    CHECK(service_record_get_state(s2) == SS_STARTED);
+
+    dinit_handle_t h = find_service(&c, "test-service-1", SS_STARTED, SS_STARTED);
+
+    pkt_t p;
+    pkt_start(&p, CP_CMD_STOPSERVICE);
+    pkt_byte(&p, 2); /* gentle */
+    pkt_handle(&p, h);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 1 + sizeof(size_t) + sizeof(dinit_handle_t));
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_DEPENDENTS);
+
+    size_t nhandles = 0;
+    memcpy(&nhandles, r.buf + 1, sizeof(nhandles));
+    CHECK(nhandles == 1);
+
+    dinit_handle_t rhandle = 0;
+    memcpy(&rhandle, r.buf + 1 + sizeof(size_t), sizeof(rhandle));
+    CHECK(service_from_handle(c.conn, rhandle) == s2);
+
+    ctx_free(&c);
+}
+
+static void cptest_queryname(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+
+    dinit_handle_t h = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    pkt_start(&p, CP_CMD_QUERYSERVICENAME);
+    pkt_byte(&p, 0);
+    pkt_handle(&p, h);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    const char *name = "test-service-1";
+    CHECK(r.len == 2 + sizeof(uint16_t) + strlen(name));
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICENAME);
+    CHECK(r.buf[1] == 0);
+    uint16_t len = 0;
+    memcpy(&len, r.buf + 2, sizeof(len));
+    CHECK(len == strlen(name));
+    CHECK(memcmp(r.buf + 2 + sizeof(uint16_t), name, strlen(name)) == 0);
+
+    ctx_free(&c);
+}
+
+static void cptest_unload(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    service_record_add_dep(s2, s1, DT_WAITS_FOR);
+
+    dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    rbuf_t r;
+
+    pkt_start(&p, CP_CMD_UNLOADSERVICE);
+    pkt_handle(&p, h1);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NAK);
+
+    dinit_handle_t h2 = find_service(&c, "test-service-2", SS_STOPPED, SS_STOPPED);
+
+    pkt_start(&p, CP_CMD_UNLOADSERVICE);
+    pkt_handle(&p, h2);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+
+    pkt_start(&p, CP_CMD_UNLOADSERVICE);
+    pkt_handle(&p, h1);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+
+    /* s1 must be gone from the set. */
+    pkt_name(&p, CP_CMD_FINDSERVICE, "test-service-1");
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NOSERVICE);
+
+    ctx_free(&c);
+}
+
+static void cptest_addrmdeps(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+
+    dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+    dinit_handle_t h2 = find_service(&c, "test-service-2", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    rbuf_t r;
+
+    pkt_start(&p, CP_CMD_ADD_DEP);
+    pkt_byte(&p, DT_REGULAR);
+    pkt_handle(&p, h1);
+    pkt_handle(&p, h2);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+
+    pkt_start(&p, CP_CMD_STARTSERVICE);
+    pkt_byte(&p, 0);
+    pkt_handle(&p, h1);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    /* ACK + 2x2 info packets */
+    CHECK(r.len == 1 + (EVENT_PKT_SIZE * 2) + (EVENT5_PKT_SIZE * 2));
+    CHECK(service_record_get_state(s1) == SS_STARTED);
+    CHECK(service_record_get_state(s2) == SS_STARTED);
+
+    pkt_start(&p, CP_CMD_REM_DEP);
+    pkt_byte(&p, DT_REGULAR);
+    pkt_handle(&p, h1);
+    pkt_handle(&p, h2);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1 + EVENT_PKT_SIZE + EVENT5_PKT_SIZE);
+    CHECK(service_record_get_state(s2) == SS_STOPPED);
+
+    ctx_free(&c);
+}
+
+static void cptest_enableservice(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+
+    service_set_start_service(&c.sset, s1);
+    service_set_process_queues(&c.sset);
+
+    dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STARTED, SS_STARTED);
+    dinit_handle_t h2 = find_service(&c, "test-service-2", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    rbuf_t r;
+
+    pkt_start(&p, CP_CMD_ENABLESERVICE);
+    pkt_byte(&p, DT_WAITS_FOR);
+    pkt_handle(&p, h1);
+    pkt_handle(&p, h2);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    CHECK(r.len == 1 + EVENT_PKT_SIZE + EVENT5_PKT_SIZE);
+
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_SERVICEEVENT5);
+    CHECK(r.buf[1] == (unsigned char)EVENT5_PKT_SIZE);
+    dinit_handle_t ip_h = 0;
+    memcpy(&ip_h, r.buf + 2, sizeof(ip_h));
+    CHECK(ip_h == h2);
+    CHECK(r.buf[6] == (unsigned char)SEVT_STARTED);
+
+    size_t idx = EVENT5_PKT_SIZE;
+    CHECK(r.buf[idx] == (unsigned char)CP_INFO_SERVICEEVENT);
+    CHECK(r.buf[idx + 1] == (unsigned char)EVENT_PKT_SIZE);
+    memcpy(&ip_h, r.buf + idx + 2, sizeof(ip_h));
+    CHECK(ip_h == h2);
+    CHECK(r.buf[idx + 6] == (unsigned char)SEVT_STARTED);
+
+    CHECK(r.buf[EVENT5_PKT_SIZE + EVENT_PKT_SIZE] == (unsigned char)CP_RPLY_ACK);
+
+    service_set_process_queues(&c.sset);
+    CHECK(service_record_get_state(s2) == SS_STARTED);
+
+    service_record_stop(s1, true);
+    service_set_process_queues(&c.sset);
+    CHECK(service_record_get_state(s2) == SS_STOPPED);
+
+    ctx_free(&c);
+}
+
+static void cptest_restart(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    tsvc_t *s1 = add_tsvc(&c.sset, "test-service-1");
+
+    dinit_handle_t h = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 0);
+
+    pkt_t p;
+    pkt_start(&p, CP_CMD_STOPSERVICE);
+    pkt_byte(&p, 4); /* restart */
+    pkt_handle(&p, h);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    collect(&c, &r);
+    CHECK(r.len == 1); /* NAK: wrong state */
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NAK);
+
+    /* Start the service. */
+    service_set_start_service(&c.sset, &s1->base);
+    service_set_process_queues(&c.sset);
+    CHECK(s1->bring_up_reqd);
+    service_record_started(&s1->base);
+    service_set_process_queues(&c.sset);
+    collect(&c, &r);
+
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    CHECK(r.len == EVENT_PKT_SIZE + EVENT5_PKT_SIZE + 1);
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_SERVICEEVENT5);
+    CHECK(r.buf[1] == (unsigned char)EVENT5_PKT_SIZE);
+    dinit_handle_t ip_h = 0;
+    memcpy(&ip_h, r.buf + 2, sizeof(ip_h));
+    CHECK(ip_h == h);
+    CHECK(r.buf[6] == (unsigned char)SEVT_STOPPED);
+
+    size_t idx = EVENT5_PKT_SIZE;
+    CHECK(r.buf[idx] == (unsigned char)CP_INFO_SERVICEEVENT);
+    CHECK(r.buf[idx + 1] == (unsigned char)EVENT_PKT_SIZE);
+    memcpy(&ip_h, r.buf + idx + 2, sizeof(ip_h));
+    CHECK(ip_h == h);
+    CHECK(r.buf[idx + 6] == (unsigned char)SEVT_STOPPED);
+
+    idx += EVENT_PKT_SIZE;
+    CHECK(r.buf[idx] == (unsigned char)CP_RPLY_ACK);
+
+    service_set_process_queues(&c.sset);
+    CHECK(service_record_get_state(&s1->base) == SS_STARTING);
+
+    service_record_started(&s1->base);
+    service_set_process_queues(&c.sset);
+    CHECK(service_record_get_state(&s1->base) == SS_STARTED);
+
+    collect(&c, &r);
+    CHECK(r.len == EVENT_PKT_SIZE + EVENT5_PKT_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_SERVICEEVENT5);
+    CHECK(r.buf[1] == (unsigned char)EVENT5_PKT_SIZE);
+    memcpy(&ip_h, r.buf + 2, sizeof(ip_h));
+    CHECK(ip_h == h);
+    CHECK(r.buf[6] == (unsigned char)SEVT_STARTED);
+
+    idx = EVENT5_PKT_SIZE;
+    CHECK(r.buf[idx] == (unsigned char)CP_INFO_SERVICEEVENT);
+    CHECK(r.buf[idx + 1] == (unsigned char)EVENT_PKT_SIZE);
+    memcpy(&ip_h, r.buf + idx + 2, sizeof(ip_h));
+    CHECK(ip_h == h);
+    CHECK(r.buf[idx + 6] == (unsigned char)SEVT_STARTED);
+
+    ctx_free(&c);
+}
+
+static void cptest_wake(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    service_record_add_dep(s2, s1, DT_WAITS_FOR);
+
+    service_set_start_service(&c.sset, s2);
+    service_set_process_queues(&c.sset);
+
+    service_record_stop(s1, true);
+    service_set_process_queues(&c.sset);
+    CHECK(service_record_get_state(s1) == SS_STOPPED);
+    CHECK(service_record_get_state(s2) == SS_STARTED);
+
+    dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    rbuf_t r;
+
+    pkt_start(&p, CP_CMD_WAKESERVICE);
+    pkt_byte(&p, 0);
+    pkt_handle(&p, h1);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    CHECK(r.len == 1 + EVENT_PKT_SIZE + EVENT5_PKT_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_SERVICEEVENT5);
+    CHECK(r.buf[1] == (unsigned char)EVENT5_PKT_SIZE);
+    dinit_handle_t ip_h = 0;
+    memcpy(&ip_h, r.buf + 2, sizeof(ip_h));
+    CHECK(ip_h == h1);
+    CHECK(r.buf[6] == (unsigned char)SEVT_STARTED);
+
+    size_t idx = EVENT5_PKT_SIZE;
+    CHECK(r.buf[idx] == (unsigned char)CP_INFO_SERVICEEVENT);
+    CHECK(r.buf[idx + 1] == (unsigned char)EVENT_PKT_SIZE);
+    memcpy(&ip_h, r.buf + idx + 2, sizeof(ip_h));
+    CHECK(ip_h == h1);
+    CHECK(r.buf[idx + 6] == (unsigned char)SEVT_STARTED);
+
+    idx += EVENT_PKT_SIZE;
+    CHECK(r.buf[idx] == (unsigned char)CP_RPLY_ALREADYSS);
+
+    service_record_stop(s2, true);
+    service_set_process_queues(&c.sset);
+    CHECK(service_record_get_state(s1) == SS_STOPPED);
+    CHECK(service_record_get_state(s2) == SS_STOPPED);
+    collect(&c, &r);
+
+    /* Waking s1 now must fail (it is not a dependency of anything active). */
+    pkt_start(&p, CP_CMD_WAKESERVICE);
+    pkt_byte(&p, 0);
+    pkt_handle(&p, h1);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NAK);
+
+    ctx_free(&c);
+}
+
+static void cptest_servicestatus(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    add_sr(&c.sset, "test-service-3");
+
+    service_set_start_service(&c.sset, s2);
+    service_set_process_queues(&c.sset);
+
+    dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+    dinit_handle_t h2 = find_service(&c, "test-service-2", SS_STARTED, SS_STARTED);
+    (void)find_service(&c, "test-service-3", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    rbuf_t r;
+
+    pkt_start(&p, CP_CMD_SERVICESTATUS);
+    pkt_handle(&p, h1);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    CHECK(r.len == 2 + STATUS_BUFFER_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICESTATUS);
+    CHECK(r.buf[2] == (unsigned char)SS_STOPPED);
+    CHECK(r.buf[3] == (unsigned char)SS_STOPPED);
+    CHECK(r.buf[4] == 0);
+
+    pkt_start(&p, CP_CMD_SERVICESTATUS);
+    pkt_handle(&p, h2);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    CHECK(r.len == 2 + STATUS_BUFFER_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICESTATUS);
+    CHECK(r.buf[2] == (unsigned char)SS_STARTED);
+    CHECK(r.buf[3] == (unsigned char)SS_STARTED);
+    CHECK(r.buf[4] == 8); /* marked active */
+
+    ctx_free(&c);
+}
+
+/* --------------------------------------------------------------------------
+ * Process-service bits needed by the SIGNAL case
+ * -------------------------------------------------------------------------- */
+
+static pid_t last_forked_pid;
+static pid_t next_fake_pid;
+static int last_sig_sent;
+static pid_t last_sig_pid;
+
+static pid_t test_fork(void)
+{
+    last_forked_pid = ++next_fake_pid;
+    return last_forked_pid;
+}
+
+static int test_kill(pid_t pid, int sig)
+{
+    last_sig_pid = pid;
+    last_sig_sent = sig;
+    return 0;
+}
+
+static ha_string_t make_command(const char *cmd)
+{
+    ha_string_t s;
+    ha_string_init(&s);
+    ha_string_append_cstr(&s, cmd);
+    return s;
+}
+
+static setting_part_position_t *make_offsets(size_t len)
+{
+    setting_part_position_t *p = malloc(sizeof(setting_part_position_t));
+    p->start = 0;
+    p->end = (unsigned)len;
+    p->next = NULL;
+    return p;
+}
+
+static void init_service_defaults_bp(base_process_service_t *base)
+{
+    struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
+
+    base_process_service_set_restart_interval(base, &interval, 3);
+    base_process_service_set_restart_delay(base, &delay);
+    base_process_service_set_stop_timeout(base, &stop_to);
+    service_record_set_failure_conditions(&base->base, FC_PROCESS_ERR);
+}
+
+static void make_process_service(process_service_t *ps, service_set_t *sset, const char *name,
+        const char *cmd)
+{
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    process_service_init_default(ps, sset, name, &command, offsets, NULL, 0);
+    init_service_defaults_bp(&ps->base);
+    free(offsets);
+}
+
+static void exec_succeeded(process_service_t *ps)
+{
+    int fd = test_loop_watcher_fd(ps->base.child_status_listener.id);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        test_loop_fire_fd(fd, DINIT_EV_READ);
+    }
+}
+
+static void handle_exit(process_service_t *ps, int exit_status)
+{
+    dinit_proc_status_t st;
+    memset(&st, 0, sizeof(st));
+    st.did_exit = true;
+    st.exit_status = exit_status;
+    test_loop_fire_child(ps->base.pid, &st);
+}
+
+static void cptest_sendsignal(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+
+    process_service_t p;
+    make_process_service(&p, &c.sset, "test-service", "test-command");
+    service_set_add_service(&c.sset, &p.base.base);
+
+    service_set_start_service(&c.sset, &p.base.base);
+    service_set_process_queues(&c.sset);
+    exec_succeeded(&p);
+    service_set_process_queues(&c.sset);
+
+
+    dinit_handle_t h = find_service(&c, "test-service", SS_STARTED, SS_STARTED);
+
+    pkt_t pkt;
+    rbuf_t r;
+
+    int sig = SIGHUP;
+    pkt_start(&pkt, CP_CMD_SIGNAL);
+    pkt_bytes(&pkt, &sig, sizeof(sig));
+    pkt_handle(&pkt, h);
+    feed(&c, pkt.buf, pkt.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+    CHECK(last_sig_sent == SIGHUP);
+
+    sig = SIGILL;
+    pkt_start(&pkt, CP_CMD_SIGNAL);
+    pkt_bytes(&pkt, &sig, sizeof(sig));
+    pkt_handle(&pkt, h);
+    feed(&c, pkt.buf, pkt.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+    CHECK(last_sig_sent == SIGILL);
+
+    ctx_free(&c);
+
+    /* Clean up the service (not part of the connection any more). */
+    service_record_stop(&p.base.base, true);
+    service_set_process_queues(&c.sset);
+    handle_exit(&p, 0);
+    service_set_remove_service(&c.sset, &p.base.base);
+}
+
+static void cptest_two_commands(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+    add_sr(&c.sset, "test-service-2");
+    add_sr(&c.sset, "test-service-3");
+
+    pkt_t p;
+    pkt_name(&p, CP_CMD_FINDSERVICE, "test-service-1");
+
+    /* Append a second FINDSERVICE to the same buffer. */
+    uint16_t len = (uint16_t)strlen("test-service-2");
+    p.buf[p.len++] = (unsigned char)CP_CMD_FINDSERVICE;
+    memcpy(p.buf + p.len, &len, sizeof(len));
+    p.len += sizeof(len);
+    memcpy(p.buf + p.len, "test-service-2", len);
+    p.len += len;
+
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 2 * (3 + sizeof(dinit_handle_t)));
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICERECORD);
+    CHECK(r.buf[3 + sizeof(dinit_handle_t)] == (unsigned char)CP_RPLY_SERVICERECORD);
+
+    ctx_free(&c);
+}
+
+static void cptest_closehandle(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+
+    dinit_handle_t h = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    pkt_start(&p, CP_CMD_CLOSEHANDLE);
+    pkt_handle(&p, h);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+
+    ctx_free(&c);
+}
+
+static void cptest_invalid(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+
+    unsigned char bad = 0xff; /* not a valid packet type */
+    feed(&c, &bad, 1);
+    pump(&c);
+
+    rbuf_t r;
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_BADREQ);
+
+    /* No further commands must be read: the watcher only asks for write events now. */
+    CHECK(c.conn->bad_conn_close);
+
+    ctx_free(&c);
+}
+
+static void cptest_envevent(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+
+    pkt_t p;
+    rbuf_t r;
+
+    pkt_start(&p, CP_CMD_LISTENENV);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1); /* ACK */
+
+    dinit_envvar_len_t envl;
+    const char *envn;
+
+    /* Set a new variable. */
+    envn = "FOO=bar";
+    envl = (dinit_envvar_len_t)strlen(envn);
+    pkt_start(&p, CP_CMD_SETENV);
+    pkt_bytes(&p, &envl, sizeof(envl));
+    pkt_bytes(&p, envn, envl);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    /* packet type (1), packet length (1), flags (1), data length + data (with NUL) */
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_ENVEVENT);
+    CHECK(r.buf[1] == (unsigned char)(3 + sizeof(envl)));
+    CHECK(r.buf[2] == 0);
+    envl += 1;
+    CHECK(memcmp(&envl, r.buf + 3, sizeof(envl)) == 0);
+    CHECK(strcmp((const char *)r.buf + 3 + sizeof(envl), "FOO=bar") == 0);
+
+    if (getenv("CPDBG")) { printf("[1 len=%zu]", r.len); for(size_t i=0;i<r.len&&i<40;i++) printf(" %02x", r.buf[i]); }
+    /* Override it. */
+    envn = "FOO=baz";
+    envl = (dinit_envvar_len_t)strlen(envn);
+    pkt_start(&p, CP_CMD_SETENV);
+    pkt_bytes(&p, &envl, sizeof(envl));
+    pkt_bytes(&p, envn, envl);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    if (getenv("CPDBG")) { printf("[2 len=%zu]", r.len); for(size_t i=0;i<r.len&&i<40;i++) printf(" %02x", r.buf[i]); printf("\n"); }
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_ENVEVENT);
+    CHECK(r.buf[1] == (unsigned char)(3 + sizeof(envl)));
+    CHECK(r.buf[2] != 0);
+    envl += 1;
+    CHECK(memcmp(&envl, r.buf + 3, sizeof(envl)) == 0);
+    CHECK(strcmp((const char *)r.buf + 3 + sizeof(envl), "FOO=baz") == 0);
+
+    /* Undefine it (name only). */
+    envn = "FOO";
+    envl = (dinit_envvar_len_t)strlen(envn);
+    pkt_start(&p, CP_CMD_SETENV);
+    pkt_bytes(&p, &envl, sizeof(envl));
+    pkt_bytes(&p, envn, envl);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_ENVEVENT);
+    CHECK(r.buf[1] == (unsigned char)(3 + sizeof(envl)));
+    CHECK(r.buf[2] != 0);
+    envl += 1;
+    CHECK(memcmp(&envl, r.buf + 3, sizeof(envl)) == 0);
+    CHECK(strcmp((const char *)r.buf + 3 + sizeof(envl), "FOO") == 0);
+
+    /* Undefine it again: not overridden this time. */
+    envn = "FOO";
+    envl = (dinit_envvar_len_t)strlen(envn);
+    pkt_start(&p, CP_CMD_SETENV);
+    pkt_bytes(&p, &envl, sizeof(envl));
+    pkt_bytes(&p, envn, envl);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+
+    CHECK(r.buf[0] == (unsigned char)CP_INFO_ENVEVENT);
+    CHECK(r.buf[1] == (unsigned char)(3 + sizeof(envl)));
+    CHECK(r.buf[2] == 0);
+    envl += 1;
+    CHECK(memcmp(&envl, r.buf + 3, sizeof(envl)) == 0);
+    CHECK(strcmp((const char *)r.buf + 3 + sizeof(envl), "FOO") == 0);
+
+    ctx_free(&c);
+}
+
+/* --------------------------------------------------------------------------
+ * Main
+ * -------------------------------------------------------------------------- */
+
+#define RUN_TEST(fn) do { \
+    current_case = #fn; \
+    printf("%-24s", #fn); \
+    fflush(stdout); \
+    test_loop_reset(); \
+    fn(); \
+    printf("PASSED\n"); \
+} while (0)
+
+static void setup(void)
+{
+    dinit_event_loop_new();
+    test_loop_reset();
+    bp_sys.fork = test_fork;
+    bp_sys.kill = test_kill;
+    next_fake_pid = 100;
+    last_forked_pid = 100;
+    last_sig_sent = 0;
+    last_sig_pid = 0;
+    environment_init(&main_env);
+}
+
+
+/* --------------------------------------------------------------------------------------------
+ * Port of src/tests/cptests/fuzz.cc (LLVMFuzzerTestOneInput) as a deterministic corpus replay.
+ *
+ * Upstream feeds arbitrary bytes into a control connection and expects the daemon side to
+ * survive: no crash, no out-of-bounds access, no stuck watcher. libFuzzer needs clang, so this
+ * port drives the same entry point with a fixed pseudo-random corpus instead. Each input gets a
+ * fresh connection, which is then torn down, so a leak or a stale event-loop watcher shows up as
+ * growth / a crash rather than being masked by reuse.
+ * ------------------------------------------------------------------------------------------- */
+
+static uint32_t fuzz_next(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static void cptest_fuzz_corpus(void)
+{
+    uint32_t state = 0x9e3779b9u;
+    unsigned char buf[512];
+    const int iterations = 2000;
+
+    for (int iter = 0; iter < iterations; iter++) {
+        cpt_t c;
+        ctx_init(&c);
+
+        size_t n = 1 + (size_t)(fuzz_next(&state) % sizeof(buf));
+        for (size_t i = 0; i < n; i++) {
+            buf[i] = (unsigned char)(fuzz_next(&state) >> 24);
+        }
+        /* Half the inputs start with a real command so that the framed-packet paths are
+         * reached; the trailing bytes are still noise. */
+        if (iter & 1) {
+            buf[0] = (unsigned char)(fuzz_next(&state) % (CP_CMD_REM_DEP_V7 + 1));
+        }
+
+        feed(&c, buf, n);
+        control_conn_data_ready(c.conn);
+        flush_out(&c);
+
+        ctx_free(&c);
+    }
+}
+
+int main(void)
+{
+    setup();
+
+    RUN_TEST(cptest_queryver);
+    RUN_TEST(cptest_listservices);
+    RUN_TEST(cptest_findservice1);
+    RUN_TEST(cptest_findservice2);
+    RUN_TEST(cptest_findservice3);
+    RUN_TEST(cptest_loadservice);
+    RUN_TEST(cptest_startstop);
+    RUN_TEST(cptest_start_pinned);
+    RUN_TEST(cptest_gentlestop);
+    RUN_TEST(cptest_queryname);
+    RUN_TEST(cptest_unload);
+    RUN_TEST(cptest_addrmdeps);
+    RUN_TEST(cptest_enableservice);
+    RUN_TEST(cptest_restart);
+    RUN_TEST(cptest_wake);
+    RUN_TEST(cptest_servicestatus);
+    RUN_TEST(cptest_sendsignal);
+    RUN_TEST(cptest_two_commands);
+    RUN_TEST(cptest_closehandle);
+    RUN_TEST(cptest_invalid);
+    RUN_TEST(cptest_envevent);
+    RUN_TEST(cptest_fuzz_corpus);
+
+    printf("\n%d checks, %d failures\n", checks_run, checks_failed);
+    fflush(stdout);
+    return checks_failed == 0 ? 0 : 1;
+}

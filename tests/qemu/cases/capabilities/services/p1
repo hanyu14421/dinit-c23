@@ -1,0 +1,5 @@
+type = process
+run-as = testuser
+capabilities = CAP_NET_BIND_SERVICE
+log-type = buffer
+command = /bin/sh -c "grep -E '^Cap' /proc/self/status; exec sleep 300"

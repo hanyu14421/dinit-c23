@@ -1,0 +1,898 @@
+/* dinit-check: check service configuration for errors.
+ *
+ * Loads one or more service descriptions (following their dependency tree) and reports
+ * problems found while parsing them, dependency cycles, and other configuration issues.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2017-2024 The dinit authors.
+ * Converted from C++ to C23 for the dinit-c23 project.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+
+#include <mconfig.h>
+#include <env/dinit-env.h>
+#include <core/dinit-util.h>
+#include <service/load-service.h>
+#include <service/service-constants.h>
+#include <service/service-dir.h>
+#include <daemon/options-processing.h>
+#include <core/cpbuffer.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+#define CHECK_APPNAME "dinit-check"
+
+#define MAX_DEP_DEPTH 32
+
+/* --------------------------------------------------------------------------
+ * Service records kept by the checker
+ * -------------------------------------------------------------------------- */
+
+typedef struct check_edge {
+    char *name;
+    dependency_type_t dep_type;
+} check_edge_t;
+
+typedef struct check_svc {
+    char *name;
+    service_type_t service_type;
+    char *chain_to;
+    char *consumer_of;
+    log_type_id_t log_type;
+
+    check_edge_t *deps;       /* dependencies, including ordering links added later */
+    size_t deps_count;
+    size_t deps_cap;
+
+    char **before_svcs;
+    size_t before_count;
+    char **after_svcs;
+    size_t after_count;
+
+    unsigned dep_depth;
+    unsigned topology_index;
+    bool visited;
+    bool cycle_free;
+} check_svc_t;
+
+static check_svc_t **services;      /* in load order */
+static size_t services_count;
+static size_t services_cap;
+
+static bool errors_found;
+
+static check_svc_t *find_svc(const char *name)
+{
+    for (size_t i = 0; i < services_count; i++) {
+        if (strcmp(services[i]->name, name) == 0) {
+            return services[i];
+        }
+    }
+    return nullptr;
+}
+
+static check_svc_t *add_svc(const char *name)
+{
+    check_svc_t *svc = calloc(1, sizeof(check_svc_t));
+    if (svc == nullptr) return nullptr;
+    svc->name = strdup(name);
+
+    if (services_count == services_cap) {
+        size_t ncap = services_cap ? services_cap * 2 : 16;
+        check_svc_t **na = realloc(services, ncap * sizeof(check_svc_t *));
+        if (na == nullptr) {
+            free(svc->name);
+            free(svc);
+            return nullptr;
+        }
+        services = na;
+        services_cap = ncap;
+    }
+    services[services_count++] = svc;
+    return svc;
+}
+
+static bool svc_add_dep(check_svc_t *svc, const char *name, dependency_type_t type)
+{
+    if (svc->deps_count == svc->deps_cap) {
+        size_t ncap = svc->deps_cap ? svc->deps_cap * 2 : 8;
+        check_edge_t *ne = realloc(svc->deps, ncap * sizeof(check_edge_t));
+        if (ne == nullptr) return false;
+        svc->deps = ne;
+        svc->deps_cap = ncap;
+    }
+    svc->deps[svc->deps_count].name = strdup(name);
+    svc->deps[svc->deps_count].dep_type = type;
+    svc->deps_count++;
+    return true;
+}
+
+/* Services still to be checked, together with the dependency depth at which they were first
+ * encountered. */
+typedef struct pending_svc {
+    char *name;
+    unsigned dep_depth;
+} pending_svc_t;
+
+static pending_svc_t *pending;
+static size_t pending_count;
+static size_t pending_cap;
+
+static void add_service_to_check(const char *name, unsigned dep_depth)
+{
+    if (dep_depth > MAX_DEP_DEPTH + 1) {
+        return;
+    }
+
+    check_svc_t *svc = find_svc(name);
+    if (svc != nullptr) {
+        if (dep_depth > svc->dep_depth) svc->dep_depth = dep_depth;
+        return;
+    }
+    for (size_t i = 0; i < pending_count; i++) {
+        if (strcmp(pending[i].name, name) == 0) {
+            if (dep_depth > pending[i].dep_depth) pending[i].dep_depth = dep_depth;
+            return;
+        }
+    }
+    if (pending_count == pending_cap) {
+        size_t ncap = pending_cap ? pending_cap * 2 : 16;
+        pending_svc_t *np = realloc(pending, ncap * sizeof(pending_svc_t));
+        if (np == nullptr) return;
+        pending = np;
+        pending_cap = ncap;
+    }
+    pending[pending_count].name = strdup(name);
+    pending[pending_count].dep_depth = dep_depth;
+    pending_count++;
+}
+
+/* --------------------------------------------------------------------------
+ * Reporting
+ * -------------------------------------------------------------------------- */
+
+static void report_err(const char *service_name, const char *what)
+{
+    fprintf(stderr, "Service '%s': %s\n", service_name, what);
+    errors_found = true;
+}
+
+static void report_lint(const char *service_name, const char *what)
+{
+    fprintf(stderr, "Service '%s': warning: %s\n", service_name, what);
+    errors_found = true;
+}
+
+static void report_parser_problem(const char *service_name, const char *file, unsigned line,
+        const char *msg, bool warning, void *ctx)
+{
+    (void)warning;
+    (void)ctx;
+    if (line != 0 && line != (unsigned)-1) {
+        fprintf(stderr, "Service '%s' (%s:%u): %s\n", service_name, file, line, msg);
+    }
+    else {
+        fprintf(stderr, "Service '%s': %s\n", service_name, msg);
+    }
+    errors_found = true;
+}
+
+/* --------------------------------------------------------------------------
+ * Command checks
+ * -------------------------------------------------------------------------- */
+
+static void check_command_path(const char *service_name, const char *setting_name,
+        const char *command)
+{
+    struct stat st;
+
+    if (command == nullptr || command[0] == '\0') {
+        return;
+    }
+    if (command[0] != '/') {
+        fprintf(stderr, "Service '%s': warning: %s executable '%s' is not an absolute path\n",
+                service_name, setting_name, command);
+        errors_found = true;
+        return;
+    }
+    if (stat(command, &st) == -1) {
+        fprintf(stderr, "Service '%s': warning: could not stat %s executable '%s': %s\n", service_name,
+                setting_name, command, strerror(errno));
+        errors_found = true;
+        return;
+    }
+    if ((st.st_mode & S_IFMT) != S_IFREG) {
+        fprintf(stderr, "Service '%s': warning: %s executable '%s' is not a regular file.\n", service_name,
+                setting_name, command);
+        errors_found = true;
+    }
+    else if ((st.st_mode & S_IXUSR) == 0) {
+        fprintf(stderr, "Service '%s': warning: %s executable '%s' is not executable by owner.\n",
+                service_name, setting_name, command);
+        errors_found = true;
+    }
+}
+
+/* Mirror of service_settings::finalise() in the reference implementation. */
+static void finalise_settings(check_service_info_t *info)
+{
+    bool proc_type = info->service_type == ST_PROCESS || info->service_type == ST_BGPROCESS
+            || info->service_type == ST_SCRIPTED;
+
+    if (proc_type && !info->has_command) {
+        report_err(info->name, "'command' setting not specified.");
+    }
+
+    if (info->service_type == ST_INTERNAL || info->service_type == ST_TRIGGERED) {
+        if (info->has_command) {
+            report_lint(info->name, "'command' specified, but ignored for the specified (or "
+                    "default) service type.");
+        }
+        if (info->has_stop_command) {
+            report_lint(info->name, "'stop-command' specified, but ignored for the specified (or "
+                    "default) service type.");
+        }
+        if (info->has_working_dir) {
+            report_lint(info->name, "'working-dir' specified, but ignored for the specified (or "
+                    "default) service type.");
+        }
+        if (info->has_run_as) {
+            report_lint(info->name, "'run-as' specified, but ignored for the specified (or "
+                    "default) service type.");
+        }
+        if (info->has_socket_listen) {
+            report_lint(info->name, "'socket-listen' specified, but ignored for the specified "
+                    "(or default) service type.");
+        }
+        if (info->log_type_set) {
+            report_lint(info->name, "option 'log_type' was specified, but ignored for the "
+                    "specified (or default) service type.");
+        }
+    }
+
+    if (info->log_type != LT_LOGFILE && info->logfile != nullptr) {
+        report_lint(info->name, "option 'logfile' was specified, but selected log type is not "
+                "'file'");
+    }
+    if (info->log_type == LT_LOGFILE && info->logfile == nullptr) {
+        report_lint(info->name, "option 'logfile' not set, but selected log type is 'file'");
+    }
+
+    if (info->has_command) {
+        check_command_path(info->name, "command", info->command);
+    }
+    if (info->has_stop_command) {
+        check_command_path(info->name, "stop command", info->stop_command);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Loading
+ * -------------------------------------------------------------------------- */
+
+static service_dir_pathlist_t service_dirs;
+
+/* Environment used for variable substitution while checking. Offline this is the real
+ * environment plus any env file; online it is whatever the daemon reports. */
+static env_map_t check_envmap;
+static bool var_subst_warning_issued;
+static bool offline_operation = true;
+
+static const char *check_resolve_env_var(void *ctx, const char *name)
+{
+    (void)ctx;
+    if (offline_operation && !var_subst_warning_issued) {
+        fprintf(stderr, CHECK_APPNAME ": warning: variable substitution performed by "
+                CHECK_APPNAME " for file paths may not match dinit daemon (environment may "
+                "differ); use --online to avoid this warning\n");
+        var_subst_warning_issued = true;
+    }
+    return resolve_env_var(&check_envmap, name);
+}
+
+/* Returns the record, or NULL if the service could not be loaded. */
+static check_svc_t *load_service(const char *name)
+{
+    check_svc_t *existing = find_svc(name);
+    if (existing != nullptr) {
+        return existing;
+    }
+
+    check_service_info_t info;
+    int r = load_service_for_check_res(&service_dirs, name, nullptr, nullptr,
+            check_resolve_env_var, &info);
+    if (r != CHECK_LOAD_OK) {
+        if (r == CHECK_LOAD_READ_ERROR) {
+            fprintf(stderr, "Unable to load service '%s': error reading service description\n", name);
+        }
+        else {
+            fprintf(stderr, "Unable to load service '%s': service description not found.\n", name);
+        }
+        errors_found = true;
+        return nullptr;
+    }
+
+    finalise_settings(&info);
+
+    check_svc_t *svc = add_svc(name);
+    if (svc == nullptr) {
+        check_service_info_free(&info);
+        return nullptr;
+    }
+
+    svc->service_type = info.service_type;
+    svc->log_type = info.log_type;
+    svc->chain_to = info.chain_to != nullptr ? strdup(info.chain_to) : nullptr;
+    svc->consumer_of = info.consumer_of != nullptr ? strdup(info.consumer_of) : nullptr;
+
+    for (size_t i = 0; i < info.deps_count; i++) {
+        svc_add_dep(svc, info.deps[i].name, info.deps[i].dep_type);
+    }
+
+    svc->before_count = info.before_count;
+    if (info.before_count > 0) {
+        svc->before_svcs = calloc(info.before_count, sizeof(char *));
+        for (size_t i = 0; i < info.before_count; i++) {
+            svc->before_svcs[i] = strdup(info.before_svcs[i]);
+        }
+    }
+    svc->after_count = info.after_count;
+    if (info.after_count > 0) {
+        svc->after_svcs = calloc(info.after_count, sizeof(char *));
+        for (size_t i = 0; i < info.after_count; i++) {
+            svc->after_svcs[i] = strdup(info.after_svcs[i]);
+        }
+    }
+
+    check_service_info_free(&info);
+    return svc;
+}
+
+
+/* --------------------------------------------------------------------------
+ * Online mode: talking to a running daemon
+ *
+ * dinit-client.c implements the protocol side; the result codes below mirror the exception
+ * types of the reference implementation so that the diagnostics can be emitted verbatim.
+ * -------------------------------------------------------------------------- */
+
+typedef enum dini_client_result {
+    DINI_CLIENT_OK = 0,
+    DINI_CLIENT_ERR_PROTOCOL,
+    DINI_CLIENT_ERR_UNKNOWN_SD_CONF,
+    DINI_CLIENT_ERR_READ,
+    DINI_CLIENT_ERR_WRITE,
+    DINI_CLIENT_ERR_TOO_OLD_CLIENT,
+    DINI_CLIENT_ERR_TOO_OLD_SERVER,
+    DINI_CLIENT_ERR_NOMEM
+} dini_client_result_t;
+
+dini_client_result_t check_protocol_version(int minversion, int maxversion,
+        cpbuffer_t *rbuffer, int fd, uint16_t *out_version);
+dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
+dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuffer,
+        char ***out_paths, size_t *out_count);
+
+static int connect_to_daemon(const char *control_socket_path)
+{
+    int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (socknum == -1) return -1;
+
+    struct sockaddr_un name;
+    memset(&name, 0, sizeof(name));
+    name.sun_family = AF_UNIX;
+    if (strlen(control_socket_path) >= sizeof(name.sun_path)) {
+        close(socknum);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    strcpy(name.sun_path, control_socket_path);
+
+    size_t size = offsetof(struct sockaddr_un, sun_path) + strlen(control_socket_path) + 1;
+    if (connect(socknum, (struct sockaddr *)&name, size) == -1) {
+        close(socknum);
+        return -1;
+    }
+    return socknum;
+}
+
+/* Same lookup order as dinitctl: $DINIT_SOCKET_PATH, then the user runtime dir or the fixed
+ * system socket. */
+static char *get_default_socket_path(bool user_dinit)
+{
+    const char *sockpath = getenv("DINIT_SOCKET_PATH");
+    if (sockpath != NULL) return strdup(sockpath);
+
+    if (user_dinit) {
+        const char *rundir = getenv("XDG_RUNTIME_DIR");
+        const char *sockname = "dinitctl";
+        if (rundir == NULL) {
+            sockname = ".dinitctl";
+            rundir = getenv("HOME");
+            if (rundir == NULL) {
+                struct passwd *pwuid_p = getpwuid(getuid());
+                if (pwuid_p != NULL) rundir = pwuid_p->pw_dir;
+            }
+        }
+        if (rundir == NULL) return NULL;
+        size_t len = strlen(rundir) + 1 + strlen(sockname) + 1;
+        char *r = (char *)malloc(len);
+        if (r == NULL) return NULL;
+        snprintf(r, len, "%s/%s", rundir, sockname);
+        return r;
+    }
+
+    return strdup(SYSCONTROLSOCKET);
+}
+
+/* Report a protocol-layer failure the way the reference implementation does. */
+static void report_client_error(const char *what, dini_client_result_t r)
+{
+    switch (r) {
+        case DINI_CLIENT_ERR_TOO_OLD_CLIENT:
+            fprintf(stderr, CHECK_APPNAME ": too old (daemon reports newer protocol version)\n");
+            break;
+        case DINI_CLIENT_ERR_TOO_OLD_SERVER:
+            fprintf(stderr, CHECK_APPNAME ": daemon too old or protocol error\n");
+            break;
+        case DINI_CLIENT_ERR_READ:
+            fprintf(stderr, CHECK_APPNAME ": control socket read failure or protocol error\n");
+            break;
+        case DINI_CLIENT_ERR_WRITE:
+            fprintf(stderr, CHECK_APPNAME ": control socket write error: %s\n", strerror(errno));
+            break;
+        case DINI_CLIENT_ERR_UNKNOWN_SD_CONF:
+            fprintf(stderr, CHECK_APPNAME ": unable to retrieve service description directories\n");
+            break;
+        case DINI_CLIENT_ERR_NOMEM:
+            fprintf(stderr, CHECK_APPNAME ": %s: out of memory\n", what);
+            break;
+        default:
+            fprintf(stderr, CHECK_APPNAME ": protocol error\n");
+            break;
+    }
+}
+
+/* Environment file diagnostics, matching the reference wording.  ctx is the file path. */
+static void env_invalid_setting(void *ctx, int line_num)
+{
+    fprintf(stderr, CHECK_APPNAME ": warning: invalid environment variable setting in "
+            "environment file %s (line %d)\n", (const char *)ctx, line_num);
+}
+
+static void env_bad_command(void *ctx, int line_num)
+{
+    fprintf(stderr, CHECK_APPNAME ": warning: bad command in environment file %s (line %d)\n",
+            (const char *)ctx, line_num);
+}
+
+/* --------------------------------------------------------------------------
+ * main
+ * -------------------------------------------------------------------------- */
+
+int main(int argc, char **argv)
+{
+    service_dir_opt_t service_dir_opts;
+    bool user_dinit = (getuid() != 0);
+    const char *env_file = nullptr;
+    const char *control_socket_str = nullptr;
+    int socknum = -1;
+    cpbuffer_t rbuffer;
+
+    /* Line-buffered output keeps diagnostics in the order they were produced even when stdout
+     * and stderr are captured together. */
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+
+    service_dir_opt_init(&service_dir_opts);
+
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-') {
+            if (strcmp(argv[i], "--services-dir") == 0 || strcmp(argv[i], "-d") == 0) {
+                if (++i < argc && argv[i][0] != '\0') {
+                    service_dir_opt_add_specified_service_dir(&service_dir_opts, argv[i]);
+                }
+                else {
+                    fprintf(stderr, CHECK_APPNAME ": '--services-dir' (-d) requires an argument\n");
+                    return 1;
+                }
+            }
+            else if (strcmp(argv[i], "--system") == 0 || strcmp(argv[i], "-s") == 0) {
+                user_dinit = false;
+            }
+            else if (strcmp(argv[i], "--user") == 0 || strcmp(argv[i], "-u") == 0) {
+                user_dinit = true;
+            }
+            else if (strcmp(argv[i], "--socket-path") == 0 || strcmp(argv[i], "-p") == 0) {
+                ++i;
+                if (i == argc || argv[i][0] == '\0') {
+                    fprintf(stderr, CHECK_APPNAME ": --socket-path/-p should be followed by "
+                            "socket path\n");
+                    return 1;
+                }
+                control_socket_str = argv[i];
+            }
+            else if (strcmp(argv[i], "--online") == 0 || strcmp(argv[i], "-n") == 0) {
+                offline_operation = false;
+            }
+            else if (strcmp(argv[i], "--env-file") == 0 || strcmp(argv[i], "-e") == 0) {
+                if (++i < argc && argv[i][0] != '\0') {
+                    env_file = argv[i];
+                }
+                else {
+                    fprintf(stderr, CHECK_APPNAME ": '--env-file' (-e) requires an argument\n");
+                    return 1;
+                }
+            }
+            else if (strcmp(argv[i], "--help") == 0) {
+                printf(CHECK_APPNAME ": check dinit service descriptions\n"
+                        " --help                       display help\n"
+                        " --services-dir <dir>, -d <dir>\n"
+                        "                              set base directory for service description\n"
+                        "                              files, can be specified multiple times\n"
+                        " --online, -n                 use service dirs and environment from running\n"
+                        "                              dinit instance\n"
+                        " --socket-path <path>, -p <path>\n"
+                        "                              use specified socket to connect to daemon (online\n"
+                        "                              mode)\n"
+                        " --env-file, -e <file>        read environment from specified file\n"
+                        " --system, -s                 use defaults for system manager mode\n"
+                        " --user, -u                   use defaults for user mode\n"
+                        " <service-name>               check service with name <service-name>\n");
+                return 0;
+            }
+            else {
+                fprintf(stderr, CHECK_APPNAME ": unrecognized option: '%s' (use '--help' for "
+                        "help)\n", argv[i]);
+                return 1;
+            }
+        }
+        else {
+            add_service_to_check(argv[i], 0);
+        }
+    }
+
+    if (pending_count == 0) {
+        add_service_to_check("boot", 0);
+    }
+
+    environment_init(&main_env);
+
+    if (offline_operation) {
+        service_dir_opt_build_paths(&service_dir_opts, !user_dinit);
+        service_dir_pathlist_t *paths = service_dir_opt_get_paths(&service_dir_opts);
+        for (size_t i = 0; i < paths->count; i++) {
+            service_dir_pathlist_add(&service_dirs, paths->entries[i].dir, false);
+        }
+
+        if (env_file == nullptr && !user_dinit) {
+            env_file = "/etc/dinit/environment";
+        }
+        if (env_file != nullptr) {
+            if (!read_env_file_with_loggers(env_file, AT_FDCWD, true, &main_env, false, NULL,
+                    env_invalid_setting, env_bad_command)) {
+                fprintf(stderr, CHECK_APPNAME ": error reading environment file %s: %s\n",
+                        env_file, strerror(errno));
+                return 1;
+            }
+        }
+    }
+    else {
+        /* Online mode: take the service directories and the environment from the running
+         * daemon, exactly as `dinit-check --online` does upstream. */
+        char *socket_path = nullptr;
+        bool socket_path_owned = false;
+
+        if (control_socket_str != nullptr) {
+            socket_path = (char *)control_socket_str;
+        }
+        else {
+            socket_path = get_default_socket_path(user_dinit);
+            socket_path_owned = true;
+            if (socket_path == nullptr) {
+                fprintf(stderr, CHECK_APPNAME ": cannot locate user home directory (set "
+                        "XDG_RUNTIME_DIR, HOME, check /etc/passwd file, or specify socket path "
+                        "via -p)\n");
+                return 1;
+            }
+        }
+
+        signal(SIGPIPE, SIG_IGN);
+
+        socknum = connect_to_daemon(socket_path);
+        if (socknum == -1) {
+            fprintf(stderr, CHECK_APPNAME ": connecting to socket %s: %s\n",
+                    socket_path, strerror(errno));
+            if (socket_path_owned) free(socket_path);
+            return 1;
+        }
+        if (socket_path_owned) free(socket_path);
+
+        if (!cpbuffer_init(&rbuffer, 4096)) {
+            fprintf(stderr, CHECK_APPNAME ": out of memory\n");
+            return 1;
+        }
+
+        dini_client_result_t r = check_protocol_version(1, 7, &rbuffer, socknum, NULL);
+        if (r != DINI_CLIENT_OK) {
+            report_client_error("protocol version", r);
+            return 1;
+        }
+
+        char **dirs = nullptr;
+        size_t dir_count = 0;
+        r = get_service_description_dirs(socknum, &rbuffer, &dirs, &dir_count);
+        if (r != DINI_CLIENT_OK) {
+            report_client_error("service description directories", r);
+            return 1;
+        }
+        for (size_t i = 0; i < dir_count; i++) {
+            /* The list takes ownership of the string (dyn_allocd), so it is not freed here. */
+            service_dir_pathlist_add(&service_dirs, dirs[i], true);
+        }
+        free(dirs);
+
+        environment_clear_no_inherit(&main_env);
+        r = get_remote_env(socknum, &rbuffer, &main_env);
+        if (r != DINI_CLIENT_OK) {
+            report_client_error("environment", r);
+            return 1;
+        }
+    }
+
+    /* Resolve $VAR references the same way the daemon would: against its environment. */
+    check_envmap = environment_build(&main_env);
+
+    load_set_report_hook(report_parser_problem, nullptr);
+
+    size_t num_services_to_check = pending_count;
+
+    for (size_t i = 0; i < pending_count; i++) {
+        const char *name = pending[i].name;
+        unsigned depth = pending[i].dep_depth;
+
+        printf("Checking service: %s...\n", name);
+
+        check_svc_t *svc = load_service(name);
+        if (svc == nullptr) {
+            continue;
+        }
+        if (svc->dep_depth < depth) {
+            svc->dep_depth = depth;
+        }
+
+        for (size_t d = 0; d < svc->deps_count; d++) {
+            add_service_to_check(svc->deps[d].name, depth + 1);
+        }
+
+        /* 'chain-to', 'before', 'after' and 'consumer-of' are not real dependencies; they are
+         * queued at depth 0. */
+        if (svc->chain_to != nullptr && svc->chain_to[0] != '\0') {
+            add_service_to_check(svc->chain_to, 0);
+        }
+        for (size_t b = 0; b < svc->before_count; b++) {
+            add_service_to_check(svc->before_svcs[b], 0);
+        }
+        for (size_t a = 0; a < svc->after_count; a++) {
+            add_service_to_check(svc->after_svcs[a], 0);
+        }
+        if (svc->consumer_of != nullptr && svc->consumer_of[0] != '\0') {
+            add_service_to_check(svc->consumer_of, 0);
+        }
+    }
+
+    printf("Performing secondary checks...\n");
+
+    /* Consumer-of checks and ordering links. */
+    for (size_t i = 0; i < services_count; i++) {
+        check_svc_t *svc = services[i];
+
+        if (svc->consumer_of != nullptr && svc->consumer_of[0] != '\0') {
+            check_svc_t *consumed = find_svc(svc->consumer_of);
+            if (consumed != nullptr) {
+                if (consumed->log_type != LT_PIPE) {
+                    fprintf(stderr, "Service '%s': specified as consumer of service '%s' which has log-type "
+                            "that is not 'pipe'.\n", svc->name, consumed->name);
+                    errors_found = true;
+                }
+                else if (!(consumed->service_type == ST_PROCESS
+                        || consumed->service_type == ST_BGPROCESS
+                        || consumed->service_type == ST_SCRIPTED)) {
+                    fprintf(stderr, "Service '%s': specified as consumer of service '%s' which is not a "
+                            "process-based service.\n", svc->name, consumed->name);
+                    errors_found = true;
+                }
+            }
+            else {
+                fprintf(stderr, "Warning: Service '%s' specified as consumer of service '%s' which was not "
+                        "found.\n", svc->name, svc->consumer_of);
+            }
+        }
+
+        /* "before" links act as reverse dependencies: the named service depends on this one.
+         * "after" links become a dependency of this service. Both take part in cycle
+         * detection. */
+        for (size_t b = 0; b < svc->before_count; b++) {
+            check_svc_t *before_svc = find_svc(svc->before_svcs[b]);
+            if (before_svc != nullptr) {
+                svc_add_dep(before_svc, svc->name, DT_BEFORE);
+            }
+        }
+        for (size_t a = 0; a < svc->after_count; a++) {
+            check_svc_t *after_svc = find_svc(svc->after_svcs[a]);
+            if (after_svc != nullptr) {
+                svc_add_dep(svc, svc->after_svcs[a], DT_AFTER);
+            }
+        }
+    }
+
+    /* Topological sort: count incoming edges first. */
+    for (size_t i = 0; i < services_count; i++) {
+        check_svc_t *svc = services[i];
+        for (size_t d = 0; d < svc->deps_count; d++) {
+            if (svc->deps[d].dep_type == DT_BEFORE || svc->deps[d].dep_type == DT_AFTER) {
+                continue;
+            }
+            check_svc_t *dep = find_svc(svc->deps[d].name);
+            if (dep == nullptr) continue;
+            dep->topology_index++;
+        }
+    }
+
+    unsigned current_depth = 0;
+
+    check_svc_t **current = calloc(services_count + 1, sizeof(check_svc_t *));
+    check_svc_t **next = calloc(services_count + 1, sizeof(check_svc_t *));
+    size_t current_count = 0;
+
+    for (size_t i = 0; i < services_count; i++) {
+        check_svc_t *svc = services[i];
+        if (svc->topology_index != 0) continue;
+        svc->dep_depth = current_depth;
+        current[current_count++] = svc;
+    }
+
+    while (current_count > 0) {
+        size_t next_count = 0;
+        ++current_depth;
+
+        for (size_t ci = 0; ci < current_count; ci++) {
+            check_svc_t *cur = current[ci];
+            for (size_t d = 0; d < cur->deps_count; d++) {
+                if (cur->deps[d].dep_type == DT_BEFORE || cur->deps[d].dep_type == DT_AFTER) {
+                    continue;
+                }
+                check_svc_t *dep = find_svc(cur->deps[d].name);
+                if (dep == nullptr) continue;
+                if (dep->topology_index > 0 && --dep->topology_index == 0) {
+                    dep->dep_depth = current_depth;
+                    if ((int)current_depth > MAX_DEP_DEPTH) {
+                        fprintf(stderr, "Service '%s' exceeds maximum allowed dependency depth (%d).\n",
+                                dep->name, MAX_DEP_DEPTH);
+                        errors_found = true;
+                    }
+                    next[next_count++] = dep;
+                }
+            }
+        }
+
+        check_svc_t **tmp = current;
+        current = next;
+        next = tmp;
+        current_count = next_count;
+    }
+
+    /* Cycle detection: depth-first traversal of the dependency graph. */
+    check_svc_t **chain = calloc(services_count + 1, sizeof(check_svc_t *));
+    size_t *chain_index = calloc(services_count + 1, sizeof(size_t));
+    size_t chain_len = 0;
+
+    for (size_t i = 0; i < num_services_to_check && i < pending_count; i++) {
+        check_svc_t *root = find_svc(pending[i].name);
+        if (root == nullptr || root->visited) {
+            continue;
+        }
+
+        chain_len = 0;
+        chain[chain_len] = root;
+        chain_index[chain_len] = 0;
+        chain_len++;
+
+        bool found_cycle = false;
+
+        while (true) {
+            size_t n = chain_len - 1;
+            check_svc_t *last = chain[n];
+            size_t *index = &chain_index[n];
+
+            if (*index >= last->deps_count) {
+                last->cycle_free = true;
+                chain_len--;
+                if (n == 0) break;
+                chain_index[n - 1]++;
+                continue;
+            }
+
+            check_svc_t *next_link = find_svc(last->deps[*index].name);
+            if (next_link == nullptr) {
+                (*index)++;
+                continue;
+            }
+            if (next_link->visited) {
+                if (next_link->cycle_free) {
+                    (*index)++;
+                    continue;
+                }
+                /* Cycle found: drop everything before the first occurrence of this service. */
+                size_t first = 0;
+                for (size_t k = 0; k < chain_len; k++) {
+                    if (chain[k] == next_link) {
+                        first = k;
+                        break;
+                    }
+                }
+                for (size_t k = 0; k + first < chain_len; k++) {
+                    chain[k] = chain[k + first];
+                    chain_index[k] = chain_index[k + first];
+                }
+                chain_len -= first;
+                found_cycle = true;
+                break;
+            }
+            next_link->visited = true;
+            chain_index[chain_len] = 0;
+            chain[chain_len] = next_link;
+            chain_len++;
+        }
+
+        if (found_cycle) {
+            break;
+        }
+    }
+
+    if (chain_len > 0) {
+        errors_found = true;
+        printf("Found dependency cycle:\n");
+        for (size_t i = 0; i < chain_len; i++) {
+            check_svc_t *svc = chain[i];
+            size_t dep_index = chain_index[i];
+            printf("    %s ->", svc->name);
+            if (dep_index < svc->deps_count) {
+                dependency_type_t t = svc->deps[dep_index].dep_type;
+                if (t == DT_BEFORE) {
+                    printf(" (via 'before')");
+                }
+                if (t == DT_AFTER) {
+                    printf(" (via 'after')");
+                }
+            }
+            printf("\n");
+        }
+        printf("    %s.\n", chain[0]->name);
+    }
+
+    fprintf(stderr, "Secondary checks complete.\n");
+
+    if (!errors_found) {
+        printf("No problems found.\n");
+    }
+    else {
+        printf("One or more errors/warnings issued.\n");
+    }
+    fflush(stdout);
+
+    return errors_found ? EXIT_FAILURE : EXIT_SUCCESS;
+}

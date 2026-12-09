@@ -1,0 +1,16 @@
+meson-glibc/
+meson-musl/
+meson-cap/
+build/
+tests/.qemu-work/
+tests/.longrun-work/
+tests/check-out/
+tests/console-out/
+tests/monitor-out/
+tests/pid1-out/
+tests/run*/
+*.o
+*.d
+*.sock
+*.zip
+compile_commands.json

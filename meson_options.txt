@@ -1,0 +1,20 @@
+option('cgroups', type : 'boolean', value : true,
+  description : 'Enable cgroup support (SUPPORT_CGROUPS)')
+option('capabilities', type : 'feature', value : 'auto',
+  description : 'Enable libcap-based capabilities support (SUPPORT_CAPABILITIES)')
+option('cap_root', type : 'string', value : '',
+  description : 'Sysroot holding the libcap package layout (usr/include, usr/lib/<triplet>)')
+option('ioprio', type : 'boolean', value : true,
+  description : 'Enable I/O priority support (SUPPORT_IOPRIO)')
+option('oom_score_adjust', type : 'boolean', value : true,
+  description : 'Enable OOM score adjustment (SUPPORT_OOM_ADJ)')
+option('utmp', type : 'boolean', value : true,
+  description : 'Update utmp/wtmp records (USE_UTMPX)')
+option('initgroups', type : 'boolean', value : true,
+  description : 'Use initgroups() for supplementary groups (USE_INITGROUPS)')
+option('static_link', type : 'boolean', value : false,
+  description : 'Link statically (the normal choice for musl)')
+option('tests', type : 'boolean', value : true,
+  description : 'Build and register the unit tests')
+option('reference_bindir', type : 'string', value : '',
+  description : 'Directory holding the reference dinit binaries, enables console-tests')

@@ -1,0 +1,6 @@
+type = process
+command = /bin/sh -c "echo BOOT-ATTEMPT; sleep 0.05; exit 1"
+log-type = buffer
+restart = on-failure
+restart-limit-count = 2
+restart-limit-interval = 60

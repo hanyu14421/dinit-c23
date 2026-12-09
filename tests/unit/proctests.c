@@ -1,0 +1,3312 @@
+/* proctests.c - port of the upstream C++ process-service tests (src/tests/proctests.cc).
+ *
+ * Upstream replaces the whole base_process_service system-call layer (bp_sys) and the dasynq
+ * event loop with mocks, then drives the service state machine and asserts on states, stop
+ * reasons, signals sent and armed timers.
+ *
+ * This port works the same way but against the C implementation, which already routes every
+ * system call through the bp_sys function table; the event loop is replaced by
+ * tests/unit/test-loop.c. Process start-up is faked (fork() returns a fixed pid) and the
+ * fd/child events that upstream supplies are delivered by calling the corresponding
+ * process_service_* handlers directly - they are exactly the callbacks those events would
+ * invoke.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "service/service.h"
+#include "service/proc-service.h"
+#include "service/baseproc-sys.h"
+#include "core/event-loop.h"
+#include "core/dinit-log.h"
+#include "core/dinit-util.h"
+#include "service/load-service.h"
+
+/* hooks provided by tests/unit/test-loop.c */
+void test_loop_reset(void);
+size_t test_loop_active_timers(void);
+dinit_rearm_t test_loop_fire_fd(int fd, unsigned events);
+bool test_loop_has_fd(int fd);
+int test_loop_watcher_fd(int watcher_id);
+void test_loop_fire_child(pid_t pid, const dinit_proc_status_t *status);
+unsigned test_loop_advance(int64_t sec, int64_t nsec);
+
+/* --------------------------------------------------------------------------
+ * Harness
+ * -------------------------------------------------------------------------- */
+
+static int checks_run;
+static int checks_failed;
+static const char *current_case = "";
+
+#define CHECK(cond) do { \
+    checks_run++; \
+    if (!(cond)) { \
+        checks_failed++; \
+        printf("FAIL [%s] %s:%d: %s\n", current_case, __FILE__, __LINE__, #cond); \
+    } \
+} while (0)
+
+static const char *state_name(service_state_t st)
+{
+    switch (st) {
+    case SS_STOPPED: return "STOPPED";
+    case SS_STARTING: return "STARTING";
+    case SS_STARTED: return "STARTED";
+    case SS_STOPPING: return "STOPPING";
+    default: return "?";
+    }
+}
+
+static void check_state_at(service_record_t *svc, service_state_t expected, int line)
+{
+    checks_run++;
+    if (svc->service_state != expected) {
+        checks_failed++;
+        printf("FAIL [%s] line %d: %s state is %s, expected %s\n", current_case, line,
+                svc->service_name ? svc->service_name : "?", state_name(svc->service_state),
+                state_name(expected));
+    }
+}
+
+static const char *reason_name(stopped_reason_t r)
+{
+    switch (r) {
+    case SRD_NORMAL: return "NORMAL";
+    case SRD_DEPRESTART: return "DEPRESTART";
+    case SRD_DEPFAILED: return "DEPFAILED";
+    case SRD_FAILED: return "FAILED";
+    case SRD_EXECFAILED: return "EXECFAILED";
+    case SRD_TIMEDOUT: return "TIMEDOUT";
+    case SRD_TERMINATED: return "TERMINATED";
+    case SRD_TERMINATED_FAILED: return "TERMINATED_FAILED";
+    default: return "?";
+    }
+}
+
+__attribute__((unused)) static void check_reason_at(service_record_t *svc, stopped_reason_t expected, int line)
+{
+    checks_run++;
+    if (svc->stop_reason != expected) {
+        checks_failed++;
+        printf("FAIL [%s] line %d: %s stop reason is %s, expected %s\n", current_case, line,
+                svc->service_name ? svc->service_name : "?", reason_name(svc->stop_reason),
+                reason_name(expected));
+    }
+}
+
+#define STATE(svc, st) check_state_at((svc), (st), __LINE__)
+#define REASON(svc, r) check_reason_at((svc), (r), __LINE__)
+
+/* --------------------------------------------------------------------------
+ * Faked system layer
+ * -------------------------------------------------------------------------- */
+
+static pid_t next_fake_pid = 1000;
+static pid_t last_forked_pid;
+static int last_sig_sent;
+static pid_t last_sig_pid;
+
+static bool sig_recording;
+static size_t sig_record_count;
+
+static void sig_record_start(void)
+{
+    sig_record_count = 0;
+    sig_recording = true;
+}
+
+static void sig_record_stop(void)
+{
+    sig_recording = false;
+}
+
+static pid_t test_fork(void)
+{
+    last_forked_pid = ++next_fake_pid;
+    return last_forked_pid;
+}
+
+/* Data queued for a file descriptor, to stand in for bytes written by a (non-existent)
+ * child process - upstream's bp_sys::supply_read_data(). */
+typedef struct supply_ent {
+    int fd;
+    unsigned char *data;
+    size_t len;
+    size_t pos;
+} supply_ent_t;
+
+#define MAX_SUPPLY 16
+static supply_ent_t supplies[MAX_SUPPLY];
+static size_t supply_count;
+
+static ssize_t (*real_read_fn)(int, void *, size_t);
+static int (*real_close_fn)(int);
+static int (*real_open_fn)(const char *pathname, int flags, ...);
+
+/* Fake pid file contents (upstream's bp_sys::supply_file_content()). */
+static void supply_read_data(int fd, const void *data, size_t len);
+
+static char supply_file_path[512];
+static unsigned char *supply_file_data;
+static size_t supply_file_data_len;
+
+static void supply_file_content(const char *path, const char *content, size_t len)
+{
+    snprintf(supply_file_path, sizeof(supply_file_path), "%s", path);
+    free(supply_file_data);
+    supply_file_data = malloc(len ? len : 1);
+    memcpy(supply_file_data, content, len);
+    supply_file_data_len = len;
+}
+
+static int test_open(const char *pathname, int flags, ...)
+{
+    if (supply_file_path[0] != '\0' && strcmp(pathname, supply_file_path) == 0) {
+        int fd = real_open_fn("/dev/null", O_RDONLY);
+        if (fd != -1) {
+            supply_read_data(fd, supply_file_data, supply_file_data_len);
+        }
+        return fd;
+    }
+    return real_open_fn(pathname, flags);
+}
+
+static void supply_read_data(int fd, const void *data, size_t len)
+{
+    for (size_t i = 0; i < supply_count; i++) {
+        if (supplies[i].fd == fd) {
+            free(supplies[i].data);
+            supplies[i].data = malloc(len ? len : 1);
+            memcpy(supplies[i].data, data, len);
+            supplies[i].len = len;
+            supplies[i].pos = 0;
+            return;
+        }
+    }
+    if (supply_count >= MAX_SUPPLY) abort();
+    supply_ent_t *e = &supplies[supply_count++];
+    e->fd = fd;
+    e->data = malloc(len ? len : 1);
+    memcpy(e->data, data, len);
+    e->len = len;
+    e->pos = 0;
+}
+
+static ssize_t test_read(int fd, void *buf, size_t count)
+{
+    for (size_t i = 0; i < supply_count; i++) {
+        if (supplies[i].fd == fd) {
+            size_t avail = supplies[i].len - supplies[i].pos;
+            if (avail == 0) return 0;   /* end of file */
+            size_t n = avail < count ? avail : count;
+            memcpy(buf, supplies[i].data + supplies[i].pos, n);
+            supplies[i].pos += n;
+            return (ssize_t)n;
+        }
+    }
+    return real_read_fn(fd, buf, count);
+}
+
+static int test_close(int fd)
+{
+    for (size_t i = 0; i < supply_count; i++) {
+        if (supplies[i].fd == fd) {
+            free(supplies[i].data);
+            supplies[i] = supplies[--supply_count];
+            break;
+        }
+    }
+    return real_close_fn(fd);
+}
+
+/* Upstream mock: report "still running" for any pid (waitid success with si_pid == 0). */
+static int test_waitid(idtype_t idtype, id_t id, siginfo_t *info_p, int options)
+{
+    (void)idtype; (void)id; (void)options;
+    if (info_p != nullptr) info_p->si_pid = 0;
+    return 0;
+}
+
+static int test_kill(pid_t pid, int sig)
+{
+    if (sig_recording) sig_record_count++;
+    last_sig_pid = pid;
+    last_sig_sent = sig;
+    return 0;
+}
+
+/* Signal listeners, mirroring bp_sys::signal_listener upstream (not used yet). */
+typedef struct signal_listener {
+    void (*signal_sent)(pid_t pid, int signo, void *user);
+    void *user;
+} signal_listener_t;
+
+#define MAX_SIGNAL_LISTENERS 8
+static signal_listener_t signal_listeners[MAX_SIGNAL_LISTENERS];
+static size_t signal_listener_count;
+
+__attribute__((unused)) static void add_signal_listener(signal_listener_t *l)
+{
+    if (signal_listener_count < MAX_SIGNAL_LISTENERS) {
+        signal_listeners[signal_listener_count++] = *l;
+    }
+}
+
+__attribute__((unused)) static void notify_signal(pid_t pid, int signo)
+{
+    for (size_t i = 0; i < signal_listener_count; i++) {
+        signal_listeners[i].signal_sent(pid, signo, signal_listeners[i].user);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Service construction helpers
+ * -------------------------------------------------------------------------- */
+
+static ha_string_t make_command(const char *cmd)
+{
+    ha_string_t s;
+    ha_string_init(&s);
+    ha_string_append_cstr(&s, cmd);
+    return s;
+}
+
+static setting_part_position_t *make_offsets(size_t len)
+{
+    setting_part_position_t *p = malloc(sizeof(setting_part_position_t));
+    p->start = 0;
+    p->end = (unsigned)len;
+    p->next = nullptr;
+    return p;
+}
+
+/* Defaults applied to every test service, as upstream's init_service_defaults(). */
+static void init_service_defaults_bp(base_process_service_t *base)
+{
+    struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
+
+    base_process_service_set_restart_interval(base, &interval, 3);
+    base_process_service_set_restart_delay(base, &delay);
+    base_process_service_set_stop_timeout(base, &stop_to);
+    service_record_set_failure_conditions(&base->base, FC_PROCESS_ERR);
+}
+
+static void init_service_defaults(process_service_t *ps)
+{
+    init_service_defaults_bp(&ps->base);
+}
+
+static void setup_loop(void)
+{
+    dinit_event_loop_new();
+    test_loop_reset();
+    signal_listener_count = 0;
+    last_forked_pid = next_fake_pid;
+    last_sig_sent = 0;
+    last_sig_pid = 0;
+    supply_count = 0;
+    real_read_fn = bp_sys.read;
+    real_close_fn = bp_sys.close;
+    real_open_fn = bp_sys.open;
+    supply_file_path[0] = '\0';
+    bp_sys.fork = test_fork;
+    bp_sys.kill = test_kill;
+    bp_sys.read = test_read;
+    bp_sys.close = test_close;
+    bp_sys.open = test_open;
+    bp_sys.waitid = test_waitid;
+}
+
+static void teardown_loop(void)
+{
+    dinit_event_loop_free(dinit_event_loop);
+    bp_sys.fork = fork;
+    bp_sys.kill = kill;
+    bp_sys.read = real_read_fn;
+    bp_sys.close = real_close_fn;
+    bp_sys.open = real_open_fn;
+    supply_file_path[0] = '\0';
+    for (size_t i = 0; i < supply_count; i++) free(supplies[i].data);
+    supply_count = 0;
+}
+
+/* Create a process service with the given command and register it with the set. */
+static void make_process_service(process_service_t *ps, service_set_t *sset, const char *name,
+        const char *cmd)
+{
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    process_service_init_default(ps, sset, name, &command, offsets, nullptr, 0);
+    init_service_defaults(ps);
+    free(offsets);
+}
+
+
+static void make_bgproc_service(bgproc_service_t *bs, service_set_t *sset, const char *name,
+        const char *cmd, const char *pid_file)
+{
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    bgproc_service_init(bs, sset, name, &command, offsets, nullptr, 0);
+    init_service_defaults(&bs->base);
+    bgproc_service_set_pid_file(bs, strdup(pid_file));
+    free(offsets);
+}
+
+/* Upstream supply_pid_contents(): launcher forks a daemon, whose pid goes into the pid file. */
+static pid_t supply_pid_contents(const char *pid_file)
+{
+    pid_t daemon_instance = ++next_fake_pid;
+    last_forked_pid = daemon_instance;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%d", (int)daemon_instance);
+    supply_file_content(pid_file, buf, (size_t)n);
+    return daemon_instance;
+}
+
+static void make_scripted_service(scripted_service_t *ss, service_set_t *sset, const char *name,
+        const char *cmd)
+{
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    scripted_service_init(ss, sset, name, &command, offsets, nullptr, 0);
+    free(offsets);
+}
+
+/* Report exec success (the child status pipe reaching EOF after a successful exec). */
+static void exec_succeeded_bp(base_process_service_t *base)
+{
+    int fd = test_loop_watcher_fd(base->child_status_listener.id);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        test_loop_fire_fd(fd, DINIT_EV_READ);
+    }
+}
+
+static void exec_succeeded(process_service_t *ps)
+{
+    /* Exec succeeded: the child's status pipe write end was closed on exec, so the read end
+     * sees end-of-file. Deliver that to the watcher exactly as the loop would. */
+    int fd = test_loop_watcher_fd(ps->base.child_status_listener.id);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        test_loop_fire_fd(fd, DINIT_EV_READ);
+    }
+}
+
+/* Report the main process exiting with the given status. */
+/* Report exec failure: the child wrote a run_proc_err_t to the status pipe before exiting. */
+static void exec_failed(process_service_t *ps, int errcode)
+{
+    int fd = test_loop_watcher_fd(ps->base.child_status_listener.id);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+
+    run_proc_err_t err;
+    err.stage = ES_DO_EXEC;
+    err.st_errno = errcode;
+    supply_read_data(fd, &err, sizeof(err));
+    test_loop_fire_fd(fd, DINIT_EV_READ);
+}
+
+/* The stop command's exec succeeded (its status pipe reached EOF). */
+static void stop_exec_succeeded(process_service_t *ps)
+{
+    int fd = test_loop_watcher_fd(ps->stop_pipe_watcher.id);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        test_loop_fire_fd(fd, DINIT_EV_READ);
+    }
+}
+
+static void handle_stop_exit(process_service_t *ps, int exit_status)
+{
+    dinit_proc_status_t st;
+    memset(&st, 0, sizeof(st));
+    st.did_exit = true;
+    st.exit_status = exit_status;
+    test_loop_fire_child(ps->stop_pid, &st);
+}
+
+static void set_stop_command(process_service_t *ps, const char *cmd)
+{
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    base_process_service_set_stop_command(&ps->base, &command, offsets);
+    free(offsets);
+}
+
+static void handle_exit_bp(base_process_service_t *base, int exit_status)
+{
+    dinit_proc_status_t st;
+    memset(&st, 0, sizeof(st));
+    st.did_exit = true;
+    st.exit_status = exit_status;
+    test_loop_fire_child(base->pid, &st);
+}
+
+static void handle_exit(process_service_t *ps, int exit_status)
+{
+    handle_exit_bp(&ps->base, exit_status);
+}
+
+/* Report the main process dying from a signal. */
+__attribute__((unused)) static void handle_signal_exit_bp(base_process_service_t *base, int signo)
+{
+    dinit_proc_status_t st;
+    memset(&st, 0, sizeof(st));
+    st.did_term = true;
+    st.term_signal = signo;
+    test_loop_fire_child(base->pid, &st);
+}
+
+static void handle_signal_exit(process_service_t *ps, int signo)
+{
+    handle_signal_exit_bp(&ps->base, signo);
+}
+
+static void pq(service_set_t *sset)
+{
+    service_set_process_queues(sset);
+}
+
+static void start(service_set_t *sset, process_service_t *ps)
+{
+    service_set_start_service(sset, &ps->base.base);
+    pq(sset);
+}
+
+static void stop(service_set_t *sset, process_service_t *ps)
+{
+    service_set_stop_service(sset, &ps->base.base);
+    pq(sset);
+}
+
+/* Internal service with a dependency on the process service (upstream's plain service_record). */
+static service_record_t *add_internal(service_set_t *sset, const char *name,
+        process_service_t *dep_svc)
+{
+    service_record_t *svc = calloc(1, sizeof(service_record_t));
+    if (svc == nullptr) abort();
+    service_record_init(svc, sset, name);
+    svc->record_type = ST_INTERNAL;
+    service_set_add_service(sset, svc);
+    if (dep_svc != nullptr) {
+        service_record_add_dep(svc, &dep_svc->base.base, DT_REGULAR);
+    }
+    return svc;
+}
+
+
+/* Upstream test_listener: records whether the service stopped. */
+typedef struct {
+    service_listener_t l;
+    bool got_started;
+    bool got_stopped;
+} test_listener_t;
+
+static void test_listener_event(service_listener_t *listener, service_record_t *svc,
+        service_event_t event)
+{
+    (void)svc;
+    test_listener_t *tl = (test_listener_t *)listener;
+    if (event == SEVT_STARTED) tl->got_started = true;
+    if (event == SEVT_STOPPED) tl->got_stopped = true;
+}
+
+/* --------------------------------------------------------------------------
+ * Cases
+ * -------------------------------------------------------------------------- */
+
+/* Upstream: test_proc_service_start */
+static void case_proc_service_start(void)
+{
+    current_case = "proc_service_start";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+
+/* Upstream: test_proc_notify_start */
+static void case_proc_notify_start(void)
+{
+    current_case = "proc_notify_start";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    base_process_service_set_notification_fd(&p.base, 3);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded(&p);
+    /* Still starting: waiting for the readiness notification. */
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(p.base.notification_fd > 0);
+
+    int nfd = p.base.notification_fd;
+    char ok[] = "ok started\n";
+    supply_read_data(nfd, ok, sizeof(ok) - 1);
+    test_loop_fire_fd(nfd, DINIT_EV_READ);
+
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_unexpected_term */
+static void case_proc_unexpected_term(void)
+{
+    current_case = "proc_unexpected_term";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    service_record_t *d1 = add_internal(&sset, "test-service-2", &p);
+
+    service_set_start_service(&sset, d1);
+    pq(&sset);
+    exec_succeeded(&p);
+
+    STATE(&p.base.base, SS_STARTED);
+    STATE(d1, SS_STARTED);
+
+    handle_exit(&p, 0);
+
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_TERMINATED);
+    CHECK(test_loop_active_timers() == 0);
+    STATE(d1, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_start - unexpected termination until restarts are exhausted */
+static void case_proc_term_start(void)
+{
+    current_case = "proc_term_start";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    struct timespec interval = { .tv_sec = 1000, .tv_nsec = 0 };
+    base_process_service_set_restart_interval(&p.base, &interval, 1);
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    pid_t pre_exit_pid = last_forked_pid;
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(last_forked_pid == pre_exit_pid);   /* restart is delayed */
+
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    CHECK(last_forked_pid == pre_exit_pid + 1);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* Second termination: the restart limit is reached, so the service stops. */
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+
+    /* An explicit start works again ... */
+    pid_t pre_start_pid = last_forked_pid;
+    start(&sset, &p);
+    CHECK(last_forked_pid == pre_start_pid + 1);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* ... and one automatic restart is allowed again. */
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STARTING);
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_restart */
+static void case_proc_term_restart(void)
+{
+    current_case = "proc_term_restart";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+
+    start(&sset, &p);
+    pid_t first_pid = last_forked_pid;
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(test_loop_active_timers() == 1);
+    CHECK(last_forked_pid == first_pid);
+
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    CHECK(last_forked_pid == first_pid + 1);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_restart2 - restart with a WAITS dependent */
+static void case_proc_term_restart2(void)
+{
+    current_case = "proc_term_restart2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    service_record_t *b = calloc(1, sizeof(service_record_t));
+    service_record_init(b, &sset, "boot");
+    b->record_type = ST_INTERNAL;
+    service_set_add_service(&sset, b);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+    service_record_add_dep(b, &p.base.base, DT_WAITS_FOR);
+
+    pid_t first_pid = last_forked_pid;
+    service_set_start_service(&sset, b);
+    pq(&sset);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(last_forked_pid == first_pid + 1);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(last_forked_pid == first_pid + 1);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(test_loop_active_timers() == 1);
+    CHECK(last_forked_pid == first_pid + 1);
+
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    CHECK(last_forked_pid == first_pid + 2);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(service_set_count_active_services(&sset) == 2);
+
+    /* Request stop: should not restart. */
+    service_record_stop(&p.base.base, true);
+    pq(&sset);
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(service_set_count_active_services(&sset) == 1);
+    CHECK(last_forked_pid == first_pid + 2);
+
+    /* Simulate dinit terminating. */
+    service_set_stop_all_services(&sset, SDT_POWEROFF);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(service_set_count_active_services(&sset) == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_restart3 - restart due to dependent */
+static void case_proc_term_restart3(void)
+{
+    current_case = "proc_term_restart3";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    service_record_t *d1 = add_internal(&sset, "test-service-2", &p);
+    service_record_set_auto_restart(d1, ARM_ALWAYS);
+
+    service_set_start_service(&sset, d1);
+    exec_succeeded(&p);
+
+    STATE(&p.base.base, SS_STARTED);
+    STATE(d1, SS_STARTED);
+
+    handle_exit(&p, 0);
+
+    STATE(&p.base.base, SS_STARTING);
+    REASON(&p.base.base, SRD_TERMINATED);
+    STATE(d1, SS_STARTING);
+
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    STATE(d1, SS_STARTED);
+
+    service_record_stop(d1, true);
+    pq(&sset);
+    STATE(&p.base.base, SS_STOPPING);
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_restart4 - restart, then start times out */
+static void case_proc_term_restart4(void)
+{
+    current_case = "proc_term_restart4";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+    struct timespec start_timeout = { .tv_sec = 5, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
+
+    start(&sset, &p);
+    pid_t first_pid = last_forked_pid;
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(test_loop_active_timers() == 1);
+    CHECK(last_forked_pid == first_pid);
+
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    CHECK(test_loop_active_timers() == 1);
+    CHECK(last_forked_pid == first_pid + 1);
+
+    test_loop_advance(start_timeout.tv_sec, start_timeout.tv_nsec);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(test_loop_active_timers() == 1);   /* stop timeout armed */
+
+    exec_succeeded(&p);                      /* the exec must finally succeed... */
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_restart5 - only restart on failure exit code */
+static void case_proc_term_restart5(void)
+{
+    current_case = "proc_term_restart5";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_auto_restart(&p.base.base, ARM_ON_FAILURE);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    handle_exit(&p, 1);
+    STATE(&p.base.base, SS_STARTING);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_restart6 - only restart on specific signals */
+static void case_proc_term_restart6(void)
+{
+    current_case = "proc_term_restart6";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_auto_restart(&p.base.base, ARM_ON_FAILURE);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* SIGQUIT is a restart signal. */
+    handle_signal_exit(&p, SIGQUIT);
+    STATE(&p.base.base, SS_STARTING);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    int signals[] = { SIGHUP, SIGINT, SIGUSR1, SIGUSR2, SIGTERM };
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+        handle_signal_exit(&p, signals[i]);
+        STATE(&p.base.base, SS_STOPPED);
+
+        start(&sset, &p);
+        exec_succeeded(&p);
+        STATE(&p.base.base, SS_STARTED);
+    }
+
+    handle_signal_exit(&p, SIGTERM);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_restart7 - terminate for restart while dependent still stopping */
+static void case_proc_term_restart7(void)
+{
+    current_case = "proc_term_restart7";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    process_service_t p1;
+    make_process_service(&p1, &sset, "test-service-2", "test-command");
+    service_record_add_dep(&p1.base.base, &p.base.base, DT_REGULAR);
+    service_record_set_auto_restart(&p1.base.base, ARM_ALWAYS);
+
+    pid_t orig_pid = last_forked_pid;
+
+    test_listener_t p1_tl = { .l = { .service_event = test_listener_event } };
+    test_listener_t p_tl = { .l = { .service_event = test_listener_event } };
+    service_record_add_listener(&p1.base.base, &p1_tl.l);
+    service_record_add_listener(&p.base.base, &p_tl.l);
+
+    service_set_start_service(&sset, &p1.base.base);
+    pq(&sset);
+    CHECK(last_forked_pid == orig_pid + 1);
+
+    exec_succeeded(&p);
+    CHECK(last_forked_pid == orig_pid + 2);
+    exec_succeeded(&p1);
+
+    STATE(&p.base.base, SS_STARTED);
+    STATE(&p1.base.base, SS_STARTED);
+
+    service_record_restart(&p.base.base);
+    pq(&sset);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(service_record_get_target_state(&p.base.base) == SS_STARTED);
+    STATE(&p1.base.base, SS_STOPPING);
+    CHECK(service_record_get_target_state(&p1.base.base) == SS_STARTED);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(last_forked_pid == orig_pid + 2);
+    STATE(&p1.base.base, SS_STOPPING);
+
+    handle_exit(&p1, 0);
+    STATE(&p.base.base, SS_STARTING);
+    STATE(&p1.base.base, SS_STARTING);
+
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+    test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    CHECK(last_forked_pid == orig_pid + 3);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(last_forked_pid == orig_pid + 4);
+    exec_succeeded(&p1);
+    STATE(&p1.base.base, SS_STARTED);
+
+    CHECK(p1_tl.got_stopped);
+    CHECK(p_tl.got_stopped);
+
+    service_record_stop(&p1.base.base, true);
+    pq(&sset);
+    STATE(&p.base.base, SS_STOPPING);
+    STATE(&p1.base.base, SS_STOPPING);
+    handle_exit(&p, 0);
+    handle_exit(&p1, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(&p1.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_restart_fail - excessive restarts propagate to dependents */
+static void case_proc_term_restart_fail(void)
+{
+    current_case = "proc_term_restart_fail";
+    setup_loop();
+
+    for (int j = 0; j < 2; j++) {
+        service_set_t sset;
+        service_set_init(&sset);
+
+        process_service_t p;
+        make_process_service(&p, &sset, "testproc", "test-command");
+        service_record_set_auto_restart(&p.base.base, j == 0 ? ARM_ALWAYS : ARM_NEVER);
+
+        service_record_t *p_dpt1 = add_internal(&sset, "dpt1", &p);
+        service_record_set_auto_restart(p_dpt1, ARM_ALWAYS);
+
+        service_record_t *p_dpt2 = calloc(1, sizeof(service_record_t));
+        service_record_init(p_dpt2, &sset, "dpt2");
+        p_dpt2->record_type = ST_INTERNAL;
+        service_set_add_service(&sset, p_dpt2);
+        service_record_add_dep(p_dpt2, p_dpt1, DT_WAITS_FOR);
+
+        service_set_start_service(&sset, p_dpt2);
+
+        for (int i = 0; i < 3; i++) {
+            STATE(&p.base.base, SS_STARTING);
+            exec_succeeded(&p);
+            STATE(&p.base.base, SS_STARTED);
+            CHECK(test_loop_active_timers() == 0);
+
+            handle_exit(&p, 0);
+            STATE(&p.base.base, SS_STARTING);
+            CHECK(test_loop_active_timers() == 1);
+
+            struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+            test_loop_advance(delay.tv_sec, delay.tv_nsec);
+        }
+
+        STATE(&p.base.base, SS_STARTING);
+        exec_succeeded(&p);
+        STATE(&p.base.base, SS_STARTED);
+        CHECK(test_loop_active_timers() == 0);
+
+        handle_exit(&p, 0);
+        CHECK(test_loop_active_timers() == 0);
+        STATE(&p.base.base, SS_STOPPED);
+        STATE(p_dpt1, SS_STOPPED);
+    }
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_restart_fail_2 - restart failure with a single internal dependent */
+static void case_proc_restart_fail_2(void)
+{
+    current_case = "proc_restart_fail_2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    service_record_t *p_dpt1 = add_internal(&sset, "dpt1", &p);
+    service_record_set_auto_restart(p_dpt1, ARM_ALWAYS);
+
+    service_set_start_service(&sset, p_dpt1);
+    pq(&sset);
+
+    for (int i = 0; i < 3; i++) {
+        STATE(&p.base.base, SS_STARTING);
+        exec_succeeded(&p);
+        STATE(&p.base.base, SS_STARTED);
+        CHECK(test_loop_active_timers() == 0);
+
+        handle_exit(&p, 0);
+        STATE(&p.base.base, SS_STARTING);
+        CHECK(test_loop_active_timers() == 1);
+
+        struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+        test_loop_advance(delay.tv_sec, delay.tv_nsec);
+    }
+
+    STATE(&p.base.base, SS_STARTING);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    handle_exit(&p, 0);
+    CHECK(test_loop_active_timers() == 0);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(p_dpt1, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_secondary_proc_fail - restart limits on both services take effect */
+static void case_secondary_proc_fail(void)
+{
+    current_case = "secondary_proc_fail";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p1;
+    make_process_service(&p1, &sset, "testproc", "test-command");
+    struct timespec one_sec = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_restart_interval(&p1.base, &one_sec, 2);
+    service_record_set_auto_restart(&p1.base.base, ARM_ALWAYS);
+
+    process_service_t p2;
+    make_process_service(&p2, &sset, "testproc2", "test-command-2");
+    service_record_add_dep(&p2.base.base, &p1.base.base, DT_REGULAR);
+    base_process_service_set_restart_interval(&p2.base, &one_sec, 2);
+    service_record_set_auto_restart(&p2.base.base, ARM_ALWAYS);
+
+    start(&sset, &p2);
+    STATE(&p1.base.base, SS_STARTING);
+    STATE(&p2.base.base, SS_STARTING);
+    exec_succeeded(&p1);
+    STATE(&p1.base.base, SS_STARTED);
+    exec_succeeded(&p2);
+    STATE(&p2.base.base, SS_STARTED);
+
+    for (int i = 0; i < 2; i++) {
+        handle_exit(&p1, 1);
+        STATE(&p1.base.base, SS_STARTING);
+        STATE(&p2.base.base, SS_STOPPING);
+        handle_exit(&p2, 0);
+        STATE(&p1.base.base, SS_STARTING);
+        STATE(&p2.base.base, SS_STARTING);
+        struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
+        test_loop_advance(delay.tv_sec, delay.tv_nsec);
+        exec_succeeded(&p1);
+        STATE(&p1.base.base, SS_STARTED);
+        exec_succeeded(&p2);
+        STATE(&p2.base.base, SS_STARTED);
+    }
+
+    /* Final time: p2 shouldn't restart, and so p1 neither. */
+    handle_exit(&p1, 1);
+    STATE(&p1.base.base, SS_STOPPING);   /* upstream notes: TODO should go straight to STOPPED */
+    STATE(&p2.base.base, SS_STOPPING);
+    handle_exit(&p2, 0);
+    STATE(&p2.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_via_stop1 */
+static void case_proc_term_via_stop1(void)
+{
+    current_case = "proc_term_via_stop1";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(test_loop_active_timers() == 1);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_NORMAL);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_via_stop2 - stop reason is reset after a fresh start */
+static void case_proc_term_via_stop2(void)
+{
+    current_case = "proc_term_via_stop2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    start(&sset, &p);
+    exec_failed(&p, ENOENT);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_EXECFAILED);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_NORMAL);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_term_via_stop3 - stop, restart, then stop again (signal re-sent) */
+static void case_proc_term_via_stop3(void)
+{
+    current_case = "proc_term_via_stop3";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(test_loop_active_timers() == 1);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_NORMAL);
+    CHECK(test_loop_active_timers() == 0);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    last_sig_sent = 0;   /* make sure the signal is re-sent */
+
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(test_loop_active_timers() == 1);
+    CHECK(last_sig_sent == SIGTERM);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_NORMAL);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_start_timeout */
+static void case_proc_start_timeout(void)
+{
+    current_case = "proc_start_timeout";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testproc", "test-command");
+    init_service_defaults_bp(&p.base);
+    struct timespec start_timeout = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
+
+    start(&sset, (process_service_t *)&p);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded_bp(&p.base);
+    STATE(&p.base.base, SS_STARTING);
+
+    test_loop_advance(10, 0);
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_signal_exit_bp(&p.base, SIGTERM);
+
+    /* No stop script: STOPPED, with no timer left. */
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_TIMEDOUT);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_start_timeout2 - timeout doesn't fail a WAITS_FOR dependent */
+static void case_proc_start_timeout2(void)
+{
+    current_case = "proc_start_timeout2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testproc", "test-command");
+    struct timespec start_timeout = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
+    init_service_defaults_bp(&p.base);
+
+    service_record_t *ts = calloc(1, sizeof(service_record_t));
+    service_record_init(ts, &sset, "test-service-1");
+    ts->record_type = ST_INTERNAL;
+    service_set_add_service(&sset, ts);
+    service_record_add_dep(ts, &p.base.base, DT_WAITS_FOR);
+
+    service_set_start_service(&sset, ts);
+    pq(&sset);
+
+    STATE(&p.base.base, SS_STARTING);
+    STATE(ts, SS_STARTING);
+
+    exec_succeeded_bp(&p.base);
+    STATE(&p.base.base, SS_STARTING);
+
+    test_loop_advance(1, 0);
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_exit_bp(&p.base, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_TIMEDOUT);
+    STATE(ts, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_start_execfail */
+static void case_proc_start_execfail(void)
+{
+    current_case = "proc_start_execfail";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_failed(&p, ENOENT);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_EXECFAILED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_notify_fail - no readiness notification before the process terminates */
+static void case_proc_notify_fail(void)
+{
+    current_case = "proc_notify_fail";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    base_process_service_set_notification_fd(&p.base, 3);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTING);
+
+    int nfd = p.base.notification_fd;
+    CHECK(nfd > 0);
+
+    /* Signal EOF on the notify fd. */
+    supply_read_data(nfd, "", 0);
+    test_loop_fire_fd(nfd, DINIT_EV_READ);
+
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_stop_timeout */
+static void case_proc_stop_timeout(void)
+{
+    current_case = "proc_stop_timeout";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_stop_timeout(&p.base, &stop_to);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGTERM);
+
+    test_loop_advance(10, 0);
+    /* SIGKILL sent; state still STOPPING until the process is actually gone. */
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGKILL);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_NORMAL);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_stop_timeout_2 - stop command and process termination timeout */
+static void case_proc_stop_timeout_2(void)
+{
+    current_case = "proc_stop_timeout_2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    set_stop_command(&p, "stop-command");
+    struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_stop_timeout(&p.base, &stop_to);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    pid_t pre_stop_pid = last_forked_pid;
+    last_sig_sent = 0;
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == 0);
+    CHECK(last_forked_pid == pre_stop_pid + 1);
+
+    stop_exec_succeeded(&p);
+    STATE(&p.base.base, SS_STOPPING);
+
+    sig_record_start();
+    test_loop_advance(10, 0);
+    sig_record_stop();
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGKILL);
+    CHECK(sig_record_count == 2);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_stop_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    REASON(&p.base.base, SRD_NORMAL);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_stop_timeout_3 - stop command completes, primary process remains */
+static void case_proc_stop_timeout_3(void)
+{
+    current_case = "proc_stop_timeout_3";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    set_stop_command(&p, "stop-command");
+    struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_stop_timeout(&p.base, &stop_to);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    pid_t pre_stop_pid = last_forked_pid;
+    last_sig_sent = 0;
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == 0);
+    CHECK(last_forked_pid == pre_stop_pid + 1);
+
+    stop_exec_succeeded(&p);
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_stop_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPING);
+
+    sig_record_start();
+    test_loop_advance(10, 0);
+    sig_record_stop();
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGKILL);
+    CHECK(sig_record_count == 1);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    REASON(&p.base.base, SRD_NORMAL);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_stop_timeout_4 - process terminates, stop command times out */
+static void case_proc_stop_timeout_4(void)
+{
+    current_case = "proc_stop_timeout_4";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    set_stop_command(&p, "stop-command");
+    struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_stop_timeout(&p.base, &stop_to);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    pid_t pre_stop_pid = last_forked_pid;
+    last_sig_sent = 0;
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == 0);
+    CHECK(last_forked_pid == pre_stop_pid + 1);
+
+    stop_exec_succeeded(&p);
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPING);
+
+    sig_record_start();
+    test_loop_advance(10, 0);
+    sig_record_stop();
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGKILL);
+    CHECK(sig_record_count == 1);
+
+    handle_stop_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    REASON(&p.base.base, SRD_NORMAL);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_stop_timeout_5 - stop command times out before completing exec */
+static void case_proc_stop_timeout_5(void)
+{
+    current_case = "proc_stop_timeout_5";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    set_stop_command(&p, "stop-command");
+    struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_stop_timeout(&p.base, &stop_to);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    pid_t pre_stop_pid = last_forked_pid;
+    last_sig_sent = 0;
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == 0);
+    CHECK(last_forked_pid == pre_stop_pid + 1);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPING);
+
+    sig_record_start();
+    test_loop_advance(10, 0);
+    sig_record_stop();
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGKILL);
+    CHECK(sig_record_count == 1);
+
+    handle_stop_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPING);
+
+    /* The stop command's status pipe now reaches EOF. */
+    stop_exec_succeeded(&p);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    REASON(&p.base.base, SRD_NORMAL);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_smooth_recovery1 */
+static void case_proc_smooth_recovery1(void)
+{
+    current_case = "proc_smooth_recovery1";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_smooth_recovery(&p.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base, &delay);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    pid_t first_instance = last_forked_pid;
+    STATE(&p.base.base, SS_STARTED);
+
+    handle_exit(&p, 0);
+    /* Time has not advanced: no relaunch yet. */
+    CHECK(first_instance == last_forked_pid);
+    STATE(&p.base.base, SS_STARTED);
+
+    test_loop_advance(0, 1000);
+    CHECK(first_instance + 1 == last_forked_pid);
+    STATE(&p.base.base, SS_STARTED);
+
+    exec_succeeded(&p);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    handle_exit(&p, 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_smooth_recovery2 - without restart delay */
+static void case_proc_smooth_recovery2(void)
+{
+    current_case = "proc_smooth_recovery2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_smooth_recovery(&p.base.base, true);
+    struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
+    base_process_service_set_restart_delay(&p.base, &zero);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    pid_t first_instance = last_forked_pid;
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    handle_exit(&p, 0);
+    CHECK(first_instance + 1 == last_forked_pid);
+    STATE(&p.base.base, SS_STARTED);
+
+    exec_succeeded(&p);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    handle_exit(&p, 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_smooth_recovery3 - failure during smooth recovery is non-recoverable */
+static void case_proc_smooth_recovery3(void)
+{
+    current_case = "proc_smooth_recovery3";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_smooth_recovery(&p.base.base, true);
+    struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
+    base_process_service_set_restart_delay(&p.base, &zero);
+
+    service_record_t *d1 = add_internal(&sset, "test-service-2", &p);
+    service_record_set_auto_restart(d1, ARM_ALWAYS);
+
+    service_set_start_service(&sset, d1);
+    pq(&sset);
+
+    exec_succeeded(&p);
+    pid_t first_instance = last_forked_pid;
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    handle_exit(&p, 0);
+    CHECK(first_instance + 1 == last_forked_pid);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 1);   /* restart timer */
+
+    exec_failed(&p, ENOENT);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(d1, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_smooth_recovery4 - stop issued while waiting for the restart timer */
+static void case_proc_smooth_recovery4(void)
+{
+    current_case = "proc_smooth_recovery4";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_smooth_recovery(&p.base.base, true);
+    struct timespec delay = { .tv_sec = 2, .tv_nsec = 0 };
+    base_process_service_set_restart_delay(&p.base, &delay);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    pid_t first_instance = last_forked_pid;
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    handle_exit(&p, 0);
+
+    test_loop_advance(1, 0);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* Stopping now cancels the timer and sends no signal. */
+    last_sig_sent = -1;
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(first_instance == last_forked_pid);
+    CHECK(last_sig_sent == -1);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_smooth_recovery5 - stop during smooth recovery, waiting for exec */
+static void case_proc_smooth_recovery5(void)
+{
+    current_case = "proc_smooth_recovery5";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_smooth_recovery(&p.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base, &delay);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+    pid_t first_instance = last_forked_pid;
+    STATE(&p.base.base, SS_STARTED);
+
+    handle_exit(&p, 0);
+    CHECK(first_instance == last_forked_pid);
+    STATE(&p.base.base, SS_STARTED);
+
+    test_loop_advance(0, 1000);
+    CHECK(first_instance + 1 == last_forked_pid);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* Exec hasn't succeeded; a stop can't send a signal yet. */
+    last_sig_sent = -1;
+    stop(&sset, &p);
+    CHECK(last_sig_sent == -1);
+    STATE(&p.base.base, SS_STOPPING);
+
+    exec_succeeded(&p);
+    CHECK(last_sig_sent == SIGTERM);
+
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_smooth_recovery6 - timeout waiting for readiness during smooth recovery */
+static void case_proc_smooth_recovery6(void)
+{
+    current_case = "proc_smooth_recovery6";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_smooth_recovery(&p.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base, &delay);
+    struct timespec start_timeout = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
+    base_process_service_set_notification_fd(&p.base, 3);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+
+    int nfd = p.base.notification_fd;
+    CHECK(nfd > 0);
+    char notifystr[] = "ok started\n";
+    supply_read_data(nfd, notifystr, sizeof(notifystr));
+    test_loop_fire_fd(nfd, DINIT_EV_READ);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    pid_t first_instance = last_forked_pid;
+
+    handle_exit(&p, 0);
+    test_loop_advance(0, 1000);
+
+    CHECK(first_instance != last_forked_pid);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(p.base.pid == last_forked_pid);
+
+    exec_succeeded(&p);
+
+    /* Now time out while waiting for the readiness notification. */
+    last_sig_sent = -1;
+    test_loop_advance(1, 0);
+    CHECK(last_sig_sent == SIGTERM);
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_exit(&p, 1);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_proc_smooth_recovery6a - termination while waiting for readiness */
+static void case_proc_smooth_recovery6a(void)
+{
+    current_case = "proc_smooth_recovery6a";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_smooth_recovery(&p.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base, &delay);
+    struct timespec start_timeout = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
+    base_process_service_set_notification_fd(&p.base, 3);
+
+    start(&sset, &p);
+    exec_succeeded(&p);
+
+    int nfd = p.base.notification_fd;
+    char notifystr[] = "ok started\n";
+    supply_read_data(nfd, notifystr, sizeof(notifystr));
+    test_loop_fire_fd(nfd, DINIT_EV_READ);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    pid_t first_instance = last_forked_pid;
+
+    handle_exit(&p, 0);
+    test_loop_advance(0, 1000);
+
+    CHECK(first_instance != last_forked_pid);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(p.base.pid == last_forked_pid);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    handle_exit(&p, 1);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_start */
+static void case_bgproc_start(void)
+{
+    current_case = "bgproc_start";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+
+    start(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p.base);
+    handle_exit(&p.base, 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_start_fail - launcher exits with failure status */
+static void case_bgproc_start_fail(void)
+{
+    current_case = "bgproc_start_fail";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+
+    start(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    handle_exit(&p.base, 0x1);
+
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_start_fail_pid - launcher succeeds but no pid file */
+static void case_bgproc_start_fail_pid(void)
+{
+    current_case = "bgproc_start_fail_pid";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/no-exist-daemon.pid");
+
+    start(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    handle_exit(&p.base, 0x0);
+
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_restart_x2 */
+static void case_bgproc_restart_x2(void)
+{
+    current_case = "bgproc_restart_x2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+
+    start(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    last_sig_sent = 0;
+    stop(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGTERM);
+
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPED);
+
+    /* Start again. */
+    start(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+    supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+
+    /* Stop again. */
+    last_sig_sent = 0;
+    stop(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGTERM);
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_unexpected_term */
+static void case_bgproc_unexpected_term(void)
+{
+    current_case = "bgproc_unexpected_term";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+
+    service_record_t *d1 = add_internal(&sset, "test-service-2", &p.base);
+
+    service_set_start_service(&sset, d1);
+    pq(&sset);
+
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+    STATE(d1, SS_STARTING);
+
+    supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+
+    STATE(&p.base.base.base, SS_STARTED);
+    STATE(d1, SS_STARTED);
+
+    /* Now the backgrounded daemon itself terminates. */
+    handle_exit(&p.base, 0);
+
+    STATE(&p.base.base.base, SS_STOPPED);
+    REASON(&p.base.base.base, SRD_TERMINATED);
+    CHECK(test_loop_active_timers() == 0);
+    STATE(d1, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_smooth_recover */
+static void case_bgproc_smooth_recover(void)
+{
+    current_case = "bgproc_smooth_recover";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_smooth_recovery(&p.base.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+
+    handle_exit(&p.base, 0);   /* the launch process exits */
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(daemon_instance == last_forked_pid);
+
+    handle_exit(&p.base, 0);   /* the daemon process exits */
+    CHECK(daemon_instance == last_forked_pid);
+
+    test_loop_advance(0, 1000);
+    CHECK(daemon_instance + 1 == last_forked_pid);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 1);   /* start timer */
+
+    exec_succeeded(&p.base);
+    CHECK(test_loop_active_timers() == 1);
+
+    daemon_instance = supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    /* Again. */
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(p.base.base.pid == -1);
+    CHECK(daemon_instance == last_forked_pid);
+
+    test_loop_advance(0, 1000);
+    CHECK(daemon_instance + 1 == last_forked_pid);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 1);
+
+    exec_succeeded(&p.base);
+    CHECK(test_loop_active_timers() == 1);
+
+    daemon_instance = supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(p.base.base.pid == daemon_instance);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p.base);
+    handle_exit(&p.base, 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_smooth_recove2 - stop during smooth recovery, with dependent */
+static void case_bgproc_smooth_recove2(void)
+{
+    current_case = "bgproc_smooth_recove2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_smooth_recovery(&p.base.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+
+    process_service_t d1;
+    make_process_service(&d1, &sset, "testproc-d1", "test-command");
+    service_record_add_dep(&d1.base.base, &p.base.base.base, DT_REGULAR);
+
+    start(&sset, &d1);
+
+    exec_succeeded(&p.base);
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+
+    /* The dependent has been forked already. */
+    CHECK(last_forked_pid == daemon_instance + 1);
+
+    exec_succeeded(&d1);
+    CHECK(last_forked_pid == daemon_instance + 1);
+
+    handle_exit(&p.base, 0);
+    CHECK(last_forked_pid == daemon_instance + 1);
+
+    test_loop_advance(0, 1000);
+    CHECK(last_forked_pid == daemon_instance + 2);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 1);
+
+    stop(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STOPPING);
+    STATE(&d1.base.base, SS_STOPPING);
+
+    /* The launcher completes, but with bogus (empty) pid file contents. */
+    supply_file_content("/run/daemon.pid", "", 0);
+    exec_succeeded(&p.base);
+    handle_exit(&p.base, 0);
+
+    STATE(&p.base.base.base, SS_STOPPING);
+    STATE(&d1.base.base, SS_STOPPING);
+
+    handle_exit(&d1, 0);
+    STATE(&d1.base.base, SS_STOPPED);
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_smooth_recove3 - smooth recovery failure */
+static void case_bgproc_smooth_recove3(void)
+{
+    current_case = "bgproc_smooth_recove3";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_smooth_recovery(&p.base.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+
+    handle_exit(&p.base, 0);
+    CHECK(last_forked_pid == daemon_instance);
+
+    test_loop_advance(0, 1000);
+    CHECK(last_forked_pid == daemon_instance + 1);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 1);
+
+    exec_failed(&p.base, ENOMEM);
+    STATE(&p.base.base.base, SS_STOPPED);
+    REASON(&p.base.base.base, SRD_FAILED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_smooth_recove4 - stop while waiting for the restart timer */
+static void case_bgproc_smooth_recove4(void)
+{
+    current_case = "bgproc_smooth_recove4";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_smooth_recovery(&p.base.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+
+    handle_exit(&p.base, 0);
+    CHECK(last_forked_pid == daemon_instance);
+
+    stop(&sset, &p.base);
+    /* Nothing was running, so no need to wait. */
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(last_forked_pid == daemon_instance);
+
+    /* Start again. */
+    start(&sset, &p.base);
+    daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+    exec_succeeded(&p.base);
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+
+    stop(&sset, &p.base);
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_term_restart */
+static void case_bgproc_term_restart(void)
+{
+    current_case = "bgproc_term_restart";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_auto_restart(&p.base.base.base, ARM_ALWAYS);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(p.base.base.pid == daemon_instance);
+
+    handle_exit(&p.base, 1);
+    STATE(&p.base.base.base, SS_STARTING);
+    CHECK(p.base.base.pid == -1);
+    CHECK(test_loop_active_timers() == 1);
+
+    test_loop_advance(0, 1000);
+    CHECK(test_loop_active_timers() == 1);
+    CHECK(p.base.base.pid != -1);
+
+    daemon_instance = supply_pid_contents("/run/daemon.pid");
+    exec_succeeded(&p.base);
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(p.base.base.pid == daemon_instance);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p.base);
+    handle_exit(&p.base, 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_stop */
+static void case_bgproc_stop(void)
+{
+    current_case = "bgproc_stop";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_auto_restart(&p.base.base.base, ARM_ALWAYS);
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(p.base.base.pid == daemon_instance);
+
+    stop(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STOPPING);
+
+    handle_exit(&p.base, 1);
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_stop2 - launcher completes after stop was issued */
+static void case_bgproc_stop2(void)
+{
+    current_case = "bgproc_stop2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_auto_restart(&p.base.base.base, ARM_ALWAYS);
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+
+    stop(&sset, &p.base);
+    CHECK(p.base.base.base.service_state == SS_STARTING
+            || p.base.base.base.service_state == SS_STOPPING);
+
+    last_sig_sent = -1;
+    handle_exit(&p.base, 0);
+
+    /* The pid file is read, the daemon is signalled immediately, state goes STOPPING. */
+    CHECK(p.base.base.pid == daemon_instance);
+    CHECK(last_sig_sent == SIGTERM);
+    STATE(&p.base.base.base, SS_STOPPING);
+
+    handle_exit(&p.base, 1);
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_stop3 - stop issued during smooth recovery */
+static void case_bgproc_stop3(void)
+{
+    current_case = "bgproc_stop3";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_smooth_recovery(&p.base.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(daemon_instance == last_forked_pid);
+
+    handle_exit(&p.base, 0);
+    CHECK(daemon_instance == last_forked_pid);
+
+    test_loop_advance(0, 1000);
+    CHECK(daemon_instance + 1 == last_forked_pid);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 1);
+
+    exec_succeeded(&p.base);
+    daemon_instance = supply_pid_contents("/run/daemon.pid");
+
+    /* Now in smooth recovery (state == STARTED) with the launch process running. */
+    stop(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STOPPING);
+    CHECK(test_loop_active_timers() == 1);
+
+    handle_exit(&p.base, 0);
+    /* The launch process terminated successfully, so the pid file is read and the daemon
+     * is killed too. */
+    STATE(&p.base.base.base, SS_STOPPING);
+    CHECK(p.base.base.pid == daemon_instance);
+
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(daemon_instance == last_forked_pid);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_stop4 - stop via stop command */
+static void case_bgproc_stop4(void)
+{
+    current_case = "bgproc_stop4";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_smooth_recovery(&p.base.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+    set_stop_command(&p.base, "stop-command");
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(daemon_instance == last_forked_pid);
+
+    stop(&sset, &p.base);
+    stop_exec_succeeded(&p.base);
+    handle_stop_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPING);
+
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_stop5 - daemon dies before the stop command */
+static void case_bgproc_stop5(void)
+{
+    current_case = "bgproc_stop5";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_smooth_recovery(&p.base.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+    set_stop_command(&p.base, "stop-command");
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(daemon_instance == last_forked_pid);
+
+    stop(&sset, &p.base);
+    stop_exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STOPPING);
+
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPING);
+
+    handle_stop_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_stop_timeout */
+static void case_bgproc_stop_timeout(void)
+{
+    current_case = "bgproc_stop_timeout";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_auto_restart(&p.base.base.base, ARM_ALWAYS);
+    struct timespec stop_to = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_stop_timeout(&p.base.base, &stop_to);
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(p.base.base.pid == daemon_instance);
+
+    stop(&sset, &p.base);
+    STATE(&p.base.base.base, SS_STOPPING);
+
+    last_sig_sent = 0;
+    test_loop_advance(1, 0);
+    CHECK(last_sig_sent == SIGKILL);
+    STATE(&p.base.base.base, SS_STOPPING);
+
+    handle_exit(&p.base, 1);
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_stop_timeout_2 */
+static void case_bgproc_stop_timeout_2(void)
+{
+    current_case = "bgproc_stop_timeout_2";
+    setup_loop();
+
+    for (int i = 0; i < 2; i++) {
+        service_set_t sset;
+        service_set_init(&sset);
+
+        bgproc_service_t p;
+        make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+        service_record_set_smooth_recovery(&p.base.base.base, true);
+        struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+        base_process_service_set_restart_delay(&p.base.base, &delay);
+        struct timespec stop_to = { .tv_sec = 1, .tv_nsec = 0 };
+        base_process_service_set_stop_timeout(&p.base.base, &stop_to);
+        set_stop_command(&p.base, "stop-command");
+
+        start(&sset, &p.base);
+        exec_succeeded(&p.base);
+
+        pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+        STATE(&p.base.base.base, SS_STARTING);
+
+        handle_exit(&p.base, 0);
+        STATE(&p.base.base.base, SS_STARTED);
+        CHECK(daemon_instance == last_forked_pid);
+
+        stop(&sset, &p.base);
+        stop_exec_succeeded(&p.base);
+        STATE(&p.base.base.base, SS_STOPPING);
+
+        last_sig_sent = 0;
+        sig_record_start();
+        test_loop_advance(1, 0);
+        sig_record_stop();
+        CHECK(last_sig_sent == SIGKILL);
+        STATE(&p.base.base.base, SS_STOPPING);
+        /* Two SIGKILLs: one for the main process, one for the stop command. */
+        CHECK(sig_record_count == 2);
+
+        if (i == 0) {
+            handle_exit(&p.base, 0);
+            STATE(&p.base.base.base, SS_STOPPING);
+            handle_stop_exit(&p.base, 0);
+            STATE(&p.base.base.base, SS_STOPPED);
+        }
+        else {
+            handle_stop_exit(&p.base, 0);
+            STATE(&p.base.base.base, SS_STOPPING);
+            handle_exit(&p.base, 0);
+            STATE(&p.base.base.base, SS_STOPPED);
+        }
+        CHECK(test_loop_active_timers() == 0);
+    }
+
+    teardown_loop();
+}
+
+/* Upstream: test_bgproc_stop_timeout_3 - daemon exits in time, stop command exceeds timeout */
+static void case_bgproc_stop_timeout_3(void)
+{
+    current_case = "bgproc_stop_timeout_3";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+    service_record_set_smooth_recovery(&p.base.base.base, true);
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
+    base_process_service_set_restart_delay(&p.base.base, &delay);
+    struct timespec stop_to = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_stop_timeout(&p.base.base, &stop_to);
+    set_stop_command(&p.base, "stop-command");
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+
+    pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
+    STATE(&p.base.base.base, SS_STARTING);
+
+    handle_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(daemon_instance == last_forked_pid);
+
+    stop(&sset, &p.base);
+    stop_exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STOPPING);
+
+    last_sig_sent = 0;
+
+    handle_exit(&p.base, 0);
+
+    sig_record_start();
+    test_loop_advance(1, 0);
+    sig_record_stop();
+    CHECK(last_sig_sent == SIGKILL);
+
+    handle_stop_exit(&p.base, 0);
+    STATE(&p.base.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_scripted_stop_timeout */
+static void case_scripted_stop_timeout(void)
+{
+    current_case = "scripted_stop_timeout";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testscripted", "test-command");
+    init_service_defaults_bp(&p.base);
+    set_stop_command((process_service_t *)&p, "stop-command");
+    struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_stop_timeout(&p.base, &stop_to);
+
+    start(&sset, (process_service_t *)&p);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded_bp(&p.base);
+    handle_exit_bp(&p.base, 0);
+    STATE(&p.base.base, SS_STARTED);
+
+    stop(&sset, (process_service_t *)&p);
+    STATE(&p.base.base, SS_STOPPING);
+
+    exec_succeeded_bp(&p.base);
+    STATE(&p.base.base, SS_STOPPING);
+
+    test_loop_advance(10, 0);
+    STATE(&p.base.base, SS_STOPPING);
+    CHECK(last_sig_sent == SIGKILL);
+
+    handle_exit_bp(&p.base, SIGKILL);
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_NORMAL);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_scripted_start_fail */
+static void case_scripted_start_fail(void)
+{
+    current_case = "scripted_start_fail";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testscripted", "test-command");
+    init_service_defaults_bp(&p.base);
+    set_stop_command((process_service_t *)&p, "stop-command");
+
+    service_record_t *s2 = add_internal(&sset, "test-service-2", (process_service_t *)&p);
+    service_record_t *s3 = calloc(1, sizeof(service_record_t));
+    service_record_init(s3, &sset, "test-service-3");
+    s3->record_type = ST_INTERNAL;
+    service_set_add_service(&sset, s3);
+    service_record_add_dep(s3, &p.base.base, DT_REGULAR);
+    service_record_add_dep(s3, s2, DT_REGULAR);
+
+    service_set_start_service(&sset, s3);
+    pq(&sset);
+
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded_bp(&p.base);
+    handle_exit_bp(&p.base, 0x1);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(s2, SS_STOPPED);
+    STATE(s3, SS_STOPPED);
+    REASON(&p.base.base, SRD_FAILED);
+    REASON(s2, SRD_DEPFAILED);
+    REASON(s3, SRD_DEPFAILED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(service_set_count_active_services(&sset) == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_scripted_start_race - termination seen before the exec status */
+static void case_scripted_start_race(void)
+{
+    current_case = "scripted_start_race";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testscripted", "test-command");
+    init_service_defaults_bp(&p.base);
+
+    start(&sset, (process_service_t *)&p);
+    STATE(&p.base.base, SS_STARTING);
+
+    handle_exit_bp(&p.base, 0);
+    exec_succeeded_bp(&p.base);
+    STATE(&p.base.base, SS_STARTED);
+
+    pid_t ss_pid = last_forked_pid;
+    test_loop_advance(DEFAULT_START_TIMEOUT, 0);
+    CHECK(ss_pid == last_forked_pid);
+
+    stop(&sset, (process_service_t *)&p);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(service_set_count_active_services(&sset) == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_scripted_stop_fail */
+static void case_scripted_stop_fail(void)
+{
+    current_case = "scripted_stop_fail";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testscripted", "test-command");
+    init_service_defaults_bp(&p.base);
+    set_stop_command((process_service_t *)&p, "stop-command");
+
+    service_record_t *s2 = add_internal(&sset, "test-service-2", nullptr);
+    service_record_t *s3 = add_internal(&sset, "test-service-3", nullptr);
+    service_record_add_dep(s3, s2, DT_REGULAR);
+    service_record_add_dep(s3, &p.base.base, DT_REGULAR);
+    service_record_t *s4 = add_internal(&sset, "test-service-4", nullptr);
+    service_record_add_dep(s4, &p.base.base, DT_REGULAR);
+    service_record_add_dep(s4, s3, DT_REGULAR);
+
+    service_set_start_service(&sset, s4);
+    pq(&sset);
+
+    exec_succeeded_bp(&p.base);
+    handle_exit_bp(&p.base, 0x0);
+    STATE(&p.base.base, SS_STARTED);
+    STATE(s2, SS_STARTED);
+    STATE(s3, SS_STARTED);
+    STATE(s4, SS_STARTED);
+
+    pid_t last_forked = last_forked_pid;
+
+    service_record_stop(s4, true);
+    pq(&sset);
+
+    exec_succeeded_bp(&p.base);
+    handle_exit_bp(&p.base, 0x1);
+    /* The stop command should be executed once. */
+    CHECK((last_forked_pid - last_forked) == 1);
+
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(s2, SS_STOPPED);
+    STATE(s3, SS_STOPPED);
+    STATE(s4, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_scripted_start_skip - interrupting the start of a skippable service */
+static void case_scripted_start_skip(void)
+{
+    current_case = "scripted_start_skip";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testscripted", "test-command");
+    init_service_defaults_bp(&p.base);
+    service_flags_t sflags;
+    memset(&sflags, 0, sizeof(sflags));
+    sflags.skippable = true;
+    service_record_set_flags(&p.base.base, &sflags);
+
+    service_record_t *s2 = add_internal(&sset, "test-service-2", (process_service_t *)&p);
+
+    service_set_start_service(&sset, s2);
+    pq(&sset);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded_bp(&p.base);
+    STATE(&p.base.base, SS_STARTING);
+
+    handle_signal_exit_bp(&p.base, SIGINT);   /* interrupted */
+    STATE(&p.base.base, SS_STARTED);
+    STATE(s2, SS_STARTED);
+    CHECK(service_record_was_start_skipped(&p.base.base));
+    CHECK(!service_record_was_start_skipped(s2));
+    CHECK(service_set_count_active_services(&sset) == 2);
+
+    service_record_stop(s2, true);
+    pq(&sset);
+
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(s2, SS_STOPPED);
+    REASON(&p.base.base, SRD_NORMAL);
+    REASON(s2, SRD_NORMAL);
+    CHECK(service_set_count_active_services(&sset) == 0);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_scripted_start_skip2 - aborting startup of a skippable, interruptible service */
+static void case_scripted_start_skip2(void)
+{
+    current_case = "scripted_start_skip2";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testscripted", "test-command");
+    init_service_defaults_bp(&p.base);
+    service_flags_t sflags;
+    memset(&sflags, 0, sizeof(sflags));
+    sflags.skippable = true;
+    sflags.start_interruptible = true;
+    service_record_set_flags(&p.base.base, &sflags);
+
+    service_record_t *s2 = add_internal(&sset, "test-service-2", (process_service_t *)&p);
+
+    service_set_start_service(&sset, s2);
+    pq(&sset);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded_bp(&p.base);
+    STATE(&p.base.base, SS_STARTING);
+
+    service_record_stop(s2, true);   /* abort startup; p should be cancelled */
+    pq(&sset);
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_signal_exit_bp(&p.base, SIGINT);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(s2, SS_STOPPED);
+    REASON(&p.base.base, SRD_NORMAL);
+    REASON(s2, SRD_NORMAL);
+    CHECK(service_set_count_active_services(&sset) == 0);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Upstream: test_waitsfor_restart - starting a waits-for dependent restarts a stopping service */
+static void case_waitsfor_restart(void)
+{
+    current_case = "waitsfor_restart";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    service_record_t *tp = calloc(1, sizeof(service_record_t));
+    service_record_init(tp, &sset, "test-service");
+    tp->record_type = ST_INTERNAL;
+    service_set_add_service(&sset, tp);
+    service_record_add_dep(tp, &p.base.base, DT_WAITS_FOR);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(test_loop_active_timers() == 0);
+
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPING);
+
+    service_set_start_service(&sset, tp);
+    pq(&sset);
+
+    STATE(tp, SS_STARTING);
+    STATE(&p.base.base, SS_STOPPING);
+
+    /* p finishes stopping; it should now restart to satisfy the waits-for dependent. */
+    handle_signal_exit(&p, SIGTERM);
+    STATE(tp, SS_STARTING);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded(&p);
+    STATE(tp, SS_STARTED);
+    STATE(&p.base.base, SS_STARTED);
+
+    service_record_stop(tp, true);
+    pq(&sset);
+    handle_exit(&p, 0);
+    STATE(tp, SS_STOPPED);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_prepared_by_restart */
+static void case_prepared_by_restart(void)
+{
+    current_case = "prepared_by_restart";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t prep_svc;
+    make_scripted_service(&prep_svc, &sset, "prepsvc", "prepare");
+    set_stop_command((process_service_t *)&prep_svc, "cleanup");
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_add_dep(&p.base.base, &prep_svc.base.base, DT_PREPARED_BY);
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+
+    pid_t first_pid = last_forked_pid;
+
+    start(&sset, &p);
+
+    /* First the preparation service must start: fork for prepare. */
+    CHECK(last_forked_pid == first_pid + 1);
+    STATE(&prep_svc.base.base, SS_STARTING);
+
+    exec_succeeded_bp(&prep_svc.base);
+    STATE(&prep_svc.base.base, SS_STARTING);
+
+    handle_exit_bp(&prep_svc.base, 0);
+    STATE(&prep_svc.base.base, SS_STARTED);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(last_forked_pid == first_pid + 2);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* Both started; now restart the service via auto-restart. */
+    handle_exit(&p, 0);
+    STATE(&prep_svc.base.base, SS_STOPPING);   /* stopping for restart */
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(last_forked_pid == first_pid + 3);   /* fork for cleanup */
+
+    exec_succeeded_bp(&prep_svc.base);
+    handle_exit_bp(&prep_svc.base, 0);
+    STATE(&prep_svc.base.base, SS_STARTING);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(last_forked_pid == first_pid + 4);   /* fork for prepare */
+
+    exec_succeeded_bp(&prep_svc.base);
+    handle_exit_bp(&prep_svc.base, 0);
+
+    /* The restart delay timer needs to expire. */
+    test_loop_advance(0, 200000000);
+
+    CHECK(last_forked_pid == first_pid + 5);   /* fork for p */
+    STATE(&prep_svc.base.base, SS_STARTED);
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded(&p);
+    STATE(&prep_svc.base.base, SS_STARTED);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* Now stop them by stopping p. */
+    stop(&sset, &p);
+    STATE(&prep_svc.base.base, SS_STOPPING);
+    STATE(&p.base.base, SS_STOPPING);
+
+    handle_exit(&p, 0);
+    STATE(&prep_svc.base.base, SS_STOPPING);
+    STATE(&p.base.base, SS_STOPPED);
+
+    /* Cleanup should have forked now. */
+    CHECK(last_forked_pid == first_pid + 6);
+    exec_succeeded_bp(&prep_svc.base);
+    handle_exit_bp(&prep_svc.base, 0);
+
+    STATE(&prep_svc.base.base, SS_STOPPED);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_failure_cond */
+static void case_failure_cond(void)
+{
+    current_case = "failure_cond";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_failure_conditions(&p.base.base, FC_PROCESS_ERR);
+    service_record_set_auto_restart(&p.base.base, ARM_NEVER);
+
+    service_record_t *tp = add_internal(&sset, "test-service", &p);
+    service_record_set_auto_restart(tp, ARM_ON_FAILURE);
+
+    service_set_start_service(&sset, tp);
+    pq(&sset);
+    STATE(&p.base.base, SS_STARTING);
+    STATE(tp, SS_STARTING);
+
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    STATE(tp, SS_STARTED);
+
+    /* Terminates with an error: a failure, so tp restarts due to the dependency failure. */
+    handle_exit(&p, 1);
+    STATE(&p.base.base, SS_STARTING);
+    STATE(tp, SS_STARTING);
+
+    test_loop_advance(0, 200000000);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    STATE(tp, SS_STARTED);
+
+    /* Clean exit: no failure, no restart. */
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(tp, SS_STOPPED);
+
+    /* Manual restart. */
+    service_set_start_service(&sset, tp);
+    pq(&sset);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    STATE(tp, SS_STARTED);
+
+    /* Failure conditions NONE should inhibit the ON_FAILURE restart. */
+    service_record_set_failure_conditions(&p.base.base, FC_NONE);
+
+    handle_exit(&p, 1);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(tp, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* Upstream: test_scripted_auto_restart - a scripted service with auto-restart does restart */
+static void case_scripted_auto_restart(void)
+{
+    current_case = "scripted_auto_restart";
+    setup_loop();
+
+    for (int i = 0; i < 2; i++) {
+        service_set_t sset;
+        service_set_init(&sset);
+
+        process_service_t p1;
+        make_process_service(&p1, &sset, "testproc", "test-command");
+        service_record_set_auto_restart(&p1.base.base, ARM_NEVER);
+
+        scripted_service_t s1;
+        make_scripted_service(&s1, &sset, "testscripted", "test-command");
+        service_record_add_dep(&s1.base.base, &p1.base.base, DT_REGULAR);
+        init_service_defaults_bp(&s1.base);
+        service_record_set_auto_restart(&s1.base.base, ARM_ALWAYS);
+        set_stop_command((process_service_t *)&s1, "stop-command");
+
+        /* Start the scripted service, which starts its dependency. */
+        start(&sset, (process_service_t *)&s1);
+        STATE(&s1.base.base, SS_STARTING);
+        STATE(&p1.base.base, SS_STARTING);
+
+        exec_succeeded(&p1);
+        STATE(&p1.base.base, SS_STARTED);
+
+        exec_succeeded_bp(&s1.base);
+        STATE(&s1.base.base, SS_STARTING);
+        handle_exit_bp(&s1.base, 0);
+        STATE(&s1.base.base, SS_STARTED);
+
+        pid_t started_pid_count = last_forked_pid;
+
+        /* The dependency terminates unexpectedly. */
+        handle_exit(&p1, 1);
+        STATE(&p1.base.base, SS_STARTING);
+        STATE(&s1.base.base, SS_STOPPING);
+
+        /* p1 has a pending restart timer; s1 has issued its stop command. */
+        CHECK(last_forked_pid == started_pid_count + 1);
+
+        test_loop_advance(0, 200000000);
+        CHECK(last_forked_pid == started_pid_count + 2);
+        STATE(&p1.base.base, SS_STARTING);
+        STATE(&s1.base.base, SS_STOPPING);
+
+        /* p1 starts before s1 stops. */
+        exec_succeeded(&p1);
+        STATE(&p1.base.base, SS_STARTED);
+        STATE(&s1.base.base, SS_STOPPING);
+
+        exec_succeeded_bp(&s1.base);   /* stop command */
+        STATE(&p1.base.base, SS_STARTED);
+        STATE(&s1.base.base, SS_STOPPING);
+
+        handle_exit_bp(&s1.base, 0);   /* stop command finished */
+        STATE(&p1.base.base, SS_STARTED);
+        STATE(&s1.base.base, SS_STARTING);
+
+        exec_succeeded_bp(&s1.base);   /* start command */
+        STATE(&p1.base.base, SS_STARTED);
+        STATE(&s1.base.base, SS_STARTING);
+
+        handle_exit_bp(&s1.base, 0);   /* start command finished */
+        STATE(&p1.base.base, SS_STARTED);
+        STATE(&s1.base.base, SS_STARTED);
+
+        /* Stop services and clean up. */
+        stop(&sset, (process_service_t *)&s1);
+        exec_succeeded_bp(&s1.base);   /* stop command */
+        handle_exit_bp(&s1.base, 0);
+        STATE(&s1.base.base, SS_STOPPED);
+
+        handle_exit(&p1, 1);
+        STATE(&p1.base.base, SS_STOPPED);
+
+        CHECK(test_loop_active_timers() == 0);
+    }
+
+    teardown_loop();
+}
+
+int main(void)
+{
+    case_proc_service_start();
+    case_proc_notify_start();
+    case_proc_unexpected_term();
+    case_proc_term_start();
+    case_proc_term_restart();
+    case_proc_term_restart2();
+    case_proc_term_restart3();
+    case_proc_term_restart4();
+    case_proc_term_restart5();
+    case_proc_term_restart6();
+    case_proc_term_restart7();
+    case_proc_term_restart_fail();
+    case_proc_restart_fail_2();
+    case_secondary_proc_fail();
+    case_proc_term_via_stop1();
+    case_proc_term_via_stop2();
+    case_proc_term_via_stop3();
+    case_proc_start_timeout();
+    case_proc_start_timeout2();
+    case_proc_start_execfail();
+    case_proc_notify_fail();
+    case_proc_stop_timeout();
+    case_proc_stop_timeout_2();
+    case_proc_stop_timeout_3();
+    case_proc_stop_timeout_4();
+    case_proc_stop_timeout_5();
+    case_proc_smooth_recovery1();
+    case_proc_smooth_recovery2();
+    case_proc_smooth_recovery3();
+    case_proc_smooth_recovery4();
+    case_proc_smooth_recovery5();
+    case_proc_smooth_recovery6();
+    case_proc_smooth_recovery6a();
+    case_bgproc_start();
+    case_bgproc_start_fail();
+    case_bgproc_start_fail_pid();
+    case_bgproc_restart_x2();
+    case_bgproc_unexpected_term();
+    case_bgproc_smooth_recover();
+    case_bgproc_smooth_recove2();
+    case_bgproc_smooth_recove3();
+    case_bgproc_smooth_recove4();
+    case_bgproc_term_restart();
+    case_bgproc_stop();
+    case_bgproc_stop2();
+    case_bgproc_stop3();
+    case_bgproc_stop4();
+    case_bgproc_stop5();
+    case_bgproc_stop_timeout();
+    case_bgproc_stop_timeout_2();
+    case_bgproc_stop_timeout_3();
+    case_scripted_stop_timeout();
+    case_scripted_start_fail();
+    case_scripted_start_race();
+    case_scripted_stop_fail();
+    case_scripted_start_skip();
+    case_scripted_start_skip2();
+    case_scripted_auto_restart();
+    case_waitsfor_restart();
+    case_prepared_by_restart();
+    case_failure_cond();
+
+    printf("%d checks, %d failures\n", checks_run, checks_failed);
+    return checks_failed == 0 ? 0 : 1;
+}

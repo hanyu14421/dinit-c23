@@ -1,0 +1,310 @@
+project('dinit-c23', 'c',
+  version : '0.23.1pre',
+  license : 'Apache-2.0',
+  meson_version : '>=0.60.0',
+  default_options : [
+    'c_std=c18',
+    'warning_level=2',
+    'buildtype=debugoptimized',
+    'b_pie=false',
+  ])
+
+cc = meson.get_compiler('c')
+
+# ---------------------------------------------------------------------------
+# Feature switches
+#
+# Every optional subsystem is a project argument rather than a config header, so
+# that a build directory's flags are visible in `meson configure` and two
+# directorys (glibc / musl / capabilities) never share stale objects.
+# ---------------------------------------------------------------------------
+feat_args = []
+
+if get_option('cgroups')
+  feat_args += '-DSUPPORT_CGROUPS=1'
+else
+  feat_args += '-DSUPPORT_CGROUPS=0'
+endif
+
+if get_option('ioprio')
+  feat_args += '-DSUPPORT_IOPRIO=1'
+else
+  feat_args += '-DSUPPORT_IOPRIO=0'
+endif
+
+if get_option('oom_score_adjust')
+  feat_args += '-DSUPPORT_OOM_ADJ=1'
+else
+  feat_args += '-DSUPPORT_OOM_ADJ=0'
+endif
+
+if get_option('utmp')
+  feat_args += '-DUSE_UTMPX=1'
+else
+  feat_args += '-DUSE_UTMPX=0'
+endif
+
+if get_option('initgroups')
+  feat_args += '-DUSE_INITGROUPS=1'
+else
+  feat_args += '-DUSE_INITGROUPS=0'
+endif
+
+# capabilities: the only external dependency. `auto` means "use it if libcap is
+# reachable", so a plain `meson setup build` never fails on a machine without
+# libcap-dev. cap_root points at a sysroot that holds the libcap package layout
+# (<root>/usr/include/sys/capability.h, <root>/usr/lib/<triplet>/libcap.*), which
+# is how this port is verified without root.
+cap_dep = dependency('', required : false)
+cap_args = []
+cap_opt = get_option('capabilities')
+if cap_opt.allowed()
+  cap_root = get_option('cap_root')
+  cap_inc_dirs = []
+  cap_lib_dirs = []
+  if cap_root != ''
+    cap_inc_dirs += cap_root / 'usr' / 'include'
+    cap_lib_dirs += cap_root / 'usr' / 'lib' / 'x86_64-linux-gnu'
+  endif
+
+  have_cap_header = cc.has_header('sys/capability.h',
+    args : cap_inc_dirs.length() > 0 ? ['-I' + cap_inc_dirs[0]] : [])
+  cap_lib = cc.find_library('cap', dirs : cap_lib_dirs, required : false)
+
+  if have_cap_header and cap_lib.found()
+    cap_dep = cap_lib
+    foreach d : cap_inc_dirs
+      cap_args += '-I' + d
+    endforeach
+    foreach d : cap_lib_dirs
+      cap_args += '-L' + d
+      # Keep the build tree runnable without LD_LIBRARY_PATH.
+      cap_args += '-Wl,-rpath,' + d
+    endforeach
+    feat_args += '-DSUPPORT_CAPABILITIES=1'
+    message('capabilities: enabled')
+  elif cap_opt.enabled()
+    error('capabilities explicitly requested but <sys/capability.h> / -lcap were not found')
+  else
+    feat_args += '-DSUPPORT_CAPABILITIES=0'
+    message('capabilities: not available, building without')
+  endif
+else
+  feat_args += '-DSUPPORT_CAPABILITIES=0'
+endif
+
+common_args = [
+  '-D_GNU_SOURCE',
+  '-D_LARGEFILE_SOURCE',
+  '-D_FILE_OFFSET_BITS=64',
+  '-Werror=implicit-function-declaration',
+] + feat_args + cap_args
+
+add_project_arguments(common_args, language : 'c')
+
+# The C18 compatibility shim must be force-included everywhere (it maps nullptr,
+# static_assert, alignas, ... when the compiler has no C23).
+add_project_arguments('-include', meson.current_source_dir() / 'src/core/dinit-compat.h',
+  language : 'c')
+
+if get_option('static_link')
+  add_project_link_arguments('-static', language : 'c')
+endif
+
+# Headers live next to their implementation, grouped by function, and are
+# included with their group prefix ("service/service.h"). The root include
+# directory is what makes that prefix resolvable.
+inc = include_directories('src')
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+src = 'src'
+
+# Grouped by function; each directory holds its headers next to the code that
+# implements them. See src/README.md for the map.
+core_base = files(
+  src / 'core' / 'dinit-util.c',
+  src / 'core' / 'dinit-log.c',
+  src / 'core' / 'dinit-iostream.c',
+  src / 'core' / 'signal-map.c',
+)
+core_src = core_base + files(src / 'core' / 'event-loop.c')
+
+env_src = files(src / 'env' / 'dinit-env.c')
+
+# Service model, process services, directory loader.
+service_src = files(
+  src / 'service' / 'service.c',
+  src / 'service' / 'proc-service.c',
+  src / 'service' / 'load-service.c',
+  src / 'service' / 'baseproc-sys.c',
+  src / 'service' / 'cgroups-state.c',
+  src / 'service' / 'settings.c',
+)
+
+# control.c is the daemon side of the protocol; dinit-client.c is the client side
+# (shared by dinitctl / dinit-check / dinit-monitor, which never link the daemon).
+control_src = files(src / 'control' / 'control.c')
+client_src = files(src / 'control' / 'dinit-client.c')
+
+daemon_src = core_src + env_src + service_src + control_src + files(
+  src / 'daemon' / 'dinit-main.c',
+  src / 'daemon' / 'dinit.c',
+  src / 'daemon' / 'options-processing.c',
+)
+
+ctl_src = files(
+  src / 'tools' / 'dinitctl.c',
+) + client_src + core_base + env_src + files(
+  src / 'daemon' / 'options-processing.c',
+  src / 'service' / 'settings.c',
+  src / 'service' / 'baseproc-sys.c',
+)
+
+# Everything the loader needs, including the daemon-side symbols it touches.
+# dinit-check links control.c's *client* half plus stubs for the daemon half;
+# it never includes the daemon-side control.c.
+check_src = files(
+  src / 'tools' / 'dinit-check.c',
+  src / 'tools' / 'dinit-check-stubs.c',
+) + client_src + core_src + env_src + service_src + files(
+  src / 'daemon' / 'options-processing.c',
+)
+
+monitor_src = files(
+  src / 'tools' / 'dinit-monitor.c',
+) + core_src + env_src + files(
+  src / 'service' / 'baseproc-sys.c',
+)
+
+shutdown_src = files(
+  src / 'daemon' / 'shutdown.c',
+) + core_src + files(
+  src / 'service' / 'baseproc-sys.c',
+)
+
+# The unit tests reuse the dinit-check object set (it already links the daemon
+# side through dinit-check-stubs.c) with the dinit-check main dropped and a test
+# main swapped in.
+test_base = files(
+  src / 'tools' / 'dinit-check-stubs.c',
+) + client_src + core_src + env_src + service_src + files(
+  src / 'daemon' / 'options-processing.c',
+)
+
+# Event-loop-free variant, for the suites that drive a fake loop (test-loop.c).
+test_base_noloop = files(
+  src / 'tools' / 'dinit-check-stubs.c',
+) + client_src + core_base + env_src + service_src + files(
+  src / 'daemon' / 'options-processing.c',
+)
+
+# ---------------------------------------------------------------------------
+# Programs
+# ---------------------------------------------------------------------------
+dinit_exe = executable('dinit', daemon_src, include_directories : inc,
+  dependencies : cap_dep, install : true)
+dinitctl_exe = executable('dinitctl', ctl_src, include_directories : inc,
+  install : true)
+dinit_check_exe = executable('dinit-check', check_src, include_directories : inc,
+  dependencies : cap_dep, install : true)
+dinit_monitor_exe = executable('dinit-monitor', monitor_src, include_directories : inc,
+  install : true)
+shutdown_exe = executable('shutdown', shutdown_src, include_directories : inc,
+  install : true)
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+if get_option('tests')
+  test_exes = {
+    'load-tests' : [test_base, files('tests/unit/load-tests.c')],
+    'state-tests' : [test_base, files('tests/unit/state-tests.c')],
+    'envtests' : [test_base, files('tests/unit/envtests.c')],
+    'iostreamtests' : [test_base, files('tests/unit/iostreamtests.c')],
+    'proctests' : [test_base_noloop,
+                   files('tests/unit/proctests.c', 'tests/unit/test-loop.c')],
+    'cptests' : [test_base_noloop,
+                 files('tests/unit/cptests.c', 'tests/unit/test-loop.c', 'src/control/control.c')],
+  }
+
+  foreach name, parts : test_exes
+    exe = executable(name, parts, include_directories : inc,
+      dependencies : cap_dep, install : false)
+    test(name, exe, timeout : 300)
+  endforeach
+
+  # Console status lines, compared byte for byte against a reference build.
+  # Needs the daemon binaries, so it only runs when a reference is configured:
+  #   meson configure -Dreference_bindir=/path/to/upstream/src
+  ref_bindir = get_option('reference_bindir')
+  if ref_bindir != ''
+    test('console-tests', find_program('bash'),
+      args : [files('tests/console-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+        'DINIT_REF' : ref_bindir,
+      },
+      depends : [dinit_exe, dinitctl_exe],
+      timeout : 300)
+
+    # dinit-monitor: CLI text/exit status plus the notification command sequence for
+    # service and environment events. Same side-by-side comparison.
+    test('monitor-tests', find_program('bash'),
+      args : [files('tests/monitor-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+        'DINIT_REF' : ref_bindir,
+      },
+      depends : [dinit_exe, dinitctl_exe, dinit_monitor_exe],
+      timeout : 300)
+
+    # dinit-check: offline and --online differential cases. Needs a daemon per
+    # implementation, so it starts its own throwaway instances.
+    test('check-tests', find_program('bash'),
+      args : [files('tests/check-online-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+        'DINIT_REF' : ref_bindir,
+      },
+      depends : [dinit_exe, dinit_check_exe],
+      timeout : 300)
+
+    # PID 1 on a real kernel: QEMU boots the binary as rdinit and the serial
+    # transcript is diffed against the reference build. Needs the sysroot from
+    # tests/qemu/setup-qemu.sh; the script exits 77 (skip) when it is absent.
+    test('qemu-pid1-tests', find_program('bash'),
+      args : [files('tests/qemu-pid1-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+        'DINIT_REF' : ref_bindir,
+      },
+      depends : [dinit_exe, dinitctl_exe],
+      is_parallel : false,
+      timeout : 900)
+  endif
+
+  # Long-run / race probes: 500 start-stop cycles, hundreds of automatic restarts,
+  # start cancelled mid-flight, and readiness-notification vs. SIGCHLD ordering.
+  # Samples the daemon's own fd count and VmRSS; a leak shows up as a trend, not a
+  # single reading. Tagged 'long' because it takes a few minutes; skip it with
+  #   meson test -C build --no-suite long
+  #   meson test -C build --no-suite long --exclude qemu-pid1-tests --print-errorlogs
+  test('longrun-tests', find_program('bash'),
+    args : [files('tests/longrun-tests.sh')],
+    env : {
+      'DINIT_NEW' : meson.current_build_dir(),
+    },
+    depends : [dinit_exe, dinitctl_exe],
+    suite : 'long',
+    is_parallel : false,
+    timeout : 1200)
+endif
+
+# ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+# Only dinit itself, dinitctl, dinit-check, dinit-monitor and shutdown are
+# installed (see the executables above). No doc/manpages are shipped with the
+# port yet, so there is nothing else to install.

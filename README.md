@@ -1,0 +1,97 @@
+# dinit-c23
+
+A pure C23, Linux-only port of [dinit](https://github.com/davmac314/dinit) — the
+service manager and init system — validated case-by-case against the upstream
+C++ build using dinit's own test suites.
+
+Upstream: `master` at 0.23.1pre · Licence: Apache-2.0 (see `LICENSE`, `NOTICE`)
+
+## What this is
+
+The upstream implementation is C++17 with a portable OS abstraction layer
+(dasynq). This port keeps the architecture and the observable behaviour, and
+replaces the language and the platform layer:
+
+- **C23**, with a small C18 compatibility shim (`src/core/dinit-compat.h`) so the
+  tree still builds on older compilers; `-std=c18` is what the CI here uses
+  because the build host has gcc 11.
+- **Linux only.** epoll / signalfd / timerfd / pidfd-free `waitid` replace the
+  dasynq event loop; there is no BSD or macOS support and none is planned.
+- **Meson** instead of the upstream hand-written makefiles. Three variants:
+  glibc dynamic, musl static, and glibc with `libcap`.
+- Sources are grouped by function (`core/ env/ service/ control/ daemon/ tools/`),
+  one header next to its implementation. See `src/README.md`.
+
+## Build
+
+```sh
+meson setup build
+ninja -C build
+meson test -C build            # unit tests + differential tests
+sudo ninja -C build install    # dinit, dinitctl, dinit-check, dinit-monitor, shutdown
+```
+
+musl static build:
+
+```sh
+PATH=/path/to/musl/bin:$PATH meson setup build-musl --cross-file meson-musl.ini
+PATH=/path/to/musl/bin:$PATH ninja -C build-musl
+```
+
+`test-build.sh` builds every variant and runs the whole suite; `scripts/build-musl.sh`
+only does the musl one.
+
+Running the differential tests needs a compiled upstream tree to compare against:
+
+```sh
+meson configure build -Dreference_bindir=/path/to/dinit/src
+meson test -C build
+```
+
+The QEMU case (`qemu-pid1-tests.sh`) needs an initramfs sysroot from
+`tests/qemu/setup-qemu.sh`; it boots the binary as a real PID 1 and diffs the
+serial transcript against upstream. Without the sysroot it exits 77 (skip).
+
+## How it is verified
+
+The point of the port is not "it compiles", it is "it behaves the same". Every
+claim below is a difference of two transcripts, upstream vs. this tree, byte for
+byte after normalising pids, timestamps and ANSI escapes.
+
+| Suite | Cases | Result |
+| --- | --- | --- |
+| upstream `igr-tests` (integration) | 27 | 27 pass |
+| `dinitctl` console differential | 40 | 40 identical |
+| upstream unit tests (proctests, loadtests, env, iostream, cptests) | 6 binaries | all pass, glibc + musl |
+| `dinit-check` (offline and `--online`) | 20 | 20 identical |
+| `dinit-monitor` output formats | 20 | 20 identical |
+| `--console` interactive menu | 4 | 4 identical |
+| PID 1 in QEMU (real kernel, real `reboot()`, real utmp) | 19 | 19 identical |
+| long-run / race probes | 4 host + 3 QEMU | no fd, RSS or cgroup growth |
+
+The long-run suite drives 500 start/stop cycles, hundreds of automatic restarts,
+start-cancelled-mid-flight, and readiness-notification races, sampling the
+daemon's own `/proc/PID/fd` and `VmRSS`. It is tagged `long`; skip it with
+`meson test -C build --no-suite long`.
+
+`CONVERSION-REPORT.md` documents the whole port: what was rewritten how, the 69
+bugs found by differential testing (each with the upstream code path it
+disagreed with), and the remaining known differences.
+
+## Known differences
+
+- PID 1 keeps one fewer `timerfd` than upstream (7 vs. 8 file descriptors at
+  steady state). Not a leak — nothing grows under churn — but upstream's event
+  loop reserves a second timer descriptor that this one does not.
+- A few rarely used service settings (`smooth-recovery`, `oom-score-adj`,
+  `nice`/`ionice`, `logfile-permissions`, `inittab-*`, `chain-to`) are
+  implemented by direct comparison with upstream source but have no dedicated
+  behavioural case.
+- The `shutdown` binary is compared as far as exec, arguments and exit path; the
+  scripts it then runs belong to the host system and are out of scope.
+
+## Status
+
+Usable as a drop-in for upstream dinit on Linux for the paths covered above. It
+is not a fork with new features and it does not track upstream commits
+automatically.

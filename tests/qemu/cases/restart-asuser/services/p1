@@ -1,0 +1,7 @@
+type = process
+run-as = testuser
+log-type = buffer
+command = /bin/sh -c "echo BOARD >/dev/console"
+restart = on-failure
+restart-limit-count = 2
+restart-limit-interval = 60

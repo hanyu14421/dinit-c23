@@ -1,0 +1,965 @@
+# dinit → C23 / Linux-only 移植报告
+
+本报告描述当前仓库的真实状态：代码、构建方式、与上游 C++ 版本的一致性验证方法、已验证范围，
+以及尚未完成的工作。上一版报告对完成度的描述偏乐观，本版按实测结果重写。
+
+## 1. 移植范围
+
+上游为 dinit（C++，init/服务管理器，依赖 C++ 事件循环库 dasynq）。本仓库为 C23、仅 Linux 的移植：
+
+| 目标 | 状态 |
+|------|------|
+| 语言：C23 优先，C18 可编译 | 代码按 C23 书写；`src/core/dinit-compat.h` 提供完整 C18 兼容层（`nullptr`/`nullptr_t`/`static_assert`/`alignas`/`alignof`/`thread_local`/`constexpr`/`bool`/`nodiscard`/`maybe_unused`/`fallthrough`/`deprecated_msg`）。Meson 的 `c_std` 默认 `c18`，`-Dc_std=c23` 切到真 C23 |
+| 平台：仅 Linux | 事件循环直接使用 `epoll` + `timerfd` + `signalfd`，不再有 dasynq |
+| 外部依赖：无 | `ldd dinit` 只有 `libc.so.6`，不再依赖 `libstdc++`/`libgcc_s` |
+
+规模：22 个 `.c` + 27 个 `.h`，共 26,850 行（按 `core`/`env`/`service`/`control`/`daemon`/`tools` 六个功能目录组织）（不含 `tests/`：另有 4 个差分脚本组、6 个 C 单测程序、1 个 console 输出对比脚本）。
+
+产物（默认特性构建）：
+
+| 二进制 | glibc 动态 | musl 静态 | glibc + capabilities |
+|--------|-----------|-----------|-----------------------|
+| `dinit` | 241,056 | 289,872 | 265,440 |
+| `dinit-check` | 214,432 | 262,904 | — |
+| `dinitctl` | 108,608 | 157,800 | — |
+| `dinit-monitor` | 54,032 | 97,032 | — |
+| `shutdown` | 46,544 | 86,608 | — |
+
+## 2. 构建
+
+构建系统只有 **Meson** 一套（早先用于逐文件对照的 Makefile 已移除，避免两处源文件列表
+长期不同步）。源码按功能分成 `core` / `env` / `service` / `control` / `daemon` / `tools`
+六个目录，头文件与实现同目录，见 §2.1 与 `src/README.md`。
+
+### 2.0 Meson 构建（首选）
+
+```bash
+meson setup build            # -> build/{dinit,dinitctl,dinit-check,dinit-monitor,shutdown}
+meson compile -C build
+meson test  -C build         # 六套单测（1,938 项断言）+ 控制台对比
+
+# musl 静态（cross file 自带 -static，sanity check 也静态，见下）
+PATH=/path/to/musl/bin:$PATH meson setup build-musl --cross-file meson-musl.ini
+PATH=/path/to/musl/bin:$PATH meson compile -C build-musl
+meson test -C build-musl
+
+# capabilities（sysroot 形式的 libcap）
+meson setup build-cap -Dcapabilities=enabled -Dcap_root=/opt/cap
+meson compile -C build-cap
+
+# 三套一次跑完
+./scripts/build-meson.sh
+```
+
+要点：
+
+- **选项即开关**：`-Dcgroups`、`-Dcapabilities=auto|enabled|disabled`、`-Dcap_root`、
+  `-Dioprio`、`-Doom_score_adjust`、`-Dutmp`、`-Dinitgroups`、`-Dstatic_link`、
+  `-Dtests`、`-Dreference_bindir=<上游 src 目录>`（设置后 `console-tests` 自动注册）。
+  构建目录的选项自描述，不存在"上一次带别的 `-D` 留下的对象"这类隐式状态。
+- **capabilities 默认 `auto`**：探测到 `<sys/capability.h>` 和 `-lcap` 才打开，裸
+  `meson setup build` 在缺 libcap 的机器上不会失败；`enabled` 时才硬性要求，探测不到直接报错。
+  `meson-cap` 变体的 `dinit --version` feature 列表与上游逐位一致。
+- **C 标准走 `c_std=c18` + `-include core/dinit-compat.h`**：兼容层在 `DINIT_C23` 下自动
+  退化，gcc 13+ 传 `-Dc_std=c23` 即可切到真 C23。
+- **musl 用 cross file 而不是 `CFLAGS=-static`**：musl 的动态加载器不在系统路径上，
+  meson 的 sanity check 若动态链接会以 `ENOENT` 失败（内核找不到解释器，报错信息指向
+  的是二进制路径，很有误导性）。`meson-musl.ini` 在 `[built-in options]` 里同时给
+  `c_args`/`c_link_args` 加 `-static`，sanity check 一并静态，问题消失。
+- **默认 `buildtype=debugoptimized`**（`-O2 -g`），发布用 `--buildtype=release`
+  （`dinit` ≈ 240 KB，静态 musl ≈ 290 KB）。
+
+### 2.1 源码组织
+
+按功能分层，一个目录 = 一个功能面，头文件跟着实现走，没有 `includes/` 汇总目录：
+
+| 目录 | 内容 | 依赖 |
+|------|------|------|
+| `src/core/` | 事件循环、异步 iostream、日志、信号表、`ha_string`/分词、`cpbuffer`、`dinit-ll`、C18 兼容层 | 无 |
+| `src/env/` | `env_map`、`env-file` 解析、`$VAR`/`${VAR:-x}`/`$/` 替换 | core |
+| `src/service/` | 服务记录与状态机、进程服务、`baseproc-sys`、cgroup 探测、服务描述加载器、设置表 | core, env |
+| `src/control/` | 控制协议：`control.c`（daemon 侧）、`dinit-client.c`（客户端侧）、命令/数据类型头 | service |
+| `src/daemon/` | `dinit-main`/`dinit`/`shutdown`、命令行解析、utmp | 全部 |
+| `src/tools/` | `dinitctl`、`dinit-check`（含 stubs）、`dinit-monitor` | 不碰 `control/control.c` |
+
+`#include` 一律带层前缀（`"service/service.h"`），`meson.build` 里只有一条
+`include_directories('src')`。可执行文件的目标划分直接反映依赖方向：
+
+- `dinit` = daemon + control(server) + service + core + env
+- `dinitctl` = tools/dinitctl.c + control(dinit-client) + core(不含 event-loop) + env + settings + baseproc-sys
+- `dinit-check` = tools/dinit-check.c + stubs + dinit-client + core + env + service
+- `dinit-monitor` = tools/dinit-monitor.c + core + env + baseproc-sys
+- `shutdown` = daemon/shutdown.c + core + baseproc-sys
+
+单元测试复用 `dinit-check` 的链接集合（去掉它的 `main`，换成测试的 `main`），
+`cptests` 另外单独编一份 `control/control.c`（它测的是 daemon 侧协议解析）。
+
+要点（Meson 下同样成立）：
+
+- **对象按构建目录隔离**：`meson-glibc` / `meson-musl` / `meson-cap` 各自一套，互不污染。
+- **头依赖自动跟踪**：ninja 的 depfile 由 Meson 生成，改 `service.h` 只重编真正依赖它的文件。
+- **capabilities 自动探测**：`-Dcapabilities=auto`（默认）在缺 libcap 的机器上不会失败；
+  `enabled` 时硬性要求，探测不到直接报错。
+- 当前在 `-Wall -Wextra`（`warning_level=2`）下零告警（gcc 11；glibc / musl / capabilities 三套）。
+- 本机只有 gcc 11（没有 `-std=c23`），实际落在 `c18`；真 C23 路径需 gcc-13+ 复核。
+
+### 2.2 三种构建变体的测试矩阵
+
+| 变体 | igr（上游集成测试） | 六套单测 | 差分 vs 上游 | 控制台对比 |
+|------|--------------------|----------|--------------|-----------|
+| glibc（默认） | 27/27 | 1,938 | 40/40 | 4/4 |
+| musl 静态 | 27/27 | 1,938 | 40/40 | 4/4 |
+| glibc + capabilities | 27/27 | 1,938 | 见 3.6 | — |
+
+表中每一行都是 Meson 构建产物的实测结果。
+
+### 2.3 目标 libc
+
+产物只依赖 libc，且只用了 POSIX + epoll/timerfd/signalfd 这组 Linux 系统调用，
+因此可以同时构建成 glibc 动态版和 musl 静态版。两种变体的行为差分见 7.2。
+
+## 3. 与上游的行为一致性验证
+
+验证手段不是"看起来能跑"，而是**双实现差分**：同一份 service 目录、同一串 `dinitctl` 命令，
+分别对上游 C++ `dinit` 与本移植 `dinit` 执行，输出归一化后逐字节 diff。
+
+- 上游参考：`ref/dinit-master`（已 `./configure && make`），capabilities 对照另建 `ref/dinit-cap`
+  （`./configure --enable-capabilities CPPFLAGS_LIBCAP=… LDFLAGS_LIBCAP='-lcap'`）
+- 差分用例：仓库内 `tests/{run,run2,run3,run4}.sh`，共 **40 个用例**；三组两两对比全部 PASS
+- 控制台状态行与主日志：`tests/console-tests.sh` 四个场景（`ok`/`fail`/`depfail`/`logfile`），
+  console 与 `-l` 日志文件双通道逐字节一致
+- 单元测试（合计 1,938 项断言）：`tests/unit/load-tests.c`（155 项）、`state-tests.c`（621 项）、
+  `proctests.c`（837 项）、`cptests.c`（241 项）、`envtests.c`（17 项）、`iostreamtests.c`（67 项）
+- 套件自述见 `tests/README.md`，可用 `DINIT_REF` / `DINIT_NEW` 指向任意两份构建
+- 归一化：地址、pid、时间戳、时长、`pipe:[N]` 等易变字段
+- 内存安全检查：差分用例与单元测试都在 `-fsanitize=address` 构建下重跑，**无 ASan 报告**
+
+覆盖的行为：
+
+| 组 | 用例 |
+|----|------|
+| 生命周期 | `process`/`bgprocess`/`scripted`/`internal`/`triggered` 的 start/stop/restart/状态查询 |
+| 失败与超时 | exec 失败、`stop-timeout` 到点强杀、`restart` 策略、`restart-delay`、`restart-limit-count` |
+| 依赖 | 链式依赖、`depends-on`、`waits-for`、`after` 排序、`add-dep`/`rm-dep`、triggered 触发链 |
+| 控制协议 | `status`（含 `--verbose`）、`list`、`is-started`、`pin`/`unpin`、`reload`（含描述文件变更）、`unload`、`signal`、`shutdown` |
+| 日志 | `log-type=buffer` + `catlog`（含 `--clear`）、`log-type=file` + `logfile` |
+| 环境 | `setenv`/`unsetenv`、service 环境变量、`env-file` |
+| 变量替换 | `$VAR` / `${VAR}` / `${VAR:-x}` / `${VAR:+x}` / `$/` 分词 / `$$` 转义 / `$/{VAR}`、`env-file` 参与替换、非法替换在加载期报错 |
+| 其它 | `socket-listen`（fd 3 与 `ls /proc/self/fd` 一致）、`rlimit-nofile`/`nice`/`run-as`、`dinit-check` 解析与错误文案、`dinit-check` 依赖环、`dinitctl -o`（offline）、`dinit-monitor`、`signal --list` |
+
+### 3.1 上游官方集成测试套件（igr-tests）
+
+最硬的验收标准是上游自带的集成测试。`run-igr.sh` 逐个调用上游 `igr-runner`，
+对含 `sd/` 目录的用例（真正会拉起 daemon 的那批）**27 个全部通过**：
+
+```bash
+DINIT_BINDIR=/path/to/dinit-c23/build/glibc bash run-igr.sh
+# ---- passed: 27  failed: 0
+```
+
+覆盖：`basic`、`environ`、`environ2`、`ps-environ`、`chain-to`、`force-stop`、`restart`、
+`check-basic`、`check-cycle`、`check-cycle2`、`check-lint`、`check-consumer-of`、`reload1`、`reload2`、
+`no-command-error`、`add-rm-dep`、`var-subst`、`svc-start-fail`、`dep-not-found`、`pseudo-cycle`、
+`before-after`、`before-after2`、`log-via-pipe`、`catlog`、`offline-enable`、`xdg-config`、`cycles`、
+`svc-arg`、`svc-arg-consumer`、`svc-arg-enable`。
+
+其中 `check-*` 五个用例的输出与上游 `expected.txt` **逐字节一致**（包含错误文案、行号、lint 措辞、
+依赖环的 `-> (via 'before')` 标注、结尾结论行）。
+
+另外上游 `src/tests/tests.cc`（47 个用例）已按白盒方式移植为 `tests/unit/state-tests.c`
+（直接操作 `service_record` / `service_set`，用替身服务类型），**47 用例 621 项断言全绿**。
+
+
+### 3.2 上游进程服务单元测试（proctests）
+
+上游 `src/tests/proctests.cc`（3,875 行 / 61 个用例）是对 process / bgprocess / scripted 三类
+服务状态机最细的测试，需要伪造整个系统层（fork、kill、pipe、waitid、pid 文件、事件循环时钟）。
+本移植把它逐用例搬成 `tests/unit/proctests.c`，配合 `tests/unit/test-loop.c`（假事件循环 +
+fd/child/timer 事件注入），**61 个用例、837 项断言全部通过**，并在 `-fsanitize=address` 下重跑无报错：
+
+```bash
+meson compile -C meson-glibc proctests && ./meson-glibc/proctests
+# 837 checks, 0 failures
+```
+
+为了让伪造层能命中真实代码路径，`bp_sys_t` 函数表补上了 `fork`、`pipe2`，测试侧再接上
+`read`/`close`/`open`/`waitid`（对应上游 `bp_sys::supply_read_data` / `supply_file_content`）。
+exec 成功/失败、stop 命令完成、daemon 退出都是通过"给真实 fd 送事件"或"给管道喂 `run_proc_err`
+再送事件"复现的，不是直接调内部函数改状态。
+
+这批测试挖出的移植缺陷（不是测试写错，是产品代码错）：
+
+| # | 缺陷 | 后果 |
+|---|------|------|
+| 1 | `base_process_service_timer_expired` 不区分服务类型，stop 超时只杀主进程 | 带 `stop-command` 的服务超时后 stop 子进程永远不会被 SIGKILL，服务永久卡在 STOPPING |
+| 2 | `process_service_start_stop_process` 只注册了 fd watcher，没注册 stop 子进程的 child watcher | stop 命令退出事件丢失，停止流程停在 STOPPING |
+| 3 | `stop_status_pipe_event` 误把 `base.child_status_listener` 注销、并置错 `reserved_child_watch` 字段 | 关掉 stop 管道会连带影响主进程的 exec 状态监视 |
+| 4 | smooth-recovery 期间的 start 超时没有走 `hard_failure()` 分支 | 恢复过程中启动失败被当成普通启动失败，进程退出后状态机走错分支 |
+| 5 | bgproc 停止时若启动器干净退出，不去读 pid 文件接管 daemon | daemon 还在跑却被判定为已停止（资源泄漏） |
+
+### 3.3 其余上游单测（loadtests 补全 / envtests / iostreamtests）
+
+上游 `src/tests` 下剩余的三份单测也已完成对接：
+
+| 上游 | 本移植 | 结果 |
+|------|--------|------|
+| `loadtests.cc`（15 个用例） | `tests/unit/load-tests.c` | 140 项断言全绿（本轮补齐了 7 个此前缺失的用例） |
+| `envtests.cc`（2 个用例） | `tests/unit/envtests.c` | 17 项断言全绿 |
+| `iostreamtests.cc`（7 个用例） | `tests/unit/iostreamtests.c` | 67 项断言全绿 |
+
+本轮补进 `load-tests.c` 的用例：`test_env_subst3` 的 `$/` 与 `$$` 组合、`test_newline`（多行续行）、
+`test_newline_err`（续行打到注释行 / 文件末尾时的报错行号）、`test_newline2`（反斜杠奇偶与字面反斜杠）、
+`test_settings` 的 rlimit 软/硬边界（`60:`、`-:-`）、`test_subst_errs`（孤立的 `$`）、
+`test_path_env_subst`（`$1` / `${1}` 与自定义变量在路径型设置里的替换）、
+`test_dir_env_subst`（`waits-for.d` 指向的目录被展开）。
+
+`envtests` 与 `iostreamtests` 在上游依赖 `bp_sys` 伪造层（`allocfd` / `extract_written_data` /
+`supply_file_content`）；这里改用真实 pipe 产生同样的读写时序，因此不需要伪造层，测的仍是同一份
+`dinit-env.c` / `dinit-iostream.c`。
+
+这批测试挖出的移植缺陷（详见下一节的 23–28 条）：`stop-command` 在首次加载时被丢弃、
+`waits-for.d`/`depends-on.d`/`depends-ms.d` 完全未实现、文件最后一行没有换行符时被静默丢弃、
+行继续的拼接方式与上游不同、`import_parent_var` 不覆盖本对象已设的值、空行返回 `NULL` 指针。
+
+### 3.4 控制协议单元测试（cptests）
+
+上游 `src/tests/cptests/cptests.cc`（1,352 行 / 21 个用例）是最难移植的一份：它通过 `bp_sys::allocfd()`
+伪造 fd，再用 `supply_read_data` / `extract_written_data` 直接驱动 `control_conn_t`。本移植改用
+**真实的 `AF_UNIX` socketpair**：daemon 侧交给 `control_conn_create()`，测试侧直接 `read`/`write`；
+事件投递调用 `control_conn_data_ready()` 后循环 `control_conn_send_data()` 直到 `outbuf` 排空。
+这比伪造层更接近真实路径（真实的 `recv`/`send` 边界、部分写、`POLLIN` 语义），代价是不再能注入
+"读到半个包"这种极端时序。
+
+| 上游 | 本移植 | 结果 |
+|------|--------|------|
+| `cptests/cptests.cc`（21 个用例） | `tests/unit/cptests.c` | 241 项断言全绿 |
+
+覆盖内容：协议版本协商、`LISTSERVICES`、`FINDSERVICE`、`LOADSERVICE`、启停与固定状态、温和停止、
+`QUERYSERVICENAME`、`UNLOAD`、依赖增删、`ENABLESERVICE`、重启、`WAKE`、服务状态查询（v5 与原包两种）、
+发信号、单连接双命令、关闭句柄、非法命令、`ENVEVENT` 监听推送。
+
+这批测试挖出的缺陷（详见下一节的 29–35 条）：控制事件包只发新版不补发旧版、非法命令被当作信息包挂起、
+`ENVEVENT` 监听器容器转换指针算错导致段错误、`ENVEVENT` 长度字节算错、`load-options = export-passwd-vars`
+的应用顺序反了。
+
+
+### 3.5 服务描述设置项的一致性
+
+差分用例只能覆盖"被写到用例里的设置"。为了避免"上游认识、我们不认识"的静默缺口，另外做了一次
+**设置名集合比对**：把上游 `src/includes/dinit-settings.h` 里的全部字面量与移植版解析器里的分支
+逐一对照，找出 17 个缺失项并逐条补齐（详见下一节第 38–41 条）。
+
+补齐后，用同一批服务描述分别喂给上游 `dinit-check` 与本移植 `dinit-check`，输出一致：
+
+| 设置 | 示例 | 结果 |
+|------|------|------|
+| `logfile-permissions` / `-uid` / `-gid` | `0640` / `0` / `0` | 一致；运行时日志文件权限实测 640 |
+| `log-buffer-size` | `2048` | 一致 |
+| `failure-conditions` | `process-stops` | 一致 |
+| `restart = on-failure` | — | 一致（`failure` 保留为旧别名） |
+| `termsignal`（已废弃拼写） | `TERM` | 一致 |
+| `ready-notification = pipefd:N` / `pipevar:VAR` | — | 一致（旧的 `-fd` / `-var` 保留） |
+| `prepared-by` | — | 一致，生成 `DT_PREPARED_BY` 依赖 |
+| `ioprio` | `best-effort:4` | 一致；运行时 `ionice -p` 实测 `best-effort:4` |
+| `oom-score-adj` | `100` | 一致；运行时 `/proc/<pid>/oom_score_adj` 实测 `100` |
+| `run-in-cgroup` | 路径 | 与上游同路径（本机无写权限，未做运行时验证） |
+| `capabilities` / `securebits` | `cap_net_bind_service,cap_chown` / `keep-caps noroot` | 一致；解析、非法值报错、失败阶段见 3.6 |
+
+### 3.6 capabilities 分支的对照验证
+
+这是唯一需要外部库的分支，之前从未编译过。本轮把 Debian bookworm 的 `libcap 2.66` 解包成 sysroot
+（`/tmp/caproot2`，无需 root），用同一份 libcap 同时构建上游与本移植，逐场景对照：
+
+| 服务描述 | 上游（capabilities 版） | 本移植 | 一致 |
+|----------|------------------------|--------|------|
+| `capabilities = cap_net_bind_service` | 启动失败 `setting capabilities: Operation not permitted` | 同 | 是 |
+| `capabilities = cap_net_bind_service,cap_chown` | 同上（逗号分隔是 libcap 语法） | 同 | 是 |
+| `capabilities = CAP_NET_BIND_SERVICE CAP_CHOWN` | `invalid capabilities: …`（大写+空格非法） | 同 | 是 |
+| `securebits = bogus-bit` | `unknown securebits flag: bogus-bit` | 同 | 是 |
+| 未启用 capabilities 时写 `capabilities` | `unknown setting`（设置表里没有该项） | 同 | 是 |
+| `--version` feature 列表顺序 | `cgroups utmp supplemental-groups capabilities io-priority oom-score-adjust` | 同 | 是 |
+
+非 root 环境无法真正"授予"能力，因此成功路径（升权后子进程 `CapInh` 生效）无法在本机验证，
+这里验证的是解析、错误文案、失败阶段与上游完全对齐。
+
+
+### 3.7 dinit-monitor 的差分验证
+
+`tests/monitor-tests.sh`（20 个用例，`meson test` 已注册为 `monitor-tests`）：每个用例让上游与
+本移植各自起一份 daemon（同一套服务描述、各自的 socket），monitor 逐个跑，比对
+**合并后的 stdout/stderr 字节**、**通知命令实际被调用的序列（写进日志文件）**、**退出码**。
+
+| 组 | 用例 | 覆盖点 |
+|----|------|--------|
+| CLI（11） | `help`、`noargs`、`version`、`noservice`、`nocmd`、`onecmd`、`onecmd2`、`nopath`、`strarg`、`strarg2`、`badsocket` | 帮助文本逐字、`command must specified`（上游原文就少一个 `be`）、`specify at least one service name`、缺参数提示、`--version` 文案、连接失败 `connecting to socket <path>: <err>` |
+| 运行时（9） | `basic`、`failed`、`initial`、`exit_after`、`strings`、`subst`、`env`、`cmd_fail`、`conn_closed` | started/stopped、failed-start、`-i` 初始状态（含 STOPPED 也发一次）、`-e` 首个命令后退出、`--str-*` 自定义文本、`%n/%s/%v` 替换与引号剥离、`-E` 的 set/unset 事件、命令非零退出的 `terminated with exit status 1`、daemon 关闭后的 `connection closed by server` + 退出码 1 |
+
+刻意**不比对**的一处：命令里的未知格式符（`%x`）。上游 `issue_command()` 的 else 分支写的是
+`cmd_part_str.append(1, cmd_part_str[i])`，而本意是 `cmd_part.str[i]`——真正读的是即将追加的
+`std::string` 的越界字节，结果随堆内容变化（实测同一命令可得到 `%t`、`%p`、`%%` 等）。
+这是上游的未定义行为，没有稳定结果可对齐；本移植按文档语义"原样输出"，用例里对此有注释。
+
+### 3.8 系统模式（PID 1）与 `--console` 交互菜单
+
+`tests/pid1-tests.sh`（12 个用例）在 `unshare -Urpfm` 造的 user+PID+mount namespace 里让两侧
+各自作为 PID 1 运行：namespace init 是一个 wrapper，先把一个"记录型 stub" bind mount 到
+`/usr/sbin/shutdown`（宿主上 `/sbin/shutdown` 指向 systemctl，必须遮蔽），再 `exec dinit`。
+于是"重启/关机"变成一行 `SHUTDOWN-CALLED: <args>`，同时 stub 自己把参数写进 `CALL_LOG`
+（exec 之后 stdout 可能丢，文件记录才可靠）。宿主侧通过控制 socket 与信号驱动。
+菜单用例由 `tests/pid1-pty.py` 驱动：dinit 的 stdin/stdout/stderr **全部**指向同一个 pty slave
+（只给 stdin 时，dinit 改 termios 与外部读 master 会竞争卡在 `tcsetattr`），关闭 ECHO 以免回显污染输出。
+
+| 用例 | 触发 | 期望 |
+|------|------|------|
+| `ctl-halt` | `dinitctl shutdown` | 上游固定发 HALT，stub 收到 `--system -h` |
+| `sigint` / `sigterm` | SIGINT / SIGTERM | PID 1 语义：`-r` / `-h` |
+| `sigquit` | SIGQUIT | 立即停机，不回滚服务 |
+| `bootfail-notty` | 服务全部结束且没有 shutdown | `All services have stopped …` + 非 tty → `Halting.` |
+| `bootfail-startfail` | boot 自身启动失败 | 同上路径 |
+| `menu-s-then-p` | 输入 `s` 再 `p` | 重启 boot 序列（再次失败）→ poweroff |
+| `menu-invalid-reboot` | 输入 `x` 再 `r` | 非法键重新提示 → reboot |
+| `menu-e-recovery` | 有 recovery 服务时输入 `e` | 启动 recovery，不进入停机路径 |
+| `menu-e-missing` | 没有 recovery 服务时输入 `e` | 只打 `Unable to start recovery service.`，回到提示符 |
+| `auto-recovery` | `-r` 且有 recovery 服务 | 自动启动 recovery，不询问 |
+| `auto-recovery-missing` | `-r` 且无 recovery 服务 | 上游未捕获异常出口：`dinit: unexpected error during initialisation`，退出码 1 |
+
+这一组一共修掉 6 个真实缺陷（第 48–53 条，其中 48/49/50 属前几轮）。
+
+### 3.9 真实内核上的 PID 1（QEMU）
+
+namespace 里跑 PID 1 有一类东西永远测不到：`/dev/console` 是真的还是 bind mount、
+`reboot()` / `poweroff()` 系统调用真的能不能成功、utmp 文件真的写没写、`exec /usr/sbin/shutdown`
+之后到底发生了什么。这一层用 QEMU 补上：内核是 Alpine 的 `vmlinuz-virt`，rootfs 是自建
+initramfs，`rdinit=/init`，而 `/init` 最后一行是 `exec /bin/dinit -d /etc/dinit.d`——
+被测二进制就是**真的 PID 1**。
+
+整套环境不需要 root：`tests/qemu/setup-qemu.sh` 从 Ubuntu jammy 的仓库里直接 `dpkg-deb -x`
+出 `qemu-system-x86` 6.2 及其 40 个依赖到 `/home/user/dinit-qemu/sysroot`，靠
+`LD_LIBRARY_PATH` + `QEMU_MODULE_DIR` 运行；内核取 Alpine 的 `netboot/vmlinuz-virt`；
+用户态只有静态 busybox。`tests/qemu/build-initramfs.sh` 拼 rootfs（`mkcpio.py` 写 newc 格式），
+其中 `/sbin/shutdown` 是一个"记录并真执行"的脚本：先往串口打 `SHUTDOWN-CALLED: <args>`，
+再把参数追加到 `/calls.log`，然后真的 `reboot -f` / `poweroff -f` / `halt -f`。
+QEMU 带 `-no-reboot`，所以 guest 一旦真的重启，QEMU 自己就退出——"系统调用成功"这件事
+从外面就能观察到。
+
+`tests/qemu-pid1-tests.sh` 把每个用例的 driver 脚本、`boot` 定义、附加服务、按键序列都放在
+`tests/qemu/cases/<name>/` 下，两侧各自构建一份 initramfs（用户态完全一样，只有 dinit 二进制
+不同），跑完比对串口 transcript。
+
+| 用例 | 输入 | 验证内容 |
+|------|------|----------|
+| `boot-ok` | — | `list` / `start` / `status` / `is-started` 文本与状态标记 |
+| `sigint-reboot` | — | 向真 PID 1 发 SIGINT → `--system -r` → 真 `reboot()`，VM 退出 |
+| `sigterm-halt` | — | 向真 PID 1 发 SIGTERM → `--system -h` → 真 `halt()`（`System halted`） |
+| `menu-reboot` | `r` | boot 失败 → 真 `/dev/console` 上的菜单 → `--system -r` → VM 退出 |
+| `menu-poweroff` | `p` | 同上 → `--system -p` → 真 `poweroff()`，VM 退出 |
+| `menu-recovery` | `e` | 启动 `recovery`，不再进入停机路径 |
+| `menu-restart` | `s`,`p` | `s` 重跑 boot 序列（再失败再进菜单）→ `p` 关机 |
+| `menu-invalid` | `x`,`p` | 非法键重印提示 → `p` 关机 |
+| `stop-timeout` | — | `stop-timeout = 2` 的服务启动失败并停止，状态与错误文案 |
+| `utmp` | — | `inittab-id`/`inittab-line` 服务启动后写 `INIT_PROCESS` 记录，停止后变 `DEAD_PROCESS`（仅 glibc 构建） |
+| `kexec` | — | `/bin/shutdown-real --system -k` 的**真**二进制路径：`--help`、`Sending TERM/KILL…`、hook、`Issuing shutdown via kernel…`、`reboot()` 失败后的 kexec 诊断 |
+| `initgroups` | — | `run-as = testuser`（按名字）：`id` 与 `/proc/self/status` 的 `Uid`/`Gid`/`Groups`，必须含 `/etc/group` 里的两个附加组 |
+| `run-in-cgroup` | — | 真 cgroup v2：服务的 `/proc/self/cgroup` 是 `0::/testgrp`，且 `testgrp/cgroup.procs` 里确实是该进程 |
+| `capabilities` | — | 需 `-Dcapabilities=enabled` 的构建（`cap-only` 标记，其余构建 SKIP）：`run-as` + `capabilities = CAP_NET_BIND_SERVICE` 后 `CapInh` 必须是 `0000000000000400`；参考侧用 `ref/dinit-cap`（用例目录里的 `ref_bindir`） |
+| `restart-limit` | — | `restart = on-failure` + `restart-limit-count = 2` 的快速失败服务：`catlog` 有 3 次 `BOOT-ATTEMPT` 与 2 条 `(dinit: note: service restarted)`，控制台有 2 行 `restarting too quickly; stopping.`，最终 `STOPPED (terminated; exited - status 1)` |
+| `restart-asuser` | — | 同上但保留原始条件 `run-as = testuser` + 命令写 `/dev/console`（必然失败）：重启次数、`catlog` 与最终状态一致 |
+
+`utmp` 用例在 musl 构建下自动 SKIP：musl 的 `utmpx` 是空实现且没有 `_PATH_UTMPX`，上游
+`dinit-utmp.h` 自己就靠 `CHECK_UTMP_PATH` 把 `USE_UTMPX` 关掉，属于平台的既有限制。
+
+dinit 和 dinitctl 是两个进程往同一个 tty 写，谁先落到终端上是纯时序。所以 driver 脚本里
+所有 `dinitctl` 调用都过一层 `ctl()`，输出统一加 `CTL: ` 前缀；比对时这部分单独抽出、
+排序后作为独立一段附在末尾，剩下的 dinit 自身输出仍按原顺序逐行比对。内核日志时间戳、
+PID（`(pid: N)`、`Process ID: N`）、QEMU 自身的退出提示也一并归一化。带 `expect-exit`
+标记的用例还要求两侧都真的自己退出（否则说明按键没送进 guest，避免"两边都没反应所以
+比对通过"的假绿）。
+
+`kexec` 用例比的是 `shutdown` 二进制本身，所以 initramfs 里多放了一份
+`/bin/shutdown-real`（`/sbin/shutdown` 仍是记录用脚本）。`reboot()` 失败那一行的
+`reboot: <errno>` 被归一化成 `reboot: ERRNO`：那里打印的是 `strerror(errno)`，而 errno 是
+`reboot()` 之前最后一次失败的系统调用（`umount`、`mkdir` 等）留下的残值，两侧在关机前的
+清理顺序上略有不同，所以文本本身不是契约；它前面的 `Issuing shutdown via kernel...` 和
+后面的 kexec 两行诊断照常逐字比对。
+
+`initgroups` / `run-in-cgroup` / `capabilities` 三个用例补的是此前只做了"解析层对齐"、
+运行时从未验证过的功能：附加组、cgroup 附着、能力继承。`initgroups` 一上手就抓到一个真实
+缺陷（第 62 条）。`capabilities` 只能跑在 `-Dcapabilities=enabled` 的构建上，所以在别的
+构建里自动 SKIP；参考侧也需要 libcap 版（`ref/dinit-cap`），由用例目录里的 `ref_bindir`
+指定。
+
+这一层抓到三个缺陷（第 54、55、62 条）。
+
+### 3.10 `dinit-check` 的一致性（离线 + `--online`）
+
+`dinit-check` 的契约几乎全是文本：它把服务描述走一遍，报告问题，退出码 0/1。这个工具在早期
+移植里只是"能跑"，`-p` / `--online` 被接受但完全不生效，变量替换用的是服务自己的环境而不是
+daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-tests.sh` 把这些全部做成
+逐字节差分，18 个用例：
+
+| 组 | 用例 | 验证内容 |
+|----|------|----------|
+| CLI | `help`、`bad-socket`、`no-socket-arg`、`unknown-opt` | 选项解析、socket 连接失败文案、`-p` 缺参、未知选项 |
+| 离线 | `env-file-missing`、`env-file-only`、`env-file-use`、`var-warn`、`var-warn-cmd`、`invalid-dep`、`no-var-warn` | `--env-file` 读取与替换、`$VAR` 替换 + "may not match dinit daemon" 只警告一次、非法依赖名 |
+| 在线 | `basic`、`named`、`missing`、`remote-env`、`no-local-env`、`no-local-dep`、`invalid-dep` | 协议版本协商、`QUERY_LOAD_MECH` 取服务目录、`GETALLENV` 取远程环境；远程独有的变量要生效、本地独有的变量不能生效 |
+
+在线用例每侧起一个自己的 daemon（`dinit -u --quiet --container`），daemon 的环境里只放
+`REMOTE_ONLY`，调用方只放 `DEPNAME`/`DIRVAR`，这样"到底用了谁的环境"是可观测的：把
+`depends-on = $DEPNAME` 里的变量抽掉，两侧都必须报
+`Service 'probe' (…:2): invalid dependency name ''`。
+
+这一层抓到第 56～61 条。
+
+
+## 4. 移植中修掉的代表性问题
+
+只列会让"看起来正常"变成"实际错误"的那几类：
+
+1. **`service_set` 缺少虚函数分发**：C 版没有 `load_service()`，导致通过控制协议 load 未被 boot 引用的服务永远失败。改为函数指针钩子（`load_fn`/`reload_fn`），由 `dirload` 安装。
+2. **服务句柄被当成引用计数**：`allocate_service_handle` 曾 `require`、`close_service_handle` 曾 `release`。上游只增减监听器。后果是客户端查询一下就能把别人的服务停掉、把启动中的 `exec-status` watcher 卸掉（表现为"进程起来了但永远 STARTING"）。已改回只管理监听器。
+3. **事件循环按 fd 号分发**：fd 复用后同一 fd 在表里出现两条，事件派发到旧回调上，子进程退出事件被吞。改为 `(fd << 16) | id` 编码并新增 `fd_dispatch_id()`，`add_fd` 时清理同 fd 陈旧条目。
+4. **销毁语义不统一**：vtable 的 `destroy` 和调用方都 `free()`，`dinitctl unload` 直接 `double free`。统一为 C++ `delete this` 语义：`destroy` 负责释放对象本身。
+5. **触发器服务用错 vtable**：`type = triggered` 走了默认 vtable，一创建就 STARTED，`list` 里看不见、`SETTRIGGER` 回 NAK。补 `ST_TRIGGERED` 专用分支与 `record_type`。
+6. **依赖列表在解析前就交给构造器**：`create_service_from_settings` 把 `settings->depends`（此时存的是**依赖名字符串**）当作 `service_record_t*` 传给 `service_record_init_with_deps`。非 ASan 构建下"能跑"，实际是往字符串缓冲区里写指针。ASan 下直接报 heap-buffer-overflow。改为依赖一律由 `update_depenencies()` 在名字解析成记录之后添加。
+7. **事件循环 `run()` 永不返回**：内部 `while` 一直转，`dinit` 主循环的"没有活动服务就退出"永远检查不到，`shutdown` 卡死。改为"处理一批事件后返回"，语义与 dasynq 一致（`shutdown.c` 里"跑一轮再 reboot"的写法也正是这个语义）。
+8. **信号名表与上游不一致**：本移植用 `SIGTERM` 这类带前缀的名字且按字母序，上游用 `TERM` 且只支持 11 个名字。`term-signal = TERM` 会静默失效，`signal --list` 输出也不同。已按上游表逐条对齐。
+9. **空 cgroup 路径**：`/proc/self/cgroup` 为 `0::/` 时相对路径长度为 0，`ha_string_append_parts` 以 `NULL` 目的指针做 `memcpy(…, 0)`，且 `strdup(NULL)` 崩溃。同时补了 realloc 失败后仍 `memcpy` 的漏检。
+10. **`dinitctl` 连不上 daemon 时静默失败**：`connect()` 失败只返回 -1，之后拿 fd -1 去读协议版本。现在与上游一致地打印 `connecting to socket: <path>: <原因>`，并在"用户实例可能没运行"时补一句提示。
+11. **自定义 `%v` 格式符**：`report_parse_error` 把参数直接塞给 `printf` 族，`%v` 是非法格式符（ASan 会告警），且 `va_list` 根本没用上，解析错误信息里的细节全丢。改为 `vsnprintf` 预格式化。
+12. **服务描述里的变量替换整体没接上（本轮最严重）**：`read_setting_value()` 只做了引号/转义/分词，
+    `value_var_subst()` 只被 `@include` 调用。结果 `command = /bin/echo $HOME` 会原样把 `$HOME` 当参数执行，
+    `$/` 分词、`${VAR:-x}` 全都不生效，而 `$$` 之类的写法又和上游不同。已把替换接到每个设置在分词之后，
+    并把 `env-file` 读入的范围并入替换环境（`srv_envmap = env-file over main_env`，与上游一致）。
+13. **`env_map_lookup` 返回 `NAME=value` 整串**：上游返回 value。这会让任何替换都插入 `VAR=` 前缀。
+14. **分词后 part offset 没有随替换重定位**：同一行前面有长度变化的替换时，后面 `$/` 分词出来的参数会
+    错位（`B=$/{WS}mid` 会变成 `bc` 这种）。差分用例 `subst` 与单测 `shifted/inline` 都覆盖了该回归。
+15. **解析错误不终止加载**：上游 `throw` 出加载器；本移植只打日志然后继续，于是写错的替换会静默变成字面量。
+    现在按"加载期间报过错就拒绝该服务"，并让 daemon 回 `CP_RPLY_SERVICE_DESC_ERR`，
+    `dinitctl` 输出与上游一致的 `error in service description.`。
+16. **`@include` 相对路径按 daemon 工作目录解析**：改为把服务描述所在目录作为 resolve fd 传进输入栈。
+17. **`restart-limit-count` / `restart-limit-interval` 未识别**：上游的服务文件用这两个名字，本移植只认
+    `max-restarts` / `restart-interval`，上游写法会被当成未知设置静默忽略（`restartlimit` 用例暴露）。
+18. **加载期缺少 ordering 环检测**：`after` 互相引用（`cycles` 用例的 `ac1 after ac2` / `ac2 after ac1`）时，
+    加载器没有"正在加载"的概念，递归下去直到栈溢出，`dinitctl start` 表现为挂起超时。加了加载栈
+    （`loading_names[]`）：同名服务在自身加载过程中再次出现即判定为依赖环，按 `SERVICE_LOAD_ERROR_CYCLIC`
+    上报，`dinitctl` 输出与上游一致的两行提示。同时补了整图的 DFS 环检测（含 `before`/`after` 边），
+    避免"环不经过当前服务"时漏判。
+19. **`dinit-check` 原是另写的一套简化实现**：自有 `check_settings_t`、自有环报告格式，与上游输出差距很大
+    （`check-*` 五个用例全不过）。改为复用加载器的真正解析路径：给 `load-service.c` 加了解析错误回调
+    （`load_set_report_hook`），`dinit-check` 用 `process_service_file` + `process_service_line` 解析，
+    再按上游 `dinit-check.cc` 的流程做 `finalise`（lint 检查、`'command' setting not specified.`、
+    命令可执行性 `stat` 检查）、`consumer-of` 二次检查、拓扑排序求依赖深度、DFS 环检测并给出
+    `(via 'before')` / `(via 'after')` 标注。
+20. **错误文案与上游不一致**：`unknown setting: not-valid` → `unknown setting: 'not-valid'.`；
+    `invalid uid: 9notanumber` → `run-as: specified user id contains invalid numeric characters or is
+    outside allowed range.`（gid 同理）；`unterminated quoted string` 之前服务名是 `(null)`。
+21. **`load-tests.c` 用错依赖查询接口**：`service_record_get_dependencies()` 返回的是 `service_dep_t **`
+    （指针数组，内部持有），测试按值数组访问 `deps[i].to`，重建后直接段错误。改为 `deps[i]->to`。
+22. **`dinitctl` enable/disable 之前是 stub**：改为完整的 symlink 操作（`waits-for.d` 目录），
+    包括 `name@arg` 形式的服务名（符号链接指向不含 `@arg` 的基础名）。
+
+23. **`stop-command` 在首次加载时被丢弃**：只有 `reload` 路径（`update_command_and_dependencies`）
+    会把 stop 命令装进记录，`create_service_from_settings` 完全没处理，于是带 `stop-command` 的服务
+    被停止时只发信号、从不执行停止命令。改为在 `apply_common_proc_settings` 里统一装配。
+24. **`waits-for.d` / `depends-on.d` / `depends-ms.d` 未实现**：上游用这三个设置把"某个目录下的
+    所有服务"整体声明为依赖，本移植只认默认的 `<service>.d` 目录，这三个设置被当成未知设置忽略
+    （`dinitctl enable --from` 依赖它，`offline-enable` 相关流程因此不完整）。补了 `process_named_dep_dir()`，
+    相对路径按服务描述所在目录解析，条目无法解析为服务时按上游行为记警告并跳过，不让整份描述加载失败。
+25. **文件最后一行没有换行符时被丢弃**：`dio_istream_get_line()` 在缓冲耗尽（EOF）时直接返回 `false`，
+    把已累积的内容扔掉。任何不以保证换行结尾的服务描述都会丢掉最后一行的设置；续行到文件末尾时的
+    "end-of-file follows backslash" 也因此从不触发。改为把已累积内容作为最后一行返回。
+26. **行继续的拼接方式与上游不同**：本移植把行尾反斜杠替换成 `'\n'` 后又做了一次 `strdup` 式的操作，
+    导致 `\` 续行后的值里插入了 NUL 字节（`stop-command` 里表现为命令被截断）。改为与上游一致：
+    原地删掉反斜杠、插入换行、直接拼接下一行。
+27. **`environment_import_parent_var()` 不覆盖本对象已设置的值**：`ABC=DEF` 之后 `import_parent_var("ABC")`
+    仍然返回 `ABC=DEF`（上游会先 `set_vars.erase()`）。影响 `load-options = import-parent-var` 之类的场景。
+28. **空行返回 `NULL`**：`dio_istream_get_line()` 对空行只做 `ha_string_clear()`，`cstr()` 保持 `NULL`，
+    调用方按 `strcmp` 处理就直接崩溃。现在保证目的地始终是有效的空串。
+
+29. **服务状态事件只发一种包**：上游在状态变化时**同时**发 `SERVICEEVENT5`（v5 的新格式）和
+    `SERVICEEVENT`（旧格式，注释写明 "for backwards compatibility"），本移植按客户端协商的版本二选一。
+    旧版 `dinitctl`/第三方客户端因此收不到事件。改为无条件双发。
+30. **`cp_cmd_is_info()` 把 `0xff` 当成信息包**：命令字节按 `unsigned char` 比较，`0xff >= 100` 成立，
+    于是非法命令进入"等长度字节"分支挂起连接而不是回 `BADREQ`。上游用有符号 `char`，`-1` 不在范围内。
+    改为显式区间判断。
+31. **`control_conn_environ_event()` 指针转换算错，直接段错误**：`env_listener` 是 `control_conn_t` 的
+    第二个成员，`(control_conn_t *)listener` 会把 `service_listener` 的地址当成连接对象，读出非法地址
+    （ASan 报 `0x000100000008`）。改为 `(char *)listener - offsetof(control_conn_t, env_listener)`。
+32. **`ENVEVENT` 包的长度字节与上游不一致**：上游写的是 `3 + sizeof(envvar_len_t)`（只算固定头），
+    本移植写了整包长度，严格按长度校验的客户端会断开连接。已对齐。
+33. **`environment_set_var()` 无法覆盖同名变量**：`dinit_hashset_insert` 对已存在的键返回 `false` 后
+    直接 `return`，旧值既没被替换也没发变更通知。这对"env-file 覆盖 `load-options` 注入的变量"是致命的。
+    改为先 `erase` 再 `insert`，并按上游重算 `overridden`（`in_sysenv || 之前已存在`）。
+34. **`dinit_hashset_erase()` 会断开探测链**：删除时直接把槽位标记为空，同一 hash 后面经由线性探测
+    放入的元素从此不可达（表现为删一个变量后另一个变量"消失"）。改为 Robin Hood 式的 backward-shift
+    删除，用一个独立小程序验证过：20 个元素删掉偶数再重新插入，`missing = 0`。
+35. **`export-passwd-vars` 的应用顺序与上游相反**：上游在 `load_service_record` 里**先**注入 passwd 派生的
+    变量（USER/LOGNAME/HOME/SHELL/UID/GID），**再**读 `env-file`，因此 env-file 里的同名变量优先。
+    本移植顺序相反，于是 `env-file` 里写了 `SHELL=/bogus/value` 会被 `/bin/bash` 覆盖
+    （`igr-tests/environ2` 就是在修好第 33 条之后才暴露出来的——旧代码因为无法覆盖而"歪打正着"通过了）。
+
+
+
+36. **日志文件默认权限被改成 `000`**：`daemon_settings_t` 是 `memset` 出来的，`logfile_perms`
+    跟着变成 0，而 `run-child` 会无条件 `fchmod(fd, logfile_perms)`，于是每个 `log-type = file`
+    的服务都生成一个 `----------` 的日志文件：管理员/`logrotate` 读不到，服务重启时**再次打开直接
+    EACCES**（表现为 "Stage: opening log file / Error: Permission denied"）。上游默认 0600。
+    这个 bug 在 glibc 上一直存在，是拿 glibc 版与 musl 版互相对跑时才暴露的（同一目录第二次启动）。
+37. **监听 socket 默认权限被改成 `000`**：`socket_perms` 同样是 0，`chmod()` 之后
+    `socket-listen` 生成的 socket 变成 `s---------`，除创建者外谁也连不上。上游默认 0666。
+    原有 `socketact` 用例只 `test -S` 判断文件存在，测不出权限问题。
+38. **17 个上游设置项完全没接**：`logfile-permissions`、`logfile-uid`、`logfile-gid`、
+    `log-buffer-size`、`failure-conditions`、`prepared-by`、`ready-notification`、`termsignal`、
+    `run-in-cgroup`、`capabilities`、`securebits`、`ioprio`、`oom-score-adj`（`rlimit-*` 经由
+    前缀匹配已实现）。后果是用户现成的 service 文件里只要出现一个，整个描述就以
+    `unknown setting` 被拒——`dinit-check` 与 daemon 都拒绝加载。已全部补齐并接入到
+    `base_process_service_set_*`。
+39. **`restart` 只认 `failure`，不认上游的 `on-failure`**：上游只接受
+    `yes`/`true`/`no`/`false`/`on-failure`。本移植用了自造拼写 `failure`，写上游语法的服务
+    不会自动重启，而且**没有任何报错**（未知取值被静默忽略）。现在两种都接受，其余取值报错。
+40. **默认 `log-type` 是 `buffer`，上游是 `none`**：没写 `log-type` 的服务在本移植里会被缓存输出，
+    `catlog` 能读到内容、内存按 `log-buffer-size` 占用；上游默认不捕获。改为 `none`，并补上
+    上游"写了 `logfile` 就自动切到 file 模式"的行为。
+41. **`term-signal` 接受 `SIGTERM` 这类带前缀写法，上游拒绝**：上游信号表只存裸名
+    （`TERM`/`HUP`/…），`SIGTERM` 会抛 "unknown/unsupported termination signal" 并拒绝加载。
+    本移植之前会命中一个宽松分支。现已与上游一致：拒绝并报错，`termsignal` 旧拼写照旧可用。
+42. **capabilities 的 IAB 指针被提前释放（use-after-free）**：`load-service` 把
+    `cap_iab_wrapper_get()` 的裸指针交给 `base_process_service_set_cap()` 之后，紧接着又
+    `cap_iab_wrapper_free()` 了同一个对象，`bps->cap_iab` 变成悬垂指针。子进程拿它调
+    `cap_iab_set_proc()` 时读到的是复用过的堆内存，报 `EINVAL`（而不是应有的 `EPERM`）。
+    改为 move 语义后与上游一致。这个 bug 只有真正编出 capabilities 分支并跑起来才会暴露。
+43. **`capabilities` 的逗号被换成空格**：原实现为了"看起来更像 shell 列表"把 `,` 替换成 ` `，
+    而 libcap 的文本语法恰好相反——逗号是分隔符，空格非法。结果合法写法全被判 `invalid`。
+    改为原样传给 `cap_iab_from_text()`。
+44. **控制台状态行全部丢失**：`do_log_parts()` 对 console 流做了**两次**级别判定
+    （调用方的 `to_cons` 已经含 `console_service_status`，函数内又拿 `lvl >= log_level[DLOG_CONS]`
+    再判一次），而 console 的阈值是 `WARN`、状态行是 `NOTICE`，于是 `[  OK  ] svc` 永远不打印，
+    只有 ERROR 级的 `[FAILED]` 能漏出来。表现为"服务明明起来了，控制台什么都没有"。
+45. **状态行前缀多了 `dinit: `**：上游 `[  OK  ] boot`、`[FAILED] svc` 不带前缀（`dinit: ` 只出现
+    在主日志里）；本移植对所有流统一加了前缀，而且把主日志文本也写进了 console，导致同一事件
+    在控制台出现两遍。
+47. **`run-as` / `run-group` 的用户名解析顺序反了**：上游先按数字解析，只有"完全不像数字"
+    才去查 `getpwnam`/`getgrnam`；而且"以数字开头但后面有多余字符"（`run-as=9notanumber`）
+    属于**格式错误**，不是用户名。原实现反过来：先查用户库、查不到再按数字解析，于是
+    `run-as=nosuchuser` 报的是"invalid numeric characters"，`run-as=9notanumber` 报的是
+    "user does not exist"——两句话都对不上，排查的人会往完全错误的方向找。
+48. **服务描述错误的外层文案不一致**：上游是
+    `Error in service description for 'p1' (file /path/p1, line 3): run-as: …`，
+    本移植是 `p1: error loading: /path/p1:3: run-as: …`。这是 daemon 加载失败时唯一的一行线索，
+    文案不同意味着按上游日志写好的排障脚本/grep 规则全部失效。已按上游 `log_service_load_failure()`
+    的形状重排。
+49. **readiness 管道 EOF 多打一行错误**：进程在发通知之前就退出时，读 readiness pipe 得到 EOF，
+    原实现顺手打了一条 `readiness pipe not readable: Resource temporarily unavailable`。
+    上游根本走不到这条分支——它的 SIGCHLD 派发先于 fd 事件，进程退出路径已经处理掉了。
+    EOF 本身不是读错误，现在静默，与上游输出一致。
+46. **`--version` 报的是 0.18.0**：上游 master 是 `0.23.1pre`。版本号对不上会让按版本分支的脚本
+    （以及与上游 status/日志的差异对比）误判。已改为与上游一致。
+50. **状态行漏进主日志**：`[  OK  ] svc` 这类状态行只应出现在 console，主日志里对应的是
+    `service svc started.` 这一句。原实现把状态行也走了 `do_log_parts()`，于是在 `dinit -l <file>`
+    下日志文件里多出 `dinit: [  OK  ] boot` 等行——**每个事件在主日志里出现两遍**。
+    只有带 `-l` 时才可见，而所有其它套件都跑 `--quiet`，所以一直没暴露。
+    现在状态行走专用的 `do_log_cons_line()`，主日志只保留句子形式；`console-tests.sh` 新增
+    `logfile` 用例（`-l` + 同时比对 console 与日志文件），旧二进制能让它 FAIL。
+
+51. **`dinit-monitor` 整个 CLI 是另写的一套**：上游是
+    `dinit-monitor [options] <service-names|environ-names...>`，选项
+    `-e/--exit`、`-E/--env`、`-s/--system`、`-u/--user`、`-i/--initial`、
+    `--str-started/--str-stopped/--str-failed/--str-set/--str-unset`、`-p/--socket-path`、
+    `-c/--command`，且 **`-c` 是必填**。原实现是 `-s <逗号列表>`、`-p/--print`、`-1/--one-shot`、
+    `$DINIT_SVNAME` 风格的替换——两条命令名字相同、行为完全不兼容，任何按上游文档写的调用
+    都会失败。已按上游逐条重写：位置参数、选项集、默认文本（`started`/`stopped`/`failed`/
+    `set`/`unset`）、`%n`/`%s`/`%v` 替换、引号剥离、`fork`+`execvp`+`wait` 与
+    "notification command terminated with exit status/signal N" 文案、`-e` 首个命令后退出、
+    `-i` 初始状态、连接关闭文案与退出码，全部与上游一致。
+
+52. **`dinit-monitor` 读服务记录包少消费 1 字节**：`SERVICERECORD` 回复是
+    `type(1) + state(1) + handle + target_state(1)`，原实现按 `1+1+sizeof(handle)` 消费，
+    漏掉 `target_state`，于是下一个包的首字节错位，`load_service` 之后立刻报
+    `dinit-monitor: protocol error`（只要监控任何服务就必然触发）。已改为消费整包长度。
+    该缺陷被新写的 `monitor-tests.sh` 第一个用例直接抓到。
+
+53. **recovery 服务的加载诊断泄漏到控制台**：`--auto-recovery` 与菜单 `e` 分支走
+    `dirload_service_set_load_service("recovery")`，加载器自己先打一条
+    `dinit: Service 'recovery': could not find service file: …`，调用方再打
+    `Unable to start recovery service.`。上游是一次 `throw` + 调用方一行提示，控制台只有一句。
+    已给加载器加 `load_service_set_quiet()`（`load-service.c` 内所有诊断统一受该开关控制），
+    三处调用（auto-recovery、菜单 `e`、boot 重启）在加载期间静默。
+    同时对齐了上游一个更难看的细节：`--auto-recovery` 且根本没有 recovery 服务时，
+    上游抛出的 `service_not_found` **不是** `std::exception`，逃出了
+    `catch (std::exception &)`，最终落到 `main` 的 `catch (...)`，打印
+    `dinit: unexpected error during initialisation` 并以 1 退出。本移植照此行为实现，
+    用例 `auto-recovery-missing` 逐字比对。
+
+54. **`command failed with exit code` 后面的数字被拆到下一行**：`proc-service.c` 里有一批
+    `log_parts(...)` 只管输出前半句、紧接着 `log_msg_end_int()` 输出数字的分段日志，两段之间
+    会插入一个换行，真机上看到的是
+    `Service driver command failed with exit code \n2`。宿主侧单测和差分用例都不比对这一行
+    （它们不关心 stderr 的这半句），namespace 版 PID 1 用例也没覆盖"进程服务启动失败"，
+    所以一直没暴露。QEMU 第一次启动就把这行打出来了。已把 11 处改成
+    `log_msg_begin_multi(...)` + `log_msg_end_*` 的一次性拼接（保留其余 28 处完整的单行
+    `log_parts`），glibc / musl 均复验为单行。
+
+55. **`inittab-id` / `inittab-line` 解析完却从不写 utmp**：服务描述的这两个设置项被解析、
+    存进 `process_service_t`，停机时也会 `clear_utmp_entry()`，但**启动时没有对应的
+    `create_utmp_entry()`**——参考实现是在 `process_service::after_fork()` 里写。结果是
+    utmp 文件从头到尾是空的，`last`/`who` 之类看不到任何 init 记录，而 `dinitctl` 的一切
+    都正常，肉眼完全看不出来。已补上，且限定 `record_type == ST_PROCESS`（`bgprocess` 没有
+    这两个字段，强转会越界——这一点是补丁第一版直接让 `proctests` 段错误暴露出来的）。
+    QEMU 的 `utmp` 用例现在逐字段比对：`type=5`(INIT_PROCESS)、`line=tty1`、`id=t1`，
+    停止后同一条记录变 `type=8`(DEAD_PROCESS)。
+
+56. **daemon 对 `QUERY_LOAD_MECH` 永远回 NAK**：`service_set_get_set_type_id()` 是个空壳——
+    `dirload_service_set_get_set_type_id()` 恒返回 0（`SSET_TYPE_NONE`），而 `service_set`
+    上根本没有虚分发钩子。daemon 收到 `QUERY_LOAD_MECH` 时据此判断"这个服务集不是目录加载器"，
+    直接回一个字节的 `NAK`。这条路径以前没人走：`dinit-check --online` 是空实现，
+    `dinitctl` 不需要它，所以它一直没暴露，直到在线检查真的去问目录列表。
+    现在 `struct service_set` 加了 `int (*set_type_fn)(struct service_set *)`，
+    `service_set_init()` 里置空、getter 兜底 `SSET_TYPE_NONE`，`dirload_install_hooks()` 安装
+    返回 `SSET_TYPE_DIRLOAD` 的回调——与上游的虚函数一一对应。
+
+57. **在线检查拿到的服务目录是悬垂指针**：从 daemon 收到目录字符串后，代码先
+    `service_dir_pathlist_add(&service_dirs, dirs[i], false)`（`dyn_allocd = false` 表示只存指针）
+    紧接着 `free(dirs[i])`。于是列表里全是已释放的指针，`dinit-check -n` 对任何服务都报
+    `Unable to load service '<name>': service description not found.`，看起来像"daemon 目录不对"，
+    实际是刚释放的内存。已改为 `dyn_allocd = true`，由列表持有并按自己的规则释放。
+
+58. **依赖名根本不校验**：服务描述里写 `depends-on =`（空）、或者变量替换后变成空串、
+    或者 `depends-on = .foo`，本移植照单全收——空依赖被当成一个名字为空的服务塞进待检查队列，
+    于是控制台出现一行 `Checking service: ...`，最后还报 `No problems found.`；上游在这里抛
+    `invalid dependency name '<name>'` 并让整个检查以 1 退出。已按上游在
+    `depends-on` / `depends-ms` / `waits-for` 三处校验（空、`.`/`@` 开头都算非法），
+    并且照上游的细节：**报错里第一段服务名用的是那个非法依赖名本身**，依赖名为空时才回退到
+    当前服务名（上游 `catch` 里 `if (exc.service_name.empty()) exc.service_name = name;`）。
+
+59. **`dinit-check` 的变量替换用了错的环境**：离线检查里 `$VAR` 是拿"服务自己的环境"
+    （含该服务 `env-file` 的层叠）替换的，而上游 dinit-check 用的是 **daemon 的环境**
+    （离线时是"真实环境 + `--env-file`"，在线时是 `GETALLENV` 拿到的远程环境）。
+    差别在 `working-dir`、`command`、依赖名这类会被替换的字段上都能看出来，且没有任何警告。
+    现在 `load_service_for_check_res()` 接受调用方给的 resolver，dinit-check 传入自己的：
+    离线时先打一次 `warning: variable substitution performed by dinit-check for file paths may
+    not match dinit daemon (environment may differ); use --online to avoid this warning`
+    （惰性、只打一次，与上游一致），在线时用远程环境、不打警告。
+
+60. **诊断输出走错了流**：`Unable to load service '…'`、`Service '…': warning: could not stat
+    command executable '…'`、`Secondary checks complete.` 在本移植里全部打在 stdout，
+    上游用的是 stderr（`report_service_description_err()` 与 `std::cerr` 直写）。重定向
+    `2>/dev/null` 或者 `1>/dev/null` 的脚本会看到完全不同的东西——比如上游把问题和
+    `No problems found.` 分在两条流上，所以"只看 stdout"的调用方永远看不到问题。
+    已把全部以 `Service '…'` / `Warning: Service …` / `Unable to load service …` 开头的诊断
+    改成 stderr，`Secondary checks complete.` 同样改正。
+
+61. **控制协议没有 fuzz 入口**：上游 `src/tests/cptests/fuzz.cc` 用 libFuzzer 把任意字节喂进
+    `control_conn_t`，本移植没有对应物（协议的包长与嵌套长度都直接来自对端，属于最容易越界
+    的表面）。已补 `tests/unit/cptests.c` 的 `cptest_fuzz_corpus`：同一入口，用固定种子
+    xorshift 生成 2000 条输入（一半以合法命令字节开头、其余全随机，长度 1–512），每条输入
+    建立独立连接、投递、抽干输出、销毁，跑在 ASan/UBSan 构建下无越界、无 UB。
+
+62. **`run-as = <用户名>` 丢掉了附加组**：`run-as` 解析出用户名后会一并查到主组
+    （`run_as_uid_gid`），而装载时把 `bps->run_as_gid` 直接设成了这个主组
+    （`run_as_uid_gid != -1 ? run_as_uid_gid : 0`）。子进程那边看到 `gid != -1` 就走
+    "清空附加组 + `setregid`" 分支，**`initgroups()` 永远不会被调用**——注释里写着
+    `USE_INITGROUPS` 支持，实际执行路径是关掉附加组的那条。表现为
+    `id` 只报 `groups=1000(testgroup)`，而上游报
+    `groups=1000(testgroup),1001(extra1),1002(extra2)`。
+    已按上游语义改：按名字给的 `run-as` 不设 `run_as_gid`（保留 -1 → 走 `initgroups()`）；
+    按**数字**给的 `run-as-uid` 没有组信息，才用 daemon 自己的组抑制附加组；显式
+    `run-as-group` 仍覆盖一切。QEMU 的 `initgroups` 用例把 `id`、`Uid`、`Gid`、`Groups`
+    四行逐字比对。
+
+63. **`rlimit-*` 靠前缀匹配猜名字**：解析分支写的是 `strncmp(setting, "rlimit-", 7)`，然后进去用一堆
+    `strcmp` 的后缀分支，但 `addrspace` 这一支漏了映射（落到默认的 `RLIMIT_NOFILE`），
+    而且**任何**以 `rlimit-` 开头的未知名字（`rlimit-bogus`、`rlimit-stack`）都会被静默当成
+    `rlimit-nofile` 应用下去。上游是四个精确名字（`rlimit-nofile`/`rlimit-core`/`rlimit-data`/
+    `rlimit-addrspace`），其余一律 `unknown setting`。已改为精确匹配，并把 `rlimit-addrspace`
+    映射到 `RLIMIT_AS`；与上游逐字比对，含 `rlimit-addrspace: bad value.`、
+    `unknown setting: 'rlimit-bogus'.` 两种诊断。四个限值在 `/proc/self/limits` 上的生效值
+    也逐项一致。
+
+64. **`+=` 的合法性检查整体缺失**：任何设置都能写 `foo += bar`，上游只允许四个
+    （`command`、`stop-command`、`capabilities`、`securebits`），其余报
+    `cannot use '+=' with setting '<name>'`。第一版白名单照着 `settings.cc` 的列读错了位置
+    （把 `supp_colon` 那列当成 `supp_plus_assign`，于是把 `depends-on`、`waits-for`、`after`、
+    `before`、`prepared-by` 等 11 个全放进去了），实测 `depends-on += x` 上游报错、我们放行，
+    才定位到列序问题：`all_settings[]` 五列是 `name, id, supp_colon, supp_assign,
+    supp_plus_assign`。修正后白名单只留四个，并且 `setting_is_known()` 优先判断，
+    保证未知设置报 `unknown setting` 而不是 `+=` 错误。
+    顺带确认了另一件事：那 11 个 `supp_colon` 为真、`supp_assign` 为假的设置（依赖/顺序类），
+    `=` 会被当成 `:` 处理（向后兼容），所以 `depends-on = x` 合法而 `depends-on += x` 非法；
+    上游对 `:` 本身不做严格校验（`command: /bin/true` 也接受），本移植行为一致。
+
+65. **`plus-assign` 单测移植错了对象**：`tests/unit/load-tests.c` 里那条用例是按"服务文件里写
+    `depends-on +=`"写的，但上游 `loadtests.cc::test_plusassign` 测的根本不是服务加载，
+    而是 `read_setting_value()` 对 `setting_val` 的**字符串拼接**语义（`ASSIGN` 覆盖、
+    `PLUSASSIGN` 追加并保留已有 part 定位）。这个偏差一直被第 64 条的缺口掩盖：`+=` 不校验，
+    所以"服务级 += 成功"也能通过；等校验补上后它立刻变成假失败，同时暴露出真实接口。
+    已按上游逐条重写：`echo one`→`echo two`→`+= three`（`echo two three`，3 个 part，
+    最后一段 9..14）→ `echo "space "`→`+= three`（`echo space  three`，双空格，
+    part 为 5..11 / 12..17）。该用例同时也是 `read_setting_value` 的唯一字符串级回归点。
+
+66. **`failure-conditions` 的默认值取错，`restart = on-failure` 因此永不触发**：
+    上游 `service_settings` 里是 `failure_conditions = PROCESS_ERR`，本移植初始化成
+    `FC_NONE`。`FC_NONE` 意味着"任何终止都不算失败"，于是凡是没有显式写
+    `failure-conditions` 的服务，`restart = on-failure` 在进程非零退出后一律不重启。
+    现象：QEMU 里 `restart-limit-count = 2` 的服务，上游跑 3 次（初始 + 2 次重启）、
+    第 3 次失败时打两行 `Service p1 restarting too quickly; stopping.`；本移植只跑 1 次
+    就 `STOPPED (terminated; exited - status 1)`，且**从未**输出该诊断——因为
+    `restart_interval_count` 一直是 0（根本走不到 restart 路径），限制判定自然不触发。
+    **这正是早先 `initgroups` 用例第一版里"上游重启 3 次、本移植 1 次"的根因**，
+    当时被误判为 `/dev/console` 权限失败噪声、改用常驻 `sleep` 绕开，差异被掩盖。
+    已改为 `FC_PROCESS_ERR`。修复后宿主机与 QEMU 两侧的 `catlog`（`BOOT-ATTEMPT`、
+    `(dinit: note: service restarted)`）、控制台诊断（terminated / restarting too quickly）
+    与最终状态逐字一致；新增 `restart-limit`、`restart-asuser` 两个用例把这条路径固定住
+    （后者保留 `run-as` + `/dev/console` 的原始条件）。
+
+67. **readiness EOF 与 SIGCHLD 的派发顺序：`Reason:` 行一度丢成 `unknown reason`**：
+    `ready-notification = pipevar:RDYFD` 的服务写 `pipe` 后立刻退出时，readiness fd 的 EOF
+    与 signalfd 上的 `SIGCHLD` 落在同一轮 epoll。本移植按 epoll 返回顺序派发，EOF 先到
+    → `failed_to_start()` 发出 `SEVT_FAILEDSTART` 时子进程还没被 `waitpid` 收割，
+    `exit_status` 还是空的，客户端拿到的 `Reason:` 是 `unknown reason`；同一时刻的
+    `status` 查询却已经有值（那时 `SIGCHLD` 已被处理）。上游 dasynq 保证 `SIGCHLD`
+    先于 readiness fd 派发，所以不会看到这个中间态。
+    修法两层：① `src/core/event-loop.c` 在遍历 epoll 结果前先派发 signalfd 条目
+    （处理过的条目把 `data.u32` 清零，后续循环跳过）；② `src/service/proc-service.c`
+    的 `ready_notify_event()` EOF 分支在 `failed_to_start()` 之前用
+    `waitid(P_PID, pid, &info, WEXITED | WNOHANG)` 主动收割，成功就填
+    `exit_status`/`did_exit`/`was_signalled`/`signal_num`、`pid = -1`、停 child watcher。
+    注意**只加①不够**：插入 `fprintf` 调试会改变时序，让问题"看起来修好"；必须靠②。
+    修完后 `r2`（`exit 1`）稳定给出 `exited - status 1`，与上游一致（上游这一路本身
+    不确定，不同轮次会分别给出 `unknown reason` 与 `exited - status 1`，所以 readiness
+    用例只把 `State:` 行作为契约，`Reason:` 行不进 diff）。
+
+68. **`ready-notification = pipe` 两侧都报 `unrecognised setting: pipe`**（不是缺陷）：
+    上游只接受 `pipefd:N` 和 `pipevar:NAME`，裸 `pipe` 是非法值。第一版 longrun 用例
+    写了 `pipe`，两侧都只是"同样地报错"，等于没测到东西；已改成 `pipefd:3`。
+    这条记下来是因为它说明"两侧输出一致"不等于"用例有效"。
+
+69. **PID 1 模式下常驻 fd 少一个 `timerfd`**（已确认，未处理）：
+    QEMU 里 boot 稳定后，上游是
+    `console ×3 + eventpoll + signalfd + timerfd ×2 + socket`（8 个），本移植是
+    `… + timerfd ×1 + socket`（7 个）。200 次 start/stop 之后两侧都**不增长**，
+    所以不是泄漏，是启动时少建了一个定时器（上游 dasynq/事件循环为超时队列保留了
+    第二个 timerfd）。对外不可观测（`dinitctl` 输出、状态机、超时行为都一致），
+    已作为已知差异记录在 `churn-fds` 用例的注释里。
+
+## 5. 已知未完成项
+
+- **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
+  `c23` 分支需要在 gcc-13+/clang-16+ 上复核；代码层面已按 C23 书写，兼容层受 `DINIT_C23` 保护。
+- ~~capabilities 的成功路径未验证~~ **已在 QEMU 里验证**：VM 内 dinit 是 root（带 `CAP_SETPCAP`），
+  `capabilities = CAP_NET_BIND_SERVICE` + `run-as` 的服务的 `CapInh` 与 libcap 版参考逐位一致
+  （见 3.9 的 `capabilities` 用例）。宿主机上仍是"解析 + 失败阶段 + 错误文案"那一层（3.6）。
+- ~~`run-in-cgroup` 未做运行时验证~~ **已在 QEMU 里验证**：initramfs 挂真 cgroup v2，
+  服务的 `/proc/self/cgroup` 与 `cgroup.procs` 逐行比对（见 3.9）。
+- **系统模式（PID 1）**：namespace 层 12 个用例（3.8）+ QEMU 层 19 个用例（3.9、3.11）已覆盖
+  `dinitctl shutdown`→`-h`、SIGINT→`-r`、SIGQUIT、SIGTERM→`-h`、boot 失败无 tty 的 `Halting.`、
+  菜单 `r`/`e`/`s`/`p`/非法键、`--auto-recovery`、真实 `/dev/console` 抢占、真实
+  `reboot()`/`poweroff()`/`halt()` 系统调用、真实 `exec /usr/sbin/shutdown`、utmp 记录写入。
+  仍未验证：`shutdown` 程序**内部**的关机脚本（那是系统自己的 `/sbin/swapoff` 等）。
+  `kexec`、`USE_INITGROUPS`、`run-in-cgroup`、`capabilities` 现均已覆盖（3.9 的三个新用例）。
+- ~~`dinit-check --online`（`-n`/`-p`）未实现~~ **已实现并比对**：协议协商、目录查询、远程环境、
+  错误文案全部纳入 `tests/check-online-tests.sh`（见 3.10、第 56～60 条）。
+- ~~`cptests/fuzz.cc` 未移植~~ **已移植为 corpus 回放**（第 61 条）。libFuzzer 本身需要 clang，
+  本机只有 gcc，所以用固定种子的确定性输入集代替，并跑在 ASan/UBSan 构建下。
+- **ASan 下的测试侧泄漏未清理**：proctests 13,264 B、load-tests 503,937 B、cptests 13,259 B、
+  iostream 65,632 B，均为测试未销毁对象，无内存错误、无非法访问。
+- ~~两个互不依赖的服务在 shutdown 时的停止顺序~~ **已确认无差异**：此前记录的 `p1` → `boot`
+  是在 `p1` 依赖 `boot` 的场景下观察到的（依赖决定顺序），把它推广到"平级服务"是误判。
+  平级场景下两侧都是按记录顺序停（`boot` → `p1`），三轮重复一致；该场景现已固定在
+  `console-tests.sh` 的 `logfile` 用例里。
+- **进程"启动完成前就退出"的时序**：`/bin/true` 这类瞬时退出实测与上游一致（含 restart
+  过快被拦下的重复日志行）；readiness 未通知即退出的场景也已对齐（见第 49 条）。
+- ~~`--console` 交互菜单~~ **已实现并比对**：`tests/pid1-tests.sh` 用 pty 驱动
+  `r`/`e`/`s`/`p`/非法键与 `--auto-recovery` 各路径，逐字节比对（见 3.8）。
+- ~~`dinit-monitor` 输出格式~~ **已重写并比对**：CLI 文本、退出码、服务事件、环境事件、
+  `-i`/`-e`/`--str-*`/`%n %s %v` 全部纳入 `tests/monitor-tests.sh`（见 3.7）。
+- `pass-cs-fd` 已实现（socket-activation 标志位）。
+- **架构债**：`service_set_t` 里 `const void *vtable` 与 `load_fn`/`reload_fn`/`set_type_fn`
+  并存（上游是四个虚函数，这里是四个函数指针，语义一一对应）；
+  `dinit-check` 仍靠 `dinit-check-stubs.c` 链接 daemon 符号，但行解析已经复用
+  `process_service_file`（`load_service_for_check_res()`），不再有两套解析器。
+
+### 3.11 长跑与竞态（fd / 内存 / cgroup 残留）
+
+只跑一次 start/stop 看不出泄漏，所以固化成 `tests/longrun-tests.sh`（宿主机用户模式）
+和三个 QEMU 用例。判据是"采样趋势"，不是单次读数：起止各采一次 fd 数与 `VmRSS`，
+fd 增长 ≤2、RSS 增长 ≤4 MB 视为通过；PID 1 模式下的收尾采样取 5 次的最小值，避免
+读到 fork 进行中的瞬时 fd。
+
+宿主机（glibc，`meson test -C meson-glibc --no-suite long longrun-tests`，4 个场景全过）：
+
+| 场景 | 规模 | fd | RSS |
+| --- | --- | --- | --- |
+| `startstop` | `start p1; stop p1` × 500 | 8 → 8 | 1920 → 1920 kB |
+| `restart` | `restart = on-failure` 秒退服务，60 s | 8 → 8（401 次重启） | 1920 → 1920 kB |
+| `cancel` | 启动中取消 × 500 + 重启中 stop/start × 50 | 8 → 8 | 1920 → 2048 kB（一次性 +128 kB 后不再变） |
+| `readiness` | `pipefd:3` / `pipevar:RDYFD` 与上游并排 | — | 两侧状态行逐字一致 |
+
+musl 静态二进制同一套用例（`meson test -C meson-musl`，98 s）：fd 7 → 7，
+RSS 128 → 256 kB（musl 分配器首次上探后稳定），重启 403 次。
+
+QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
+
+| 用例 | 内容 | 结果 |
+| --- | --- | --- |
+| `churn-fds` | 200 次 start/stop 后看 daemon 自身 fd 与 RSS | 两侧均不增长；唯一差异是上游常驻多一个 `timerfd`（见第 69 条） |
+| `restart-churn` | 秒退服务连续自动重启 20 s（后台 start，前台 start 会一直等） | 重启数 ≥100，fd / RSS 均不增长，两侧一致 |
+| `cgroup-leak` | `run-in-cgroup` 服务反复起停 100 次 | 组目录仍在、`cgroup.procs` 为空、fd / RSS 不增长，两侧一致 |
+
+`longrun-tests.sh` 已注册为 meson test（`suite: 'long'`，默认跳过：
+`meson test -C build --no-suite long`）。QEMU 用例支持在用例目录放 `dinit-args`
+（如 `--quiet`），通过内核命令行透传给 `/init` 再传给 dinit，否则几百次起停会把
+串口 transcript 刷到 800 KB 以上。
+
+## 6. 复跑验证
+
+```bash
+# 1) 上游参考（只需一次；capabilities 对照版另建一份）
+cd ref/dinit-master && ./configure && make
+cp -r ref/dinit-master ref/dinit-cap && cd ref/dinit-cap && \
+  ./configure --enable-capabilities \
+      CPPFLAGS_LIBCAP="-I<libcap-sysroot>/usr/include" \
+      LDFLAGS_LIBCAP="-L<libcap-sysroot>/usr/lib/x86_64-linux-gnu -lcap -Wl,-rpath,<...>" && make
+
+# 2) 本移植：三套变体一次出 + 跑测试
+cd dinit-c23 && ./scripts/build-meson.sh
+
+# 3) 六套单测（每套 1,938 项断言），对每个构建目录各跑一遍
+meson test -C meson-glibc --exclude qemu-pid1-tests
+PATH=/path/to/musl/bin:$PATH meson test -C meson-musl --exclude qemu-pid1-tests
+
+# 4) 上游官方集成测试（27 个含 sd 的用例）
+DINIT_BINDIR=$PWD/dinit-c23/build/glibc bash run-igr.sh
+DINIT_BINDIR=$PWD/dinit-c23/build/musl bash run-igr.sh
+
+# 5) 差分回归（40 个用例 × 三组配对）
+cd dinit-c23
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/build/glibc \
+  bash -c 'for s in run.sh run2.sh run3.sh run4.sh; do bash tests/$s; done'
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/build/musl  …   # 同上
+DINIT_REF=$PWD/build/glibc DINIT_NEW=$PWD/build/musl …  # 同上
+
+# 6) 控制台输出对比（4 个场景，逐字节，含 -l 日志文件）
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/meson-glibc bash tests/console-tests.sh
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/meson-musl bash tests/console-tests.sh
+
+# 7) dinit-monitor 差分（20 个用例：CLI 11 + 事件 9）
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/meson-glibc bash tests/monitor-tests.sh
+
+# 8) 系统模式 / PID 1 / 交互菜单（12 个用例，含 pty 驱动）
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/meson-glibc bash tests/pid1-tests.sh -v
+
+# 9) dinit-check（CLI 4 + 语法 2 + 离线 7 + --online 7 = 20 个用例；每侧自己起 daemon）
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/meson-glibc bash tests/check-online-tests.sh
+
+# 9b) 一次性跑完 6/7/8/9 里能自动注册的部分（需先配置 reference_bindir）
+meson configure meson-glibc -Dreference_bindir=<upstream>/src
+meson test -C meson-glibc            # 10 个 target：6 套单测 + console + check + monitor + qemu
+
+# 10) capabilities 变体
+meson setup meson-cap -Dcapabilities=enabled -Dcap_root=<libcap-sysroot>
+meson compile -C meson-cap && meson test -C meson-cap
+DINIT_BINDIR=$PWD/meson-cap bash ../run-igr.sh
+
+# 11) 真实内核上的 PID 1（QEMU，不需要 root）
+bash tests/qemu/setup-qemu.sh                     # 一次性：拉 qemu 6.2 + 内核 + busybox
+bash tests/qemu-pid1-tests.sh                     # musl 静态构建，19 个用例（utmp/capabilities 自动跳过）
+DINIT_NEW=$PWD/meson-glibc bash tests/qemu-pid1-tests.sh   # glibc 构建，含 utmp
+DINIT_NEW=$PWD/meson-cap   bash tests/qemu-pid1-tests.sh capabilities  # 需 libcap 参考构建
+meson test -C meson-glibc qemu-pid1-tests         # 或走 meson（已注册）
+```
+
+本轮（`+=` / `rlimit` / `initgroups` 修正后）的实测数字：
+
+| 套件 | 结果 |
+| --- | --- |
+| Meson glibc（除 qemu） | 9/9 |
+| Meson musl（除 qemu） | 9/9 |
+| Meson capabilities | 6/6 |
+| 差分（run/run2/run3/run4） | 15+13+10+2 = 40/40 |
+| 上游 igr 集成套件 | 27/27 |
+| console | 4/4 |
+| dinit-monitor | 20/20 |
+| dinit-check | 20/20 |
+| PID 1（namespace） | 12/12 |
+| QEMU glibc | 19/19（含 capabilities 另跑 1/1） |
+| QEMU musl | 12 PASS + 2 SKIP（utmp 需 glibc、capabilities 需 libcap 构建） |
+
+差分失败的现场在 `tests/run*/<case>.diff`，两侧完整输出为 `<case>-{ref,new}.out`，
+daemon stderr 为 `<case>-{ref,new}.log`（ASan 报告也在这里）；console 对比在
+`tests/console-out/<case>/{ref,new}.norm`，monitor 在 `tests/monitor-out/<case>/{ref,new}/`，
+PID 1 在 `tests/pid1-out/<case>/{ref,new}.{out,norm,calls}`，dinit-check 在
+`tests/check-out/{cli,online}-<case>.{ref,new}.{out,err}`，QEMU 在
+`tests/.qemu-work/run.*/<case>.{ref,new}.raw`（失败时保留，`.raw` 是未归一化的串口原文）。
+
+## 7. musl 支持
+
+### 7.1 结论
+
+不需要改一行逻辑代码就能在 musl 上构建——**改动只有两处构建层面的准备**，加一个 warning 修复：
+
+- `meson-musl.ini`：`[binaries] c = 'musl-gcc'`，`[built-in options]` 给 `c_args`/`c_link_args`
+  加 `-static`（连 Meson 的 sanity check 一起静态，否则会以 ENOENT 失败）。
+- `scripts/build-musl.sh`：探测编译器（Alpine 上直接用 `gcc`，glibc 主机上用 `musl-gcc`），
+  并在 musl 找不到内核 UAPI 头（musl-gcc 的 specs 带 `-nostdinc`，把 `/usr/include` 整个挡掉）
+  时，把 `/usr/include/linux`、`asm`、`asm-generic` 软链进 musl sysroot。
+- `dinit-utmp.h` 里两处 `strncpy(dst, src, sizeof(dst))` 换成 `memcpy + strnlen`，
+  消掉 `-Wstringop-truncation`（glibc 下不报、musl 下会报，因为两个 libc 的 `utmpx`
+  结构体字段长度不同影响了编译器的可见范围判断）。
+
+产物：
+
+| 二进制 | glibc 动态 | musl 静态 |
+|--------|-----------|-----------|
+| `dinit` | 241,056 | 289,872 |
+| `dinit-check` | 214,432 | 262,904 |
+| `dinitctl` | 108,608 | 157,800 |
+| `dinit-monitor` | 54,032 | 97,032 |
+| `shutdown` | 46,544 | 86,608 |
+
+`file dinit` → `ELF 64-bit LSB executable, x86-64, statically linked`；`ldd dinit` → `not a dynamic executable`。
+静态 + musl 是 init 的常规选择：`/usr` 还没挂载时也能跑，且不存在 libc 版本耦合。
+
+### 7.2 验证结果（musl 静态二进制）
+
+| 套件 | 结果 |
+|------|------|
+| 上游 igr-tests | **27 / 27 PASS** |
+| 六套单测 | **1,938 项断言全绿** |
+| 差分：musl vs 上游 C++ | **40 / 40 PASS** |
+| 差分：musl vs glibc 移植 | **40 / 40 PASS** |
+| 差分：glibc 移植 vs 上游 C++ | **40 / 40 PASS** |
+| 控制台输出 vs 上游 | **3 / 3 PASS** |
+
+即"两个 libc × 上游"三角全部逐字节一致，说明行为不依赖 libc 实现。
+
+### 7.3 glibc 专有接口排查
+
+用符号扫描确认没有隐含依赖（这些在 musl 下会直接链接失败）：
+
+`__progname`、`canonicalize_file_name`、`execvpe`、`fopencookie`、`mallinfo`、`backtrace`、
+`strfry`、`__libc_*`、`sigabbrev_np`、`sigdescr_np`、printf 的 `%m`、GNU 版 `strerror_r`
+——**全部为 0 处**。用到的都是 POSIX + `<linux/*>` UAPI。
+
+### 7.4 musl 与 glibc 仍然不同的地方（不是移植缺陷）
+
+- **无 NSS**：musl 的 `getpwnam`/`getpwuid` 只读 `/etc/passwd`（+ `/etc/group`），不查
+  LDAP/NIS/SSSD。`run-as = <user>`、`export-passwd-vars` 在"用户来自集中目录服务"的机器上
+  会找不到用户。glibc 版没有这个限制。
+- **utmpx 落在 `/var/run/utmp`**：musl 只支持传统 utmp 文件；glibc 的 `utmpx` 在部分发行版
+  走 `wtmpdb`。系统模式下 `inittab-id`/`inittab-line` 的落地位置因此取决于 libc。
+- **无 AddressSanitizer**：musl 不支持 ASan，内存检查只能在 glibc 构建上做（本项目的 ASan
+  报告全部来自 glibc 构建）。
+- **malloc 更省**：musl 的分配器没有 glibc 的 per-thread arena，单线程 daemon 的实际常驻内存更低。
+
+### 7.5 构建前提
+
+- Alpine：`apk add build-base meson ninja` 后
+  `meson setup bm --cross-file meson-musl.ini && meson compile -C bm`（本机 libc 即 musl）。
+- Debian/Ubuntu（glibc 主机）：安装 `musl-tools`（提供 `musl-gcc`），或自行编译
+  `musl --disable-shared` 后把 `bin/musl-gcc` 加入 PATH。需要 `linux-libc-dev` 提供内核头；
+  `scripts/build-musl.sh` 会在找不到时自动软链。
+- 交叉编译到其它架构：把 `meson-musl.ini` 的 `[binaries] c` 换成 `<triple>-gcc`、
+  `[host_machine]` 改成目标三元组，不需要改 `meson.build`。
+- Meson 下对应 `PATH=/path/to/musl/bin:$PATH meson setup bm --cross-file meson-musl.ini`
+  （cross file 里已把 `-static` 加进 `c_args`/`c_link_args`，sanity check 同样静态）；
+  交叉到其它架构时把 `[binaries] c` 换成 `<triple>-gcc`、`[host_machine]` 改成目标三元组即可。

@@ -1,0 +1,16 @@
+dinit-c23
+=========
+
+This project is a C23 port of dinit, the service manager and init system by
+Davin McCall and contributors.
+
+Upstream: https://github.com/davmac314/dinit
+Upstream version ported: master at 0.23.1pre
+Upstream licence: Apache License 2.0 (see LICENSE)
+
+Files in this repository are derivative works of the corresponding upstream
+C++ sources: the logic and structure follow the original, translated to C23
+with Linux-only system interfaces. Copyright in the original work remains with
+the dinit authors; see the SPDX headers at the top of each source file.
+
+Modifications relative to upstream are documented in CONVERSION-REPORT.md.

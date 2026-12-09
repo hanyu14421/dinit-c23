@@ -1,0 +1,6 @@
+type = process
+log-type = buffer
+restart = on-failure
+restart-delay = 0
+restart-limit-count = 1000000
+command = /bin/sh -c "echo x >> /run/cnt; exit 1"

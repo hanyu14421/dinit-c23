@@ -1,0 +1,4 @@
+type = process
+command = /bin/sleep 300
+inittab-id = t1
+inittab-line = tty1

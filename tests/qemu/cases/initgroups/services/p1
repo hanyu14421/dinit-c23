@@ -1,0 +1,4 @@
+type = process
+run-as = testuser
+log-type = buffer
+command = /bin/sh -c "id; grep -E '^(Uid|Gid|Groups)' /proc/self/status; exec sleep 300"

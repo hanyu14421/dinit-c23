@@ -1,0 +1,216 @@
+# 差分回归套件
+
+同一份 service 目录、同一串 `dinitctl` 命令，分别跑上游 C++ `dinit` 与本移植 `dinit`，
+输出归一化后逐字节对比。
+
+```bash
+# 上游参考（构建一次即可）
+git clone https://github.com/davmac314/dinit ref/dinit-master
+cd ref/dinit-master && ./configure && make && cd -
+
+# 本移植（每个变体一个构建目录，musl 与 glibc 可以同时存在）
+meson setup meson-glibc && meson compile -C meson-glibc
+
+# 运行（40 个用例）
+export DINIT_REF=$PWD/ref/dinit-master/src
+export DINIT_NEW=$PWD/build/glibc
+for s in run.sh run2.sh run3.sh run4.sh; do bash tests/$s; done
+```
+
+`DINIT_REF` / `DINIT_NEW` 指向任意两份构建即可，因此同一套用例可以跑三种配对：
+上游 vs glibc、上游 vs musl、glibc vs musl（两个 libc 互相对跑，专门用来暴露
+"依赖 libc 具体实现"的 bug——比如早前日志文件权限被写成 000 那个问题就是这么发现的）。
+
+- 每个用例的结果：`tests/run*/<case>.diff`（空即通过）
+- 两侧完整输出：`tests/run*/<case>-{ref,new}.out`
+- daemon stderr（含 ASan 报告）：`tests/run*/<case>-{ref,new}.log`
+
+内存检查：把 `make` 换成 `-fsanitize=address` 构建并 `export ASAN_OPTIONS=detect_leaks=0`，再跑同一套用例。
+
+## 服务状态机单元测试
+
+`unit/state-tests.c` 是上游 `src/tests/tests.cc`（47 个用例）的白盒移植：直接构造
+`service_record`/`service_set`，用替身服务类型驱动 start/stop/restart/依赖传播/失败重启判定。
+
+```bash
+meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
+./meson-glibc/state-tests                # 直接跑，退出码 0 表示全通过
+```
+
+## 进程服务器单元测试（上游 proctests 移植）
+
+```bash
+meson compile -C meson-glibc proctests && ./meson-glibc/proctests
+# 837 checks, 0 failures
+```
+
+按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted
+的启动、通知、停止、超时、重启、平滑恢复与 stop 命令时序。依赖 `tests/unit/test-loop.c`
+提供的假事件循环（可注入 fd 事件、子进程退出、推进时钟），以及 `bp_sys` 函数表上的
+`fork`/`kill`/`read`/`close`/`open`/`waitid` 伪造实现。
+
+## 环境变量 / 输入流 / 加载器单元测试
+
+```bash
+meson test -C meson-glibc envtests            # 17 checks（上游 envtests.cc，2 用例）
+meson test -C meson-glibc iostreamtests       # 67 checks（上游 iostreamtests.cc，7 用例）
+meson test -C meson-glibc load-tests          # 140 checks（上游 loadtests.cc，15 用例）
+```
+
+`envtests.cc` / `iostreamtests.cc` 上游依赖 `bp_sys` 的假 fd（`allocfd` / `supply_read_data` /
+`extract_written_data`），这里改用真实 pipe 产生同样的读写时序；测的仍是同一份 `dinit-env.c`
+与 `dinit-iostream.c`。`load-tests.c` 是加载器的白盒测试，服务描述直接写在临时目录里再用真实加载路径解析。
+
+## 控制协议单元测试（上游 cptests 移植）
+
+```bash
+meson compile -C meson-glibc cptests && ./meson-glibc/cptests
+# 241 checks, 0 failures（21 个用例）
+```
+
+按上游 `src/tests/cptests/cptests.cc` 逐用例搬运。上游用 `bp_sys::allocfd()` 伪造 fd 并手工注入
+收发字节；这里改用**真实 `AF_UNIX` socketpair**：daemon 侧交给 `control_conn_create()`，测试侧直接
+读写，事件投递调用 `control_conn_data_ready()`，然后循环 `control_conn_send_data()` 把 `outbuf` 排空
+（等价于上游的 `extract_written_data`）。覆盖协议协商、服务列举/查找/加载/卸载、启停/重启/温和停止、
+依赖增删、`WAKE`、发信号、状态查询（v5 与原格式）、非法命令、`ENVEVENT` 推送等。
+
+注意：`control_conn_cb()` 在需要关闭连接时会 `control_conn_free(conn)`，测试若把 conn 当作稳定的
+句柄继续使用就会 UAF；所以本套测试不用 `control_conn_cb()` 驱动，直接调 `control_conn_data_ready()`。
+
+## 控制台输出对比
+
+`console-tests.sh` 单独检查最显眼、也最容易悄悄退化的部分：`[  OK  ] svc` / `[FAILED] svc`
+这两行状态输出。它与上游逐字节对比（pid 归一化），覆盖成功、启动失败、`waits-for` 依赖失败
+三个场景，另有一个 `logfile` 场景同时开 `-l` 并比较 **console + 主日志** 两个通道：
+
+```bash
+bash tests/console-tests.sh                            # 默认 DINIT_NEW=meson-glibc
+DINIT_NEW=$PWD/meson-musl bash tests/console-tests.sh
+meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=<上游 src>
+```
+
+之所以要单独立一套，是因为差分套件为了输出稳定都带 `--quiet`，而 `--quiet` 恰好会把
+状态行一起关掉。曾经有一个"console 级别被判了两次"的 bug 让所有 `[  OK  ]` 消失、
+只留 `[FAILED]`，全部 40 个差分用例和 1,938 项单测断言都没发现它。同理，状态行漏进主日志
+（每个事件在 `-l` 文件里出现两遍）也只有 `logfile` 用例能抓到。
+
+## dinit-monitor 差分
+
+`monitor-tests.sh` 检查 `dinit-monitor` 的两块契约：CLI（帮助文本、错误文案、退出码）和
+事件驱动下的通知命令序列。它没有自己的状态可查，所以两侧各起一份 daemon，monitor 各跑一次，
+比对 **stdout+stderr 字节**、**命令实际被调用的序列**（命令把 `%n:%s` 追加进日志文件）、**退出码**。
+
+```bash
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/meson-glibc bash tests/monitor-tests.sh
+meson test -C meson-glibc monitor-tests      # 需 -Dreference_bindir
+```
+
+20 个用例：CLI 11（`--help`/`--version`/缺服务名/缺命令/缺参数/连不上 socket…），运行时 9
+（started/stopped、failed、`-i` 初始状态、`-e` 首个命令后退出、`--str-*`、`%n %s %v` 与引号剥离、
+`-E` 环境 set/unset、命令非零退出的提示、连接关闭）。现场在 `tests/monitor-out/<case>/{ref,new}/`。
+
+未知格式符（`%x`）**刻意不比**：上游那里是越界读，结果随堆内容变化，没有稳定行为可对齐。
+
+## 系统模式 / PID 1 / 交互菜单
+
+`pid1-tests.sh` 在 `unshare -Urpfm` 的 user+PID+mount namespace 里让两侧各自作为 PID 1 运行。
+namespace init 是一个 wrapper：先把"记录型 stub" bind mount 到 `/usr/sbin/shutdown`（宿主的
+`/sbin/shutdown` 指向 systemctl，不遮蔽会真的关机），再 `exec dinit`。于是"重启/关机"变成
+`SHUTDOWN-CALLED: <args>` 一行，同时 stub 把参数写进 `CALL_LOG`（exec 后 stdout 可能丢，
+文件记录才可靠）。宿主侧用控制 socket 和信号驱动。
+
+```bash
+DINIT_REF=<upstream>/src DINIT_NEW=$PWD/meson-glibc bash tests/pid1-tests.sh -v
+```
+
+12 个用例：`dinitctl shutdown`→`-h`、SIGINT→`-r`、SIGQUIT、SIGTERM→`-h`、boot 失败无 tty 的
+`Halting.`、boot 启动失败，以及 pty 驱动的菜单：`s`→`p`、非法键→`r`、`e`（有 recovery）、
+`e`（无 recovery）、`--auto-recovery`（有/无 recovery 服务）。现场在
+`tests/pid1-out/<case>/{ref,new}.{out,norm,calls}`。
+
+菜单用例由 `pid1-pty.py` 驱动：dinit 的 stdin/stdout/stderr **全部**指向同一个 pty slave
+（只给 stdin 时，dinit 改 termios 与外部读 master 会竞争卡在 `tcsetattr`），ECHO 关闭以免回显污染输出。
+用例结束后会 `pkill` 残留的 namespace dinit——pty 脚本只能杀掉 namespace 外层进程，里面的 PID 1
+如果不清理，下一轮会往同一个 `CALL_LOG` 里追加过期行。
+
+## 真实内核上的 PID 1（QEMU）
+
+namespace 里那一套测不到真 `/dev/console`、真 `reboot()`/`poweroff()` 系统调用和 utmp 文件。
+这一套把二进制当作**真的 PID 1** 跑进 QEMU：内核 Alpine `vmlinuz-virt`，rootfs 是自建
+initramfs，`/init` 最后 `exec /bin/dinit`。
+
+```bash
+bash tests/qemu/setup-qemu.sh                 # 一次性：无 root 拉 qemu 6.2 + 内核 + busybox
+bash tests/qemu-pid1-tests.sh                 # musl 静态构建（utmp 用例自动跳过）
+DINIT_NEW=$PWD/meson-glibc bash tests/qemu-pid1-tests.sh   # glibc 构建，含 utmp
+meson test -C meson-glibc qemu-pid1-tests     # meson 里也注册了
+```
+
+环境默认落在 `/home/user/dinit-qemu`（`QEMU_DIR` 可覆盖）。QEMU 以 `-no-reboot` 运行，
+所以 guest 真的重启时 VM 会退出——"系统调用真的成功了"从外面就能看见。
+
+`tests/qemu/build-initramfs.sh <bindir> <out.cpio> static|dynamic` 单独用也可以；
+`dynamic` 会把 glibc/libstdc++ 运行时一起拷进去，用来跑上游 C++ 参考实现。
+
+10 个用例：`boot-ok`（list/start/status/is-started）、`sigint-reboot`（SIGINT→`-r`→真 reboot）、
+`sigterm-halt`（SIGTERM→`-h`→真 halt）、`menu-reboot`/`menu-poweroff`/`menu-recovery`/
+`menu-restart`/`menu-invalid`（真 `/dev/console` 上的菜单，按键从串口喂进去）、
+`stop-timeout`（`stop-timeout = 2` 的服务启动失败再停止）、`utmp`（`inittab-id` 服务写
+`INIT_PROCESS`，停止后变 `DEAD_PROCESS`；musl 没有 utmpx，自动跳过）。
+
+driver 里的 `dinitctl` 调用统一走 `ctl()`，输出加 `CTL: ` 前缀；比对时这部分单独排序后附在
+末尾，其余输出保持原顺序——两个进程往同一个 tty 写的交错顺序不参与比对。
+
+每个用例的全部材料都在 `tests/qemu/cases/<name>/`：`driver.sh`（scripted 服务的动作脚本）、
+`boot`（覆盖 boot 定义）、`services/`（附加服务）、`input`（按键，每行 `延迟 键`）、
+`timeout`、`expect-exit`（必须自己关机退出，防止"两边都没收到按键所以一致"的假绿）。
+失败现场在 `tests/.qemu-work/run.*/`，`.raw` 是未归一化的串口原文。
+
+## 两套 libc 之间的差分（musl vs glibc）
+
+同一份用例可以拿两份**不同 libc** 的构建互相对跑，用来发现"只在某个 libc 下才暴露"的问题
+（日志文件默认权限被改成 000 这个 bug 就是这么抓到的）。
+
+```bash
+# 分别构建两个版本（产物落到不同目录）
+meson compile -C meson-glibc && cp meson-glibc/{dinit,dinitctl,dinit-check,dinit-monitor,shutdown} /tmp/glibc-bin/
+sh scripts/build-musl.sh FEATURES="SUPPORT_CAPABILITIES=0" && cp dinit dinitctl dinit-check dinit-monitor shutdown /tmp/musl-bin/
+
+# 比对
+export DINIT_REF=/tmp/glibc-bin DINIT_NEW=/tmp/musl-bin
+for s in run.sh run2.sh run3.sh run4.sh; do bash tests/$s; done
+```
+
+`DINIT_REF` 也可以指向上游 C++ 构建，因此这三方（上游 / glibc 移植 / musl 移植）可以任意两两对比。
+
+## 上游官方集成测试
+
+最有说服力的是上游自带的 `igr-tests`：把 runner 指向本移植的二进制即可，不需要任何改动。
+
+```bash
+cd ref/dinit-master/src/igr-tests
+DINIT_BINDIR=/path/to/dinit-c23 IGR_OUTPUT_BASE=/tmp/igr-out ./igr-runner          # 全部
+DINIT_BINDIR=/path/to/dinit-c23 IGR_OUTPUT_BASE=/tmp/igr-out ./igr-runner reload1  # 单个用例
+```
+
+27 个带 `sd` 子目录的用例全部通过（其余是 `check-*` 子目录，由 `run-igr.sh` 单独驱动）。`check-*` 系列对比的是 `expected.txt` 全文，因此错误文案、lint 措辞、
+依赖环输出格式都在被逐字校验。
+
+## 加载器单元测试
+
+`unit/load-tests.c` 不经 daemon，直接在临时目录里写服务描述、用 `dirload_service_set` 加载，
+再断言 `type`/`exec` 参数/依赖/各类设置字段。期望值取自上游 `src/tests/loadtests.cc`。
+
+```bash
+meson test -C meson-glibc load-tests   # 构建 + 运行；105 项断言
+meson compile -C meson-glibc load-tests   # 只构建，产物 meson-glibc/load-tests
+./load-tests-bin           # 退出码 0 表示全通过
+```
+
+覆盖：基本解析、`$VAR`/`${VAR}`/`${VAR:-x}`/`${VAR:+x}`/`$/` 分词/`$$`/引号/注释/`+=`/`@include`/
+`env-file`、`restart`/`stop-timeout`/`term-signal`/`nice`/`rlimit-nofile`/`socket-listen`、
+依赖类型映射、缺失服务。
+
+### 冒烟
+
+`./test-build.sh` 会做：全量构建 → 加载器单测 → 用户模式冒烟（start/status/stop/shutdown）。

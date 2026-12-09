@@ -1,0 +1,58 @@
+#ifndef FILE_INPUT_STACK_H_INCLUDED
+#define FILE_INPUT_STACK_H_INCLUDED 1
+
+/* C23 replacement for the C++ file_input_stack class.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2017-2024 The dinit authors.
+ * Converted to C23 for the dinit-c23 project.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <unistd.h>
+
+#include "core/dinit-iostream.h"
+
+#if !defined(__cplusplus) && !defined(nullptr)
+#define nullptr ((void *)0)
+#endif
+
+typedef struct file_input_frame {
+    char *file_name;        /* heap allocated */
+    dio_istream_t stream;   /* owns the fd */
+    int resolve_dir_fd;     /* dir fd for resolving relative includes */
+    unsigned line_num;
+    struct file_input_frame *next;
+} file_input_frame_t;
+
+typedef struct file_input_stack {
+    file_input_frame_t *top;
+    ha_string_t line;       /* reused line buffer */
+} file_input_stack_t;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void file_input_stack_init(file_input_stack_t *stk);
+bool file_input_stack_push(file_input_stack_t *stk, const char *file_name,
+                            dio_istream_t *stream, int resolve_dir_fd);
+
+/* Read the next line from the topmost file.  Returns false when the stack is
+ * empty (i.e. all files exhausted).  The returned pointer is valid until the
+ * next call that modifies the stack or its internal buffer. */
+bool file_input_stack_getline(file_input_stack_t *stk, ha_string_t *rline);
+bool file_input_stack_getline_same_file(file_input_stack_t *stk, ha_string_t *rline);
+
+unsigned file_input_stack_current_line(const file_input_stack_t *stk);
+const char *file_input_stack_current_file_name(const file_input_stack_t *stk);
+int file_input_stack_current_resolve_dir(const file_input_stack_t *stk);
+
+void file_input_stack_destroy(file_input_stack_t *stk);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

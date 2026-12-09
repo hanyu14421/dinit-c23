@@ -1,0 +1,3225 @@
+#define CPBUFFER_SIZE 4096
+/* dinitctl.c: utility to control the Dinit daemon.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2017-2024 The dinit authors.
+ *
+ * This file was converted from C++ (dinitctl.cc) to C23 as part of the
+ * dinit-c23 project.  C++ classes became C structs/functions, exceptions
+ * became error codes, and dynamic containers were replaced by the dinit_vector,
+ * ha_string and cpbuffer helpers defined below.  Some unconverted loader
+ * dependencies are declared extern with TODO markers.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdarg.h>
+#include <string.h>
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
+#include <pwd.h>
+
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <fcntl.h>
+
+#include <mconfig.h>
+#include <control/control-cmds.h>
+#include <control/control-datatypes.h>
+#include <core/cpbuffer.h>
+#include <core/dinit-util.h>
+#include <core/dinit-iostream.h>
+#include <core/file-input-stack.h>
+#include <service/load-service.h>
+#include <service/service-constants.h>
+#include <env/dinit-env.h>
+
+#ifndef DINIT_VERSION
+#define DINIT_VERSION "(unknown)"
+#endif
+#ifndef SYSCONTROLSOCKET
+#define SYSCONTROLSOCKET "/run/dinit/control"
+#endif
+
+#define DINIT_CHECK_APPNAME "dinit-check"
+#define DINITCTL_APPNAME "dinitctl"
+
+typedef dinit_handle_t handle_t;
+typedef dinit_srvname_len_t srvname_len_t;
+typedef dinit_envvar_len_t envvar_len_t;
+typedef dinit_sig_num_t sig_num_t;
+typedef dinit_trigger_val_t trigger_val_t;
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+
+typedef struct observed_states {
+    bool started, stopped, failed_start;
+    stopped_reason_t stop_reason;
+    int exit_status, exit_si_code, exit_si_status;
+} observed_states_t;
+static inline void observed_states_init(observed_states_t *o)
+{
+    o->started = o->stopped = o->failed_start = false;
+    o->stop_reason = SRD_NORMAL;
+    o->exit_status = o->exit_si_code = o->exit_si_status = 0;
+}
+
+typedef struct membuf { char data[256]; size_t len; } membuf_t;
+static inline void mb_init(membuf_t *m) { m->len = 0; }
+static inline bool mb_append_data(membuf_t *m, const void *src, size_t n)
+{
+    if (m->len + n > sizeof(m->data)) return false;
+    memcpy(m->data + m->len, src, n); m->len += n; return true;
+}
+static inline bool mb_append_char(membuf_t *m, char c) { return mb_append_data(m, &c, 1); }
+static inline bool mb_append_u16(membuf_t *m, uint16_t v) { return mb_append_data(m, &v, sizeof(v)); }
+static inline bool mb_append_u32(membuf_t *m, uint32_t v) { return mb_append_data(m, &v, sizeof(v)); }
+static inline bool mb_append_handle(membuf_t *m, handle_t v) { return mb_append_data(m, &v, sizeof(v)); }
+static inline bool mb_append_int(membuf_t *m, int v) { return mb_append_data(m, &v, sizeof(v)); }
+static inline bool mb_append_size(membuf_t *m, size_t v) { return mb_append_data(m, &v, sizeof(v)); }
+static inline bool mb_append_trigger(membuf_t *m, trigger_val_t v) { return mb_append_data(m, &v, sizeof(v)); }
+
+
+#define STATUS_BUFFER_SIZE (6 + (sizeof(pid_t) > sizeof(int) ? sizeof(pid_t) : sizeof(int)))
+#define STATUS_BUFFER5_SIZE (6 + 2 * sizeof(int))
+#define STATUS_BUFFER6_SIZE (6 + 2 * sizeof(int) + sizeof(struct timespec))
+
+#define COUT_CSTR(x) fputs((x), stdout)
+/* Character output. In C a character literal has type int, so the _Generic
+ * dispatcher in COUT() would print its numeric value; use this instead. */
+#define COUTC(x) fputc((char)(x), stdout)
+#define CERR_CSTR(x) fputs((x), stderr)
+
+static inline void stream_ha_string(FILE *s, ha_string_t *hs)
+{
+    if (hs->str_len != 0) fwrite(hs->str_data, 1, hs->str_len, s);
+}
+
+/* Type-generic output. C++ picked the right iostream overload; in C we map the
+ * argument type to a small set of helpers via _Generic. Selecting a function
+ * (rather than casting in each association) keeps the compiler from warning
+ * about casts that are never taken. */
+static inline void cout_s(const char *v) { fputs(v, stdout); }
+static inline void cout_c(char v) { fputc((int)v, stdout); }
+static inline void cout_i(long long v) { fprintf(stdout, "%lld", v); }
+static inline void cout_u(unsigned long long v) { fprintf(stdout, "%llu", v); }
+static inline void cout_b(_Bool v) { fputs(v ? "true" : "false", stdout); }
+
+static inline void cerr_s(const char *v) { fputs(v, stderr); }
+static inline void cerr_c(char v) { fputc((int)v, stderr); }
+static inline void cerr_i(long long v) { fprintf(stderr, "%lld", v); }
+static inline void cerr_u(unsigned long long v) { fprintf(stderr, "%llu", v); }
+static inline void cerr_b(_Bool v) { fputs(v ? "true" : "false", stderr); }
+
+#define COUT(x) _Generic((x), \
+    char *: cout_s, \
+    const char *: cout_s, \
+    char: cout_c, \
+    signed char: cout_c, \
+    unsigned char: cout_u, \
+    short: cout_i, \
+    unsigned short: cout_u, \
+    int: cout_i, \
+    unsigned int: cout_u, \
+    long: cout_i, \
+    unsigned long: cout_u, \
+    long long: cout_i, \
+    unsigned long long: cout_u, \
+    _Bool: cout_b, \
+    default: cout_s)(x)
+
+#define CERR(x) _Generic((x), \
+    const char *: cerr_s, \
+    char *: cerr_s, \
+    char: cerr_c, \
+    signed char: cerr_c, \
+    unsigned char: cerr_u, \
+    short: cerr_i, \
+    unsigned short: cerr_u, \
+    int: cerr_i, \
+    unsigned int: cerr_u, \
+    long: cerr_i, \
+    unsigned long: cerr_u, \
+    long long: cerr_i, \
+    unsigned long long: cerr_u, \
+    _Bool: cerr_b, \
+    default: cerr_s)(x)
+
+#define COUT_NL() do { fputc('\n', stdout); fflush(stdout); } while (0)
+#define CERR_NL() do { fputc('\n', stderr); fflush(stderr); } while (0)
+
+
+
+typedef enum ctl_cmd {
+    CTL_CMD_NONE,
+    CTL_CMD_START_SERVICE,
+    CTL_CMD_WAKE_SERVICE,
+    CTL_CMD_STOP_SERVICE,
+    CTL_CMD_RESTART_SERVICE,
+    CTL_CMD_RELEASE_SERVICE,
+    CTL_CMD_UNPIN_SERVICE,
+    CTL_CMD_UNLOAD_SERVICE,
+    CTL_CMD_RELOAD_SERVICE,
+    CTL_CMD_LIST_SERVICES,
+    CTL_CMD_SERVICE_STATUS,
+    CTL_CMD_SHUTDOWN,
+    CTL_CMD_ADD_DEPENDENCY,
+    CTL_CMD_RM_DEPENDENCY,
+    CTL_CMD_ENABLE_SERVICE,
+    CTL_CMD_DISABLE_SERVICE,
+    CTL_CMD_SETENV,
+    CTL_CMD_UNSETENV,
+    CTL_CMD_SET_TRIGGER,
+    CTL_CMD_UNSET_TRIGGER,
+    CTL_CMD_CAT_LOG,
+    CTL_CMD_SIG_SEND,
+    CTL_CMD_SIG_LIST,
+    CTL_CMD_IS_STARTED,
+    CTL_CMD_IS_FAILED,
+} ctl_cmd;
+
+struct dinit_conn { int fd; cpbuffer_t buffer; uint16_t protocol_version; };
+typedef struct dinit_conn dinit_conn_t;
+
+typedef struct service_dir_opt {
+    char **dirs;
+    size_t count, cap;
+} service_dir_opt_t;
+static inline void service_dir_opt_init(service_dir_opt_t *o) { o->dirs = NULL; o->count = o->cap = 0; }
+static inline void service_dir_opt_free(service_dir_opt_t *o)
+{
+    for (size_t i = 0; i < o->count; i++) free(o->dirs[i]);
+    free(o->dirs); o->dirs = NULL; o->count = o->cap = 0;
+}
+static void service_dir_opt_add(service_dir_opt_t *o, const char *dir);
+static void service_dir_opt_build_paths(service_dir_opt_t *o, bool system);
+static inline size_t service_dir_opt_get_count(const service_dir_opt_t *o) { return o->count; }
+static inline const char *service_dir_opt_get_dir(const service_dir_opt_t *o, size_t i)
+{ return (i < o->count) ? o->dirs[i] : NULL; }
+
+extern char *read_value_resolved(const char *setting_name, struct file_input_stack *input_stack,
+        char **i, const char *end, const char *argval,
+        resolve_var_fn resolve_var, void *resolve_ctx);
+
+static bool write_all_x(int fd, const void *buf, size_t count);
+static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength);
+static bool fill_some(cpbuffer_t *buf, int fd);
+static bool wait_for_reply(cpbuffer_t *rbuffer, int fd);
+static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle, observed_states_t *seen);
+static bool wait_for_info(cpbuffer_t *rbuffer, int fd);
+static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd);
+static int connect_to_daemon(const char *control_socket_path);
+static char *get_default_socket_path(bool user_dinit);
+static int get_passed_cfd(void);
+static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer);
+static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
+__attribute__((unused)) static void get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
+
+struct int_pair { int first; int second; };
+
+
+#define DINIT_CHECK_APPNAME "dinit-check"
+#define DINITCTL_APPNAME "dinitctl"
+
+// This utility communicates with the dinit daemon via a unix stream socket (as specified in
+// SYSCONTROLSOCKET, or $HOME/.dinitctl).
+
+// common communication datatypes
+
+// minimum and maximum protocol verions we can speak
+#define MIN_CP_VERSION 1
+#define MAX_CP_VERSION 7
+
+
+static int start_stop_service(dinit_conn_t *, const char *service_name, ctl_cmd command,
+        bool do_pin, bool do_force, bool wait_for_service, bool ignore_unstarted, bool verbose);
+static int unpin_service(dinit_conn_t *, const char *service_name, bool verbose);
+static int unload_service(dinit_conn_t *, const char *service_name, bool verbose);
+static int reload_service(dinit_conn_t *, const char *service_name, bool verbose);
+static int list_services(dinit_conn_t *, uint16_t proto_version);
+static int service_status(dinit_conn_t *, const char *service_name, ctl_cmd command,
+        uint16_t proto_version, bool verbose);
+static int shutdown_dinit(dinit_conn_t *, bool verbose);
+static int add_remove_dependency(dinit_conn_t *, bool add, const char *service_from,
+        const char *service_to, dependency_type_t dep_type, bool verbose);
+static int enable_disable_service(dinit_conn_t *, service_dir_opt_t *service_dir_opts,
+        const char *from, const char *to, bool enable, const char *environment_file, bool verbose);
+static int do_setenv(dinit_conn_t *, dinit_vector_t *env_names, bool unset);
+static int trigger_service(dinit_conn_t *, const char *service_name, bool trigger_value);
+static int cat_service_log(dinit_conn_t *, const char *service_name, bool do_clear);
+static int signal_send(dinit_conn_t *, const char *service_name, sig_num_t sig_num);
+static int signal_list(void);
+
+// helpers:
+static int issue_load_service(int socknum, const char *service_name, bool find_only);
+static int check_load_reply(dinit_conn_t *, handle_t *handle_p, service_state_t *state_p,
+        bool write_error);
+static const char *strip_service_arg(const char *service_name);
+static char * get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
+
+
+// Entry point.
+int dinitctl_main(int argc, char **argv)
+{
+        
+    // general options
+    bool cmdline_error = false;
+    bool show_help = argc < 2; // show help if no arguments
+    ha_string_t control_socket_str;
+    ha_string_init(&control_socket_str);
+    const char *control_socket_path = NULL;
+    bool verbose = true;
+    bool user_dinit = (getuid() != 0);  // communicate with user daemon
+    service_dir_opt_t service_dir_opts; service_dir_opt_init(&service_dir_opts);
+    bool offline = false;
+    const char *env_file = NULL;
+
+    // general command options
+    ctl_cmd command = CTL_CMD_NONE;
+    dinit_vector_t cmd_args;
+    /* etype=const char * */
+    dvec_init(&cmd_args, sizeof(const char *));
+
+    // specific command options
+    const char *service_name = NULL;
+    const char *to_service_name = NULL;
+    dependency_type_t dep_type = DT_AFTER; // avoid maybe-uninitialised warning
+    bool dep_type_set = false;
+    bool catlog_clear = false;
+    bool wait_for_service = true;
+    bool do_pin = false;
+    bool do_force = false;
+    bool ignore_unstarted = false;
+    bool use_passed_cfd = false;
+    bool show_siglist = false;
+    ha_string_t sigstr;
+    ha_string_init(&sigstr);
+    sig_num_t sig_num = -1;
+
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-') {
+            if (strcmp(argv[i], "--help") == 0) {
+                show_help = true;
+                break;
+            }
+            else if (strcmp(argv[i], "--version") == 0) {
+                COUT_CSTR("Dinit version ");
+                COUT_CSTR(DINIT_VERSION);
+                COUT_CSTR(".\n");
+
+                return 0;
+            }
+            else if (strcmp(argv[i], "--no-wait") == 0) {
+                wait_for_service = false;
+            }
+            else if (strcmp(argv[i], "--ignore-unstarted") == 0) {
+                ignore_unstarted = true;
+            }
+            else if (strcmp(argv[i], "--quiet") == 0) {
+                verbose = false;
+            }
+            else if (strcmp(argv[i], "--system") == 0 || strcmp(argv[i], "-s") == 0) {
+                user_dinit = false;
+            }
+            else if (strcmp(argv[i], "--user") == 0 || strcmp(argv[i], "-u") == 0) {
+                user_dinit = true;
+            }
+            else if (strcmp(argv[i], "--pin") == 0) {
+                do_pin = true;
+            }
+            else if (strcmp(argv[i], "--socket-path") == 0 || strcmp(argv[i], "-p") == 0) {
+                ++i;
+                if (i == argc || argv[i][0] == '\0') {
+                    CERR_CSTR(DINITCTL_APPNAME ": --socket-path/-p should be followed by socket path\n");
+
+                    return 1;
+                }
+                ha_string_assign_cstr(&control_socket_str, argv[i]);
+            }
+            else if (strcmp(argv[i], "--use-passed-cfd") == 0) {
+                use_passed_cfd = true;
+            }
+            else if (strcmp(argv[i], "--from") == 0) {
+                if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+                    ++i;
+                    if (i == argc || argv[i][0] == '\0') {
+                        CERR_CSTR(DINITCTL_APPNAME ": --from should be followed by a service name\n");
+
+                        return 1;
+                    }
+                    service_name = argv[i];
+                }
+                else {
+                    cmdline_error = true;
+                    break;
+                }
+            }
+            else if (strcmp(argv[i], "--force") == 0 || strcmp(argv[i], "-f") == 0) {
+                if (command == CTL_CMD_STOP_SERVICE || command == CTL_CMD_RESTART_SERVICE) {
+                    do_force = true;
+                }
+                else {
+                    cmdline_error = true;
+                    break;
+                }
+            }
+            else if (strcmp(argv[i], "--clear") == 0) {
+                if (command == CTL_CMD_CAT_LOG) {
+                    catlog_clear = true;
+                }
+                else {
+                    cmdline_error = true;
+                    break;
+                }
+            }
+            else if (strcmp(argv[i], "--list") == 0 || strcmp(argv[i], "-l") == 0) {
+                if (command == CTL_CMD_SIG_SEND) {
+                    show_siglist = true;
+                }
+                else {
+                    cmdline_error = true;
+                    break;
+                }
+            }
+            else if (strcmp(argv[i], "--services-dir") == 0 || strcmp(argv[i], "-d") == 0) {
+                if (++i < argc && argv[i][0] != '\0') {
+                    service_dir_opt_add(&service_dir_opts, argv[i]);
+                }
+                else {
+                    CERR_CSTR(DINITCTL_APPNAME ": '--services-dir' (-d) requires an argument\n");
+
+                    return 1;
+                }
+            }
+            else if (strcmp(argv[i], "--offline") == 0 || strcmp(argv[i], "-o") == 0) {
+                offline = true;
+            }
+            else {
+                CERR_CSTR(DINITCTL_APPNAME ": unrecognized/invalid option: ");
+                CERR(argv[i]);
+                CERR_CSTR(" (use --help for help)\n");
+
+                return 1;
+            }
+        }
+        else if (command == CTL_CMD_NONE) {
+            if (strcmp(argv[i], "start") == 0) {
+                command = CTL_CMD_START_SERVICE; 
+            }
+            else if (strcmp(argv[i], "wake") == 0) {
+                command = CTL_CMD_WAKE_SERVICE;
+            }
+            else if (strcmp(argv[i], "stop") == 0) {
+                command = CTL_CMD_STOP_SERVICE;
+            }
+            else if (strcmp(argv[i], "restart") == 0) {
+                command = CTL_CMD_RESTART_SERVICE;
+            }
+            else if (strcmp(argv[i], "release") == 0) {
+                command = CTL_CMD_RELEASE_SERVICE;
+            }
+            else if (strcmp(argv[i], "unpin") == 0) {
+                command = CTL_CMD_UNPIN_SERVICE;
+            }
+            else if (strcmp(argv[i], "unload") == 0) {
+                command = CTL_CMD_UNLOAD_SERVICE;
+            }
+            else if (strcmp(argv[i], "reload") == 0) {
+                command = CTL_CMD_RELOAD_SERVICE;
+            }
+            else if (strcmp(argv[i], "list") == 0) {
+                command = CTL_CMD_LIST_SERVICES;
+            }
+            else if (strcmp(argv[i], "status") == 0) {
+                command = CTL_CMD_SERVICE_STATUS;
+            }
+            else if (strcmp(argv[i], "is-started") == 0) {
+                command = CTL_CMD_IS_STARTED;
+            }
+            else if (strcmp(argv[i], "is-failed") == 0) {
+                command = CTL_CMD_IS_FAILED;
+            }
+            else if (strcmp(argv[i], "shutdown") == 0) {
+                command = CTL_CMD_SHUTDOWN;
+            }
+            else if (strcmp(argv[i], "add-dep") == 0) {
+                command = CTL_CMD_ADD_DEPENDENCY;
+            }
+            else if (strcmp(argv[i], "rm-dep") == 0) {
+                command = CTL_CMD_RM_DEPENDENCY;
+            }
+            else if (strcmp(argv[i], "enable") == 0) {
+                command = CTL_CMD_ENABLE_SERVICE;
+            }
+            else if (strcmp(argv[i], "disable") == 0) {
+                command = CTL_CMD_DISABLE_SERVICE;
+            }
+            else if (strcmp(argv[i], "setenv") == 0) {
+                command = CTL_CMD_SETENV;
+            }
+            else if (strcmp(argv[i], "unsetenv") == 0) {
+                command = CTL_CMD_UNSETENV;
+            }
+            else if (strcmp(argv[i], "trigger") == 0) {
+                command = CTL_CMD_SET_TRIGGER;
+            }
+            else if (strcmp(argv[i], "untrigger") == 0) {
+                command = CTL_CMD_UNSET_TRIGGER;
+            }
+            else if (strcmp(argv[i], "catlog") == 0) {
+                command = CTL_CMD_CAT_LOG;
+            }
+            else if (strcmp(argv[i], "signal") == 0) {
+                command = CTL_CMD_SIG_SEND;
+            }
+            else {
+                CERR_CSTR(DINITCTL_APPNAME ": unrecognized command: ");
+                CERR(argv[i]);
+                CERR_CSTR(" (use --help for help)\n");
+
+                return 1;
+            }
+        }
+        else {
+            // service name / other non-option
+            if (argv[i][0] == '\0') {
+                CERR_CSTR(DINITCTL_APPNAME ": Invalid empty argument\n");
+
+                return 1;
+            }
+            if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
+                if (!dep_type_set) {
+                    if (strcmp(argv[i], "need") == 0 || strcmp(argv[i], "regular") == 0) {
+                        dep_type = DT_REGULAR;
+                    }
+                    else if (strcmp(argv[i], "milestone") == 0) {
+                        dep_type = DT_MILESTONE;
+                    }
+                    else if (strcmp(argv[i], "waits-for") == 0) {
+                        dep_type = DT_WAITS_FOR;
+                    }
+                    else {
+                        cmdline_error = true;
+                        break;
+                    }
+                    dep_type_set = true;
+                }
+                else if (service_name == NULL) {
+                    service_name = argv[i];
+                }
+                else if (to_service_name == NULL) {
+                    to_service_name = argv[i];
+                }
+                else {
+                    cmdline_error = true;
+                    break;
+                }
+            }
+            else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+                if (to_service_name != NULL) {
+                    cmdline_error = true;
+                    break;
+                }
+                to_service_name = argv[i];
+            }
+            else if (command == CTL_CMD_SIG_SEND) {
+                if (!show_siglist) {
+                    if (ha_string_empty(&sigstr)) {
+                        ha_string_assign_cstr(&sigstr, argv[i]);
+                    }
+                    else if (service_name == NULL) {
+                        service_name = argv[i];
+                    }
+                    else {
+                        cmdline_error = true;
+                    }
+                }
+                else {
+                    cmdline_error = true;
+                }
+            }
+            else {
+                *(void **)dvec_push_back(&cmd_args) = argv[i];
+            }
+        }
+    }
+    
+    // Additional argument checks/processing for various commands:
+
+    if (command == CTL_CMD_NONE && !show_help) {
+        cmdline_error = true;
+    }
+    else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+        cmdline_error |= (to_service_name == NULL);
+    }
+    else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
+        // Handle (UN)SETENV specially, since it needs arguments but they are not service names
+        if ((cmd_args.count == 0)) {
+            cmdline_error = true;
+        }
+    }
+    else if (command == CTL_CMD_SIG_SEND) {
+        if (show_siglist) {
+            if (ha_string_empty(&sigstr)) {
+                command = CTL_CMD_SIG_LIST;
+            }
+            else {
+                cmdline_error = true;
+            }
+        }
+        else {
+            if (ha_string_empty(&sigstr)) {
+                CERR_CSTR(DINITCTL_APPNAME ": signal number/name must be specified\n");
+
+                return 1;
+            }
+            if (service_name == NULL) {
+                CERR_CSTR(DINITCTL_APPNAME ": service name must be specified\n");
+
+                return 1;
+            }
+            sig_num = signal_name_to_number(ha_string_cstr(&sigstr));
+            if (sig_num <= 0) {
+                // (0 actually means "none"/"NONE", but we'll just fall through and error out when
+                // it fails to parse as an integer)
+                char *pos;
+                sig_num = (int)strtol(ha_string_cstr(&sigstr), &pos, 10);
+                if (ha_string_length(&sigstr) != (size_t)(pos - ha_string_cstr(&sigstr))) {
+                    CERR_CSTR(DINITCTL_APPNAME ": '");
+                    stream_ha_string(stderr, &sigstr);
+                    CERR_CSTR("' is not a valid signal name/number");
+                    CERR_NL();
+                    return 1;
+                }
+            }
+        }
+    }
+    else {
+        bool no_service_cmd = (command == CTL_CMD_LIST_SERVICES
+                              || command == CTL_CMD_SHUTDOWN
+                              || command == CTL_CMD_SIG_LIST);
+        if (no_service_cmd) {
+            if (!(cmd_args.count == 0)) {
+                cmdline_error = true;
+            }
+        }
+        else {
+            if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
+                if (!dep_type_set || service_name == NULL || to_service_name == NULL) {
+                    cmdline_error = true;
+                }
+            }
+            else if ((cmd_args.count == 0)) {
+                cmdline_error = true;
+            }
+            else {
+                // No command can currently accept more than one service argument:
+                if (cmd_args.count > 1) {
+                    cmdline_error = true;
+                }
+                service_name = (*(void * *)dvec_get(&cmd_args, 0));
+            }
+        }
+    }
+
+    if (show_help) {
+        COUT(DINITCTL_APPNAME ":   control Dinit services\n"
+          "\n"
+          "Usage:\n"
+          "    " DINITCTL_APPNAME " [options] status <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] is-started <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] is-failed <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] start [options] <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] stop [options] <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] restart [options] <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] wake [options] <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] release [options] <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] unpin <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] unload <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] reload <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] list\n"
+          "    " DINITCTL_APPNAME " [options] shutdown\n"
+          "    " DINITCTL_APPNAME " [options] add-dep <type> <from-service> <to-service>\n"
+          "    " DINITCTL_APPNAME " [options] rm-dep <type> <from-service> <to-service>\n"
+          "    " DINITCTL_APPNAME " [options] enable [--from <from-service>] <to-service>\n"
+          "    " DINITCTL_APPNAME " [options] disable [--from <from-service>] <to-service>\n"
+          "    " DINITCTL_APPNAME " [options] trigger <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] untrigger <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] setenv [name[=value] ...]\n"
+          "    " DINITCTL_APPNAME " [options] unsetenv [name ...]\n"
+          "    " DINITCTL_APPNAME " [options] catlog <service-name>\n"
+          "    " DINITCTL_APPNAME " [options] signal <signal> <service-name>\n"
+          "\n"
+          "Note: An activated service continues running when its dependents stop.\n"
+          "\n"
+          "General options:\n"
+          "  --help           : show this help\n"
+          "  -s, --system     : control system daemon (default if run as root)\n"
+          "  -u, --user       : control user daemon\n"
+          "  --quiet          : suppress output (except errors)\n"
+          "  --socket-path <path>, -p <path>\n"
+          "                   : specify socket for communication with daemon\n"
+          "  --use-passed-cfd : use the socket file descriptor identified by the DINIT_CS_FD\n"
+          "                     environment variable to communicate with the dinit daemon\n"
+          "  -o, --offline    : do not contact running dinit daemon\n"
+          "  -d, --services-dir <dir>\n"
+          "                   : specify directory for service definitions (offline mode)\n"
+          "\n"
+          "Command options:\n"
+          "  --no-wait        : don't wait for service startup/shutdown to complete\n"
+          "  --pin            : pin the service in the requested state\n"
+          "  --force          : force stop even if dependents will be affected\n"
+          "  -l, --list       : (signal) list supported signals\n");
+
+        return 0;
+    }
+
+    if (cmdline_error) {
+        CERR_CSTR(DINITCTL_APPNAME ": Invalid command line.\n"
+                "Try '" DINITCTL_APPNAME " --help' for more information.\n");
+
+        return 1;
+    }
+    
+    // SIG_LIST doesn't need a control socket connection so handle it specially.
+    if (command == CTL_CMD_SIG_LIST) {
+        return signal_list();
+    }
+
+    dinit_conn_t dinit_conn_storage;
+    dinit_conn_t *dinit_conn = &dinit_conn_storage;
+
+    if (offline) {
+        if (command != CTL_CMD_ENABLE_SERVICE && command != CTL_CMD_DISABLE_SERVICE) {
+            CERR_CSTR(DINITCTL_APPNAME ": offline mode (--offline/-o) not supported for this command\n");
+
+            return 1;
+        }
+
+        service_dir_opt_build_paths(&service_dir_opts, !user_dinit);
+        if (env_file == NULL && !user_dinit) {
+            env_file = "/etc/dinit/environment";
+        }
+
+        if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+            return enable_disable_service(dinit_conn, &service_dir_opts, service_name, to_service_name,
+                    command == CTL_CMD_ENABLE_SERVICE, env_file, verbose);
+        }
+    }
+
+    // Begin the real work: connect to dinit
+
+    signal(SIGPIPE, SIG_IGN);
+    
+    int socknum = -1;
+
+    if (use_passed_cfd) {
+        socknum = get_passed_cfd();
+        if (socknum == -1) {
+            use_passed_cfd = false;
+        }
+    }
+
+    bool user_specified_cs_path = false;
+
+    if (!use_passed_cfd) {
+        // Locate control socket
+        if (!ha_string_empty(&control_socket_str)) {
+            control_socket_path = ha_string_cstr(&control_socket_str);
+            user_specified_cs_path = true;
+        }
+        else {
+            control_socket_path = get_default_socket_path(user_dinit);
+            if (control_socket_path == NULL) {
+                CERR_CSTR(DINITCTL_APPNAME ": cannot determine control socket directory (set "
+                        "XDG_RUNTIME_DIR or HOME, check /etc/passwd file, or specify socket path "
+                        "via -p)\n");
+
+                return 1;
+            }
+        }
+    }
+    
+    if (!use_passed_cfd) {
+        socknum = connect_to_daemon(control_socket_path);
+        if (socknum < 0) {
+            int conn_errno = errno;
+            CERR_CSTR(DINITCTL_APPNAME ": connecting to socket: ");
+            CERR_CSTR(control_socket_path);
+            CERR_CSTR(": ");
+            CERR_CSTR(strerror(conn_errno));
+            CERR_CSTR("\n");
+            if (user_dinit && conn_errno == ENOENT && !user_specified_cs_path) {
+                /* Common enough that users don't realise they need a user instance
+                 * running in order to control it, so elaborate a little. */
+                CERR_CSTR(DINITCTL_APPNAME ": perhaps no user instance is running?\n");
+            }
+            return 1;
+        }
+    }
+
+    if (socknum < 0) {
+        CERR_CSTR(DINITCTL_APPNAME ": no control socket descriptor (DINIT_CS_FD)\n");
+        return 1;
+    }
+
+    dinit_conn->fd = socknum;
+        cpbuffer_init(&dinit_conn->buffer, CPBUFFER_SIZE);
+
+        // Start by querying protocol version:
+        uint16_t daemon_protocol_ver = check_protocol_version(MIN_CP_VERSION, MAX_CP_VERSION,
+                &dinit_conn->buffer, dinit_conn->fd);
+        dinit_conn->protocol_version = daemon_protocol_ver;
+
+        if (command == CTL_CMD_UNPIN_SERVICE) {
+            return unpin_service(dinit_conn, service_name, verbose);
+        }
+        else if (command == CTL_CMD_UNLOAD_SERVICE) {
+            return unload_service(dinit_conn, service_name, verbose);
+        }
+        else if (command == CTL_CMD_RELOAD_SERVICE) {
+            return reload_service(dinit_conn, service_name, verbose);
+        }
+        else if (command == CTL_CMD_LIST_SERVICES) {
+            return list_services(dinit_conn, daemon_protocol_ver);
+        }
+        else if (command == CTL_CMD_SERVICE_STATUS || command == CTL_CMD_IS_STARTED
+                || command == CTL_CMD_IS_FAILED) {
+            return service_status(dinit_conn, service_name, command, daemon_protocol_ver, verbose);
+        }
+        else if (command == CTL_CMD_SHUTDOWN) {
+            return shutdown_dinit(dinit_conn, verbose);
+        }
+        else if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
+            return add_remove_dependency(dinit_conn, command == CTL_CMD_ADD_DEPENDENCY,
+                    service_name, to_service_name, dep_type, verbose);
+        }
+        else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+            // If only one service specified, assume that we enable for 'boot' service:
+            if (daemon_protocol_ver < 3) {
+                // We need QUERYSERVICEDSCDIR
+                return 1;
+            }
+            return enable_disable_service(dinit_conn, &service_dir_opts, service_name, to_service_name,
+                    command == CTL_CMD_ENABLE_SERVICE, env_file, verbose);
+        }
+        else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
+            return do_setenv(dinit_conn, &cmd_args, command == CTL_CMD_UNSETENV);
+        }
+        else if (command == CTL_CMD_SET_TRIGGER || command == CTL_CMD_UNSET_TRIGGER) {
+            if (daemon_protocol_ver < 2) {
+                return 1;
+            }
+            return trigger_service(dinit_conn, service_name, (command == CTL_CMD_SET_TRIGGER));
+        }
+        else if (command == CTL_CMD_CAT_LOG) {
+            if (daemon_protocol_ver < 2) {
+                return 1;
+            }
+            return cat_service_log(dinit_conn, service_name, catlog_clear);
+        }
+        else if (command == CTL_CMD_SIG_SEND) {
+            if (daemon_protocol_ver < 2) {
+                return 1;
+            }
+            return signal_send(dinit_conn, service_name, sig_num);
+        }
+        else {
+            return start_stop_service(dinit_conn, service_name, command, do_pin, do_force,
+                    wait_for_service, ignore_unstarted, verbose);
+        }
+    
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    return dinitctl_main(argc, argv);
+}
+
+static const char *describe_state(bool stopped)
+{
+    return stopped ? "stopped" : "started";
+}
+
+static const char *describe_verb(bool stop)
+{
+    return stop ? "stop" : "start";
+}
+
+// Get the description of an execution stage, guarding against invalid stage codes.
+static const char *get_exec_stage_descr(unsigned launch_stage)
+{
+    if (launch_stage >= ARRAY_SIZE(exec_stage_descriptions)
+            || exec_stage_descriptions[launch_stage] == NULL) {
+        return "Unknown";
+    }
+    else {
+        return exec_stage_descriptions[launch_stage];
+    }
+
+}
+
+// Load a service: issue load command, wait for reply.
+// Parameters:
+//   dinit_conn - details of the connection to dinit server process
+//   name - the name of the service to load
+//   handle - where to store the handle of the loaded service
+//   state - where to store the state of the loaded service (may be null).
+//   write_error - whether to write an error message if the service can't be loaded
+// Returns:
+//   True on success, false on error (with error message output if write_error is true).
+static bool load_service(dinit_conn_t *dinit_conn, const char *name, handle_t *handle,
+        service_state_t *state, bool write_error)
+{
+    // Load 'to' service:
+    if (issue_load_service(dinit_conn->fd, name, false)) {
+        return false;
+    }
+
+    wait_for_reply(&dinit_conn->buffer, dinit_conn->fd);
+
+    if (check_load_reply(dinit_conn, handle, state, write_error) != 0) {
+        return false;
+    }
+
+    return true;
+}
+
+// Get the service name for a given handle, by querying the daemon.
+static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
+{
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char) CP_CMD_QUERYSERVICENAME);
+    mb_append_char(&m, (char) 0);
+    mb_append_handle(&m, handle);
+
+    write_all_x(socknum, m.data, m.len);
+
+    wait_for_reply(rbuffer, socknum);
+
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICENAME) {
+        return NULL;
+    }
+
+    // 1 byte reserved
+    // uint16_t size
+    fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint16_t));
+    uint16_t namesize;
+    cpbuffer_extract(rbuffer, &namesize, 2, sizeof(uint16_t));
+    cpbuffer_consume(rbuffer, 2 + sizeof(uint16_t));
+
+    ha_string_t name;
+    ha_string_init(&name);
+    ha_string_init(&name);
+
+    size_t remaining = namesize;
+    while (remaining > 0) {
+        if (cpbuffer_get_length(rbuffer) == 0) {
+            if (!fill_some(rbuffer, socknum)) {
+                ha_string_free(&name);
+                return NULL;
+            }
+        }
+        size_t to_use = cpbuffer_get_length(rbuffer) < remaining ? cpbuffer_get_length(rbuffer) : remaining;
+        ha_string_append_parts(&name, cpbuffer_get_ptr(rbuffer, 0), to_use);
+        cpbuffer_consume(rbuffer, to_use);
+        remaining -= to_use;
+    }
+
+    return ha_string_cstr(&name);
+}
+
+static void print_termination_details_status(int exit_status)
+{
+    
+    if (WIFSIGNALED(exit_status)) {
+        COUT_CSTR("signalled - signal ");
+
+        COUT(WTERMSIG(exit_status));
+
+    }
+    else if (WIFEXITED(exit_status)) {
+        COUT_CSTR("exited - status ");
+
+        COUT(WEXITSTATUS(exit_status));
+
+    }
+    else {
+        COUT_CSTR("unknown reason");
+
+    }
+}
+
+static void print_termination_details_siginfo(int exit_si_code, int exit_si_status)
+{
+    
+    if (exit_si_code == CLD_KILLED) {
+        COUT_CSTR("signalled - signal ");
+
+        COUT(exit_si_status);
+
+    }
+    else if (exit_si_code == CLD_EXITED) {
+        COUT_CSTR("exited - status ");
+
+        COUT(exit_si_status);
+
+    }
+    else {
+        COUT_CSTR("unknown reason");
+
+    }
+}
+
+// Print reason for start failure.
+static void print_failure_details(stopped_reason_t stop_reason, uint16_t launch_stage,
+        int exit_status, int exit_si_code, int exit_si_status)
+{
+    
+    switch (stop_reason) {
+        case SRD_DEPFAILED:
+            COUT("Reason: a dependency of the service failed to start. "
+                    "Check dinit log.\n");
+
+            break;
+        case SRD_TIMEDOUT:
+            COUT_CSTR("Reason: start timed out.\n");
+
+            break;
+        case SRD_EXECFAILED:
+            COUT_CSTR("Reason: execution of service process failed:\n");
+
+            COUT_CSTR("        Stage: ");
+            COUT(get_exec_stage_descr(launch_stage));
+            COUT_CSTR("\n");
+
+            COUT_CSTR("        Error: ");
+            COUT(strerror(exit_status));
+            COUT_CSTR("\n");
+
+            break;
+        case SRD_FAILED:
+            COUT_CSTR("Reason: service process terminated before ready: ");
+
+            if (exit_si_code != 0 || exit_si_status != 0) {
+                print_termination_details_siginfo(exit_si_code, exit_si_status);
+            }
+            else {
+                print_termination_details_status(exit_status);
+            }
+            COUT_CSTR("\n");
+
+            break;
+        default:
+            COUT_CSTR("Reason unknown/unrecognised. Check dinit log.\n");
+
+    }
+}
+
+// Process a SERVICEEVENT[5] packet if it is related to the specified service handle, and
+// optionally report the service status to the user (verbose == true). The caller must ensure that
+// a complete packet of type SERVICEEVENT[5] is present in the buffer before calling. The size of
+// the packet should be provided as pktlen.
+//
+// Returns 0 if the service started (do_stop == false) or stopped (do_stop == true), 1 if
+// start/stop was cancelled or failed, -1 when the service event is not related to given service
+// handle or does not correspond to a start (or stop) or failure.
+static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t handle,
+        const char *service_name, bool do_stop, bool verbose)
+{
+    
+    // earlier versions do not include status info, the size in that case is
+    // base_pkt_size:
+    const unsigned base_pkt_size = 2 + sizeof(handle_t) + 1;
+    if (pktlen < base_pkt_size) {
+        return 1;
+    }
+
+    // version 5 packets include extended staus info:
+    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5 && pktlen < (base_pkt_size + STATUS_BUFFER5_SIZE)) {
+        return 1;
+    }
+
+    service_event_t completion_event;
+    service_event_t cancelled_event;
+    if (do_stop) {
+        completion_event = SEVT_STOPPED;
+        cancelled_event = SEVT_STOPCANCELLED;
+    }
+    else {
+        completion_event = SEVT_STARTED;
+        cancelled_event = SEVT_STARTCANCELLED;
+    }
+
+    handle_t ev_handle;
+    cpbuffer_extract(rbuffer, (char *)&ev_handle, 2, sizeof(ev_handle));
+    service_event_t event = (service_event_t)(cpbuffer_get_char(rbuffer, 2 + sizeof(ev_handle)));
+    if (ev_handle == handle) {
+        if (event == completion_event) {
+            if (verbose) {
+                COUT_CSTR("Service '");
+                COUT(service_name);
+                COUT_CSTR("' ");
+                COUT(describe_state(do_stop));
+                COUT_CSTR(".\n");
+
+            }
+            cpbuffer_consume(rbuffer, pktlen);
+            return 0;
+        }
+        else if (event == cancelled_event) {
+            if (verbose) {
+                COUT_CSTR("Service '");
+                COUT(service_name);
+                COUT_CSTR("' ");
+                COUT(describe_verb(do_stop));
+                COUT_CSTR(" cancelled.\n");
+
+            }
+            cpbuffer_consume(rbuffer, pktlen);
+            return 1;
+        }
+        else if (!do_stop && event == SEVT_FAILEDSTART) {
+            if (verbose) {
+                COUT_CSTR("Service '");
+                COUT(service_name);
+                COUT_CSTR("' failed to start.\n");
+
+                if (pktlen >= base_pkt_size + STATUS_BUFFER_SIZE) {
+                    uint16_t launch_stage;
+                    cpbuffer_extract(rbuffer, (char *)&launch_stage, base_pkt_size + 4,
+                                    sizeof(uint16_t));
+
+                    stopped_reason_t stop_reason = (stopped_reason_t)(cpbuffer_get_char(rbuffer, base_pkt_size + 3));
+                    int exit_status;
+                    int exit_si_code = 0;
+                    int exit_si_status = 0;
+                    cpbuffer_extract(rbuffer, (char *)&exit_status, base_pkt_size + 6, sizeof(exit_status));
+                    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5) {
+                        exit_si_code = exit_status;
+                        cpbuffer_extract(rbuffer, (char *)&exit_si_status,
+                                base_pkt_size + 6 + sizeof(exit_si_code), sizeof(exit_si_status));
+                    }
+
+                    print_failure_details(stop_reason, launch_stage, exit_status, exit_si_code, exit_si_status);
+                }
+            }
+            cpbuffer_consume(rbuffer, pktlen);
+            return 1;
+        }
+    }
+    cpbuffer_consume(rbuffer, pktlen);
+    return -1;
+}
+
+// Wait for a service to reached stopped (do_stop == true) or started (do_stop == false) state.
+// Returns 0 if the service started/stopped, 1 if start/stop was cancelled or failed.
+static int wait_service_state(dinit_conn_t *dinit_conn, handle_t handle,
+        const char *service_name, bool do_stop, bool verbose)
+{
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    // Wait until service started:
+    int r = cpbuffer_fill_to(rbuffer, socknum, 2);
+    while (r > 0) {
+        if (cpbuffer_get_char(rbuffer, 0) >= 100) {
+            unsigned pktlen = (unsigned char) cpbuffer_get_char(rbuffer, 1);
+            fill_buffer_to(rbuffer, socknum, pktlen);
+
+            if ((CP_INFO_SERVICEEVENT == (cp_info_t)cpbuffer_get_char(rbuffer, 0) || CP_INFO_SERVICEEVENT5 == (cp_info_t)cpbuffer_get_char(rbuffer, 0))) {
+                int ret = process_service_event(rbuffer, pktlen, handle, service_name, do_stop, verbose);
+                if (ret >= 0) {
+                    return ret;
+                }
+            }
+            else {
+                cpbuffer_consume(rbuffer, pktlen);
+            }
+
+            r = cpbuffer_fill_to(rbuffer, socknum, 2);
+        }
+        else {
+            // Not an information packet?
+            return 1;
+        }
+    }
+
+    if (r == -1) {
+        perror(DINITCTL_APPNAME ": read");
+    }
+    else {
+        return 1;
+    }
+
+    return 1;
+}
+
+// Start/stop/restart a service
+static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name, ctl_cmd command,
+        bool do_pin, bool do_force, bool wait_for_service, bool ignore_unstarted, bool verbose)
+{
+        
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    bool do_stop = (command == CTL_CMD_STOP_SERVICE || command == CTL_CMD_RELEASE_SERVICE);
+
+    service_state_t state;
+    handle_t handle;
+    
+    if (command != CTL_CMD_RESTART_SERVICE && command != CTL_CMD_STOP_SERVICE
+            && command != CTL_CMD_RELEASE_SERVICE) {
+        ignore_unstarted = false;
+    }
+
+    if (!load_service(dinit_conn, service_name, &handle, &state, !ignore_unstarted)) {
+        return ignore_unstarted ? 0 : 1;
+    }
+
+    service_state_t wanted_state = do_stop ? SS_STOPPED : SS_STARTED;
+    cp_cmd_t pcommand;
+    switch (command) {
+        case CTL_CMD_STOP_SERVICE:
+        case CTL_CMD_RESTART_SERVICE:  // stop, and then start
+            pcommand = CP_CMD_STOPSERVICE;
+            break;
+        case CTL_CMD_RELEASE_SERVICE:
+            pcommand = CP_CMD_RELEASESERVICE;
+            break;
+        case CTL_CMD_START_SERVICE:
+            pcommand = CP_CMD_STARTSERVICE;
+            break;
+        case CTL_CMD_WAKE_SERVICE:
+            pcommand = CP_CMD_WAKESERVICE;
+            break;
+        default:
+            // can't get here (hopefully)
+            pcommand = CP_CMD_STOPSERVICE;
+    }
+
+    if (dinit_conn->protocol_version >= 6 && !do_stop) {
+        // Check the service description file hasn't changed. We need to first locate said file,
+        // then stat it to find the modification time, and compare that with the modification time
+        // according to dinit.
+
+        struct stat sdf_statbuf;
+
+        ha_string_t sd_dir;
+        ha_string_init(&sd_dir);
+        ha_string_assign_cstr(&sd_dir, get_service_description_dir(socknum, rbuffer, handle));
+        const char *end_name_ptr = strip_service_arg(service_name);
+        ha_string_append_char(&sd_dir, '/');
+        ha_string_append_parts(&sd_dir, service_name, (size_t)((end_name_ptr) - (service_name)));
+
+        if (stat(ha_string_cstr(&sd_dir), &sdf_statbuf) == 0) {
+            // Success; now we need to query dinit's own record of the modification time, then
+            // compare and warn if there is a difference.
+
+            // Get modification time via SERVICESTATUS6 request:
+            char status_req_id = (char)CP_CMD_SERVICESTATUS6;
+            unsigned status_buf_size = STATUS_BUFFER6_SIZE;
+
+            membuf_t m;
+    mb_init(&m);
+        mb_append_char(&m, status_req_id);
+    mb_append_handle(&m, handle);
+
+            write_all_x(socknum, m.data, m.len);
+
+            wait_for_reply(rbuffer, socknum);
+            if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+                CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+                return 1;
+            }
+            cpbuffer_consume(rbuffer, 1);
+
+            fill_buffer_to(rbuffer, socknum, status_buf_size + 1 /* reserved */);
+            cpbuffer_consume(rbuffer, 1); // reserved byte
+
+            struct timespec dinit_sdf_time;
+            cpbuffer_extract(rbuffer, &dinit_sdf_time, STATUS_BUFFER5_SIZE, sizeof(dinit_sdf_time));
+
+            const struct timespec *file_time = get_timespec(&sdf_statbuf);
+
+            if (dinit_sdf_time.tv_sec != file_time->tv_sec
+                    || dinit_sdf_time.tv_nsec != file_time->tv_nsec) {
+                CERR_CSTR(DINITCTL_APPNAME);
+                CERR(": warning: service description may have changed;"
+                        " use '" DINITCTL_APPNAME " reload ");
+                CERR(service_name);
+                CERR_CSTR("' to apply changes.\n");
+
+            }
+
+            cpbuffer_consume(rbuffer, STATUS_BUFFER6_SIZE);
+        }
+    }
+
+    observed_states_t seen_states;
+    observed_states_init(&seen_states);
+
+    // Need to issue command (eg STOPSERVICE/STARTSERVICE)
+    // We'll do this regardless of the current service state / target state, since issuing
+    // start/stop also sets or clears the "explicitly started" flag on the service.
+    // (For other commands we could potentially avoid sending the command if we had more
+    // information about the service state, but it doesn't seem worth the effort to implement
+    // that optimisation).
+    {
+        char flags = (do_pin ? 1 : 0) | ((pcommand == CP_CMD_STOPSERVICE && !do_force) ? 2 : 0);
+        if (command == CTL_CMD_RESTART_SERVICE) {
+            flags |= (4 | 128); // restart, pre-ack
+        }
+
+        membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char) pcommand);
+    mb_append_char(&m, flags);
+    mb_append_handle(&m, handle);
+
+        write_all_x(socknum, m.data, m.len);
+
+        wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
+        cp_rply_t reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
+        cpbuffer_consume(rbuffer, 1); // consume header
+
+        if (reply_pkt_h == CP_RPLY_PREACK) {
+            // We should consider state changes seen only after the PREACK (i.e. between the
+            // PREACK and the main reply):
+            seen_states.started = false;
+            seen_states.stopped = false;
+            seen_states.failed_start = false;
+
+            // PREACK will be followed by a 2nd reply, get that now:
+            wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
+            reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
+            cpbuffer_consume(rbuffer, 1);
+        }
+
+        if (reply_pkt_h == CP_RPLY_ALREADYSS) {
+            bool already = (state == wanted_state);
+            if (verbose) {
+                if (command == CTL_CMD_RESTART_SERVICE) {
+                    COUT_CSTR("Service restarted.\n");
+
+                }
+                else {
+                    COUT_CSTR("Service ");
+                    COUT((already ? "(already) " : ""));
+                    COUT(describe_state(do_stop));
+                    COUT_CSTR(".\n");
+
+                }
+            }
+            return 0; // success!
+        }
+        if (reply_pkt_h == CP_RPLY_PINNEDSTARTED) {
+            CERR_CSTR(DINITCTL_APPNAME ": cannot stop service '");
+            CERR(service_name);
+            CERR_CSTR("' as it is pinned started\n");
+
+            return 1;
+        }
+        if (reply_pkt_h == CP_RPLY_PINNEDSTOPPED) {
+            CERR_CSTR(DINITCTL_APPNAME ": cannot start service '");
+            CERR(service_name);
+            CERR_CSTR("' as it is pinned stopped\n");
+
+            return 1;
+        }
+        if (reply_pkt_h == CP_RPLY_DEPENDENTS && pcommand == CP_CMD_STOPSERVICE) {
+            CERR_CSTR(DINITCTL_APPNAME ": cannot stop service '");
+            CERR(service_name);
+            CERR_CSTR("' due to the following dependents:\n");
+
+            if (command != CTL_CMD_RESTART_SERVICE) {
+                CERR_CSTR("(only direct dependents are listed. Exercise caution before using '--force' !!)\n");
+
+            }
+            // size_t number, N * handle_t handles
+            size_t number;
+            cpbuffer_fill_to(rbuffer, socknum, sizeof(number));
+            cpbuffer_extract(rbuffer, &number, 0, sizeof(number));
+            cpbuffer_consume(rbuffer, sizeof(number));
+            dinit_vector_t handles;
+    /* etype=handle_t */
+    dvec_init(&handles, sizeof(handle_t));
+            dvec_reserve(&handles, number);
+            for (size_t i = 0; i < number; i++) {
+                handle_t handle;
+                cpbuffer_fill_to(rbuffer, socknum, sizeof(handle_t));
+                cpbuffer_extract(rbuffer, &handle, 0, sizeof(handle));
+                *(handle_t *)dvec_push_back(&handles) = handle;
+                cpbuffer_consume(rbuffer, sizeof(handle));
+            }
+            // Print the directly affected dependents:
+            CERR_CSTR(" ");
+
+            for (size_t i = 0; i < handles.count; i++) {
+                handle_t handle = *(handle_t *)dvec_get(&handles, i);
+                CERR_CSTR(" ");
+                { char *__sn = get_service_name(dinit_conn, handle); if (__sn) { CERR(__sn); free(__sn); } }
+            }
+            CERR_CSTR("\n");
+
+            return 1;
+        }
+        if (reply_pkt_h == CP_RPLY_NAK && command == CTL_CMD_RESTART_SERVICE) {
+            if (ignore_unstarted) {
+                if (verbose) {
+                    COUT_CSTR("Service '");
+                    COUT(service_name);
+                    COUT_CSTR("' is not currently started.\n");
+
+                }
+                return 0;
+            }
+            CERR_CSTR(DINITCTL_APPNAME ": cannot restart service; service not started.\n");
+
+            return 1;
+        }
+        if (reply_pkt_h == CP_RPLY_NAK && command == CTL_CMD_WAKE_SERVICE) {
+            CERR_CSTR(DINITCTL_APPNAME ": service has no active dependents, cannot wake.\n");
+
+            return 1;
+        }
+        if (reply_pkt_h == CP_RPLY_SHUTTINGDOWN) {
+            CERR_CSTR(DINITCTL_APPNAME ": cannot start/restart/wake service, shutdown is in progress.\n");
+
+            return 1;
+        }
+        if (reply_pkt_h != CP_RPLY_ACK) {
+            CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+            return 1;
+        }
+    }
+
+    if (!wait_for_service) {
+        if (verbose) {
+            COUT_CSTR("Issued ");
+            COUT(describe_verb(do_stop));
+            COUT_CSTR(" command successfully for service '");
+            COUT(service_name);
+            COUT_CSTR("'.\n");
+
+        }
+        return 0;
+    }
+
+    if (command == CTL_CMD_RESTART_SERVICE) {
+        // for restart we want to display both "stopped" and "started" statuses
+        if (seen_states.stopped) {
+            if (verbose) {
+                COUT_CSTR("Service '");
+                COUT(service_name);
+                COUT_CSTR("' stopped.\n");
+
+            }
+        }
+        else if (wait_service_state(dinit_conn, handle, service_name, true, verbose) != 0) {
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (seen_states.started) {
+        if (verbose) {
+            COUT_CSTR("Service '");
+            COUT(service_name);
+            COUT_CSTR("' started.\n");
+
+        }
+    }
+    else if (seen_states.failed_start) {
+        if (verbose) {
+            COUT_CSTR("Service '");
+            COUT(service_name);
+            COUT_CSTR("' failed to start.\n");
+
+            print_failure_details(seen_states.stop_reason, 0 /* not applicable */,
+                    seen_states.exit_status, seen_states.exit_si_code, seen_states.exit_si_status);
+        }
+    }
+    return wait_service_state(dinit_conn, handle, service_name, do_stop, verbose);
+}
+
+// Issue a "load service" command (LOADSERVICE), without waiting for
+// a response. Returns 1 on failure (with error logged), 0 on success.
+static int issue_load_service(int socknum, const char *service_name, bool find_only)
+{
+    // Build request buffer:
+    size_t srvname_len_st = strlen(service_name);
+    if (srvname_len_st > UINT16_MAX) {
+        CERR_CSTR(DINITCTL_APPNAME ": service name too long.\n");
+
+        return 1;
+    }
+    srvname_len_t srvname_len = srvname_len_st;
+
+    int bufsize = 3 + srvname_len;
+    char *buf = (char *)malloc(bufsize);
+    if (!buf) {
+        CERR_CSTR(DINITCTL_APPNAME ": out of memory.\n");
+        return 1;
+    }
+
+    buf[0] = (char)(find_only ? CP_CMD_FINDSERVICE : CP_CMD_LOADSERVICE);
+    memcpy(buf + 1, &srvname_len, sizeof(srvname_len));
+    memcpy(buf + 3, service_name, srvname_len);
+
+    // Issue request:
+    write_all_x(socknum, buf, bufsize);
+    free(buf);
+    return 0;
+}
+
+// Check that a "load service" reply was received, and that the requested service was found.
+//   state_p may be null.
+static int check_load_reply(dinit_conn_t *dinit_conn, handle_t *handle_p,
+        service_state_t *state_p, bool write_error)
+{
+            
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    cp_rply_t reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
+    if (reply_pkt_h == CP_RPLY_SERVICERECORD) {
+        fill_buffer_to(rbuffer, socknum, 2 + sizeof(*handle_p));
+        cpbuffer_extract(rbuffer, (char *) handle_p, 2, sizeof(*handle_p));
+        if (state_p) *state_p = (service_state_t)(cpbuffer_get_char(rbuffer, 1));
+        //target_state = (service_state_t)(cpbuffer_get_char(rbuffer, 2 + sizeof(handle)));
+        cpbuffer_consume(rbuffer, 3 + sizeof(*handle_p));
+        return 0;
+    }
+    else if (reply_pkt_h == CP_RPLY_NOSERVICE) {
+        if (write_error) {
+            CERR_CSTR(DINITCTL_APPNAME ": failed to find service description.\n");
+
+            CERR_CSTR(DINITCTL_APPNAME ": check service description file exists / service name spelling.\n");
+
+        }
+        return 1;
+    }
+    else if (reply_pkt_h == CP_RPLY_SERVICE_DESC_ERR) {
+        if (write_error) {
+            CERR_CSTR(DINITCTL_APPNAME ": error in service description.\n");
+
+            CERR_CSTR(DINITCTL_APPNAME ": try '" DINIT_CHECK_APPNAME " <service-name>' or check log"
+                    " for more information.\n");
+
+        }
+        return 1;
+    }
+    else if (reply_pkt_h == CP_RPLY_SERVICE_LOAD_ERR) {
+        if (write_error) {
+            CERR_CSTR(DINITCTL_APPNAME ": error loading service (or dependency of service).\n");
+
+            CERR_CSTR(DINITCTL_APPNAME ": try '" DINIT_CHECK_APPNAME " <service-name>' or check log"
+                    " for more information.\n");
+
+        }
+        return 1;
+    }
+    else {
+        return 1;
+    }
+}
+
+static int unpin_service(dinit_conn_t *dinit_conn, const char *service_name, bool verbose)
+{
+        
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    handle_t handle;
+    
+    if (!load_service(dinit_conn, service_name, &handle, NULL, true)) {
+        return 1;
+    }
+    
+    // Issue UNPIN command.
+    {
+        membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char)CP_CMD_UNPINSERVICE);
+    mb_append_handle(&m, handle);
+
+        write_all_x(socknum, m.data, m.len);
+        
+        wait_for_reply(rbuffer, socknum);
+        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+            CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+            return 1;
+        }
+        cpbuffer_consume(rbuffer, 1);
+    }
+
+    if (verbose) {
+        COUT_CSTR("Service '");
+        COUT(service_name);
+        COUT_CSTR("' unpinned.\n");
+
+    }
+    return 0;
+}
+
+static int unload_service(dinit_conn_t *dinit_conn, const char *service_name, bool verbose)
+{
+        
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    if (issue_load_service(socknum, service_name, true) == 1) {
+        return 1;
+    }
+
+    wait_for_reply(rbuffer, socknum);
+
+    handle_t handle;
+
+    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
+        CERR_CSTR(DINITCTL_APPNAME ": service not loaded.\n");
+
+        return 1;
+    }
+
+    if (check_load_reply(dinit_conn, &handle, NULL, true) != 0) {
+        return 1;
+    }
+
+    // Issue UNLOAD command.
+    {
+        membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char)CP_CMD_UNLOADSERVICE);
+    mb_append_handle(&m, handle);
+
+        write_all_x(socknum, m.data, m.len);
+
+        wait_for_reply(rbuffer, socknum);
+        if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+            CERR_CSTR(DINITCTL_APPNAME ": could not unload service; service not stopped, or is a"
+                    " dependency of another service.\n");
+
+            return 1;
+        }
+        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+            CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+            return 1;
+        }
+        cpbuffer_consume(rbuffer, 1);
+    }
+
+    if (verbose) {
+        COUT_CSTR("Service '");
+        COUT(service_name);
+        COUT_CSTR("' unloaded.\n");
+
+    }
+    return 0;
+}
+
+static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bool verbose)
+{
+        
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    if (issue_load_service(socknum, service_name, true) == 1) {
+        return 1;
+    }
+
+    wait_for_reply(rbuffer, socknum);
+
+    handle_t handle;
+
+    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
+        cpbuffer_consume(rbuffer, 1);
+        // If the service isn't loaded yet at all, just do a basic load:
+        if (issue_load_service(socknum, service_name, false) == 1) {
+            return 1;
+        }
+
+        wait_for_reply(rbuffer, socknum);
+
+        if (check_load_reply(dinit_conn, &handle, NULL, true) != 0) {
+            return 1;
+        }
+
+        if (verbose) {
+            COUT_CSTR("Service '");
+            COUT(service_name);
+            COUT_CSTR("' reloaded.\n");
+
+        }
+        return 0;
+    }
+
+    if (check_load_reply(dinit_conn, &handle, NULL, true) != 0) {
+        return 1;
+    }
+
+    // Issue RELOAD command.
+    {
+        membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char)CP_CMD_RELOADSERVICE);
+    mb_append_handle(&m, handle);
+
+        write_all_x(socknum, m.data, m.len);
+
+        wait_for_reply(rbuffer, socknum);
+        if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+            CERR_CSTR(DINITCTL_APPNAME ": could not reload service; service in wrong state,"
+                    " incompatible change, or bad service description.\n");
+
+            return 1;
+        }
+        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+            CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+            return 1;
+        }
+        cpbuffer_consume(rbuffer, 1);
+    }
+
+    if (verbose) {
+        COUT_CSTR("Service '");
+        COUT(service_name);
+        COUT_CSTR("' reloaded.\n");
+
+    }
+    return 0;
+}
+
+static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
+{
+            
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    char cmdbuf[] = { (char)CP_CMD_LISTSERVICES };
+    if (proto_version >= 5) {
+        cmdbuf[0] = (char)CP_CMD_LISTSERVICES5;
+    }
+    write_all_x(socknum, cmdbuf, 1);
+
+    unsigned status_buffer_size = proto_version < 5 ? STATUS_BUFFER_SIZE : STATUS_BUFFER5_SIZE;
+
+    wait_for_reply(rbuffer, socknum);
+    while (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_SVCINFO) {
+        // Packet: SVCINFO (1), name length (1), status buffer (STATUS_BUFFER_SIZE), name (N)
+        int hdrsize = 2 + status_buffer_size;
+        fill_buffer_to(rbuffer, socknum, hdrsize);
+        unsigned name_len = (unsigned char)cpbuffer_get_char(rbuffer, 1);
+        service_state_t current = (service_state_t)(cpbuffer_get_char(rbuffer, 2));
+        service_state_t target = (service_state_t)(cpbuffer_get_char(rbuffer, 3));
+
+        int console_flags = cpbuffer_get_char(rbuffer, 4);
+        bool has_console = (console_flags & 2) != 0;
+        bool waiting_console = (console_flags & 1) != 0;
+        bool was_skipped = (console_flags & 4) != 0;
+        bool marked_active = (console_flags & 8) != 0;
+        bool has_pid = (console_flags & 16) != 0;
+
+        stopped_reason_t stop_reason = (stopped_reason_t)(cpbuffer_get_char(rbuffer, 5));
+
+        pid_t service_pid;
+        int exit_status;
+        int exit_si_code;
+        int exit_si_status;
+        if (has_pid) {
+            // 8 = SVCINFO (1) + name length (1)
+            //                 + current state (1) + target state (1) + flags (1)
+            //                 + stop reason (1) + exec failure stage (2)
+            cpbuffer_extract(rbuffer, (char *)&service_pid, 8, sizeof(service_pid));
+        }
+        else {
+            if (proto_version < 5) {
+                cpbuffer_extract(rbuffer, (char *)&exit_status, 8, sizeof(exit_status));
+            }
+            else {
+                cpbuffer_extract(rbuffer, (char *)&exit_si_code, 8, sizeof(exit_si_code));
+                cpbuffer_extract(rbuffer, (char *)&exit_si_status, 8 + sizeof(exit_si_code), sizeof(exit_si_status));
+            }
+        }
+
+        fill_buffer_to(rbuffer, socknum, name_len + hdrsize);
+
+        char *name_ptr = cpbuffer_get_ptr(rbuffer, hdrsize);
+        unsigned clength = ((cpbuffer_get_contiguous_length(rbuffer, name_ptr)) < (name_len) ? (cpbuffer_get_contiguous_length(rbuffer, name_ptr)) : (name_len));
+
+        ha_string_t name;
+        ha_string_init(&name);
+        ha_string_assign_parts(&name, name_ptr, clength);
+        ha_string_append_parts(&name, cpbuffer_get_buf_base(rbuffer), name_len - clength);
+
+        COUT_CSTR("[");
+
+
+        // [ ] if marked active; otherwise, { } if target state is STARTED
+        //  +  if started, 's' if skipped, space otherwise
+        char lbracket = target == SS_STARTED ? '{' : ' ';
+        char rbracket = target == SS_STARTED ? '}' : ' ';
+        COUTC((marked_active ? '[' : lbracket));
+
+        if (current == SS_STARTED) {
+            COUTC((was_skipped ? 's' : '+'));
+
+        }
+        else {
+            COUTC(' ');
+
+        }
+        COUTC((marked_active ? ']' : rbracket));
+
+        
+        if (current == SS_STARTING) {
+            COUT_CSTR("<<");
+
+        }
+        else if (current == SS_STOPPING) {
+            COUT_CSTR(">>");
+
+        }
+        else {
+            COUT_CSTR("  ");
+
+        }
+        
+        COUTC((target == SS_STOPPED ? '{' : ' '));
+
+        if (current == SS_STOPPED) {
+            bool did_fail = false;
+            if (stop_reason == SRD_TERMINATED) {
+                if (proto_version < 5) {
+                    if (!WIFEXITED(exit_status) || WEXITSTATUS(exit_status) != 0) {
+                        did_fail = true;
+                    }
+                }
+                else {
+                    did_fail = (exit_si_code != CLD_EXITED) || (exit_si_status != 0);
+                }
+            }
+            else {
+                did_fail = (stop_reason != SRD_NORMAL);
+            }
+
+            COUTC((did_fail ? 'X' : '-'));
+
+        }
+        else {
+            COUTC(' ');
+
+        }
+        COUTC((target == SS_STOPPED ? '}' : ' '));
+
+
+        COUT_CSTR("] ");
+        stream_ha_string(stdout, &name);
+
+
+        if (current != SS_STOPPED && has_pid) {
+            COUT_CSTR(" (pid: ");
+            COUT(service_pid);
+            COUT_CSTR(")");
+
+        }
+        
+        if (current == SS_STOPPED && stop_reason == SRD_TERMINATED) {
+            if (proto_version < 5) {
+                if (WIFEXITED(exit_status)) {
+                    COUT_CSTR(" (exit status: ");
+                    COUT(WEXITSTATUS(exit_status));
+                    COUT_CSTR(")");
+
+                }
+                else if (WIFSIGNALED(exit_status)) {
+                    COUT_CSTR(" (signal: ");
+                    COUT(WTERMSIG(exit_status));
+                    COUT_CSTR(")");
+
+                }
+            }
+            else {
+                if (exit_si_code == CLD_EXITED) {
+                    COUT_CSTR(" (exit status: ");
+                    COUT(exit_si_status);
+                    COUT_CSTR(")");
+
+                }
+                else if (exit_si_code == CLD_KILLED) {
+                    COUT_CSTR(" (signal: ");
+                    COUT(exit_si_status);
+                    COUT_CSTR(")");
+
+                }
+            }
+        }
+
+        if (has_console) {
+            COUT_CSTR(" (has console)");
+
+        }
+        else if (waiting_console) {
+            COUT_CSTR(" (waiting for console)");
+
+        }
+
+        COUT_CSTR("\n");
+
+
+        cpbuffer_consume(rbuffer, hdrsize + name_len);
+        wait_for_reply(rbuffer, socknum);
+    }
+
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_LISTDONE) {
+        CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
+
+        return 1;
+    }
+
+    return 0;
+}
+
+static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ctl_cmd command,
+        uint16_t proto_version, bool verbose)
+{
+        
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    bool is_status = command == CTL_CMD_SERVICE_STATUS;
+
+    if (issue_load_service(socknum, service_name, true) == 1) {
+        return 1;
+    }
+
+    wait_for_reply(rbuffer, socknum);
+
+    handle_t handle;
+
+    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
+        if (is_status) {
+            CERR_CSTR(DINITCTL_APPNAME ": service not loaded.\n");
+
+        }
+        return 1;
+    }
+
+    if (check_load_reply(dinit_conn, &handle, NULL, is_status) != 0) {
+        return 1;
+    }
+
+    {
+        // Determine the service description path
+        ha_string_t sdf_path;
+        ha_string_init(&sdf_path);
+        ha_string_assign_cstr(&sdf_path, get_service_description_dir(socknum, rbuffer, handle));
+        ha_string_append_char(&sdf_path, '/');
+        ha_string_append_parts(&sdf_path, service_name, (size_t)((strip_service_arg(service_name) - (service_name))));
+
+        // Issue STATUS request
+        char status_req_id = proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
+                : (proto_version == 5 ? (char)CP_CMD_SERVICESTATUS5
+                : (char)CP_CMD_SERVICESTATUS);
+        unsigned status_buf_size = proto_version >= 6 ? STATUS_BUFFER6_SIZE
+                : (proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
+
+        membuf_t m;
+    mb_init(&m);
+        mb_append_char(&m, status_req_id);
+    mb_append_handle(&m, handle);
+
+        write_all_x(socknum, m.data, m.len);
+
+        wait_for_reply(rbuffer, socknum);
+        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+            CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+            return 1;
+        }
+        cpbuffer_consume(rbuffer, 1);
+
+        fill_buffer_to(rbuffer, socknum, status_buf_size + 1 /* reserved */);
+        cpbuffer_consume(rbuffer, 1);
+
+        // Check the service description file hasn't changed. We already located said file, so stat
+        // it to find the modification time, then compare that with the modification time according
+        // to dinit.
+        bool sdf_has_changed = false;
+        if (proto_version >= 6) {
+            struct stat sdf_statbuf;
+            if (stat(ha_string_cstr(&sdf_path), &sdf_statbuf) == 0) {
+                struct timespec dinit_sdf_time;
+                cpbuffer_extract(rbuffer, &dinit_sdf_time, STATUS_BUFFER5_SIZE, sizeof(dinit_sdf_time));
+
+                const struct timespec *file_time = get_timespec(&sdf_statbuf);
+
+                sdf_has_changed = (dinit_sdf_time.tv_sec != file_time->tv_sec
+                        || dinit_sdf_time.tv_nsec != file_time->tv_nsec);
+            }
+        }
+
+        service_state_t current = (service_state_t)(cpbuffer_get_char(rbuffer, 0));
+        service_state_t target = (service_state_t)(cpbuffer_get_char(rbuffer, 1));
+
+        int console_flags = cpbuffer_get_char(rbuffer, 2);
+        bool has_console = (console_flags & 2) != 0;
+        bool waiting_console = (console_flags & 1) != 0;
+        bool was_skipped = (console_flags & 4) != 0;
+        bool marked_active = (console_flags & 8) != 0;
+        bool has_pid = (console_flags & 16) != 0;
+
+        stopped_reason_t stop_reason = (stopped_reason_t)(cpbuffer_get_char(rbuffer, 3));
+
+        pid_t service_pid = -1;
+        int exit_status = 0;
+        int exit_si_code = 0;
+        int exit_si_status = 0;
+        if (has_pid) {
+            // 6 = current state (1) + target state (1) + flags (1)
+            //                       + stop reason (1) + exec failure stage (2)
+            cpbuffer_extract(rbuffer, (char *)&service_pid, 6, sizeof(service_pid));
+        }
+        else {
+            if (proto_version < 5) {
+                cpbuffer_extract(rbuffer, (char *)&exit_status, 6, sizeof(exit_status));
+            }
+            else {
+                cpbuffer_extract(rbuffer, (char *)&exit_si_code, 6, sizeof(exit_si_code));
+                cpbuffer_extract(rbuffer, (char *)&exit_si_status, 6 + sizeof(int), sizeof(exit_si_status));
+            }
+        }
+
+        switch (command) {
+        case CTL_CMD_IS_STARTED:
+        case CTL_CMD_IS_FAILED:
+            if (verbose) {
+                switch (current) {
+                case SS_STOPPED:
+                    COUT_CSTR("STOPPED\n");
+
+                    break;
+                case SS_STARTING:
+                    COUT_CSTR("STARTING\n");
+
+                    break;
+                case SS_STARTED:
+                    COUT_CSTR("STARTED\n");
+
+                    break;
+                case SS_STOPPING:
+                    COUT_CSTR("STOPPING\n");
+
+                }
+            }
+            if (command == CTL_CMD_IS_STARTED) {
+                // return 0 (success) for started
+                return current != SS_STARTED;
+            }
+            // IS_FAILED:
+            // return 0 (success) for specific stopped reasons
+            if (current == SS_STOPPED) {
+                switch (stop_reason) {
+                case SRD_DEPFAILED:
+                case SRD_FAILED:
+                case SRD_EXECFAILED:
+                case SRD_TIMEDOUT:
+                    return 0;
+                default:
+                    break;
+                }
+            }
+            return 1;
+        default:
+            /* status */
+            break;
+        }
+
+        COUT_CSTR("Service: ");
+        COUT(service_name);
+        COUT("\n"
+                "    File: ");
+        stream_ha_string(stdout, &sdf_path);
+
+        if (sdf_has_changed) COUT_CSTR(" (modified since loaded)");
+        COUT_CSTR("\n    State: ");
+
+
+        switch (current) {
+        case SS_STOPPED:
+            COUT_CSTR("STOPPED");
+
+            switch (stop_reason) {
+            case SRD_DEPRESTART:
+                COUT_CSTR(" (dependency restarted)");
+
+                break;
+            case SRD_DEPFAILED:
+                COUT_CSTR(" (dependency failed/terminated)");
+
+                break;
+            case SRD_FAILED:
+                COUT_CSTR(" (failed to start");
+
+                if (proto_version < 5) {
+                    if (exit_status != 0) {
+                        COUT_CSTR("; ");
+
+                        print_termination_details_status(exit_status);
+                    }
+                }
+                else {
+                    if (exit_si_status != 0) {
+                        COUT_CSTR("; ");
+
+                        print_termination_details_siginfo(exit_si_code, exit_si_status);
+                    }
+                }
+                COUT_CSTR(")");
+
+                break;
+            case SRD_EXECFAILED:
+                uint16_t launch_stage;
+                cpbuffer_extract(rbuffer, (char *)&launch_stage, 4, 2);
+                if (exit_status == 0) {
+                    // (Protocol version 5+)
+                    exit_status = exit_si_code;
+                }
+                COUT_CSTR(" (could not be launched)\n");
+
+                COUT_CSTR("        Stage: ");
+                COUT(get_exec_stage_descr(launch_stage));
+                COUT_CSTR("\n");
+
+                COUT_CSTR("        Error: ");
+                COUT(strerror(exit_status));
+
+                break;
+            case SRD_TERMINATED:
+                COUT_CSTR(" (terminated");
+
+                if (proto_version < 5) {
+                    if (exit_status != 0) {
+                        COUT_CSTR("; ");
+
+                        print_termination_details_status(exit_status);
+                    }
+                }
+                else {
+                    if (exit_si_status != 0) {
+                        COUT_CSTR("; ");
+
+                        print_termination_details_siginfo(exit_si_code, exit_si_status);
+                    }
+                }
+                COUT_CSTR(")");
+
+                break;
+            case SRD_TIMEDOUT:
+                COUT_CSTR(" (start timed out)");
+
+                break;
+            case SRD_NORMAL:
+                break;
+            default:
+                break;
+            }
+            break;
+        case SS_STARTING:
+            COUT_CSTR("STARTING");
+
+            if (target == SS_STOPPED) {
+                COUT_CSTR(" (target state: STOPPED)");
+
+            }
+            break;
+        case SS_STARTED:
+            COUT_CSTR("STARTED");
+
+            if (was_skipped) {
+                COUT_CSTR(" (startup skipped)");
+
+            }
+            break;
+        case SS_STOPPING:
+            COUT_CSTR("STOPPING");
+
+            if (target == SS_STARTED) {
+                COUT_CSTR(" (target state: STARTED)");
+
+            }
+            if (proto_version < 5) {
+                if (exit_status != 0) {
+                    COUT_CSTR("(terminated ;");
+
+                    print_termination_details_status(exit_status);
+                    COUT_CSTR(")");
+
+                }
+            }
+            else {
+                if (exit_si_status != 0) {
+                    COUT_CSTR("(terminated ;");
+
+                    print_termination_details_siginfo(exit_si_code, exit_si_status);
+                    COUT_CSTR(")");
+
+                }
+            }
+        }
+        if (has_console) {
+            COUT_CSTR(" (holding console)");
+
+        }
+        if (waiting_console) {
+            COUT_CSTR(" (waiting for console)");
+
+        }
+        COUT_CSTR("\n");
+
+
+        if (target == SS_STARTED) {
+            COUT_CSTR("    Activation: ");
+
+            if (marked_active) {
+                COUT_CSTR("explicitly started\n");
+
+            }
+            else {
+                COUT_CSTR("start due to dependent(s)\n");
+
+            }
+        }
+
+        if (service_pid != -1) {
+            COUT_CSTR("    Process ID: ");
+            COUT(service_pid);
+            COUT_CSTR("\n");
+
+        }
+    }
+
+    return 0;
+}
+
+static int add_remove_dependency(dinit_conn_t *dinit_conn, bool add,
+        const char *service_from, const char *service_to, dependency_type_t dep_type, bool verbose)
+{
+        
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    handle_t from_handle;
+    handle_t to_handle;
+
+    if (!load_service(dinit_conn, service_from, &from_handle, NULL, true)
+            || !load_service(dinit_conn, service_to, &to_handle, NULL, true)) {
+        return 1;
+    }
+
+    if (from_handle == to_handle) {
+        CERR_CSTR(DINITCTL_APPNAME ": can not add/remove a dependency from a service to itself\n");
+
+        return 1;
+    }
+
+    membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, add ? (char)CP_CMD_ADD_DEP : (char)CP_CMD_REM_DEP);
+    mb_append_char(&m, (char)(dep_type));
+    mb_append_handle(&m, from_handle);
+    mb_append_handle(&m, to_handle);
+
+    write_all_x(socknum, m.data, m.len);
+
+    wait_for_reply(rbuffer, socknum);
+
+    // check reply
+    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+        if (add) {
+            CERR_CSTR(DINITCTL_APPNAME ": could not add dependency: circular dependency or wrong state\n");
+
+        }
+        else {
+            CERR_CSTR(DINITCTL_APPNAME ": no such dependency to remove\n");
+
+        }
+        return 1;
+    }
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+        CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
+
+        return 1;
+    }
+
+    if (verbose) {
+        COUT_CSTR("Service '");
+        COUT(service_from);
+        COUT_CSTR("': dependency '");
+        COUT(service_to);
+        COUT_CSTR("' ");
+        COUT((add ? "added" : "removed"));
+        COUT_CSTR("\n");
+
+    }
+
+    return 0;
+}
+
+static int shutdown_dinit(dinit_conn_t *dinit_conn, bool verbose)
+{
+    // TODO support no-wait option.
+        
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char)CP_CMD_SHUTDOWN);
+    mb_append_char(&m, (char)(SDT_HALT));
+
+    write_all_x(socknum, m.data, m.len);
+
+    wait_for_reply(rbuffer, socknum);
+
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+        CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
+
+        return 1;
+    }
+
+    if (verbose) {
+        COUT_CSTR("Shutting down dinit...\n");
+
+    }
+
+    // Now wait for rollback complete, by waiting for the connection to close:
+    while (wait_for_info(rbuffer, socknum)) {
+        cpbuffer_consume(rbuffer, cpbuffer_get_char(rbuffer, 1));
+    }
+
+    if (verbose) {
+        COUT_CSTR("Connection closed.");
+        COUT_NL();
+
+    }
+
+    return 0;
+}
+
+// Strip any service argumentt ('@xxx') from the end of a service name, and return a pointer just-
+// past-the-end of the service name.
+static const char *strip_service_arg(const char *service_name)
+{
+    const char *at_ptr = service_name;
+    while (*at_ptr != '\0' && *at_ptr != '@') ++at_ptr;
+    return at_ptr;
+}
+
+// Find (and open) a service description file in a set of paths, together with the directory in
+// which it was located.
+// Parameters:
+//   svc_name - the name of the service (possibly with '@<argument>' suffix).
+//   paths - the list of paths to search for the service description file.
+//   service_file_path (out) - contains the service description file path on return.
+// Returns:
+//   - The pair {-1, errno} if there was an error opening the service description file, or
+//   - The pair {dir_fd, sdf_fd} on success, where 'dir_fd' is a file descriptor for the parent
+//     directory and 'sdf_fd' is a descriptor for the file itself.
+//   If an SDF is found (whether opened successfully or not) its path will be stored in
+//   'service_file_path'.
+__attribute__((unused)) static struct int_pair find_service_desc(const char *svc_name, const dinit_vector_t *paths,
+        ha_string_t *service_file_path)
+{
+    (void)svc_name;
+    (void)paths;
+    ha_string_clear(service_file_path);
+    return (struct int_pair){-1, ENOENT};
+}
+
+// Scan a service description for the '@meta enable-via' directive, specifying that the service
+// should be enabled "from" another particular service.
+// TODO: service loader dependency not yet converted; stubbed.
+__attribute__((unused)) static char * get_enable_via(const char *service_name, const char *sd_file_name,
+        int sd_fd, int parent_dir_fd, void *resolve_ctx)
+{
+    (void)service_name;
+    (void)sd_file_name;
+    (void)sd_fd;
+    (void)parent_dir_fd;
+    (void)resolve_ctx;
+    return NULL;
+}
+
+// exception for cancelling a service operation
+// (no longer used in C conversion)
+typedef struct service_op_cancel { } service_op_cancel_t;
+
+// Enable/disable a service.
+// TODO: full service-loader integration not yet converted; stubbed.
+/* Read a whole (small) file into memory; returns NULL on error. */
+static char *read_text_file(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return NULL;
+    }
+
+    ha_string_t buf;
+    ha_string_init(&buf);
+
+    char chunk[4096];
+    ssize_t r;
+    while ((r = read(fd, chunk, sizeof(chunk))) > 0) {
+        ha_string_append_parts(&buf, chunk, (size_t)r);
+    }
+    close(fd);
+
+    if (r < 0) {
+        ha_string_free(&buf);
+        return NULL;
+    }
+
+    char *result = strdup(ha_string_cstr(&buf));
+    ha_string_free(&buf);
+    return result;
+}
+
+/* Look up a setting in a service description: returns the trimmed value of the first
+ * matching "setting = value" line, or NULL.  Only used by offline enable/disable, so a
+ * minimal line scanner is sufficient (includes are not followed). */
+static char *find_setting_in_text(const char *text, const char *setting)
+{
+    size_t slen = strlen(setting);
+    const char *p = text;
+
+    while (*p != '\0') {
+        const char *line_end = strchr(p, '\n');
+        size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
+
+        size_t i = 0;
+        while (i < line_len && (p[i] == ' ' || p[i] == '\t')) i++;
+
+        if (i + slen < line_len && strncmp(p + i, setting, slen) == 0) {
+            size_t j = i + slen;
+            while (j < line_len && (p[j] == ' ' || p[j] == '\t')) j++;
+            if (j < line_len && p[j] == '=') {
+                j++;
+                while (j < line_len && (p[j] == ' ' || p[j] == '\t')) j++;
+                size_t vstart = j;
+                while (j < line_len && p[j] != '\r') j++;
+                size_t vend = j;
+                while (vend > vstart && (p[vend - 1] == ' ' || p[vend - 1] == '\t')) vend--;
+                if (vend > vstart) {
+                    if (vend - vstart >= 2 && (p[vstart] == '"' || p[vstart] == '\'')
+                            && p[vend - 1] == p[vstart]) {
+                        vstart++;
+                        vend--;
+                    }
+                    size_t n = vend - vstart;
+                    char *val = malloc(n + 1);
+                    if (val == NULL) return NULL;
+                    memcpy(val, p + vstart, n);
+                    val[n] = '\0';
+                    return val;
+                }
+                return strdup("");
+            }
+        }
+
+        if (!line_end) break;
+        p = line_end + 1;
+    }
+
+    return NULL;
+}
+
+/* Locate a service description file within the configured service directories. */
+static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char *name,
+        char *out_path, size_t out_size)
+{
+    /* A service argument ("name@arg") is not part of the description file name. */
+    char base_name[PATH_MAX];
+    const char *at = strchr(name, '@');
+    if (at != nullptr) {
+        size_t n = (size_t)(at - name);
+        if (n >= sizeof(base_name)) return false;
+        memcpy(base_name, name, n);
+        base_name[n] = '\0';
+        name = base_name;
+    }
+
+    for (size_t i = 0; i < service_dir_opt_get_count(service_dir_opts); i++) {
+        const char *dir = service_dir_opt_get_dir(service_dir_opts, i);
+        open_with_dir_result_t fds = open_with_dir(dir, name, AT_FDCWD);
+        if (fds.file_fd >= 0) {
+            close(fds.file_fd);
+            if (fds.parent_fd >= 0) close(fds.parent_fd);
+            int n = snprintf(out_path, out_size, "%s/%s", dir, name);
+            if (n < 0 || (size_t)n >= out_size) return false;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *service_dir_opts,
+        const char *from, const char *to, bool enable, const char *environment_file, bool verbose)
+{
+    (void)dinit_conn;
+    (void)environment_file;
+
+    if (to == NULL) {
+        CERR_CSTR(DINITCTL_APPNAME ": enable/disable requires a service name\n");
+        return EXIT_FAILURE;
+    }
+
+    char to_path[PATH_MAX];
+    if (!locate_service_desc(service_dir_opts, to, to_path, sizeof(to_path))) {
+        CERR_CSTR(DINITCTL_APPNAME ": could not locate service file for target service '");
+        CERR(to);
+        CERR_CSTR("'\n");
+        return EXIT_FAILURE;
+    }
+
+    /* Which service should the dependency be added to?  Unless given explicitly, this is
+     * the value of the target's 'via' setting, defaulting to "boot". */
+    char *from_alloc = NULL;
+    if (from == NULL) {
+        char *to_text = read_text_file(to_path);
+        if (to_text != NULL) {
+            from_alloc = find_setting_in_text(to_text, "via");
+            free(to_text);
+        }
+        if (from_alloc == NULL || from_alloc[0] == '\0') {
+            free(from_alloc);
+            from_alloc = strdup("boot");
+        }
+        from = from_alloc;
+    }
+
+    char from_path[PATH_MAX];
+    if (!locate_service_desc(service_dir_opts, from, from_path, sizeof(from_path))) {
+        CERR_CSTR(DINITCTL_APPNAME ": could not locate service file for service '");
+        CERR(from);
+        CERR_CSTR("'\n");
+        free(from_alloc);
+        return EXIT_FAILURE;
+    }
+
+    char *from_text = read_text_file(from_path);
+    if (from_text == NULL) {
+        CERR_CSTR(DINITCTL_APPNAME ": could not read service description file '");
+        CERR(from_path);
+        CERR_CSTR("'\n");
+        free(from_alloc);
+        return EXIT_FAILURE;
+    }
+
+    /* A fixed dependency on the target means the enable/disable is meaningless. */
+    static const char *fixed_dep_settings[] = { "depends-on", "waits-for", "depends-ms" };
+    for (size_t i = 0; i < sizeof(fixed_dep_settings) / sizeof(fixed_dep_settings[0]); i++) {
+        char *val = find_setting_in_text(from_text, fixed_dep_settings[i]);
+        if (val != NULL && strcmp(val, to) == 0) {
+            CERR_CSTR(DINITCTL_APPNAME ": there is a fixed dependency to service '");
+            CERR(to);
+            CERR_CSTR("' in the service description of '");
+            CERR(from);
+            CERR_CSTR("'.\n");
+            free(val);
+            free(from_text);
+            free(from_alloc);
+            return EXIT_FAILURE;
+        }
+        free(val);
+    }
+
+    char *waits_for_d = find_setting_in_text(from_text, "waits-for.d");
+    if (waits_for_d == NULL || waits_for_d[0] == '\0') {
+        CERR_CSTR(DINITCTL_APPNAME ": service '");
+        CERR(from);
+        CERR_CSTR("' has no waits-for.d directory specified\n");
+        free(waits_for_d);
+        free(from_text);
+        free(from_alloc);
+        return EXIT_FAILURE;
+    }
+    free(from_text);
+
+    char from_dir[PATH_MAX];
+    snprintf(from_dir, sizeof(from_dir), "%s", from_path);
+    char *slash = strrchr(from_dir, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+    }
+    else {
+        snprintf(from_dir, sizeof(from_dir), ".");
+    }
+
+    char link_path[PATH_MAX];
+    int lp_n = snprintf(link_path, sizeof(link_path), "%s/%s/%s", from_dir, waits_for_d, to);
+    if (lp_n < 0 || (size_t)lp_n >= sizeof(link_path)) {
+        fprintf(stderr, "dinitctl: path too long\n");
+        return 1;
+    }
+
+    struct stat st;
+    bool exists = (lstat(link_path, &st) == 0);
+
+    int result = EXIT_SUCCESS;
+    if (enable) {
+        if (exists) {
+            CERR_CSTR(DINITCTL_APPNAME ": service already enabled.\n");
+            result = EXIT_FAILURE;
+        }
+        else {
+            /* The link target is not important to dinit (the directory entry name is the
+             * dependency name); keep it relative for readability. */
+            /* Link to the description file itself (the argument part "@arg" is not part
+             * of the file name). */
+            char target[PATH_MAX];
+            const char *atpos = strchr(to, '@');
+            if (atpos != NULL) {
+                size_t n = (size_t)(atpos - to);
+                if (n >= sizeof(target) - 3) n = sizeof(target) - 4;
+                target[0] = '.';
+                target[1] = '.';
+                target[2] = '/';
+                memcpy(target + 3, to, n);
+                target[n + 3] = '\0';
+            }
+            else {
+                snprintf(target, sizeof(target), "../%s", to);
+            }
+            if (symlink(target, link_path) != 0) {
+                CERR_CSTR(DINITCTL_APPNAME ": could not create symlink at ");
+                CERR(link_path);
+                CERR_CSTR(": ");
+                CERR_CSTR(strerror(errno));
+                CERR_CSTR("\n");
+                result = EXIT_FAILURE;
+            }
+            else if (verbose) {
+                COUT_CSTR("Service '");
+                COUT(to);
+                COUT_CSTR("' enabled (dependency of '");
+                COUT(from);
+                COUT_CSTR("').\n");
+            }
+        }
+    }
+    else {
+        if (!exists) {
+            CERR_CSTR(DINITCTL_APPNAME ": service not currently enabled\n");
+            result = EXIT_FAILURE;
+        }
+        else if (unlink(link_path) != 0) {
+            CERR_CSTR(DINITCTL_APPNAME ": could not remove dependency link ");
+            CERR(link_path);
+            CERR_CSTR(": ");
+            CERR_CSTR(strerror(errno));
+            CERR_CSTR("\n");
+            result = EXIT_FAILURE;
+        }
+        else if (verbose) {
+            COUT_CSTR("Service '");
+            COUT(to);
+            COUT_CSTR("' disabled.\n");
+        }
+    }
+
+    free(waits_for_d);
+    free(from_alloc);
+    return result;
+}
+
+static int do_setenv(dinit_conn_t *dinit_conn, dinit_vector_t *env_names, bool unset)
+{
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+    const unsigned hdr_len = 1 + sizeof(envvar_len_t);
+
+    for (size_t idx = 0; idx < env_names->count; idx++) {
+        const char *envp = *(const char **)dvec_get(env_names, idx);
+        char buf[CPBUFFER_SIZE];
+        size_t elen = strlen(envp);
+        size_t pos = hdr_len;
+
+        if (pos + elen + 1 >= CPBUFFER_SIZE) {
+            CERR_CSTR(DINITCTL_APPNAME ": environment variable '");
+            CERR(envp);
+            CERR_CSTR("' too long.\n");
+            return 1;
+        }
+
+        buf[0] = (char)CP_CMD_SETENV;
+        memset(buf + 1, 0, sizeof(envvar_len_t));
+        memcpy(buf + pos, envp, elen);
+        pos += elen;
+
+        const char *eq = memchr(envp, '=', elen);
+        if (!eq && !unset) {
+            buf[pos++] = '=';
+            const char *envv = getenv(envp);
+            if (envv) {
+                size_t vlen = strlen(envv);
+                if (pos + vlen >= CPBUFFER_SIZE) {
+                    CERR_CSTR(DINITCTL_APPNAME ": environment variable '");
+                    CERR(envp);
+                    CERR_CSTR("' too long.\n");
+                    return 1;
+                }
+                memcpy(buf + pos, envv, vlen);
+                pos += vlen;
+            }
+        }
+        else if (eq && unset) {
+            CERR_CSTR(DINITCTL_APPNAME ": environment variable '");
+            CERR(envp);
+            CERR_CSTR("' must not contain the '=' sign.\n");
+            return 1;
+        }
+
+        envvar_len_t envvar_len = pos - hdr_len;
+        memcpy(&buf[1], &envvar_len, sizeof(envvar_len));
+
+        write_all_x(socknum, buf, pos);
+        wait_for_reply(rbuffer, socknum);
+        if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_BADREQ) {
+            CERR_CSTR(DINITCTL_APPNAME ": failed to export environment.\n");
+            return 1;
+        }
+        else if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+            return 1;
+        }
+        cpbuffer_consume(rbuffer, 1);
+    }
+
+    return 0;
+}
+
+static int trigger_service(dinit_conn_t *dinit_conn, const char *service_name, bool trigger_value)
+{
+    
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    handle_t handle;
+    if (!load_service(dinit_conn, service_name, &handle, NULL, true)) {
+        return 1;
+    }
+
+    // Issue SET_TRIGGER command.
+    {
+        membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char)CP_CMD_SETTRIGGER);
+    mb_append_handle(&m, handle);
+    mb_append_char(&m, trigger_value);
+
+        write_all_x(socknum, m.data, m.len);
+
+        wait_for_reply(rbuffer, socknum);
+        if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+            CERR_CSTR(DINITCTL_APPNAME ": cannot trigger a service that is not of 'triggered' type.\n");
+
+            return 1;
+        }
+        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+            CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+            return 1;
+        }
+        cpbuffer_consume(rbuffer, 1);
+    }
+
+    return 0;
+}
+
+static int signal_send(dinit_conn_t *dinit_conn, const char *service_name, sig_num_t sig_num)
+{
+    
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    handle_t handle;
+
+    if (!load_service(dinit_conn, service_name, &handle, NULL, true)) {
+        return 1;
+    }
+
+    // Issue SIGNAL command.
+    membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char)CP_CMD_SIGNAL);
+    mb_append_u16(&m, sig_num);
+    mb_append_handle(&m, handle);
+
+    write_all_x(socknum, m.data, m.len);
+
+    wait_for_reply(rbuffer, socknum);
+    cp_rply_t reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
+    if (reply_pkt_h == CP_RPLY_SIGNAL_NOPID) {
+        CERR_CSTR(DINITCTL_APPNAME ": could not get valid PID of service; service is not "
+                "process-based or is in wrong state.\n");
+
+        return 1;
+    }
+    if (reply_pkt_h == CP_RPLY_SIGNAL_BADSIG) {
+        CERR_CSTR(DINITCTL_APPNAME ": provided signal was invalid.\n");
+
+        return 1;
+    }
+    if (reply_pkt_h == CP_RPLY_SIGNAL_KILLERR) {
+        CERR_CSTR(DINITCTL_APPNAME ": failed sending signal to service.\n");
+
+        return 1;
+    }
+    if (reply_pkt_h != CP_RPLY_ACK) {
+        CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+        return 1;
+    }
+    cpbuffer_consume(rbuffer, 1);
+    return 0;
+}
+
+static int signal_list(void)
+{
+    COUT(DINITCTL_APPNAME ": The following signal names are supported:");
+
+    int skip_none = 0;
+    for (size_t i = 0; i < signal_to_int_map_count; i++) {
+        if (skip_none < 2) {
+            skip_none += 1;
+        }
+        else {
+            COUT("\n" DINITCTL_APPNAME ": ");
+
+            char sigpad[16];
+            snprintf(sigpad, sizeof(sigpad), "%-5s", signal_to_int_map[i].name);
+            COUT(sigpad);
+            COUT_CSTR("-> ");
+            COUT(signal_to_int_map[i].number);
+        }
+    }
+    COUT_CSTR("\n");
+
+    return 0;
+}
+
+static int cat_service_log(dinit_conn_t *dinit_conn, const char *service_name, bool do_clear)
+{
+        
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+
+    handle_t handle;
+    if (!load_service(dinit_conn, service_name, &handle, NULL, true)) {
+        return 1;
+    }
+
+    char flags = do_clear ? 1 : 0;
+
+    // Issue CATLOG
+    membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char)CP_CMD_CATLOG);
+    mb_append_char(&m, flags);
+    mb_append_handle(&m, handle);
+
+    write_all_x(socknum, m.data, m.len);
+
+    wait_for_reply(rbuffer, socknum);
+    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+        CERR_CSTR(DINITCTL_APPNAME ": cannot cat log for service not configured to buffer output.\n");
+
+        return 1;
+    }
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICE_LOG) {
+        CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
+        return 1;
+    }
+
+    fill_buffer_to(rbuffer, socknum, 2 + sizeof(unsigned));
+    unsigned bufsize;
+    cpbuffer_extract(rbuffer, &bufsize, 2, sizeof(unsigned));
+    cpbuffer_consume(rbuffer, 2 + sizeof(unsigned));
+
+    // output the log
+    if (bufsize > 0) {
+        fflush(stdout);
+
+
+        bool trailing_nl = false;
+        char output_buf[CPBUFFER_SIZE];
+        while (bufsize > 0) {
+            unsigned l = cpbuffer_get_length(rbuffer);
+            if (l == 0) {
+                fill_buffer_to(rbuffer, socknum, 1);
+            }
+            l = ((cpbuffer_get_length(rbuffer)) < (bufsize) ? (cpbuffer_get_length(rbuffer)) : (bufsize));
+            cpbuffer_extract(rbuffer, output_buf, 0, l);
+            if (write(STDOUT_FILENO, output_buf, l) < 0) {
+                /* Output is going nowhere (closed stdout); nothing to report. */
+            }
+            cpbuffer_consume(rbuffer, l);
+            bufsize -= l;
+            trailing_nl = (output_buf[l - 1] == '\n');
+        }
+
+        if (!trailing_nl) {
+            COUT_CSTR("\n(last line is truncated or incomplete)\n");
+
+        }
+    }
+
+    return 0;
+}
+
+
+/* -------------------------------------------------------------------------
+ * Protocol / socket helper implementations
+ * ------------------------------------------------------------------------- */
+static bool write_all_x(int fd, const void *buf, size_t count)
+{
+    const char *cbuf = (const char *)buf;
+    while (count > 0) {
+        ssize_t r = write(fd, cbuf, count);
+        if (r == -1) { if (errno == EINTR) continue; return false; }
+        cbuf += r; count -= (size_t)r;
+    }
+    return true;
+}
+
+static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength)
+{
+    int r = cpbuffer_fill_to(buf, fd, rlength);
+    if (r <= 0) { if (r == 0) errno = 0; return false; }
+    return true;
+}
+
+static bool fill_some(cpbuffer_t *buf, int fd)
+{
+    int r = cpbuffer_fill(buf, fd);
+    if (r <= 0) { if (r == 0) errno = 0; return false; }
+    return true;
+}
+
+static bool wait_for_reply(cpbuffer_t *rbuffer, int fd)
+{
+    if (!fill_buffer_to(rbuffer, fd, 1)) return false;
+    while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
+        if (!fill_buffer_to(rbuffer, fd, 2)) return false;
+        unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
+        cpbuffer_consume(rbuffer, 1);
+        if (!fill_buffer_to(rbuffer, fd, pktlen)) return false;
+        cpbuffer_consume(rbuffer, pktlen - 1);
+    }
+    return true;
+}
+
+static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle,
+        observed_states_t *seen_states)
+{
+    const unsigned base_pkt_size = 2 + sizeof(handle_t);
+    if (!fill_buffer_to(rbuffer, fd, 1)) return false;
+    while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
+        cp_info_t pkt_type = (cp_info_t)cpbuffer_get_char(rbuffer, 0);
+        if (!fill_buffer_to(rbuffer, fd, 2)) return false;
+        unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
+        cpbuffer_consume(rbuffer, 1);
+        if (!fill_buffer_to(rbuffer, fd, pktlen)) return false;
+        if ((pkt_type == CP_INFO_SERVICEEVENT || pkt_type == CP_INFO_SERVICEEVENT5) && seen_states != NULL) {
+
+            if (pktlen < base_pkt_size) return false;
+            handle_t ev_handle;
+            cpbuffer_extract(rbuffer, &ev_handle, 1, sizeof(ev_handle));
+            service_event_t event = (service_event_t)cpbuffer_get_char(rbuffer, 1 + sizeof(ev_handle));
+            if (ev_handle == handle) {
+                if (event == SEVT_STOPPED) seen_states->stopped = true;
+                if (event == SEVT_STARTED) seen_states->started = true;
+                if (event == SEVT_FAILEDSTART) {
+                    stopped_reason_t stop_reason = (stopped_reason_t)cpbuffer_get_char(rbuffer, base_pkt_size + 2);
+                    seen_states->failed_start = true;
+                    seen_states->stop_reason = stop_reason;
+                    int exit_status;
+                    cpbuffer_extract(rbuffer, &exit_status, base_pkt_size + 5, sizeof(exit_status));
+                    if (pkt_type == CP_INFO_SERVICEEVENT5) {
+                        if (pktlen < base_pkt_size + STATUS_BUFFER5_SIZE) return false;
+                        int exit_si_code = exit_status;
+                        int exit_si_status;
+                        cpbuffer_extract(rbuffer, &exit_si_status,
+                                base_pkt_size + 5 + sizeof(exit_si_code), sizeof(exit_si_status));
+                        seen_states->exit_si_code = exit_si_code;
+                        seen_states->exit_si_status = exit_si_status;
+                    }
+                    seen_states->exit_status = exit_status;
+                }
+            }
+        }
+        cpbuffer_consume(rbuffer, pktlen - 1);
+    }
+    return true;
+}
+
+static bool wait_for_info(cpbuffer_t *rbuffer, int fd)
+{
+    if (!fill_buffer_to(rbuffer, fd, 2)) return false;
+    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) < 100) return false;
+    unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
+    return fill_buffer_to(rbuffer, fd, pktlen);
+}
+
+static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd)
+{
+    char buf[1] = { (char)CP_CMD_QUERYVERSION };
+    if (!write_all_x(fd, buf, 1)) return 0;
+    if (!wait_for_reply(rbuffer, fd)) return 0;
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_CPVERSION) return 0;
+    const size_t rbufsize = 1 + 2 * sizeof(uint16_t);
+    if (!fill_buffer_to(rbuffer, fd, rbufsize)) return 0;
+    uint16_t rminversion, cpversion;
+    cpbuffer_extract(rbuffer, &rminversion, 1, sizeof(uint16_t));
+    cpbuffer_extract(rbuffer, &cpversion, 1 + sizeof(uint16_t), sizeof(uint16_t));
+    cpbuffer_consume(rbuffer, rbufsize);
+    if (rminversion > (uint16_t)maxversion) return 0;
+    if (cpversion < (uint16_t)minversion) return 0;
+    return cpversion;
+}
+
+static int connect_to_daemon(const char *control_socket_path)
+{
+    int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (socknum == -1) return -1;
+    size_t sockaddr_size = offsetof(struct sockaddr_un, sun_path) + strlen(control_socket_path) + 1;
+    struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
+    if (name == NULL) { close(socknum); errno = ENOMEM; return -1; }
+    name->sun_family = AF_UNIX;
+    strcpy(name->sun_path, control_socket_path);
+    int connr = connect(socknum, (struct sockaddr *)name, sockaddr_size);
+    free(name);
+    if (connr == -1) { close(socknum); return -1; }
+    return socknum;
+}
+
+static char *get_default_socket_path(bool user_dinit)
+{
+    const char *sockpath = getenv("DINIT_SOCKET_PATH");
+    if (sockpath != NULL) return strdup(sockpath);
+    if (user_dinit) {
+        const char *rundir = getenv("XDG_RUNTIME_DIR");
+        const char *sockname = "dinitctl";
+        if (rundir == NULL) {
+            sockname = ".dinitctl";
+            rundir = getenv("HOME");
+            if (rundir == NULL) {
+                struct passwd *pwuid_p = getpwuid(getuid());
+                if (pwuid_p != NULL) rundir = pwuid_p->pw_dir;
+            }
+        }
+        if (rundir == NULL) return NULL;
+        size_t len = strlen(rundir) + 1 + strlen(sockname) + 1;
+        char *r = (char *)malloc(len);
+        if (r == NULL) return NULL;
+        snprintf(r, len, "%s/%s", rundir, sockname);
+        return r;
+    }
+    return strdup(SYSCONTROLSOCKET);
+}
+
+static int get_passed_cfd(void)
+{
+    int socknum = -1;
+    char *dinit_cs_fd_env = getenv("DINIT_CS_FD");
+    if (dinit_cs_fd_env != NULL) {
+        char *endptr;
+        long int cfdnum = strtol(dinit_cs_fd_env, &endptr, 10);
+        if (endptr != dinit_cs_fd_env) {
+            socknum = (int)cfdnum;
+            errno = 0;
+            int sock_flags = fcntl(socknum, F_GETFL, 0);
+            if (sock_flags == -1 && errno != 0) {
+                socknum = 0;
+            } else {
+                fcntl(socknum, F_SETFL, sock_flags & ~O_NONBLOCK);
+            }
+        }
+    }
+    return socknum;
+}
+
+static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t length)
+{
+    ha_string_t r;
+    ha_string_init(&r);
+    size_t rb_len = cpbuffer_get_length(rbuffer);
+    if (rb_len >= length) {
+        ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), length);
+        cpbuffer_consume(rbuffer, length);
+        return ha_string_cstr(&r);
+    }
+    ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), rb_len);
+    uint32_t rlen = length - (uint32_t)rb_len;
+    uint32_t clen = 0;
+    while (rlen > 0) {
+        cpbuffer_consume(rbuffer, cpbuffer_get_length(rbuffer));
+        if (!fill_some(rbuffer, socknum)) { ha_string_free(&r); return NULL; }
+        char *bptr = cpbuffer_get_ptr(rbuffer, 0);
+        clen = (uint32_t)cpbuffer_get_length(rbuffer);
+        if (clen > rlen) clen = rlen;
+        ha_string_append_parts(&r, bptr, clen);
+        rlen -= clen;
+    }
+    cpbuffer_consume(rbuffer, clen);
+    return ha_string_cstr(&r);
+}
+
+static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer)
+{
+    char buf[1] = { (char)CP_CMD_QUERY_LOAD_MECH };
+    if (!write_all_x(socknum, buf, 1)) return NULL;
+    if (!wait_for_reply(rbuffer, socknum)) return NULL;
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_LOADER_MECH) return NULL;
+    if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t))) return NULL;
+    if (cpbuffer_get_char(rbuffer, 1) != SSET_TYPE_DIRLOAD) return NULL;
+    uint32_t pktsize;
+    cpbuffer_extract(rbuffer, &pktsize, 2, sizeof(uint32_t));
+    if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t) * 3)) return NULL;
+    uint32_t cwd_len;
+    cpbuffer_extract(rbuffer, &cwd_len, 2 + sizeof(uint32_t) * 2, sizeof(uint32_t));
+    cpbuffer_consume(rbuffer, 2 + sizeof(uint32_t) * 3);
+    pktsize -= 2 + sizeof(uint32_t) * 3;
+    if (cwd_len == 0) return NULL;
+    char *dinit_cwd = read_string_from_buffer(socknum, rbuffer, cwd_len);
+    pktsize -= cwd_len;
+    while (pktsize > 0) {
+        size_t avail = cpbuffer_get_length(rbuffer);
+        if (avail >= pktsize) { cpbuffer_consume(rbuffer, pktsize); pktsize = 0; }
+        else {
+            pktsize -= (uint32_t)avail;
+            cpbuffer_consume(rbuffer, avail);
+            if (!fill_some(rbuffer, socknum)) { free(dinit_cwd); return NULL; }
+        }
+    }
+    return dinit_cwd;
+}
+
+static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle)
+{
+    membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, (char)CP_CMD_QUERYSERVICEDSCDIR);
+    mb_append_char(&m, 0);
+    mb_append_handle(&m, service_handle);
+    if (!write_all_x(socknum, m.data, m.len)) return NULL;
+    if (!wait_for_reply(rbuffer, socknum)) return NULL;
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SVCDSCDIR) return NULL;
+    cpbuffer_consume(rbuffer, 1);
+    if (!fill_buffer_to(rbuffer, socknum, sizeof(uint32_t))) return NULL;
+    uint32_t sdir_len;
+    cpbuffer_extract(rbuffer, &sdir_len, 0, sizeof(uint32_t));
+    cpbuffer_consume(rbuffer, sizeof(uint32_t));
+    ha_string_t result;
+    ha_string_init(&result);
+    ha_string_init(&result);
+    size_t needed = sdir_len;
+    while (needed > 0) {
+        size_t available = cpbuffer_get_length(rbuffer);
+        if (available == 0) {
+            if (!fill_some(rbuffer, socknum)) { ha_string_free(&result); return NULL; }
+            available = cpbuffer_get_length(rbuffer);
+        }
+        size_t to_use = available < needed ? available : needed;
+        ha_string_append_parts(&result, cpbuffer_get_ptr(rbuffer, 0), to_use);
+        cpbuffer_consume(rbuffer, to_use);
+        needed -= to_use;
+    }
+    if (ha_string_empty(&result)) { ha_string_free(&result); return NULL; }
+    if (result.str_data[0] != '/') {
+        char *dinit_cwd = get_daemon_cwd(socknum, rbuffer);
+        if (dinit_cwd == NULL) { ha_string_free(&result); return NULL; }
+        char *combined = combine_paths_cstr(dinit_cwd, result.str_data);
+        free(dinit_cwd);
+        ha_string_free(&result);
+        return combined;
+    }
+    return ha_string_cstr(&result);
+}
+
+static void get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
+{
+    char buf[2] = { (char)CP_CMD_GETALLENV, 0 };
+    if (!write_all_x(csfd, buf, 2)) return;
+    if (!wait_for_reply(rbuffer, csfd)) return;
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ALLENV) return;
+    const size_t allenv_hdr_size = 1 + sizeof(size_t);
+    if (!fill_buffer_to(rbuffer, csfd, allenv_hdr_size)) return;
+    size_t data_size;
+    cpbuffer_extract(rbuffer, &data_size, 1, sizeof(data_size));
+    cpbuffer_consume(rbuffer, allenv_hdr_size);
+    if (data_size == 0) return;
+    if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) return; }
+    ha_string_t env_var;
+    ha_string_init(&env_var);
+    while (data_size > 0) {
+        size_t contig_len = cpbuffer_get_contiguous_length(rbuffer, cpbuffer_get_ptr(rbuffer, 0));
+        size_t check_len = contig_len < data_size ? contig_len : data_size;
+        bool found_nul = false;
+        for (size_t i = 0; i < check_len; i++) {
+            if (cpbuffer_get_char(rbuffer, i) == '\0') {
+                ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), i);
+                cpbuffer_consume(rbuffer, i + 1);
+                data_size -= (i + 1);
+                environment_set_var(menv, ha_string_cstr(&env_var), true);
+                ha_string_clear(&env_var);
+                found_nul = true;
+                break;
+            }
+        }
+        if (found_nul) { if (data_size == 0) break; continue; }
+        ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), check_len);
+        cpbuffer_consume(rbuffer, check_len);
+        data_size -= check_len;
+        if (data_size == 0) break;
+        if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) break; }
+    }
+    ha_string_free(&env_var);
+}
+
+static void service_dir_opt_add(service_dir_opt_t *o, const char *dir)
+{
+    if (o->count == o->cap) {
+        size_t new_cap = o->cap ? o->cap * 2 : 4;
+        char **n = (char **)realloc(o->dirs, new_cap * sizeof(char *));
+        if (n == NULL) return;
+        o->dirs = n; o->cap = new_cap;
+    }
+    o->dirs[o->count++] = strdup(dir);
+}
+
+static void service_dir_opt_build_paths(service_dir_opt_t *o, bool system)
+{
+    /* TODO: replicate original system/user service directory search paths. */
+    (void)o; (void)system;
+}

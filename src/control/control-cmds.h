@@ -1,0 +1,160 @@
+/*
+ * Dinit control command packet types - C23 conversion.
+ */
+#ifndef DINIT_CONTROL_CMDS_H_INCLUDED
+#define DINIT_CONTROL_CMDS_H_INCLUDED 1
+
+#include "control/control-datatypes.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Control protocol versions:
+ * 1 - dinit 0.16 and prior
+ * 2 - dinit 0.17 (adds SETTRIGGER, CATLOG, SIGNAL)
+ * 3 - dinit 0.17.1 (adds QUERYSERVICEDSCDIR)
+ * 4 - dinit 0.18.0 (adds CLOSEHANDLE, GETALLENV)
+ * 5 - dinit 0.19.1
+ * 6 - dinit 0.21.0
+ * 7 - dinit 0.23.0
+ */
+#define DINIT_CP_VERSION 7
+
+/* Requests */
+typedef enum cp_cmd {
+    CP_CMD_QUERYVERSION = 0,
+    CP_CMD_FINDSERVICE = 1,
+    CP_CMD_LOADSERVICE = 2,
+    CP_CMD_STARTSERVICE = 3,
+    CP_CMD_STOPSERVICE = 4,
+    CP_CMD_WAKESERVICE = 5,
+    CP_CMD_RELEASESERVICE = 6,
+    CP_CMD_UNPINSERVICE = 7,
+    CP_CMD_LISTSERVICES = 8,
+    CP_CMD_UNLOADSERVICE = 9,
+    CP_CMD_SHUTDOWN = 10,
+    CP_CMD_ADD_DEP = 11,
+    CP_CMD_REM_DEP = 12,
+    CP_CMD_QUERY_LOAD_MECH = 13,
+    CP_CMD_ENABLESERVICE = 14,
+    CP_CMD_QUERYSERVICENAME = 15,
+    CP_CMD_RELOADSERVICE = 16,
+    CP_CMD_SETENV = 17,
+    CP_CMD_SERVICESTATUS = 18,
+    CP_CMD_SETTRIGGER = 19,
+    CP_CMD_CATLOG = 20,
+    CP_CMD_SIGNAL = 21,
+    CP_CMD_QUERYSERVICEDSCDIR = 22,
+    CP_CMD_CLOSEHANDLE = 23,
+    CP_CMD_GETALLENV = 24,
+    CP_CMD_LISTSERVICES5 = 25,
+    CP_CMD_SERVICESTATUS5 = 26,
+    CP_CMD_LISTENENV = 27,
+    CP_CMD_SERVICESTATUS6 = 28,
+    CP_CMD_ENABLE_SERVICE_V7 = 29,
+    CP_CMD_REM_DEP_V7 = 30
+} cp_cmd_t;
+
+/* Replies */
+typedef enum cp_rply {
+    CP_RPLY_ACK = 50,
+    CP_RPLY_NAK = 51,
+    CP_RPLY_BADREQ = 52,
+    CP_RPLY_OOM = 53,
+    CP_RPLY_SERVICELOADERR = 54,
+    CP_RPLY_SERVICEOOM = 55,
+    CP_RPLY_CPVERSION = 58,
+    CP_RPLY_SERVICERECORD = 59,
+    CP_RPLY_NOSERVICE = 60,
+    CP_RPLY_ALREADYSS = 61,
+    CP_RPLY_SVCINFO = 62,
+    CP_RPLY_LISTDONE = 63,
+    CP_RPLY_LOADER_MECH = 64,
+    CP_RPLY_DEPENDENTS = 65,
+    CP_RPLY_SERVICENAME = 66,
+    CP_RPLY_PINNEDSTOPPED = 67,
+    CP_RPLY_PINNEDSTARTED = 68,
+    CP_RPLY_SHUTTINGDOWN = 69,
+    CP_RPLY_SERVICESTATUS = 70,
+    CP_RPLY_SERVICE_DESC_ERR = 71,
+    CP_RPLY_SERVICE_LOAD_ERR = 72,
+    CP_RPLY_SERVICE_LOG = 73,
+    CP_RPLY_SIGNAL_NOPID = 74,
+    CP_RPLY_SIGNAL_BADSIG = 75,
+    CP_RPLY_SIGNAL_KILLERR = 76,
+    CP_RPLY_SVCDSCDIR = 77,
+    CP_RPLY_ALLENV = 78,
+    CP_RPLY_PREACK = 79
+} cp_rply_t;
+
+/* Information (out-of-band) */
+typedef enum cp_info {
+    CP_INFO_SERVICEEVENT = 100,
+    CP_INFO_SERVICEEVENT5 = 101,
+    CP_INFO_ENVEVENT = 102
+} cp_info_t;
+
+/* Short aliases used internally by the daemon/control code. */
+#define CP_ACK                 CP_RPLY_ACK
+#define CP_NAK                 CP_RPLY_NAK
+#define CP_NAK_OOM             CP_RPLY_OOM
+#define CP_NAK_BAD_COMMAND     CP_RPLY_BADREQ
+#define CP_NAK_BAD_NAME        CP_RPLY_BADREQ
+#define CP_NAK_NOSERVICE       CP_RPLY_NOSERVICE
+#define CP_NAK_BAD_HANDLE      CP_RPLY_BADREQ
+#define CP_NAK_PINNED          CP_RPLY_NAK
+#define CP_NAK_NO_DEPENDENCY   CP_RPLY_NAK
+#define CP_NAK_HAS_DEPENDENTS  CP_RPLY_DEPENDENTS
+#define CP_NAK_NOPID           CP_RPLY_SIGNAL_NOPID
+#define CP_NAK_SIGNAL_BADSIG   CP_RPLY_SIGNAL_BADSIG
+#define CP_NAK_SIGNAL_KILLERR  CP_RPLY_SIGNAL_KILLERR
+#define CP_NAK_UNKNOWN_PACKET_TYPE CP_RPLY_BADREQ
+
+#define CP_NOP                 CP_CMD_QUERYVERSION
+#define CP_FINDSERVICE         CP_CMD_FINDSERVICE
+#define CP_LOADSERVICE         CP_CMD_LOADSERVICE
+#define CP_STARTSERVICE        CP_CMD_STARTSERVICE
+#define CP_STOPSERVICE         CP_CMD_STOPSERVICE
+#define CP_WAKESERVICE         CP_CMD_WAKESERVICE
+#define CP_RELEASESERVICE      CP_CMD_RELEASESERVICE
+#define CP_UNPIN               CP_CMD_UNPINSERVICE
+#define CP_LISTSERVICES        CP_CMD_LISTSERVICES
+#define CP_UNLOADSERVICE       CP_CMD_UNLOADSERVICE
+#define CP_ADDDEPENDENCY       CP_CMD_ADD_DEP
+#define CP_RMDEPENDENCY        CP_CMD_REM_DEP
+#define CP_QUERYLOADMECH       CP_CMD_QUERY_LOAD_MECH
+#define CP_QUERYSERVICENAME    CP_CMD_QUERYSERVICENAME
+#define CP_RELOADSERVICE       CP_CMD_RELOADSERVICE
+#define CP_SETENV              CP_CMD_SETENV
+#define CP_SERVICESTATUS       CP_CMD_SERVICESTATUS
+#define CP_SETTRIGGER          CP_CMD_SETTRIGGER
+#define CP_GETSERVICELOG       CP_CMD_CATLOG
+#define CP_SIGNAL              CP_CMD_SIGNAL
+#define CP_QUERYSERVICEDSCDIR  CP_CMD_QUERYSERVICEDSCDIR
+#define CP_CLOSEHANDLE         CP_CMD_CLOSEHANDLE
+#define CP_GETALLENV           CP_CMD_GETALLENV
+#define CP_LISTSERVICES5       CP_CMD_LISTSERVICES5
+#define CP_SERVICESTATUS5      CP_CMD_SERVICESTATUS5
+#define CP_LISTENENV           CP_CMD_LISTENENV
+#define CP_SERVICESTATUS6      CP_CMD_SERVICESTATUS6
+#define CP_PIN                 CP_CMD_ENABLESERVICE
+
+#define CP_SERVICELIST         CP_RPLY_SVCINFO
+#define CP_SERVICELIST5        CP_RPLY_SVCINFO
+#define CP_SERVICESTATUS_REPLY CP_RPLY_SERVICESTATUS
+#define CP_LOAD_MECHANISM      CP_RPLY_LOADER_MECH
+#define CP_SERVICE_LOG         CP_RPLY_SERVICE_LOG
+
+static inline bool cp_cmd_is_info(unsigned char cmd)
+{
+    /* Note: the packet type arrives as a plain (possibly negative) char in upstream, so a byte
+     * such as 0xff is not an info packet there - it falls through to "invalid command". */
+    return cmd >= CP_INFO_SERVICEEVENT && cmd <= CP_INFO_ENVEVENT;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -1,0 +1,2172 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2017-2024 The dinit authors.
+ * Converted to C23 for the dinit-c23 project.
+ *
+ * service.c - Service management.
+ * See service.h for details.
+ */
+
+#include <string.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <unistd.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
+#include <termios.h>
+
+#include "daemon/dinit.h"
+#include "service/service.h"
+#include "core/dinit-log.h"
+#include <stdio.h>
+#include "core/dinit-util.h"
+#include "service/baseproc-sys.h"
+#include "service/proc-service.h"
+
+/* --------------------------------------------------------------------------
+ * Internal helpers (forward declarations)
+ * -------------------------------------------------------------------------- */
+
+void service_record_started(service_record_t *svc);
+void service_record_stopped(service_record_t *svc);
+void service_record_require(service_record_t *svc);
+void service_record_release(service_record_t *svc, bool issue_stop);
+void service_record_failed_to_start(service_record_t *svc, bool dep_failed,
+        bool immediate_stop);
+static void service_record_dependency_started(service_record_t *svc);
+static void service_record_dependent_stopped(service_record_t *svc);
+static void service_record_all_deps_started(service_record_t *svc);
+static bool service_record_start_check_dependencies(service_record_t *svc);
+static bool service_record_check_deps_started(service_record_t *svc);
+static void service_record_release_dependencies(service_record_t *svc);
+static void service_record_initiate_start(service_record_t *svc);
+static void service_record_do_start(service_record_t *svc);
+void service_record_do_stop(service_record_t *svc, bool with_restart);
+static bool service_record_stop_dependents(service_record_t *svc, bool keep_soft_links,
+        bool restart_deps);
+bool service_record_stop_check_dependents(service_record_t *svc);
+static void service_record_queue_for_console(service_record_t *svc);
+static void service_record_release_console(service_record_t *svc);
+
+static bool ensure_dep_capacity(service_record_t *svc, size_t needed);
+static bool ensure_dependent_capacity(service_record_t *svc, size_t needed);
+static bool ensure_listener_capacity(service_record_t *svc, size_t needed);
+static void remove_dep_at_index(service_record_t *svc, size_t idx);
+static void unlink_dep_at_index(service_record_t *svc, size_t idx);
+
+static bool service_record_default_did_exit_clean(service_record_t *svc)
+{
+    (void)svc;
+    return true;
+}
+
+static bool call_bring_up(service_record_t *svc);
+static void call_bring_down(service_record_t *svc);
+static bool call_can_interrupt_start(service_record_t *svc);
+static bool call_issue_start_interrupt(service_record_t *svc);
+static void call_becoming_inactive(service_record_t *svc);
+
+/* --------------------------------------------------------------------------
+ * Default vtable behaviour for base service_record_t
+ * -------------------------------------------------------------------------- */
+
+static bool service_record_default_bring_up(service_record_t *svc)
+{
+    service_record_started(svc);
+    return true;
+}
+
+static void service_record_default_bring_down(service_record_t *svc)
+{
+    service_record_stopped(svc);
+}
+
+static bool service_record_default_issue_start_interrupt(service_record_t *svc)
+{
+    (void)svc;
+    return true;
+}
+
+bool service_record_default_can_interrupt_start(service_record_t *svc)
+{
+    (void)svc;
+    return false;
+}
+
+void service_record_default_becoming_inactive(service_record_t *svc)
+{
+    (void)svc;
+}
+
+int service_record_default_get_output_pipe_fd(service_record_t *svc)
+{
+    (void)svc;
+    return -1;
+}
+
+void service_record_default_transfer_output_pipe(service_record_t *svc, int *read_fd,
+        int *write_fd)
+{
+    (void)svc;
+    *read_fd = -1;
+    *write_fd = -1;
+}
+
+pid_t service_record_default_get_pid(service_record_t *svc)
+{
+    (void)svc;
+    return -1;
+}
+
+static void service_record_default_destroy(service_record_t *svc)
+{
+    service_record_destroy(svc);
+    free(svc);
+}
+
+/* Vtables for concrete service types. */
+static const service_record_vtable_t service_record_default_vtable = {
+    .bring_up = service_record_default_bring_up,
+    .bring_down = service_record_default_bring_down,
+    .can_interrupt_start = service_record_default_can_interrupt_start,
+    .issue_start_interrupt = service_record_default_issue_start_interrupt,
+    .becoming_inactive = service_record_default_becoming_inactive,
+    .get_output_pipe_fd = service_record_default_get_output_pipe_fd,
+    .transfer_output_pipe = service_record_default_transfer_output_pipe,
+    .get_pid = service_record_default_get_pid,
+    .destroy = service_record_default_destroy,
+    .did_exit_clean = service_record_default_did_exit_clean,
+};
+
+static const service_record_vtable_t placeholder_service_vtable = {
+    .bring_up = service_record_default_bring_up,
+    .bring_down = service_record_default_bring_down,
+    .can_interrupt_start = service_record_default_can_interrupt_start,
+    .issue_start_interrupt = service_record_default_issue_start_interrupt,
+    .becoming_inactive = service_record_default_becoming_inactive,
+    .get_output_pipe_fd = (int (*)(service_record_t *))placeholder_service_get_output_pipe_fd,
+    .transfer_output_pipe = (void (*)(service_record_t *, int *, int *))placeholder_service_transfer_output_pipe,
+    .get_pid = service_record_default_get_pid,
+    .destroy = (void (*)(service_record_t *))placeholder_service_destroy,
+    .did_exit_clean = service_record_default_did_exit_clean,
+};
+
+static const service_record_vtable_t triggered_service_vtable = {
+    .bring_up = (bool (*)(service_record_t *))triggered_service_bring_up,
+    .bring_down = service_record_default_bring_down,
+    .can_interrupt_start = (bool (*)(service_record_t *))triggered_service_can_interrupt_start,
+    .issue_start_interrupt = service_record_default_issue_start_interrupt,
+    .becoming_inactive = service_record_default_becoming_inactive,
+    .get_output_pipe_fd = service_record_default_get_output_pipe_fd,
+    .transfer_output_pipe = service_record_default_transfer_output_pipe,
+    .get_pid = service_record_default_get_pid,
+    .destroy = service_record_default_destroy,
+    .did_exit_clean = service_record_default_did_exit_clean,
+};
+
+static bool call_bring_up(service_record_t *svc)
+{
+    if (svc->vtable && svc->vtable->bring_up) {
+        return svc->vtable->bring_up(svc);
+    }
+    return service_record_default_bring_up(svc);
+}
+
+static void call_bring_down(service_record_t *svc)
+{
+    if (svc->vtable && svc->vtable->bring_down) {
+        svc->vtable->bring_down(svc);
+    }
+    else {
+        service_record_default_bring_down(svc);
+    }
+}
+
+static bool call_can_interrupt_start(service_record_t *svc)
+{
+    if (svc->vtable && svc->vtable->can_interrupt_start) {
+        return svc->vtable->can_interrupt_start(svc);
+    }
+    return service_record_default_can_interrupt_start(svc);
+}
+
+static bool call_issue_start_interrupt(service_record_t *svc)
+{
+    if (svc->vtable && svc->vtable->issue_start_interrupt) {
+        return svc->vtable->issue_start_interrupt(svc);
+    }
+    return service_record_default_issue_start_interrupt(svc);
+}
+
+static void call_becoming_inactive(service_record_t *svc)
+{
+    if (svc->vtable && svc->vtable->becoming_inactive) {
+        svc->vtable->becoming_inactive(svc);
+    }
+    else {
+        service_record_default_becoming_inactive(svc);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Dynamic-array helpers for dependencies / dependents / listeners
+ * -------------------------------------------------------------------------- */
+
+static bool ensure_dep_capacity(service_record_t *svc, size_t needed)
+{
+    if (svc->depends_on_capacity >= needed) {
+        return true;
+    }
+
+    size_t old_cap = svc->depends_on_capacity;
+    size_t new_cap = old_cap ? old_cap * 2 : 4;
+    while (new_cap < needed) {
+        new_cap *= 2;
+    }
+
+    service_dep_t **new_deps = realloc(svc->depends_on, new_cap * sizeof(service_dep_t *));
+    if (new_deps == nullptr) {
+        return false;
+    }
+
+    svc->depends_on = new_deps;
+    svc->depends_on_capacity = new_cap;
+    return true;
+}
+
+static bool ensure_dependent_capacity(service_record_t *svc, size_t needed)
+{
+    if (svc->dependents_capacity >= needed) {
+        return true;
+    }
+    size_t new_cap = svc->dependents_capacity ? svc->dependents_capacity * 2 : 4;
+    while (new_cap < needed) {
+        new_cap *= 2;
+    }
+    service_dep_t **new_deps = realloc(svc->dependents, new_cap * sizeof(service_dep_t *));
+    if (new_deps == nullptr) {
+        return false;
+    }
+    svc->dependents = new_deps;
+    svc->dependents_capacity = new_cap;
+    return true;
+}
+
+static bool ensure_listener_capacity(service_record_t *svc, size_t needed)
+{
+    if (svc->listener_capacity >= needed) {
+        return true;
+    }
+    size_t new_cap = svc->listener_capacity ? svc->listener_capacity * 2 : 4;
+    while (new_cap < needed) {
+        new_cap *= 2;
+    }
+    service_listener_t **new_listeners = realloc(svc->listeners, new_cap * sizeof(service_listener_t *));
+    if (new_listeners == nullptr) {
+        return false;
+    }
+    svc->listeners = new_listeners;
+    svc->listener_capacity = new_cap;
+    return true;
+}
+
+static void remove_dep_at_index(service_record_t *svc, size_t idx)
+{
+    service_dep_t *dep = svc->depends_on[idx];
+    service_record_t *to = dep->to;
+
+    /* Remove the pointer from to->dependents. */
+    for (size_t j = 0; j < to->dependents_count; j++) {
+        if (to->dependents[j] == dep) {
+            memmove(&to->dependents[j], &to->dependents[j + 1],
+                    (to->dependents_count - j - 1) * sizeof(service_dep_t *));
+            to->dependents_count--;
+            break;
+        }
+    }
+
+    if (dep->holding_acq) {
+        dep->holding_acq = false;
+        service_record_release(to, true);
+    }
+
+    memmove(&svc->depends_on[idx], &svc->depends_on[idx + 1],
+            (svc->depends_on_count - idx - 1) * sizeof(service_dep_t *));
+    svc->depends_on_count--;
+    free(dep);
+}
+
+/* Remove a dependency from svc->depends_on (and from its target's dependents
+ * list) without releasing the target. Used when transferring an ordering-only
+ * dependency to another service. */
+static void unlink_dep_at_index(service_record_t *svc, size_t idx)
+{
+    service_dep_t *dep = svc->depends_on[idx];
+    service_record_t *to = dep->to;
+
+    /* Remove the pointer from to->dependents. */
+    for (size_t j = 0; j < to->dependents_count; j++) {
+        if (to->dependents[j] == dep) {
+            memmove(&to->dependents[j], &to->dependents[j + 1],
+                    (to->dependents_count - j - 1) * sizeof(service_dep_t *));
+            to->dependents_count--;
+            break;
+        }
+    }
+
+    memmove(&svc->depends_on[idx], &svc->depends_on[idx + 1],
+            (svc->depends_on_count - idx - 1) * sizeof(service_dep_t *));
+    svc->depends_on_count--;
+    free(dep);
+}
+
+/* --------------------------------------------------------------------------
+ * service_record lifecycle
+ * -------------------------------------------------------------------------- */
+
+void service_record_init(service_record_t *svc, service_set_t *set, const char *name)
+{
+    memset(svc, 0, sizeof(*svc));
+
+    svc->service_name = strdup(name);
+    svc->record_type = ST_PLACEHOLDER;
+    svc->service_state = SS_STOPPED;
+    svc->desired_state = SS_STOPPED;
+    svc->auto_restart = ARM_NEVER;
+    svc->smooth_recovery = false;
+    svc->term_signal = SIGTERM;
+    svc->socket_uid = (uid_t)-1;
+    svc->socket_gid = (gid_t)-1;
+    svc->services = set;
+    svc->vtable = &service_record_default_vtable;
+
+    environment_init(&svc->service_env);
+}
+
+void service_record_init_loading(service_record_t *svc, service_set_t *set, const char *name)
+{
+    service_record_init(svc, set, name);
+    svc->is_loading = true;
+}
+
+void service_record_init_with_deps(service_record_t *svc, service_set_t *set, const char *name,
+        service_type_t record_type, const prelim_dep_t *deplist, size_t deplist_count)
+{
+    service_record_init(svc, set, name);
+    svc->record_type = record_type;
+
+    for (size_t i = 0; i < deplist_count; i++) {
+        if (service_record_add_dep(svc, deplist[i].to, deplist[i].dep_type) == nullptr) {
+            /* Roll back any dependencies already added. */
+            while (svc->depends_on_count > 0) {
+                remove_dep_at_index(svc, svc->depends_on_count - 1);
+            }
+            log_simple(DLOG_ERROR, "Out of memory while adding service dependencies");
+            return;
+        }
+    }
+}
+
+/* Destroy a record through its vtable; the vtable implementation owns the
+ * memory (equivalent to "delete this" in the C++ original). */
+void service_record_destroy_record(service_record_t *svc)
+{
+    if (svc == nullptr) {
+        return;
+    }
+    if (svc->vtable != nullptr && svc->vtable->destroy != nullptr) {
+        svc->vtable->destroy(svc);
+    }
+    else {
+        service_record_destroy(svc);
+        free(svc);
+    }
+}
+
+void service_record_destroy(service_record_t *svc)
+{
+    if (svc == nullptr) {
+        return;
+    }
+
+    environment_free(&svc->service_env);
+
+    free(svc->service_name);
+    free(svc->socket_path);
+    free((void *)svc->service_dsc_dir);
+    free(svc->start_on_completion);
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        free(svc->depends_on[i]);
+    }
+    free(svc->depends_on);
+    free(svc->dependents);
+    free(svc->listeners);
+
+    memset(svc, 0, sizeof(*svc));
+}
+
+/* --------------------------------------------------------------------------
+ * Simple getters / setters
+ * -------------------------------------------------------------------------- */
+
+service_type_t service_record_get_type(service_record_t *svc)
+{
+    return svc->record_type;
+}
+
+service_state_t service_record_get_target_state(const service_record_t *svc)
+{
+    return svc->desired_state;
+}
+
+pid_t service_record_get_pid(service_record_t *svc)
+{
+    return svc->vtable->get_pid(svc);
+}
+
+bool service_record_is_marked_active(service_record_t *svc)
+{
+    return svc->start_explicit;
+}
+
+void service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_dir)
+{
+    free((void *)svc->service_dsc_dir);
+    svc->service_dsc_dir = dsc_dir != nullptr ? strdup(dsc_dir) : nullptr;
+}
+
+const char *service_record_get_service_dsc_dir(service_record_t *svc)
+{
+    return svc->service_dsc_dir;
+}
+
+void service_record_set_environment(service_record_t *svc, const environment_t *env)
+{
+    /* The original C++ code moves the environment object. In C we free the
+     * existing contents and perform a bitwise copy; the caller must not use
+     * the source object afterwards. */
+    environment_free(&svc->service_env);
+    memcpy(&svc->service_env, env, sizeof(environment_t));
+}
+
+void service_record_set_auto_restart(service_record_t *svc, auto_restart_mode_t auto_restart)
+{
+    svc->auto_restart = auto_restart;
+}
+
+void service_record_set_smooth_recovery(service_record_t *svc, bool smooth_recovery)
+{
+    svc->smooth_recovery = smooth_recovery;
+}
+
+void service_record_set_flags(service_record_t *svc, const service_flags_t *flags)
+{
+    svc->onstart_flags = *flags;
+}
+
+service_flags_t service_record_get_flags(service_record_t *svc)
+{
+    return svc->onstart_flags;
+}
+
+void service_record_set_socket_details(service_record_t *svc, const char *socket_path,
+        int socket_perms, uid_t socket_uid, gid_t socket_gid)
+{
+    free(svc->socket_path);
+    svc->socket_path = socket_path != nullptr ? strdup(socket_path) : nullptr;
+    svc->socket_perms = socket_perms;
+    svc->socket_uid = socket_uid;
+    svc->socket_gid = socket_gid;
+}
+
+void service_record_set_chain_to(service_record_t *svc, const char *chain_to)
+{
+    free(svc->start_on_completion);
+    svc->start_on_completion = chain_to != nullptr ? strdup(chain_to) : nullptr;
+}
+
+void service_record_set_log_consumer(service_record_t *svc, process_service_t *consumer)
+{
+    svc->log_consumer = consumer;
+}
+
+process_service_t *service_record_get_log_consumer(service_record_t *svc)
+{
+    return svc->log_consumer;
+}
+
+void service_record_set_failure_conditions(service_record_t *svc, failure_conditions_t conditions)
+{
+    svc->failure_conditions = conditions;
+}
+
+const char *service_record_get_name(const service_record_t *svc)
+{
+    return svc->service_name;
+}
+
+service_state_t service_record_get_state(const service_record_t *svc)
+{
+    return svc->service_state;
+}
+
+stopped_reason_t service_record_get_stop_reason(service_record_t *svc)
+{
+    return svc->stop_reason;
+}
+
+bool service_record_is_waiting_for_console(service_record_t *svc)
+{
+    return svc->waiting_for_console;
+}
+
+bool service_record_has_console(service_record_t *svc)
+{
+    return svc->have_console;
+}
+
+void service_record_set_file_mod_time(service_record_t *svc, struct timespec load_time)
+{
+    svc->sdf_mod_time = load_time;
+}
+
+struct timespec service_record_get_file_mod_time(service_record_t *svc)
+{
+    return svc->sdf_mod_time;
+}
+
+void service_record_get_dependencies(service_record_t *svc, service_dep_t ***out_deps,
+        size_t *out_count)
+{
+    *out_deps = svc->depends_on;
+    *out_count = svc->depends_on_count;
+}
+
+/*
+ * Snapshot a service's dependents. The returned array is a copy owned by the
+ * caller (free() it); the dependency records stay owned by the service. A copy
+ * is required because callers iterate while issuing control replies, which can
+ * add or remove dependencies.
+ */
+/* Take over the dependency links held by a placeholder record.  A placeholder is
+ * what remains of a service after "unload": it keeps the links that other records
+ * still point at (notably the "before" dependencies which are owned by the *other*
+ * service's description).  When the service is loaded again we must reuse those
+ * link objects, otherwise the ordering constraints are silently lost. */
+bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *svc)
+{
+    if (ph == nullptr || svc == nullptr || ph == svc) {
+        return false;
+    }
+
+    if (!ensure_dep_capacity(svc, svc->depends_on_count + ph->depends_on_count)
+            || !ensure_dependent_capacity(svc, svc->dependents_count + ph->dependents_count)) {
+        return false;
+    }
+
+    for (size_t i = 0; i < ph->depends_on_count; i++) {
+        service_dep_t *dep = ph->depends_on[i];
+        dep->from = svc;
+        svc->depends_on[svc->depends_on_count++] = dep;
+    }
+    ph->depends_on_count = 0;
+
+    for (size_t i = 0; i < ph->dependents_count; i++) {
+        service_dep_t *dept = ph->dependents[i];
+        dept->to = svc;
+        svc->dependents[svc->dependents_count++] = dept;
+    }
+    ph->dependents_count = 0;
+
+    /* The placeholder may also own the output pipe of the unloaded service, so that a log
+     * consumer keeps reading across an unload/reload. Move the pipe (and the consumer back
+     * reference) onto the replacement record. */
+    process_service_t *consumer = service_record_get_log_consumer(ph);
+    if (consumer != nullptr) {
+        int read_fd = -1;
+        int write_fd = -1;
+        if (ph->vtable != nullptr && ph->vtable->transfer_output_pipe != nullptr) {
+            ph->vtable->transfer_output_pipe(ph, &read_fd, &write_fd);
+        }
+        if ((read_fd != -1 || write_fd != -1) && svc->vtable != nullptr
+                && svc->vtable->transfer_output_pipe != nullptr) {
+            /* transfer_output_pipe is a symmetric getter/setter pair in this port: reading
+             * with -1 fds hands ownership over. Store them directly when possible. */
+            base_process_service_set_output_pipe_fds((base_process_service_t *)svc,
+                    read_fd, write_fd);
+        }
+        else {
+            if (read_fd != -1) close(read_fd);
+            if (write_fd != -1) close(write_fd);
+        }
+        service_record_set_log_consumer(svc, consumer);
+        process_service_set_consumer_for(consumer, svc);
+        service_record_set_log_consumer(ph, nullptr);
+    }
+
+    return true;
+}
+
+void service_record_get_dependents(service_record_t *svc, service_dep_t ***out_dependents,
+        size_t *out_count)
+{
+    *out_count = 0;
+    *out_dependents = nullptr;
+
+    if (svc->dependents_count == 0) {
+        return;
+    }
+
+    service_dep_t **copy = (service_dep_t **)malloc(
+            svc->dependents_count * sizeof(service_dep_t *));
+    if (copy == nullptr) {
+        return;
+    }
+
+    memcpy(copy, svc->dependents, svc->dependents_count * sizeof(service_dep_t *));
+    *out_dependents = copy;
+    *out_count = svc->dependents_count;
+}
+
+service_dep_t *service_record_add_dep(service_record_t *svc, service_record_t *to,
+        dependency_type_t dep_type)
+{
+    /* Allocate space first so that we never leave a partially-constructed dependency. */
+    if (!ensure_dep_capacity(svc, svc->depends_on_count + 1)) {
+        return nullptr;
+    }
+    if (!ensure_dependent_capacity(to, to->dependents_count + 1)) {
+        return nullptr;
+    }
+
+    service_dep_t *dep = (service_dep_t *)malloc(sizeof(service_dep_t));
+    if (dep == nullptr) {
+        return nullptr;
+    }
+    service_dep_init(dep, svc, to, dep_type);
+    svc->depends_on[svc->depends_on_count++] = dep;
+
+    to->dependents[to->dependents_count++] = dep;
+
+    if (dep_type != DT_BEFORE && dep_type != DT_AFTER) {
+        if (dep_type == DT_REGULAR || dep_type == DT_PREPARED_BY
+                || to->service_state == SS_STARTED || to->service_state == SS_STARTING) {
+            if (svc->service_state == SS_STARTING || svc->service_state == SS_STARTED) {
+                service_record_require(to);
+                dep->holding_acq = true;
+            }
+        }
+    }
+
+    return dep;
+}
+
+bool service_record_rm_dep(service_record_t *svc, service_record_t *to,
+        dependency_type_t dep_type)
+{
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        service_dep_t *dep = svc->depends_on[i];
+        if (dep->to == to && dep->dep_type == dep_type) {
+            remove_dep_at_index(svc, i);
+            return true;
+        }
+    }
+    return false;
+}
+
+void service_record_start_dep(service_record_t *svc, service_dep_t *dep)
+{
+    (void)svc;
+    if (!dep->holding_acq) {
+        service_record_require(dep->to);
+        dep->holding_acq = true;
+    }
+}
+
+unsigned service_record_get_dep_depth(service_record_t *svc)
+{
+    return svc->dep_depth;
+}
+
+void service_record_set_dep_depth(service_record_t *svc, unsigned dep_depth)
+{
+    svc->dep_depth = dep_depth;
+}
+
+/* --------------------------------------------------------------------------
+ * Listener management
+ * -------------------------------------------------------------------------- */
+
+bool service_record_add_listener(service_record_t *svc, service_listener_t *listener)
+{
+    for (size_t i = 0; i < svc->listener_count; i++) {
+        if (svc->listeners[i] == listener) {
+            return true;
+        }
+    }
+    if (!ensure_listener_capacity(svc, svc->listener_count + 1)) {
+        return false;
+    }
+    svc->listeners[svc->listener_count++] = listener;
+    return true;
+}
+
+void service_record_remove_listener(service_record_t *svc, service_listener_t *listener)
+{
+    for (size_t i = 0; i < svc->listener_count; i++) {
+        if (svc->listeners[i] == listener) {
+            memmove(&svc->listeners[i], &svc->listeners[i + 1],
+                    (svc->listener_count - i - 1) * sizeof(service_listener_t *));
+            svc->listener_count--;
+            return;
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Reference / unload helpers
+ * -------------------------------------------------------------------------- */
+
+bool service_record_has_lone_ref(service_record_t *svc, bool check_deps)
+{
+    if (check_deps) {
+        for (size_t i = 0; i < svc->dependents_count; i++) {
+            service_dep_t *dept = svc->dependents[i];
+            if (dept->dep_type != DT_BEFORE && dept->dep_type != DT_AFTER) {
+                return false;
+            }
+        }
+    }
+    return svc->listener_count == 1;
+}
+
+bool service_record_is_unrefd(service_record_t *svc)
+{
+    return svc->depends_on_count == 0 && svc->dependents_count == 0
+            && svc->log_consumer == nullptr;
+}
+
+void service_record_prepare_for_unload(service_record_t *svc)
+{
+    /* Remove all dependencies. */
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        service_dep_t *dep = svc->depends_on[i];
+        service_record_t *dependency = dep->to;
+
+        for (size_t j = 0; j < dependency->dependents_count; j++) {
+            if (dependency->dependents[j] == dep) {
+                memmove(&dependency->dependents[j], &dependency->dependents[j + 1],
+                        (dependency->dependents_count - j - 1) * sizeof(service_dep_t *));
+                dependency->dependents_count--;
+                break;
+            }
+        }
+
+        if (dep->dep_type == DT_AFTER && dependency->record_type == ST_PLACEHOLDER
+                && service_record_is_unrefd(dependency)) {
+            service_set_remove_service(svc->services, dependency);
+            if (dependency->vtable && dependency->vtable->destroy) {
+                dependency->vtable->destroy(dependency);
+            }
+            else {
+                service_record_destroy(dependency);
+            }
+            free(dependency);
+        }
+    }
+    svc->depends_on_count = 0;
+
+    /* Remove all dependents (only expected for "before" ordering links). */
+    for (size_t i = svc->dependents_count; i > 0; i--) {
+        service_dep_t *dept = svc->dependents[i - 1];
+        service_record_t *before_svc = dept->from;
+        size_t idx = 0;
+        for (size_t k = 0; k < before_svc->depends_on_count; k++) {
+            if (before_svc->depends_on[k] == dept) { idx = k; break; }
+        }
+        remove_dep_at_index(before_svc, idx);
+
+        if (before_svc->record_type == ST_PLACEHOLDER && service_record_is_unrefd(before_svc)) {
+            service_set_remove_service(svc->services, before_svc);
+            if (before_svc->vtable && before_svc->vtable->destroy) {
+                before_svc->vtable->destroy(before_svc);
+            }
+            else {
+                service_record_destroy(before_svc);
+            }
+            free(before_svc);
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * State machine
+ * -------------------------------------------------------------------------- */
+
+void service_record_start(service_record_t *svc)
+{
+    if (svc->pinned_stopped) {
+        return;
+    }
+    if (!svc->start_explicit) {
+        svc->required_by++;
+        svc->start_explicit = true;
+    }
+    service_record_do_start(svc);
+}
+
+void service_record_stop(service_record_t *svc, bool bring_down)
+{
+    if (svc->start_explicit) {
+        svc->start_explicit = false;
+        svc->required_by--;
+    }
+
+    if (bring_down || svc->required_by == 0) {
+        svc->desired_state = SS_STOPPED;
+    }
+
+    if (service_record_is_start_pinned(svc)) {
+        return;
+    }
+
+    if (svc->required_by == 0) {
+        bring_down = true;
+        svc->prop_release = !svc->prop_require;
+        if (svc->prop_release) {
+            service_set_add_prop_queue(svc->services, svc);
+        }
+    }
+
+    if (bring_down && svc->service_state != SS_STOPPED) {
+        svc->stop_reason = SRD_NORMAL;
+        service_record_do_stop(svc, false);
+    }
+}
+
+bool service_record_restart(service_record_t *svc)
+{
+    if (svc->service_state == SS_STARTED) {
+        svc->stop_reason = SRD_NORMAL;
+        svc->force_stop = true;
+        service_record_do_stop(svc, true);
+        return true;
+    }
+    return false;
+}
+
+void service_record_forced_stop(service_record_t *svc)
+{
+    if (svc->force_stop) {
+        return;
+    }
+    if (svc->service_state != SS_STOPPED) {
+        svc->force_stop = true;
+        if (!service_record_is_start_pinned(svc)) {
+            svc->prop_stop = true;
+            service_set_add_prop_queue(svc->services, svc);
+        }
+    }
+}
+
+void service_record_pin_start(service_record_t *svc)
+{
+    if (!svc->pinned_started) {
+        if (!svc->dept_pinned_started) {
+            for (size_t i = 0; i < svc->depends_on_count; i++) {
+                service_dep_t *dep = svc->depends_on[i];
+                if (service_dep_is_hard(dep) && !dep->to->dept_pinned_started) {
+                    dep->to->prop_pin_dpt = true;
+                    service_set_add_prop_queue(svc->services, dep->to);
+                }
+            }
+        }
+        svc->pinned_started = true;
+    }
+}
+
+void service_record_pin_stop(service_record_t *svc)
+{
+    svc->pinned_stopped = true;
+}
+
+void service_record_unpin(service_record_t *svc)
+{
+    if (svc->pinned_started) {
+        svc->pinned_started = false;
+
+        if (svc->dept_pinned_started) {
+            return;
+        }
+
+        for (size_t i = 0; i < svc->depends_on_count; i++) {
+            service_dep_t *dep = svc->depends_on[i];
+            if (service_dep_is_hard(dep) && dep->to->dept_pinned_started) {
+                dep->to->prop_pin_dpt = true;
+                service_set_add_prop_queue(svc->services, dep->to);
+            }
+        }
+
+        if (svc->service_state == SS_STARTED) {
+            if (svc->required_by == 0) {
+                svc->prop_release = true;
+                service_set_add_prop_queue(svc->services, svc);
+            }
+
+            if (svc->desired_state == SS_STOPPED || svc->force_stop) {
+                service_record_do_stop(svc, false);
+                service_set_process_queues(svc->services);
+            }
+        }
+    }
+
+    if (svc->pinned_stopped) {
+        svc->pinned_stopped = false;
+    }
+}
+
+bool service_record_is_start_pinned(service_record_t *svc)
+{
+    return svc->pinned_started || svc->dept_pinned_started;
+}
+
+bool service_record_is_stop_pinned(service_record_t *svc)
+{
+    return svc->pinned_stopped;
+}
+
+bool service_record_check_is_loading(service_record_t *svc)
+{
+    return svc->is_loading;
+}
+
+bool service_record_did_start_fail(service_record_t *svc)
+{
+    return svc->start_failed;
+}
+
+bool service_record_was_start_skipped(service_record_t *svc)
+{
+    return svc->start_skipped;
+}
+
+void service_record_require(service_record_t *svc)
+{
+    if (svc->required_by++ == 0) {
+        if (svc->service_state != SS_STARTING && svc->service_state != SS_STARTED) {
+            svc->prop_start = true;
+            service_set_add_prop_queue(svc->services, svc);
+        }
+    }
+}
+
+void service_record_release(service_record_t *svc, bool issue_stop)
+{
+    if (--svc->required_by == 0) {
+        if (svc->service_state == SS_STOPPING) {
+            if (svc->desired_state == SS_STARTED && !service_record_is_start_pinned(svc)) {
+                service_record_notify_listeners(svc, SEVT_STARTCANCELLED);
+            }
+        }
+        svc->desired_state = SS_STOPPED;
+
+        if (service_record_is_start_pinned(svc)) {
+            return;
+        }
+
+        svc->prop_release = !svc->prop_require;
+        svc->prop_require = false;
+        if (svc->prop_release) {
+            service_set_add_prop_queue(svc->services, svc);
+        }
+
+        if (svc->service_state != SS_STOPPED && svc->service_state != SS_STOPPING && issue_stop) {
+            svc->stop_reason = SRD_NORMAL;
+            service_record_do_stop(svc, false);
+        }
+    }
+}
+
+static void service_record_release_dependencies(service_record_t *svc)
+{
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        service_dep_t *dependency = svc->depends_on[i];
+        service_record_t *dep_to = dependency->to;
+        if (dependency->holding_acq) {
+            dependency->holding_acq = false;
+            service_record_release(dep_to, true);
+        }
+    }
+}
+
+static void service_record_do_start(service_record_t *svc)
+{
+    bool was_active = svc->service_state != SS_STOPPED;
+
+    svc->desired_state = SS_STARTED;
+
+    if (svc->pinned_stopped) {
+        if (!was_active) {
+            svc->stop_reason = SRD_FAILED;
+            service_record_failed_to_start(svc, false, false);
+        }
+        return;
+    }
+
+    if (!was_active) {
+        for (size_t i = 0; i < svc->dependents_count; i++) {
+            service_dep_t *dept = svc->dependents[i];
+            if (!service_dep_is_hard(dept)) {
+                service_state_t dept_state = dept->from->service_state;
+                if (!dept->holding_acq
+                        && (dept_state == SS_STARTED || dept_state == SS_STARTING)) {
+                    dept->holding_acq = true;
+                    svc->required_by++;
+                }
+            }
+        }
+    }
+
+    if (was_active) {
+        if (svc->service_state != SS_STOPPING) {
+            return;
+        }
+
+        if (!service_record_can_interrupt_stop(svc)) {
+            return;
+        }
+
+        service_record_notify_listeners(svc, SEVT_STOPCANCELLED);
+    }
+    else {
+        service_set_service_active(svc->services, svc);
+        svc->prop_require = !svc->prop_release;
+        svc->prop_release = false;
+        if (svc->prop_require) {
+            service_set_add_prop_queue(svc->services, svc);
+        }
+    }
+
+    service_record_initiate_start(svc);
+}
+
+static void service_record_initiate_start(service_record_t *svc)
+{
+    if (svc->service_state == SS_STOPPING
+            && (svc->stop_reason == SRD_TERMINATED || svc->stop_reason == SRD_TERMINATED_FAILED)
+            && !svc->start_failed) {
+        svc->in_auto_restart = true;
+    }
+
+    svc->start_failed = false;
+    svc->start_skipped = false;
+    svc->service_state = SS_STARTING;
+    svc->waiting_for_deps = true;
+
+    if (service_record_start_check_dependencies(svc)) {
+        service_set_add_transition_queue(svc->services, svc);
+    }
+}
+
+static void service_record_dependency_started(service_record_t *svc)
+{
+    if ((svc->service_state == SS_STARTING || svc->service_state == SS_STARTED)
+            && svc->waiting_for_deps) {
+        service_set_add_transition_queue(svc->services, svc);
+    }
+}
+
+static bool service_record_start_check_dependencies(service_record_t *svc)
+{
+    bool all_deps_started = true;
+
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        service_dep_t *dep = svc->depends_on[i];
+        service_record_t *to = dep->to;
+        if (service_dep_is_only_ordering(dep) && to->service_state != SS_STARTING) {
+            continue;
+        }
+        if (to->service_state != SS_STARTED) {
+            dep->waiting_on = true;
+            all_deps_started = false;
+        }
+    }
+
+    for (size_t i = 0; i < svc->dependents_count; i++) {
+        service_dep_t *dept = svc->dependents[i];
+        if (!dept->waiting_on && service_dep_is_only_ordering(dept)) {
+            service_record_t *from = dept->from;
+            if (from->service_state == SS_STARTING && from->waiting_for_deps) {
+                dept->waiting_on = true;
+            }
+        }
+    }
+
+    return all_deps_started;
+}
+
+static bool service_record_check_deps_started(service_record_t *svc)
+{
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        if (svc->depends_on[i]->waiting_on) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void service_record_all_deps_started(service_record_t *svc)
+{
+    svc->waiting_for_deps = false;
+
+    if (svc->onstart_flags.starts_on_console && !svc->have_console) {
+        service_record_queue_for_console(svc);
+        return;
+    }
+
+    call_bring_up(svc);
+}
+
+void service_record_acquired_console(service_record_t *svc)
+{
+    svc->waiting_for_console = false;
+    svc->have_console = true;
+
+    if (svc->service_state != SS_STARTING) {
+        service_record_release_console(svc);
+    }
+    else if (service_record_check_deps_started(svc)) {
+        service_record_all_deps_started(svc);
+    }
+    else {
+        service_record_release_console(svc);
+    }
+}
+
+void service_record_started(service_record_t *svc)
+{
+    if (svc->have_console && !svc->onstart_flags.runs_on_console) {
+        bp_tcsetpgrp(0, bp_getpgrp());
+        service_record_release_console(svc);
+    }
+
+    log_service_started(svc->service_name);
+    svc->service_state = SS_STARTED;
+    service_record_notify_listeners(svc, SEVT_STARTED);
+
+    if (svc->onstart_flags.rw_ready) {
+        rootfs_is_rw();
+    }
+    if (svc->onstart_flags.log_ready) {
+        setup_external_log();
+    }
+
+    if (svc->force_stop || svc->desired_state == SS_STOPPED) {
+        service_record_do_stop(svc, false);
+        return;
+    }
+
+    for (size_t i = 0; i < svc->dependents_count; i++) {
+        service_dep_t *dept = svc->dependents[i];
+        if (dept->waiting_on) {
+            service_record_dependency_started(dept->from);
+            dept->waiting_on = false;
+        }
+    }
+}
+
+void service_record_failed_to_start(service_record_t *svc, bool dep_failed,
+        bool immediate_stop)
+{
+    svc->desired_state = SS_STOPPED;
+
+    if (svc->waiting_for_console) {
+        service_set_unqueue_console(svc->services, svc);
+        svc->waiting_for_console = false;
+    }
+
+    if (svc->start_explicit) {
+        svc->start_explicit = false;
+        service_record_release(svc, false);
+    }
+
+    { FILE *_f = fopen("/tmp/dbg_fail.txt", "a"); if (_f) {
+        fprintf(_f, "failed_to_start(%s) dependents=%zu\n", svc->service_name, svc->dependents_count);
+        for (size_t _i = 0; _i < svc->dependents_count; _i++) {
+            service_dep_t *_d = svc->dependents[_i];
+            fprintf(_f, "  dept[%zu] type=%d waiting_on=%d from=%s state=%d\n", _i,
+                    (int)_d->dep_type, (int)_d->waiting_on,
+                    _d->from->service_name, (int)_d->from->service_state);
+        } fclose(_f); } }
+    for (size_t i = 0; i < svc->dependents_count; i++) {
+        service_dep_t *dept = svc->dependents[i];
+        switch (dept->dep_type) {
+        case DT_REGULAR:
+        case DT_PREPARED_BY:
+        case DT_MILESTONE:
+            if (dept->from->service_state == SS_STARTING) {
+                dept->from->prop_failure = true;
+                service_set_add_prop_queue(svc->services, dept->from);
+            }
+            break;
+        case DT_WAITS_FOR:
+        case DT_SOFT:
+        case DT_BEFORE:
+        case DT_AFTER:
+            if (dept->waiting_on) {
+                dept->waiting_on = false;
+                service_record_dependency_started(dept->from);
+            }
+            break;
+        }
+
+        if (dept->holding_acq) {
+            dept->holding_acq = false;
+            service_record_release(svc, false);
+        }
+    }
+
+    if (svc->service_state != SS_STOPPED) {
+        svc->service_state = SS_STOPPING;
+    }
+
+    svc->start_failed = true;
+    log_service_failed(svc->service_name, dep_failed);
+    service_record_notify_listeners(svc, SEVT_FAILEDSTART);
+    svc->pinned_started = false;
+
+    if (immediate_stop) {
+        service_record_stopped(svc);
+    }
+}
+
+void service_record_unrecoverable_stop(service_record_t *svc)
+{
+    svc->desired_state = SS_STOPPED;
+    svc->force_stop = true;
+    service_record_do_stop(svc, false);
+}
+
+static void service_record_dependent_stopped(service_record_t *svc)
+{
+    if (svc->service_state == SS_STOPPING && svc->waiting_for_deps) {
+        service_set_add_transition_queue(svc->services, svc);
+    }
+}
+
+void service_record_do_stop(service_record_t *svc, bool with_restart)
+{
+    if (service_record_is_start_pinned(svc)) {
+        return;
+    }
+
+    svc->in_auto_restart = false;
+    svc->in_user_restart = false;
+
+    bool do_auto_restart = false;
+    if (svc->desired_state == SS_STARTED) {
+        if (svc->auto_restart == ARM_ALWAYS) {
+            do_auto_restart = true;
+        }
+        else if (svc->auto_restart == ARM_ON_FAILURE) {
+            if (svc->stop_reason == SRD_FAILED || svc->stop_reason == SRD_DEPFAILED
+                    || svc->stop_reason == SRD_TERMINATED_FAILED) {
+                do_auto_restart = true;
+            }
+        }
+    }
+    bool keep_soft_links = with_restart || do_auto_restart;
+
+    if (!keep_soft_links) {
+        if (svc->start_explicit) {
+            svc->start_explicit = false;
+            service_record_release(svc, false);
+        }
+    }
+
+    bool all_deps_stopped = service_record_stop_dependents(svc, keep_soft_links, with_restart);
+
+    if (svc->service_state == SS_STOPPING) {
+        return;
+    }
+
+    if (svc->service_state == SS_STARTING) {
+        if (!svc->waiting_for_deps && !svc->waiting_for_console) {
+            if (!call_can_interrupt_start(svc)) {
+                return;
+            }
+
+            if (!call_issue_start_interrupt(svc)) {
+                service_record_notify_listeners(svc, SEVT_STARTCANCELLED);
+                return;
+            }
+        }
+        else if (svc->waiting_for_console) {
+            service_set_unqueue_console(svc->services, svc);
+            svc->waiting_for_console = false;
+        }
+
+        service_record_notify_listeners(svc, SEVT_STARTCANCELLED);
+    }
+
+    svc->service_state = SS_STOPPING;
+    svc->waiting_for_deps = !all_deps_stopped;
+    if (all_deps_stopped) {
+        service_set_add_transition_queue(svc->services, svc);
+    }
+}
+
+bool service_record_stop_check_dependents(service_record_t *svc)
+{
+    bool all_deps_stopped = true;
+
+    for (size_t i = 0; i < svc->dependents_count; i++) {
+        service_dep_t *dept = svc->dependents[i];
+        if (service_dep_is_hard(dept) && dept->from->service_state != SS_STOPPED
+                && !dept->waiting_on) {
+            all_deps_stopped = false;
+            break;
+        }
+    }
+
+    return all_deps_stopped;
+}
+
+static bool service_record_stop_dependents(service_record_t *svc, bool keep_soft_links,
+        bool restart_deps)
+{
+    bool all_deps_stopped = true;
+
+    for (size_t i = 0; i < svc->dependents_count; i++) {
+        service_dep_t *dept = svc->dependents[i];
+        if (service_dep_is_hard(dept)) {
+            service_record_t *dep_from = dept->from;
+
+            if (!service_record_is_fundamentally_stopped(dep_from)) {
+                all_deps_stopped = false;
+            }
+
+            if (dep_from->service_state == SS_STOPPED) {
+                continue;
+            }
+
+            if (svc->force_stop) {
+                if (svc->desired_state == SS_STOPPED) {
+                    bool is_dept_failure = svc->stop_reason == SRD_FAILED
+                            || svc->stop_reason == SRD_DEPFAILED
+                            || svc->stop_reason == SRD_TERMINATED_FAILED;
+
+                    dep_from->stop_reason = is_dept_failure ? SRD_DEPFAILED : SRD_NORMAL;
+                    dep_from->desired_state = SS_STOPPED;
+                    service_record_forced_stop(dep_from);
+                }
+                else if (dep_from->desired_state == SS_STARTED
+                        && dep_from->service_state != SS_STOPPING
+                        && (dep_from->service_state != SS_STARTING
+                                || !service_record_is_fundamentally_stopped(dep_from))) {
+                    if (restart_deps) {
+                        dep_from->stop_reason = SRD_DEPRESTART;
+                        dep_from->in_user_restart = restart_deps;
+                    }
+                    else {
+                        bool did_fail = svc->stop_reason == SRD_FAILED
+                                || svc->stop_reason == SRD_DEPFAILED
+                                || svc->stop_reason == SRD_TERMINATED_FAILED;
+                        dep_from->stop_reason = did_fail ? SRD_DEPFAILED : SRD_NORMAL;
+                    }
+                    service_record_forced_stop(dep_from);
+                }
+            }
+            else if (svc->desired_state == SS_STOPPED) {
+                if (dep_from->desired_state != SS_STOPPED) {
+                    if (dep_from->service_state != SS_STOPPING) {
+                        dep_from->stop_reason = SRD_NORMAL;
+                    }
+                    dep_from->desired_state = SS_STOPPED;
+                    dep_from->prop_stop = true;
+                    service_set_add_prop_queue(svc->services, dep_from);
+                }
+            }
+        }
+        else if (!keep_soft_links) {
+            if (dept->waiting_on) {
+                dept->waiting_on = false;
+                service_record_dependency_started(dept->from);
+            }
+            if (dept->holding_acq) {
+                dept->holding_acq = false;
+                service_record_release(svc, false);
+            }
+        }
+    }
+
+    return all_deps_stopped;
+}
+
+void service_record_stopped(service_record_t *svc)
+{
+    if (svc->have_console) {
+        bp_tcsetpgrp(0, bp_getpgrp());
+        service_record_release_console(svc);
+    }
+
+    svc->force_stop = false;
+
+    bool will_restart = svc->desired_state == SS_STARTED && !svc->pinned_stopped;
+
+    if (!will_restart) {
+        for (size_t i = 0; i < svc->dependents_count; i++) {
+            service_dep_t *dept = svc->dependents[i];
+            if (!service_dep_is_hard(dept)) {
+                if (dept->waiting_on) {
+                    dept->waiting_on = false;
+                    service_record_dependency_started(dept->from);
+                }
+                if (dept->holding_acq) {
+                    dept->holding_acq = false;
+                    service_record_release(svc, false);
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        service_record_dependent_stopped(svc->depends_on[i]->to);
+    }
+
+    if (will_restart) {
+        svc->service_state = SS_STOPPED;
+
+        for (size_t i = 0; i < svc->depends_on_count; i++) {
+            service_dep_t *dependency = svc->depends_on[i];
+            if (dependency->dep_type == DT_PREPARED_BY) {
+                service_record_restart(dependency->to);
+            }
+        }
+
+        svc->service_state = SS_STOPPING;
+        service_record_initiate_start(svc);
+    }
+    else {
+        svc->service_state = SS_STOPPED;
+        call_becoming_inactive(svc);
+
+        if (svc->start_explicit) {
+            svc->start_explicit = false;
+            service_record_release(svc, false);
+        }
+        else if (svc->required_by == 0) {
+            service_set_service_inactive(svc->services, svc);
+        }
+    }
+
+    if (!svc->start_failed) {
+        log_service_stopped(svc->service_name);
+
+        if ((svc->onstart_flags.always_chain
+                        || (did_finish(svc->stop_reason) && !will_restart
+                                && svc->vtable->did_exit_clean != nullptr
+                                && svc->vtable->did_exit_clean(svc)))
+                && svc->start_on_completion != nullptr && svc->start_on_completion[0] != '\0'
+                && !service_set_is_shutting_down(svc->services)) {
+            service_record_t *chain_to = service_set_load_service(svc->services,
+                    svc->start_on_completion);
+            if (chain_to != nullptr) {
+                service_record_start(chain_to);
+            }
+            else {
+                log_parts(DLOG_ERROR, "Couldn't chain to service ", svc->start_on_completion,
+                        ": couldn't load", nullptr);
+            }
+        }
+    }
+
+    service_record_notify_listeners(svc, SEVT_STOPPED);
+}
+
+void service_record_execute_transition(service_record_t *svc)
+{
+    if (svc->service_state == SS_STARTING) {
+        if (!svc->waiting_for_deps || service_record_check_deps_started(svc)) {
+            svc->waiting_for_deps = false;
+            service_record_all_deps_started(svc);
+        }
+    }
+    else if (svc->service_state == SS_STOPPING) {
+        if (!svc->waiting_for_deps || service_record_stop_check_dependents(svc)) {
+            svc->waiting_for_deps = false;
+            if (svc->onstart_flags.kill_all_on_stop) {
+                log_simple_to_cons(DLOG_NOTICE, true,
+                        "Sending TERM/KILL to all processes...\n");
+                kill(-1, SIGTERM);
+                sleep(1);
+                kill(-1, SIGKILL);
+            }
+            call_bring_down(svc);
+        }
+    }
+}
+
+void service_record_do_propagation(service_record_t *svc)
+{
+    if (svc->prop_require) {
+        for (size_t i = 0; i < svc->depends_on_count; i++) {
+            service_dep_t *dep = svc->depends_on[i];
+            if (!service_dep_is_only_ordering(dep)) {
+                service_record_require(dep->to);
+                dep->holding_acq = true;
+            }
+        }
+        svc->prop_require = false;
+    }
+
+    if (svc->prop_release) {
+        service_record_release_dependencies(svc);
+        svc->prop_release = false;
+    }
+
+    if (svc->prop_failure) {
+        svc->prop_failure = false;
+        svc->stop_reason = SRD_DEPFAILED;
+        service_record_failed_to_start(svc, true, true);
+    }
+
+    if (svc->prop_start) {
+        svc->prop_start = false;
+        service_record_do_start(svc);
+    }
+
+    if (svc->prop_stop) {
+        svc->prop_stop = false;
+        service_record_do_stop(svc, svc->in_user_restart);
+    }
+
+    if (svc->prop_pin_dpt) {
+        bool dept_pin = false;
+        for (size_t i = 0; i < svc->dependents_count; i++) {
+            service_dep_t *dept = svc->dependents[i];
+            if (service_dep_is_hard(dept) && service_record_is_start_pinned(dept->from)) {
+                dept_pin = true;
+                break;
+            }
+        }
+
+        if (dept_pin != svc->dept_pinned_started) {
+            svc->dept_pinned_started = dept_pin;
+            for (size_t i = 0; i < svc->depends_on_count; i++) {
+                service_dep_t *dep = svc->depends_on[i];
+                if (service_dep_is_hard(dep) && dep->to->dept_pinned_started != dept_pin) {
+                    dep->to->prop_pin_dpt = true;
+                    service_set_add_prop_queue(svc->services, dep->to);
+                }
+            }
+
+            if (!svc->dept_pinned_started && !svc->pinned_started) {
+                if ((svc->desired_state == SS_STOPPED || svc->force_stop)
+                        && svc->service_state == SS_STARTED) {
+                    service_record_do_stop(svc, false);
+                }
+            }
+        }
+    }
+}
+
+static void service_record_queue_for_console(service_record_t *svc)
+{
+    if (!svc->waiting_for_console) {
+        svc->waiting_for_console = true;
+        service_set_append_console_queue(svc->services, svc);
+    }
+}
+
+static void service_record_release_console(service_record_t *svc)
+{
+    svc->have_console = false;
+    service_set_pull_console_queue(svc->services);
+}
+
+/* --------------------------------------------------------------------------
+ * service_set
+ * -------------------------------------------------------------------------- */
+
+static service_record_t *find_service_internal(const service_record_t **records, size_t count,
+        const char *name)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(service_record_get_name(records[i]), name) == 0) {
+            return (service_record_t *)records[i];
+        }
+    }
+    return nullptr;
+}
+
+void service_set_init(service_set_t *sset)
+{
+    memset(sset, 0, sizeof(*sset));
+    sset->restart_enabled = true;
+    sset->shutdown_type = SDT_NONE;
+}
+
+void service_set_destroy(service_set_t *sset)
+{
+    for (size_t i = 0; i < sset->records_count; i++) {
+        service_record_t *svc = sset->records[i];
+        service_record_destroy_record(svc);
+    }
+    free(sset->records);
+    memset(sset, 0, sizeof(*sset));
+}
+
+void service_set_start_service(service_set_t *sset, service_record_t *svc)
+{
+    service_record_start(svc);
+    service_set_process_queues(sset);
+}
+
+void service_set_stop_service(service_set_t *sset, service_record_t *svc)
+{
+    service_record_stop(svc, true);
+    service_set_process_queues(sset);
+}
+
+service_record_t *service_set_find_service(service_set_t *sset, const char *name,
+        bool find_placeholders)
+{
+    service_record_t *r = find_service_internal(
+            (const service_record_t **)sset->records, sset->records_count, name);
+    if (r != nullptr && !find_placeholders && service_record_get_type(r) == ST_PLACEHOLDER) {
+        return nullptr;
+    }
+    return r;
+}
+
+service_record_t *service_set_load_service_with_arg(service_set_t *sset, const char *name,
+        const char *service_arg)
+{
+    if (sset->load_fn != nullptr) {
+        return sset->load_fn(sset, name, service_arg);
+    }
+    /* Base service_set: find an existing record only. */
+    return service_set_find_service(sset, name, false);
+}
+
+service_record_t *service_set_load_service(service_set_t *sset, const char *name)
+{
+    return service_set_load_service_with_arg(sset, name, nullptr);
+}
+
+service_record_t *service_set_reload_service(service_set_t *sset, service_record_t *service)
+{
+    if (sset->reload_fn != nullptr) {
+        return sset->reload_fn(sset, service);
+    }
+    return service;
+}
+
+void service_set_start_service_by_name(service_set_t *sset, const char *name)
+{
+    service_record_t *record = service_set_load_service(sset, name);
+    if (record != nullptr) {
+        service_set_start_service(sset, record);
+    }
+}
+
+void service_set_add_service(service_set_t *sset, service_record_t *svc)
+{
+    if (sset->records_count == sset->records_capacity) {
+        size_t new_cap = sset->records_capacity ? sset->records_capacity * 2 : 4;
+        service_record_t **new_records = realloc(sset->records,
+                new_cap * sizeof(service_record_t *));
+        if (new_records == nullptr) {
+            log_simple(DLOG_ERROR, "Out of memory adding service to set");
+            return;
+        }
+        sset->records = new_records;
+        sset->records_capacity = new_cap;
+    }
+    sset->records[sset->records_count++] = svc;
+}
+
+void service_set_remove_service(service_set_t *sset, service_record_t *svc)
+{
+    for (size_t i = 0; i < sset->records_count; i++) {
+        if (sset->records[i] == svc) {
+            memmove(&sset->records[i], &sset->records[i + 1],
+                    (sset->records_count - i - 1) * sizeof(service_record_t *));
+            sset->records_count--;
+            return;
+        }
+    }
+}
+
+void service_set_replace_service(service_set_t *sset, service_record_t *orig,
+        service_record_t *replacement)
+{
+    for (size_t i = 0; i < sset->records_count; i++) {
+        if (sset->records[i] == orig) {
+            sset->records[i] = replacement;
+            return;
+        }
+    }
+}
+
+static placeholder_service_t *create_placeholder(service_set_t *sset, const char *name)
+{
+    placeholder_service_t *ph = malloc(sizeof(placeholder_service_t));
+    if (ph == nullptr) {
+        return nullptr;
+    }
+    placeholder_service_init(ph, sset, name);
+    service_set_add_service(sset, &ph->base);
+    return ph;
+}
+
+void service_set_unload_service(service_set_t *sset, service_record_t *svc)
+{
+    placeholder_service_t *placeholder = nullptr;
+
+    process_service_t *consumer = service_record_get_log_consumer(svc);
+    if (consumer != nullptr) {
+        placeholder = create_placeholder(sset, service_record_get_name(svc));
+        if (placeholder == nullptr) {
+            log_simple(DLOG_ERROR, "Out of memory creating placeholder during unload");
+            return;
+        }
+
+        int read_fd = -1;
+        int write_fd = -1;
+        if (svc->vtable && svc->vtable->transfer_output_pipe) {
+            svc->vtable->transfer_output_pipe(svc, &read_fd, &write_fd);
+        }
+        else {
+            service_record_default_transfer_output_pipe(svc, &read_fd, &write_fd);
+        }
+        placeholder_service_set_output_pipe(placeholder, read_fd, write_fd);
+        service_record_set_log_consumer(&placeholder->base, consumer);
+        /* The consumer must now read from the placeholder, which owns the pipe until the
+         * service is loaded again. */
+        process_service_set_consumer_for(consumer, &placeholder->base);
+        /* TODO: process_service_set_consumer_for(consumer, &placeholder->base)
+         * needs proc-service API not yet converted. */
+    }
+
+    /* Move AFTER dependents to placeholder. */
+    for (size_t i = 0; i < svc->dependents_count; ) {
+        service_dep_t *dept = svc->dependents[i];
+        if (dept->dep_type == DT_AFTER) {
+            if (placeholder == nullptr) {
+                placeholder = create_placeholder(sset, service_record_get_name(svc));
+                if (placeholder == nullptr) {
+                    log_simple(DLOG_ERROR, "Out of memory creating placeholder during unload");
+                    return;
+                }
+            }
+
+            dept->to = &placeholder->base;
+
+            if (!ensure_dependent_capacity(&placeholder->base,
+                        placeholder->base.dependents_count + 1)) {
+                log_simple(DLOG_ERROR, "Out of memory moving dependents to placeholder");
+                return;
+            }
+            placeholder->base.dependents[placeholder->base.dependents_count++] = dept;
+
+            memmove(&svc->dependents[i], &svc->dependents[i + 1],
+                    (svc->dependents_count - i - 1) * sizeof(service_dep_t *));
+            svc->dependents_count--;
+            continue;
+        }
+        i++;
+    }
+
+    /* Move BEFORE dependencies to placeholder. */
+    for (size_t i = 0; i < svc->depends_on_count; ) {
+        service_dep_t *dep = svc->depends_on[i];
+        if (dep->dep_type == DT_BEFORE) {
+            if (placeholder == nullptr) {
+                placeholder = create_placeholder(sset, service_record_get_name(svc));
+                if (placeholder == nullptr) {
+                    log_simple(DLOG_ERROR, "Out of memory creating placeholder during unload");
+                    return;
+                }
+            }
+
+            if (!ensure_dep_capacity(&placeholder->base,
+                        placeholder->base.depends_on_count + 1)) {
+                log_simple(DLOG_ERROR, "Out of memory moving dependencies to placeholder");
+                return;
+            }
+
+            /* Copy the dependency into the placeholder and repoint the target's
+             * dependents entry to the new dependency object. */
+            service_dep_t *new_dep = (service_dep_t *)malloc(sizeof(service_dep_t));
+            if (new_dep == nullptr) {
+                log_simple(DLOG_ERROR, "Out of memory moving dependencies to placeholder");
+                return;
+            }
+            *new_dep = *dep;
+            new_dep->from = &placeholder->base;
+            placeholder->base.depends_on[placeholder->base.depends_on_count++] = new_dep;
+
+            service_record_t *to = dep->to;
+            for (size_t j = 0; j < to->dependents_count; j++) {
+                if (to->dependents[j] == dep) {
+                    to->dependents[j] = new_dep;
+                    break;
+                }
+            }
+
+            /* Unlink the old dependency without releasing: the ordering link is
+             * preserved by the placeholder copy. */
+            unlink_dep_at_index(svc, i);
+            continue;
+        }
+        i++;
+    }
+
+    service_record_prepare_for_unload(svc);
+    service_set_remove_service(sset, svc);
+    service_record_destroy_record(svc);
+}
+
+/*
+ * Snapshot the set of service records.
+ *
+ * The returned array is a copy owned by the caller (free() it); the records
+ * themselves stay owned by the service set. Copying is required because the
+ * caller iterates and replies over the control connection, during which the
+ * set may be modified.
+ */
+void service_set_list_services(service_set_t *sset, service_record_t ***out_records,
+        size_t *out_count)
+{
+    *out_count = 0;
+    *out_records = nullptr;
+
+    if (sset->records_count == 0) {
+        return;
+    }
+
+    service_record_t **copy = (service_record_t **)malloc(
+            sset->records_count * sizeof(service_record_t *));
+    if (copy == nullptr) {
+        return;
+    }
+
+    memcpy(copy, sset->records, sset->records_count * sizeof(service_record_t *));
+    *out_records = copy;
+    *out_count = sset->records_count;
+}
+
+void service_set_add_prop_queue(service_set_t *sset, service_record_t *service)
+{
+    if (!dlist_node_is_queued(service, offsetof(service_record_t, prop_queue_node))) {
+        dlist_append(&sset->prop_queue, service, offsetof(service_record_t, prop_queue_node));
+    }
+}
+
+void service_set_add_transition_queue(service_set_t *sset, service_record_t *service)
+{
+    if (!dlist_node_is_queued(service, offsetof(service_record_t, stop_queue_node))) {
+        dlist_append(&sset->stop_queue, service, offsetof(service_record_t, stop_queue_node));
+    }
+}
+
+void service_set_process_queues(service_set_t *sset)
+{
+    while (!dlist_is_empty(&sset->stop_queue) || !dlist_is_empty(&sset->prop_queue)) {
+        while (!dlist_is_empty(&sset->prop_queue)) {
+            service_record_t *next = dlist_pop_front(&sset->prop_queue,
+                    offsetof(service_record_t, prop_queue_node));
+            service_record_do_propagation(next);
+        }
+        if (!dlist_is_empty(&sset->stop_queue)) {
+            service_record_t *next = dlist_pop_front(&sset->stop_queue,
+                    offsetof(service_record_t, stop_queue_node));
+            service_record_execute_transition(next);
+        }
+    }
+}
+
+void service_set_append_console_queue(service_set_t *sset, service_record_t *new_tail)
+{
+    bool was_empty = dlist_is_empty(&sset->console_queue);
+    dlist_append(&sset->console_queue, new_tail, offsetof(service_record_t, console_queue_node));
+    if (was_empty) {
+        enable_console_log(false);
+    }
+}
+
+void service_set_pull_console_queue(service_set_t *sset)
+{
+    if (dlist_is_empty(&sset->console_queue)) {
+        discard_console_log_buffer();
+        enable_console_log(true);
+    }
+    else {
+        service_record_t *front = dlist_pop_front(&sset->console_queue,
+                offsetof(service_record_t, console_queue_node));
+        service_record_acquired_console(front);
+    }
+}
+
+void service_set_unqueue_console(service_set_t *sset, service_record_t *service)
+{
+    (void)sset;
+    if (dlist_node_is_queued(service, offsetof(service_record_t, console_queue_node))) {
+        dlist_unlink(&sset->console_queue, service, offsetof(service_record_t, console_queue_node));
+    }
+}
+
+bool service_set_is_console_queue_empty(service_set_t *sset)
+{
+    return dlist_is_empty(&sset->console_queue);
+}
+
+bool service_set_is_queued_for_console(service_set_t *sset, service_record_t *service)
+{
+    (void)sset;
+    return dlist_node_is_queued(service, offsetof(service_record_t, console_queue_node));
+}
+
+void service_set_service_active(service_set_t *sset, service_record_t *svc)
+{
+    (void)svc;
+    sset->active_services++;
+}
+
+void service_set_service_inactive(service_set_t *sset, service_record_t *svc)
+{
+    (void)svc;
+    sset->active_services--;
+}
+
+int service_set_count_active_services(service_set_t *sset)
+{
+    return sset->active_services;
+}
+
+void service_set_stop_all_services(service_set_t *sset, shutdown_type_t type)
+{
+    sset->restart_enabled = false;
+    sset->shutdown_type = type;
+    for (size_t i = 0; i < sset->records_count; i++) {
+        service_record_stop(sset->records[i], false);
+        service_record_unpin(sset->records[i]);
+    }
+    service_set_process_queues(sset);
+}
+
+bool service_set_is_shutting_down(service_set_t *sset)
+{
+    return !sset->restart_enabled;
+}
+
+shutdown_type_t service_set_get_shutdown_type(service_set_t *sset)
+{
+    return sset->shutdown_type;
+}
+
+static int service_set_get_set_type_id_default(service_set_t *sset)
+{
+    (void)sset;
+    return SSET_TYPE_NONE;
+}
+
+int service_set_get_set_type_id(service_set_t *sset)
+{
+    if (sset->set_type_fn != nullptr) {
+        return sset->set_type_fn(sset);
+    }
+    return SSET_TYPE_NONE;
+}
+
+/* --------------------------------------------------------------------------
+ * Placeholder service
+ * -------------------------------------------------------------------------- */
+
+void placeholder_service_init(placeholder_service_t *svc, service_set_t *set, const char *name)
+{
+    service_record_init(&svc->base, set, name);
+    svc->base.vtable = &placeholder_service_vtable;
+    svc->log_output_fd = -1;
+    svc->log_input_fd = -1;
+}
+
+void placeholder_service_destroy(placeholder_service_t *svc)
+{
+    if (svc->log_output_fd != -1) {
+        bp_close(svc->log_output_fd);
+        bp_close(svc->log_input_fd);
+    }
+    service_record_destroy(&svc->base);
+    free(svc);
+}
+
+int placeholder_service_get_output_pipe_fd(placeholder_service_t *svc)
+{
+    if (svc->log_input_fd != -1) {
+        return svc->log_input_fd;
+    }
+
+    int pipefds[2];
+    if (bp_sys_pipe2(pipefds, O_CLOEXEC) == -1) {
+        log_parts(DLOG_ERROR, service_record_get_name(&svc->base),
+                " (placeholder): Can't open output pipe: ", strerror(errno), nullptr);
+        return -1;
+    }
+
+    svc->log_input_fd = pipefds[0];
+    svc->log_output_fd = pipefds[1];
+    return svc->log_input_fd;
+}
+
+void placeholder_service_transfer_output_pipe(placeholder_service_t *svc, int *read_fd,
+        int *write_fd)
+{
+    *read_fd = svc->log_input_fd;
+    *write_fd = svc->log_output_fd;
+    svc->log_input_fd = -1;
+    svc->log_output_fd = -1;
+}
+
+void placeholder_service_set_output_pipe(placeholder_service_t *svc, int read_fd, int write_fd)
+{
+    svc->log_input_fd = read_fd;
+    svc->log_output_fd = write_fd;
+}
+
+/* --------------------------------------------------------------------------
+ * Triggered service
+ * -------------------------------------------------------------------------- */
+
+void triggered_service_init(triggered_service_t *svc, service_set_t *set, const char *name)
+{
+    service_record_init(&svc->base, set, name);
+    svc->base.record_type = ST_TRIGGERED;
+    svc->base.vtable = &triggered_service_vtable;
+    svc->is_triggered = false;
+}
+
+bool triggered_service_bring_up(triggered_service_t *svc)
+{
+    if (svc->is_triggered) {
+        service_record_started(&svc->base);
+    }
+    return true;
+}
+
+bool triggered_service_can_interrupt_start(triggered_service_t *svc)
+{
+    (void)svc;
+    return true;
+}
+
+void triggered_service_set_trigger(triggered_service_t *svc, bool new_trigger)
+{
+    svc->is_triggered = new_trigger;
+    if (svc->is_triggered && svc->base.service_state == SS_STARTING
+            && !svc->base.waiting_for_deps) {
+        service_record_started(&svc->base);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Dependency depth updater
+ * -------------------------------------------------------------------------- */
+
+#define DEP_DEPTH_UPDATER_INITIAL_CAPACITY 16
+
+void dep_depth_updater_init(dep_depth_updater_t *updater)
+{
+    updater->updates = nullptr;
+    updater->count = 0;
+    updater->capacity = 0;
+    updater->committed = false;
+    updater->processed_count = 0;
+}
+
+void dep_depth_updater_destroy(dep_depth_updater_t *updater)
+{
+    if (!updater->committed) {
+        /* Roll back changes for entries that were processed. */
+        for (size_t i = 0; i < updater->processed_count; i++) {
+            service_record_set_dep_depth(updater->updates[i].service,
+                    updater->updates[i].orig_depth);
+        }
+    }
+    free(updater->updates);
+    updater->updates = nullptr;
+    updater->count = 0;
+    updater->capacity = 0;
+}
+
+static bool dep_depth_updater_contains(dep_depth_updater_t *updater, service_record_t *svc)
+{
+    for (size_t i = 0; i < updater->count; i++) {
+        if (updater->updates[i].service == svc) return true;
+    }
+    return false;
+}
+
+bool dep_depth_updater_add_potential_update(dep_depth_updater_t *updater, service_record_t *svc)
+{
+    if (dep_depth_updater_contains(updater, svc)) return true;
+    if (updater->count == updater->capacity) {
+        size_t new_capacity = updater->capacity == 0
+                ? DEP_DEPTH_UPDATER_INITIAL_CAPACITY : updater->capacity * 2;
+        svc_depth_update_t *new_updates = realloc(updater->updates,
+                new_capacity * sizeof(*new_updates));
+        if (new_updates == nullptr) return false;
+        updater->updates = new_updates;
+        updater->capacity = new_capacity;
+    }
+    updater->updates[updater->count].service = svc;
+    updater->updates[updater->count].orig_depth = service_record_get_dep_depth(svc);
+    updater->count++;
+    return true;
+}
+
+void dep_depth_updater_process_updates(dep_depth_updater_t *updater)
+{
+    updater->processed_count = 0;
+    for (size_t i = 0; i < updater->count; i++) {
+        svc_depth_update_t *cur = &updater->updates[i];
+        service_record_t *svc = cur->service;
+
+        unsigned new_depth = 0;
+        service_dep_t **deps = nullptr;
+        size_t dep_count = 0;
+        service_record_get_dependencies(svc, &deps, &dep_count);
+        for (size_t d = 0; d < dep_count; d++) {
+            unsigned candidate = service_record_get_dep_depth(deps[d]->to) + 1;
+            if (candidate > new_depth) new_depth = candidate;
+        }
+
+        if (new_depth > MAX_DEP_DEPTH) {
+            /* Leave processed_count at current value so rollback occurs. */
+            return;
+        }
+
+        if (new_depth != service_record_get_dep_depth(svc)) {
+            service_record_set_dep_depth(svc, new_depth);
+            updater->processed_count = i + 1;
+
+            service_dep_t **dependents = nullptr;
+            size_t dependent_count = 0;
+            service_record_get_dependents(svc, &dependents, &dependent_count);
+            for (size_t d = 0; d < dependent_count; d++) {
+                dep_depth_updater_add_potential_update(updater, dependents[d]->from);
+            }
+            free(dependents);
+        }
+    }
+    updater->committed = false;
+}
+
+void dep_depth_updater_commit(dep_depth_updater_t *updater)
+{
+    updater->committed = true;
+}

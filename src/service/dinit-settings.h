@@ -1,0 +1,124 @@
+/*
+ * Service settings definitions/declarations - C23 conversion.
+ */
+#ifndef DINIT_SETTINGS_H
+#define DINIT_SETTINGS_H 1
+
+#include <stdbool.h>
+
+#include "mconfig.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Authoritative setting name strings. Use these constants instead of literals. */
+#define DINIT_SETTING_TYPE                "type"
+#define DINIT_SETTING_COMMAND             "command"
+#define DINIT_SETTING_WORKING_DIR         "working-dir"
+#define DINIT_SETTING_ENV_FILE            "env-file"
+#define DINIT_SETTING_SOCKET_LISTEN       "socket-listen"
+#define DINIT_SETTING_SOCKET_PERMISSIONS  "socket-permissions"
+#define DINIT_SETTING_SOCKET_UID          "socket-uid"
+#define DINIT_SETTING_SOCKET_GID          "socket-gid"
+#define DINIT_SETTING_STOP_COMMAND        "stop-command"
+#define DINIT_SETTING_PID_FILE            "pid-file"
+#define DINIT_SETTING_DEPENDS_ON          "depends-on"
+#define DINIT_SETTING_DEPENDS_MS          "depends-ms"
+#define DINIT_SETTING_WAITS_FOR           "waits-for"
+#define DINIT_SETTING_WAITS_FOR_D         "waits-for.d"
+#define DINIT_SETTING_DEPENDS_ON_D        "depends-on.d"
+#define DINIT_SETTING_DEPENDS_MS_D        "depends-ms.d"
+#define DINIT_SETTING_AFTER               "after"
+#define DINIT_SETTING_BEFORE              "before"
+#define DINIT_SETTING_PREPARED_BY         "prepared-by"
+#define DINIT_SETTING_LOGFILE             "logfile"
+#define DINIT_SETTING_LOGFILE_PERMISSIONS "logfile-permissions"
+#define DINIT_SETTING_LOGFILE_UID         "logfile-uid"
+#define DINIT_SETTING_LOGFILE_GID         "logfile-gid"
+#define DINIT_SETTING_LOG_TYPE            "log-type"
+#define DINIT_SETTING_LOG_BUFFER_SIZE     "log-buffer-size"
+#define DINIT_SETTING_CONSUMER_OF         "consumer-of"
+#define DINIT_SETTING_RESTART             "restart"
+#define DINIT_SETTING_FAILURE_CONDITIONS  "failure-conditions"
+#define DINIT_SETTING_SMOOTH_RECOVERY     "smooth-recovery"
+#define DINIT_SETTING_OPTIONS             "options"
+#define DINIT_SETTING_LOAD_OPTIONS        "load-options"
+#define DINIT_SETTING_TERM_SIGNAL         "term-signal"
+#define DINIT_SETTING_TERMSIGNAL          "termsignal" /* deprecated */
+#define DINIT_SETTING_RESTART_LIMIT_INTERVAL "restart-limit-interval"
+#define DINIT_SETTING_RESTART_DELAY          "restart-delay"
+#define DINIT_SETTING_RESTART_LIMIT_COUNT    "restart-limit-count"
+#define DINIT_SETTING_STOP_TIMEOUT           "stop-timeout"
+#define DINIT_SETTING_START_TIMEOUT          "start-timeout"
+#define DINIT_SETTING_RUN_AS                 "run-as"
+#define DINIT_SETTING_CHAIN_TO               "chain-to"
+#define DINIT_SETTING_READY_NOTIFICATION     "ready-notification"
+#define DINIT_SETTING_INITTAB_ID             "inittab-id"
+#define DINIT_SETTING_INITTAB_LINE           "inittab-line"
+#define DINIT_SETTING_RLIMIT_NOFILE          "rlimit-nofile"
+#define DINIT_SETTING_RLIMIT_CORE            "rlimit-core"
+#define DINIT_SETTING_RLIMIT_DATA            "rlimit-data"
+#define DINIT_SETTING_RLIMIT_ADDRSPACE       "rlimit-addrspace"
+#define DINIT_SETTING_NICE                   "nice"
+
+#if SUPPORT_CGROUPS
+#define DINIT_SETTING_RUN_IN_CGROUP          "run-in-cgroup"
+#endif
+
+#if SUPPORT_CAPABILITIES
+#define DINIT_SETTING_CAPABILITIES           "capabilities"
+#define DINIT_SETTING_SECUREBITS             "securebits"
+#endif
+
+#if SUPPORT_IOPRIO
+#define DINIT_SETTING_IOPRIO                 "ioprio"
+#endif
+
+#if SUPPORT_OOM_ADJ
+#define DINIT_SETTING_OOM_SCORE_ADJ          "oom-score-adj"
+#endif
+
+typedef enum setting_id {
+    SETTING_TYPE, SETTING_COMMAND, SETTING_WORKING_DIR, SETTING_ENV_FILE, SETTING_SOCKET_LISTEN,
+    SETTING_SOCKET_PERMISSIONS, SETTING_SOCKET_UID, SETTING_SOCKET_GID, SETTING_STOP_COMMAND,
+    SETTING_PID_FILE, SETTING_DEPENDS_ON, SETTING_DEPENDS_MS, SETTING_WAITS_FOR, SETTING_WAITS_FOR_D,
+    SETTING_DEPENDS_ON_D, SETTING_DEPENDS_MS_D, SETTING_AFTER, SETTING_BEFORE, SETTING_PREPARED_BY,
+    SETTING_LOGFILE, SETTING_LOGFILE_PERMISSIONS, SETTING_LOGFILE_UID, SETTING_LOGFILE_GID,
+    SETTING_LOG_TYPE, SETTING_LOG_BUFFER_SIZE, SETTING_CONSUMER_OF, SETTING_RESTART,
+    SETTING_FAILURE_CONDITIONS, SETTING_SMOOTH_RECOVERY, SETTING_OPTIONS, SETTING_LOAD_OPTIONS,
+    SETTING_TERM_SIGNAL, SETTING_TERMSIGNAL /* deprecated */,
+    SETTING_RESTART_LIMIT_INTERVAL, SETTING_RESTART_DELAY, SETTING_RESTART_LIMIT_COUNT,
+    SETTING_STOP_TIMEOUT, SETTING_START_TIMEOUT, SETTING_RUN_AS, SETTING_CHAIN_TO,
+    SETTING_READY_NOTIFICATION, SETTING_INITTAB_ID, SETTING_INITTAB_LINE, SETTING_NICE,
+    SETTING_RLIMIT_NOFILE, SETTING_RLIMIT_CORE, SETTING_RLIMIT_DATA, SETTING_RLIMIT_ADDRSPACE,
+#if SUPPORT_CGROUPS
+    SETTING_RUN_IN_CGROUP,
+#endif
+#if SUPPORT_CAPABILITIES
+    SETTING_CAPABILITIES, SETTING_SECUREBITS,
+#endif
+#if SUPPORT_IOPRIO
+    SETTING_IOPRIO,
+#endif
+#if SUPPORT_OOM_ADJ
+    SETTING_OOM_SCORE_ADJ,
+#endif
+    SETTING_LAST
+} setting_id_t;
+
+typedef struct setting_details {
+    const char *setting_str; /* may be null for blank entry */
+    setting_id_t setting_id;
+    bool supp_colon : 1;
+    bool supp_assign : 1;
+    bool supp_plus_assign : 1;
+} setting_details_t;
+
+extern setting_details_t all_settings[];
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

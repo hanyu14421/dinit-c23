@@ -1,0 +1,110 @@
+#ifndef EVENT_LOOP_H_INCLUDED
+#define EVENT_LOOP_H_INCLUDED 1
+
+/* Linux epoll/signalfd/timerfd-based event loop for dinit-c23.
+ *
+ * Replaces the original dasynq C++ template event loop.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2017-2024 The dinit authors.
+ * Converted to C23 for the dinit-c23 project.
+ */
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <time.h>
+#include <signal.h>
+
+#include <daemon/dinit.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* dinit_timeval_t and dinit_event_loop are defined in dinit.h. */
+
+static inline void dinit_timeval_now(dinit_timeval_t *tv)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    tv->sec = ts.tv_sec;
+    tv->nsec = ts.tv_nsec;
+}
+
+/* File descriptor events. */
+enum {
+    DINIT_EV_READ  = 1u << 0,
+    DINIT_EV_WRITE = 1u << 1,
+    DINIT_EV_ERROR = 1u << 2,
+    DINIT_EV_HUP   = 1u << 3
+};
+
+/* Return values for fd event callbacks. */
+typedef enum dinit_rearm {
+    DINIT_REARM_NONE,    /* remove watcher */
+    DINIT_REARM_REARM,   /* continue watching */
+    DINIT_REARM_DEFER    /* process later; internal use */
+} dinit_rearm_t;
+
+/* Process exit status information. */
+typedef struct dinit_proc_status {
+    int exit_status;   /* valid if did_exit is true */
+    int term_signal;   /* valid if did_term is true */
+    bool did_exit : 1;
+    bool did_term : 1;
+    bool did_fail : 1; /* core dump or other abnormal */
+} dinit_proc_status_t;
+
+/* Callback signatures. */
+typedef dinit_rearm_t (*dinit_fd_cb_t)(int fd, unsigned revents, void *user);
+typedef void (*dinit_timer_cb_t)(void *user);
+typedef void (*dinit_child_cb_t)(pid_t pid, const dinit_proc_status_t *status, void *user);
+typedef void (*dinit_signal_cb_t)(int signo, void *user);
+
+/* Watcher handles (opaque indices). */
+typedef int dinit_fd_watcher_t;
+typedef int dinit_timer_watcher_t;
+typedef int dinit_child_watcher_t;
+typedef int dinit_signal_watcher_t;
+
+enum { DINIT_WATCHER_INVALID = -1 };
+
+/* Create/destroy the event loop. */
+dinit_event_loop_t *dinit_event_loop_new(void);
+void dinit_event_loop_free(dinit_event_loop_t *loop);
+
+/* Run the loop. */
+int dinit_event_loop_run(dinit_event_loop_t *loop);
+void dinit_event_loop_exit(dinit_event_loop_t *loop);
+
+/* FD watcher. */
+dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, unsigned events,
+        dinit_fd_cb_t cb, void *user);
+void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher);
+void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher);
+void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher,
+        unsigned events);
+
+/* Timer watcher (one-shot). */
+dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
+        const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user);
+void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t watcher);
+
+/* Child process watcher. */
+dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t pid,
+        dinit_child_cb_t cb, void *user);
+void dinit_event_loop_remove_child(dinit_event_loop_t *loop, dinit_child_watcher_t watcher);
+
+/* Signal watcher. */
+dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int signo,
+        dinit_signal_cb_t cb, void *user);
+void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watcher_t watcher);
+
+/* Current time from the loop's monotonic clock. */
+void dinit_event_loop_get_time(dinit_event_loop_t *loop, dinit_timeval_t *tv);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -1,0 +1,4 @@
+type = process
+run-in-cgroup = testgrp
+log-type = buffer
+command = /bin/sh -c "cat /proc/self/cgroup; exec sleep 300"

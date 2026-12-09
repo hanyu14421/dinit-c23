@@ -1,0 +1,2306 @@
+/* Control connection for dinit.
+ *
+ * Server-side control protocol implementation. This implements the functionality
+ * that allows clients (such as dinitctl) to query service state and issue
+ * commands to control services.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2017-2024 The dinit authors.
+ * Converted from C++ (src/control.cc) to C23 for the dinit-c23 project.
+ */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <control/control.h>
+#include <service/service.h>
+#include <service/proc-service.h>
+#include <core/dinit-log.h>
+#include <core/dinit-util.h>
+#include <service/baseproc-sys.h>
+
+/* Protocol version constants. */
+static const uint16_t min_compat_version = 1;
+static const uint16_t cp_version = DINIT_CP_VERSION;
+
+/* Status buffer sizes matching the original protocol. */
+#define SIZEOF_INT_PIDT_UNION ((sizeof(pid_t) > sizeof(int)) ? sizeof(pid_t) : sizeof(int))
+#define STATUS_BUFFER_SIZE    (6 + SIZEOF_INT_PIDT_UNION)
+#define STATUS_BUFFER5_SIZE   (6 + 2 * sizeof(int))
+#define STATUS_BUFFER6_SIZE   (6 + 2 * sizeof(int) + sizeof(struct timespec))
+
+/* We reserve handle 0 to mean "no handle" in this implementation. */
+#define BAD_SERVICE_HANDLE ((dinit_handle_t)0)
+
+/* Forward declarations for internal helpers. */
+static bool queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned size);
+static dinit_handle_t allocate_service_handle(control_conn_t *conn, service_record_t *record);
+static service_record_t *find_service_for_key(control_conn_t *conn, dinit_handle_t key);
+static void close_service_handle(control_conn_t *conn, dinit_handle_t key);
+static size_t count_handles_for_service(const control_conn_t *conn, const service_record_t *svc);
+static bool is_valid_shutdown_type(shutdown_type_t t);
+static bool is_valid_control_dep_type(int t);
+static bool control_validate_service_name(const char *name);
+static bool would_create_cycle(service_record_t *start, service_record_t *target);
+static void fill_status_buffer(char *buffer, service_record_t *service);
+static void fill_status_buffer5(char *buffer, service_record_t *service);
+static void fill_status_buffer6(char *buffer, service_record_t *service);
+static char get_stop_reason_code(service_record_t *service);
+static proc_status_t get_service_exit_status(service_record_t *service);
+
+/* Per-packet handlers. */
+static bool process_packet(control_conn_t *conn);
+static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType);
+static bool process_close_handle(control_conn_t *conn);
+static bool process_start_stop(control_conn_t *conn, cp_cmd_t pktType);
+static bool process_unpin_service(control_conn_t *conn);
+static bool process_unload_service(control_conn_t *conn);
+static bool process_reload_service(control_conn_t *conn);
+static bool check_dependents(control_conn_t *conn, service_record_t *service, bool *had_dependents);
+static bool list_services(control_conn_t *conn);
+static bool list_services5(control_conn_t *conn);
+static bool process_service_status(control_conn_t *conn);
+static bool process_service_status5(control_conn_t *conn);
+static bool process_service_status6(control_conn_t *conn);
+static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_status_response);
+static bool rm_service_dep(control_conn_t *conn, bool with_status_resp);
+static bool process_query_name(control_conn_t *conn);
+static bool process_setenv(control_conn_t *conn);
+static bool process_getallenv(control_conn_t *conn);
+static bool process_listenenv(control_conn_t *conn);
+static bool process_set_trigger(control_conn_t *conn);
+static bool process_catlog(control_conn_t *conn);
+static bool process_signal(control_conn_t *conn);
+static bool process_query_dsc_dir(control_conn_t *conn);
+static bool process_shutdown(control_conn_t *conn);
+static bool query_load_mech(control_conn_t *conn);
+
+/* Globals declared in control.h. */
+control_conn_t *rollback_handler_conn = nullptr;
+
+/* Head of the list of live control connections. */
+static control_conn_t *conn_list = nullptr;
+extern int active_control_conns;  /* defined in the main dinit translation unit */
+
+/* --------------------------------------------------------------------------
+ * Packet queue helpers
+ * -------------------------------------------------------------------------- */
+
+static bool queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned size)
+{
+    bool was_empty = dlist_is_empty(&conn->outbuf);
+
+    /* If the queue is empty, try to write the packet immediately. */
+    if (was_empty) {
+        ssize_t wr = bp_sys.write(conn->fd, pkt, size);
+        if (wr < 0) {
+            if (errno == EPIPE) {
+                return false;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                log_parts(DLOG_WARN, "Error writing to control connection: ", strerror(errno), nullptr);
+                return false;
+            }
+            /* EAGAIN/EWOULDBLOCK/EINTR: fall through to queue the packet. */
+        }
+        else if (wr > 0) {
+            if ((unsigned)wr == size) {
+                return true;
+            }
+            pkt += wr;
+            size -= (unsigned)wr;
+        }
+    }
+
+    outbuf_packet_t *op = (outbuf_packet_t *)malloc(sizeof(outbuf_packet_t));
+    if (op == nullptr) {
+        conn->bad_conn_close = true;
+        conn->oom_close = true;
+        return was_empty ? false : true;
+    }
+    op->data = (char *)malloc(size);
+    if (op->data == nullptr) {
+        free(op);
+        conn->bad_conn_close = true;
+        conn->oom_close = true;
+        return was_empty ? false : true;
+    }
+    memcpy(op->data, pkt, size);
+    op->size = size;
+    op->sent = 0;
+    dlist_node_init(&op->link);
+    dlist_append(&conn->outbuf, op, offsetof(outbuf_packet_t, link));
+    conn->outbuf_size += size;
+    return true;
+}
+
+bool control_conn_queue_packet(control_conn_t *conn, const char *pkt, unsigned size)
+{
+    return queue_packet_copy(conn, pkt, size);
+}
+
+bool control_conn_queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned size)
+{
+    return queue_packet_copy(conn, pkt, size);
+}
+
+void control_conn_do_oom_close(control_conn_t *conn)
+{
+    conn->oom_close = true;
+    conn->bad_conn_close = true;
+    char oom_pkt[] = { (char)CP_RPLY_OOM };
+    queue_packet_copy(conn, oom_pkt, 1);
+    control_conn_set_watches(conn);
+}
+
+/* --------------------------------------------------------------------------
+ * Service handle management
+ * -------------------------------------------------------------------------- */
+
+static size_t count_handles_for_service(const control_conn_t *conn, const service_record_t *svc)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < conn->service_keys_count; i++) {
+        if (conn->service_keys[i].service == svc) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static dinit_handle_t allocate_service_handle(control_conn_t *conn, service_record_t *record)
+{
+    bool have_service = false;
+    for (size_t i = 0; i < conn->service_keys_count; i++) {
+        if (conn->service_keys[i].service == record) {
+            have_service = true;
+            break;
+        }
+    }
+
+    if (!have_service) {
+        if (!service_record_add_listener(record, &conn->service_listener)) {
+            return BAD_SERVICE_HANDLE;
+        }
+    }
+
+    /* Find the next free handle, starting from the last allocated value. */
+    dinit_handle_t candidate = conn->next_handle;
+    if (candidate == BAD_SERVICE_HANDLE) {
+        candidate++;
+    }
+    bool collision;
+    do {
+        collision = false;
+        for (size_t i = 0; i < conn->key_services_count; i++) {
+            if (conn->key_services[i].handle == candidate) {
+                collision = true;
+                candidate++;
+                if (candidate == BAD_SERVICE_HANDLE) {
+                    candidate++;
+                }
+                break;
+            }
+        }
+    } while (collision);
+
+    conn->next_handle = candidate + 1;
+    if (conn->next_handle == BAD_SERVICE_HANDLE) {
+        conn->next_handle++;
+    }
+
+    if (conn->service_keys_count == conn->service_keys_capacity) {
+        size_t new_cap = conn->service_keys_capacity ? conn->service_keys_capacity * 2 : 4;
+        service_key_entry_t *new_arr = realloc(conn->service_keys, new_cap * sizeof(service_key_entry_t));
+        if (new_arr == nullptr) {
+            if (!have_service) {
+                service_record_remove_listener(record, &conn->service_listener);
+            }
+            return BAD_SERVICE_HANDLE;
+        }
+        conn->service_keys = new_arr;
+        conn->service_keys_capacity = new_cap;
+    }
+
+    if (conn->key_services_count == conn->key_services_capacity) {
+        size_t new_cap = conn->key_services_capacity ? conn->key_services_capacity * 2 : 4;
+        key_service_entry_t *new_arr = realloc(conn->key_services, new_cap * sizeof(key_service_entry_t));
+        if (new_arr == nullptr) {
+            if (!have_service) {
+                service_record_remove_listener(record, &conn->service_listener);
+            }
+            return BAD_SERVICE_HANDLE;
+        }
+        conn->key_services = new_arr;
+        conn->key_services_capacity = new_cap;
+    }
+
+    conn->service_keys[conn->service_keys_count++] = (service_key_entry_t){ record, candidate };
+    conn->key_services[conn->key_services_count++] = (key_service_entry_t){ candidate, record };
+    return candidate;
+}
+
+static service_record_t *find_service_for_key(control_conn_t *conn, dinit_handle_t key)
+{
+    if (key == BAD_SERVICE_HANDLE) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < conn->key_services_count; i++) {
+        if (conn->key_services[i].handle == key) {
+            return conn->key_services[i].service;
+        }
+    }
+    return nullptr;
+}
+
+static void close_service_handle(control_conn_t *conn, dinit_handle_t key)
+{
+    service_record_t *record = nullptr;
+    size_t ki;
+    for (ki = 0; ki < conn->key_services_count; ki++) {
+        if (conn->key_services[ki].handle == key) {
+            record = conn->key_services[ki].service;
+            conn->key_services[ki] = conn->key_services[--conn->key_services_count];
+            break;
+        }
+    }
+    if (record == nullptr) {
+        return;
+    }
+
+    for (size_t i = 0; i < conn->service_keys_count; i++) {
+        if (conn->service_keys[i].service == record && conn->service_keys[i].handle == key) {
+            conn->service_keys[i] = conn->service_keys[--conn->service_keys_count];
+            break;
+        }
+    }
+
+    /* NB: closing a handle must not release a service reference.  Upstream only
+     * drops the listener; references are held by starts (service_record_require)
+     * and are released by stop/unload.  Releasing here used to tear down
+     * services that the client had merely queried or triggered. */
+    if (count_handles_for_service(conn, record) == 0) {
+        service_record_remove_listener(record, &conn->service_listener);
+    }
+}
+
+static void release_all_handles(control_conn_t *conn)
+{
+    while (conn->key_services_count > 0) {
+        close_service_handle(conn, conn->key_services[0].handle);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Listener callbacks
+ * -------------------------------------------------------------------------- */
+
+void control_conn_service_event(service_listener_t *listener, service_record_t *service,
+        service_event_t event)
+{
+    control_conn_t *conn = (control_conn_t *)listener;
+
+    for (size_t i = 0; i < conn->service_keys_count; i++) {
+        if (conn->service_keys[i].service != service) {
+            continue;
+        }
+
+        dinit_handle_t key = conn->service_keys[i].handle;
+
+        /* Two notification packets are sent for each event: the v5 variant and the original
+         * one. Upstream sends both unconditionally "for backwards compatibility", with the
+         * v5 packet first so that a client waiting for an event sees the richer one first. */
+        char pkt5[3 + sizeof(key) + STATUS_BUFFER5_SIZE];
+        pkt5[0] = (char)CP_INFO_SERVICEEVENT5;
+        pkt5[1] = (char)sizeof(pkt5);
+        memcpy(pkt5 + 2, &key, sizeof(key));
+        pkt5[2 + sizeof(key)] = (char)event;
+        fill_status_buffer5(pkt5 + 3 + sizeof(key), service);
+        if (!queue_packet_copy(conn, pkt5, sizeof(pkt5))) {
+            control_conn_do_oom_close(conn);
+            return;
+        }
+
+        char pkt[3 + sizeof(key) + STATUS_BUFFER_SIZE];
+        pkt[0] = (char)CP_INFO_SERVICEEVENT;
+        pkt[1] = (char)sizeof(pkt);
+        memcpy(pkt + 2, &key, sizeof(key));
+        pkt[2 + sizeof(key)] = (char)event;
+        fill_status_buffer(pkt + 3 + sizeof(key), service);
+        if (!queue_packet_copy(conn, pkt, sizeof(pkt))) {
+            control_conn_do_oom_close(conn);
+            return;
+        }
+    }
+
+    control_conn_set_watches(conn);
+}
+
+void control_conn_environ_event(env_listener_t *listener, environment_t *env,
+        const char *var_and_val, bool overridden)
+{
+    (void)env;
+    /* env_listener is not the first member of control_conn_t (service_listener is), so the
+     * listener pointer has to be adjusted back to the containing object. */
+    control_conn_t *conn = (control_conn_t *)((char *)listener - offsetof(control_conn_t,
+            env_listener));
+
+    size_t len = strlen(var_and_val) + 1;
+    if (len > 252) {
+        len = 252; /* keep total info-packet length <= 255. */
+    }
+    unsigned pktsize = 3 + sizeof(dinit_envvar_len_t) + (unsigned)len;
+
+    char *pkt = (char *)malloc(pktsize);
+    if (pkt == nullptr) {
+        control_conn_do_oom_close(conn);
+        return;
+    }
+    pkt[0] = (char)CP_INFO_ENVEVENT;
+    /* The length byte counts only the fixed part of the packet (3 + the length field), exactly
+     * as upstream does; the variable-length payload follows. */
+    pkt[1] = (char)(3 + sizeof(dinit_envvar_len_t));
+    pkt[2] = overridden ? 1 : 0;
+    dinit_envvar_len_t ln = (dinit_envvar_len_t)len;
+    memcpy(pkt + 3, &ln, sizeof(ln));
+    memcpy(pkt + 3 + sizeof(ln), var_and_val, len);
+
+    bool ok = queue_packet_copy(conn, pkt, pktsize);
+    free(pkt);
+    if (!ok) {
+        control_conn_do_oom_close(conn);
+    }
+    control_conn_set_watches(conn);
+}
+
+/* --------------------------------------------------------------------------
+ * Connection creation / destruction
+ * -------------------------------------------------------------------------- */
+
+control_conn_t *control_conn_create(dinit_event_loop_t *loop, service_set_t *services_p, int fd)
+{
+    control_conn_t *conn = (control_conn_t *)malloc(sizeof(control_conn_t));
+    if (conn == nullptr) {
+        return nullptr;
+    }
+    memset(conn, 0, sizeof(*conn));
+
+    conn->fd = fd;
+    conn->loop = loop;
+    conn->services = services_p;
+    conn->next_handle = 1;
+    conn->fd_watcher = DINIT_WATCHER_INVALID;
+    dlist_init(&conn->outbuf);
+
+    if (!cpbuffer_init(&conn->rbuf, 4096)) {
+        free(conn);
+        return nullptr;
+    }
+
+    conn->service_listener.service_event = control_conn_service_event;
+    conn->env_listener.environ_event = control_conn_environ_event;
+
+    conn->fd_watcher = dinit_event_loop_add_fd(loop, fd, DINIT_EV_READ, control_conn_cb, conn);
+    if (conn->fd_watcher == DINIT_WATCHER_INVALID) {
+        cpbuffer_free(&conn->rbuf);
+        free(conn);
+        return nullptr;
+    }
+
+    conn->next_tracked = conn_list;
+    conn_list = conn;
+
+    active_control_conns++;
+    return conn;
+}
+
+void control_conn_close_all(void)
+{
+    for (control_conn_t *c = conn_list; c != nullptr; c = c->next_tracked) {
+        close(c->fd);
+    }
+
+    /* Give the (now unblocked) clients a chance to run and finish their output before we
+     * exec the shutdown program, which will start killing processes. Without this the
+     * client can lose the race and be killed before it reports "Connection closed." */
+    if (conn_list != nullptr) {
+        struct timespec ts = { 0, 2000000 }; /* 2 ms */
+        nanosleep(&ts, nullptr);
+    }
+}
+
+void control_conn_free(control_conn_t *conn)
+{
+    if (conn == nullptr) {
+        return;
+    }
+
+    /* Unlink from the live-connection list. */
+    if (conn_list == conn) {
+        conn_list = conn->next_tracked;
+    }
+    else {
+        for (control_conn_t *c = conn_list; c != nullptr; c = c->next_tracked) {
+            if (c->next_tracked == conn) {
+                c->next_tracked = conn->next_tracked;
+                break;
+            }
+        }
+    }
+
+    if (conn->env_listener_registered) {
+        environment_remove_listener(&main_env, &conn->env_listener);
+        conn->env_listener_registered = false;
+    }
+
+    release_all_handles(conn);
+
+    if (conn->fd_watcher != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_fd(conn->loop, conn->fd_watcher);
+        conn->fd_watcher = DINIT_WATCHER_INVALID;
+    }
+
+    outbuf_packet_t *pkt;
+    while ((pkt = (outbuf_packet_t *)dlist_pop_front(&conn->outbuf,
+            offsetof(outbuf_packet_t, link))) != nullptr) {
+        free(pkt->data);
+        free(pkt);
+    }
+
+    free(conn->key_services);
+    free(conn->service_keys);
+    cpbuffer_free(&conn->rbuf);
+    free(conn);
+    active_control_conns--;
+}
+
+/* --------------------------------------------------------------------------
+ * Watch management
+ * -------------------------------------------------------------------------- */
+
+void control_conn_set_watches(control_conn_t *conn)
+{
+    unsigned watch_flags = 0;
+    if (!conn->bad_conn_close && conn->outbuf_size < OUTBUF_LIMIT) {
+        watch_flags |= DINIT_EV_READ;
+    }
+    if (!dlist_is_empty(&conn->outbuf) || conn->bad_conn_close) {
+        watch_flags |= DINIT_EV_WRITE;
+    }
+    if (watch_flags == 0) {
+        dinit_event_loop_disable_fd(conn->loop, conn->fd_watcher);
+    }
+    else {
+        dinit_event_loop_enable_fd(conn->loop, conn->fd_watcher, watch_flags);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Send data
+ * -------------------------------------------------------------------------- */
+
+bool control_conn_send_data(control_conn_t *conn)
+{
+    if (dlist_is_empty(&conn->outbuf) && conn->bad_conn_close) {
+        if (conn->oom_close) {
+            char oom_pkt[] = { (char)CP_RPLY_OOM };
+            (void)bp_sys.write(conn->fd, oom_pkt, 1);
+        }
+        return true;
+    }
+
+    while (!dlist_is_empty(&conn->outbuf)) {
+        outbuf_packet_t *pkt = (outbuf_packet_t *)conn->outbuf.first;
+        unsigned remaining = pkt->size - pkt->sent;
+        ssize_t written = bp_sys.write(conn->fd, pkt->data + pkt->sent, remaining);
+        if (written < 0) {
+            if (errno == EPIPE) {
+                return true;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                return false;
+            }
+            log_parts(DLOG_ERROR, "Error writing to control connection: ", strerror(errno), nullptr);
+            return true;
+        }
+
+        pkt->sent += (unsigned)written;
+        if (pkt->sent == pkt->size) {
+            conn->outbuf_size -= pkt->size;
+            dlist_unlink(&conn->outbuf, pkt, offsetof(outbuf_packet_t, link));
+            free(pkt->data);
+            free(pkt);
+        }
+
+        if (conn->oom_close) {
+            /* Stay active to try to send the OOM indicator next time. */
+            return false;
+        }
+        if (dlist_is_empty(&conn->outbuf) && conn->bad_conn_close) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/* --------------------------------------------------------------------------
+ * Receive data
+ * -------------------------------------------------------------------------- */
+
+bool control_conn_data_ready(control_conn_t *conn)
+{
+    int r = cpbuffer_fill(&conn->rbuf, conn->fd);
+
+    if (r < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return false;
+        }
+        if (errno != ECONNRESET) {
+            log_parts(DLOG_WARN, "Error reading from control connection: ", strerror(errno), nullptr);
+        }
+        return true;
+    }
+
+    if (r == 0) {
+        return true;
+    }
+
+    while (!conn->bad_conn_close && conn->rbuf.length >= conn->chklen) {
+        if (!process_packet(conn) || conn->bad_conn_close) {
+            return true;
+        }
+        if (conn->chklen < 1) {
+            conn->chklen = 1;
+        }
+    }
+
+    if (conn->rbuf.length == cpbuffer_get_size(&conn->rbuf)) {
+        log_parts(DLOG_WARN, "Received too-large control packet; dropping connection", nullptr);
+        conn->bad_conn_close = true;
+    }
+
+    return false;
+}
+
+/* --------------------------------------------------------------------------
+ * Event-loop callback
+ * -------------------------------------------------------------------------- */
+
+dinit_rearm_t control_conn_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    control_conn_t *conn = (control_conn_t *)user;
+    bool close_conn = false;
+
+    if (revents & DINIT_EV_READ) {
+        close_conn = control_conn_data_ready(conn);
+    }
+    if (!close_conn && (revents & DINIT_EV_WRITE)) {
+        close_conn = control_conn_send_data(conn);
+    }
+
+    if (close_conn) {
+        control_conn_free(conn);
+        return DINIT_REARM_NONE;
+    }
+
+    control_conn_set_watches(conn);
+    return DINIT_REARM_REARM;
+}
+
+/* --------------------------------------------------------------------------
+ * Packet dispatcher
+ * -------------------------------------------------------------------------- */
+
+static bool process_packet(control_conn_t *conn)
+{
+    conn->chklen = 0;
+
+    if (conn->rbuf.length < 1) {
+        conn->chklen = 1;
+        return true;
+    }
+
+    unsigned char pkt_type = (unsigned char)cpbuffer_char_at(&conn->rbuf, 0);
+
+    if (cp_cmd_is_info(pkt_type)) {
+        if (conn->rbuf.length < 2) {
+            conn->chklen = 2;
+            return true;
+        }
+        unsigned pkt_len = (unsigned char)cpbuffer_char_at(&conn->rbuf, 1);
+        if (conn->rbuf.length < pkt_len) {
+            conn->chklen = pkt_len;
+            return true;
+        }
+        char nak[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, nak, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_len);
+        return true;
+    }
+
+    cp_cmd_t cmd = (cp_cmd_t)pkt_type;
+    bool ok;
+
+    switch (cmd) {
+    case CP_CMD_QUERYVERSION:
+    {
+        conn->proto_version = cp_version;
+        char reply[] = { (char)CP_RPLY_CPVERSION, 0, 0, 0, 0 };
+        memcpy(reply + 1, &min_compat_version, 2);
+        memcpy(reply + 3, &cp_version, 2);
+        ok = queue_packet_copy(conn, reply, sizeof(reply));
+        cpbuffer_consume(&conn->rbuf, 1);
+        break;
+    }
+    case CP_CMD_FINDSERVICE:
+    case CP_CMD_LOADSERVICE:
+        ok = process_find_load(conn, cmd);
+        break;
+    case CP_CMD_CLOSEHANDLE:
+        ok = process_close_handle(conn);
+        break;
+    case CP_CMD_STARTSERVICE:
+    case CP_CMD_STOPSERVICE:
+    case CP_CMD_WAKESERVICE:
+    case CP_CMD_RELEASESERVICE:
+        ok = process_start_stop(conn, cmd);
+        break;
+    case CP_CMD_UNPINSERVICE:
+        ok = process_unpin_service(conn);
+        break;
+    case CP_CMD_UNLOADSERVICE:
+        ok = process_unload_service(conn);
+        break;
+    case CP_CMD_RELOADSERVICE:
+        ok = process_reload_service(conn);
+        break;
+    case CP_CMD_SHUTDOWN:
+        ok = process_shutdown(conn);
+        break;
+    case CP_CMD_LISTSERVICES:
+        ok = list_services(conn);
+        break;
+    case CP_CMD_LISTSERVICES5:
+        ok = list_services5(conn);
+        break;
+    case CP_CMD_SERVICESTATUS:
+        ok = process_service_status(conn);
+        break;
+    case CP_CMD_SERVICESTATUS5:
+        ok = process_service_status5(conn);
+        break;
+    case CP_CMD_SERVICESTATUS6:
+        ok = process_service_status6(conn);
+        break;
+    case CP_CMD_ADD_DEP:
+        ok = add_service_dep(conn, false, false);
+        break;
+    case CP_CMD_REM_DEP:
+        ok = rm_service_dep(conn, false);
+        break;
+    case CP_CMD_REM_DEP_V7:
+        ok = rm_service_dep(conn, true);
+        break;
+    case CP_CMD_QUERY_LOAD_MECH:
+        ok = query_load_mech(conn);
+        break;
+    case CP_CMD_ENABLESERVICE:
+        ok = add_service_dep(conn, true, false);
+        break;
+    case CP_CMD_ENABLE_SERVICE_V7:
+        ok = add_service_dep(conn, true, true);
+        break;
+    case CP_CMD_QUERYSERVICENAME:
+        ok = process_query_name(conn);
+        break;
+    case CP_CMD_SETENV:
+        ok = process_setenv(conn);
+        break;
+    case CP_CMD_GETALLENV:
+        ok = process_getallenv(conn);
+        break;
+    case CP_CMD_LISTENENV:
+        ok = process_listenenv(conn);
+        break;
+    case CP_CMD_SETTRIGGER:
+        ok = process_set_trigger(conn);
+        break;
+    case CP_CMD_CATLOG:
+        ok = process_catlog(conn);
+        break;
+    case CP_CMD_SIGNAL:
+        ok = process_signal(conn);
+        break;
+    case CP_CMD_QUERYSERVICEDSCDIR:
+        ok = process_query_dsc_dir(conn);
+        break;
+    default:
+    {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        ok = queue_packet_copy(conn, bad, 1);
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, 1);
+        break;
+    }
+    }
+
+    if (!ok) {
+        return false;
+    }
+    control_conn_set_watches(conn);
+    return true;
+}
+
+/* --------------------------------------------------------------------------
+ * Common helpers
+ * -------------------------------------------------------------------------- */
+
+static bool is_valid_shutdown_type(shutdown_type_t t)
+{
+    return t == SDT_REMAIN || t == SDT_HALT || t == SDT_POWEROFF
+            || t == SDT_REBOOT || t == SDT_SOFTREBOOT || t == SDT_KEXEC;
+}
+
+static bool is_valid_control_dep_type(int t)
+{
+    return t == DT_MILESTONE || t == DT_REGULAR || t == DT_WAITS_FOR;
+}
+
+static bool control_validate_service_name(const char *name)
+{
+    if (name[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0; name[i] != '\0'; i++) {
+        char c = name[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static char get_stop_reason_code(service_record_t *service)
+{
+    stopped_reason_t reason = service_record_get_stop_reason(service);
+    if (reason == SRD_TERMINATED_FAILED) {
+        reason = SRD_TERMINATED;
+    }
+    return (char)reason;
+}
+
+static proc_status_t get_service_exit_status(service_record_t *service)
+{
+    service_type_t type = service_record_get_type(service);
+    if (type == ST_PROCESS || type == ST_BGPROCESS || type == ST_SCRIPTED) {
+        base_process_service_t *bps = (base_process_service_t *)service;
+        return bps->exit_status;
+    }
+    proc_status_t empty;
+    proc_status_init_empty(&empty);
+    return empty;
+}
+
+static void fill_status_buffer(char *buffer, service_record_t *service)
+{
+    buffer[0] = (char)service_record_get_state(service);
+    buffer[1] = (char)service_record_get_target_state(service);
+
+    pid_t proc_pid = service_record_get_pid(service);
+
+    char b0 = service_record_is_waiting_for_console(service) ? 1 : 0;
+    b0 |= service_record_has_console(service) ? 2 : 0;
+    b0 |= service_record_was_start_skipped(service) ? 4 : 0;
+    b0 |= service_record_is_marked_active(service) ? 8 : 0;
+    b0 |= (proc_pid != -1) ? 16 : 0;
+    buffer[2] = b0;
+    buffer[3] = get_stop_reason_code(service);
+
+    buffer[4] = 0;
+    buffer[5] = 0;
+
+    if (proc_pid != -1) {
+        memcpy(buffer + 6, &proc_pid, sizeof(proc_pid));
+    }
+    else {
+        if (buffer[3] == (char)SRD_EXECFAILED) {
+            base_process_service_t *bps = (base_process_service_t *)service;
+            run_proc_err_t exec_err = base_process_service_get_exec_err_info(bps);
+            uint16_t stage = (uint16_t)exec_err.stage;
+            memcpy(buffer + 4, &stage, 2);
+            memcpy(buffer + 6, &exec_err.st_errno, sizeof(int));
+        }
+        else {
+            proc_status_t exit_status_ps = get_service_exit_status(service);
+            int exit_status = proc_status_did_exit_clean(&exit_status_ps) ? 0 : -1;
+            memcpy(buffer + 6, &exit_status, sizeof(int));
+        }
+    }
+}
+
+static void fill_status_buffer5(char *buffer, service_record_t *service)
+{
+    buffer[0] = (char)service_record_get_state(service);
+    buffer[1] = (char)service_record_get_target_state(service);
+
+    pid_t proc_pid = service_record_get_pid(service);
+
+    char b0 = service_record_is_waiting_for_console(service) ? 1 : 0;
+    b0 |= service_record_has_console(service) ? 2 : 0;
+    b0 |= service_record_was_start_skipped(service) ? 4 : 0;
+    b0 |= service_record_is_marked_active(service) ? 8 : 0;
+    b0 |= (proc_pid != -1) ? 16 : 0;
+    buffer[2] = b0;
+    buffer[3] = get_stop_reason_code(service);
+
+    buffer[4] = 0;
+    buffer[5] = 0;
+
+    if (proc_pid != -1) {
+        memcpy(buffer + 6, &proc_pid, sizeof(proc_pid));
+        unsigned remains = STATUS_BUFFER5_SIZE - (6 + sizeof(proc_pid));
+        memset(buffer + 6 + sizeof(proc_pid), 0, remains);
+    }
+    else {
+        if (buffer[3] == (char)SRD_EXECFAILED) {
+            base_process_service_t *bps = (base_process_service_t *)service;
+            run_proc_err_t exec_err = base_process_service_get_exec_err_info(bps);
+            uint16_t stage = (uint16_t)exec_err.stage;
+            memcpy(buffer + 4, &stage, 2);
+            memcpy(buffer + 6, &exec_err.st_errno, sizeof(int));
+            unsigned remains = STATUS_BUFFER5_SIZE - (6 + sizeof(int));
+            memset(buffer + 6 + sizeof(proc_pid), 0, remains);
+        }
+        else {
+            proc_status_t exit_status = get_service_exit_status(service);
+            int xs_si_code;
+            int xs_si_status;
+            if (exit_status.did_exit) {
+                xs_si_code = CLD_EXITED;
+                xs_si_status = exit_status.exit_status;
+            }
+            else if (exit_status.was_signalled) {
+                xs_si_code = CLD_KILLED;
+                xs_si_status = exit_status.signal_num;
+            }
+            else {
+                xs_si_code = 0;
+                xs_si_status = 0;
+            }
+            memcpy(buffer + 6, &xs_si_code, sizeof(xs_si_code));
+            memcpy(buffer + 6 + sizeof(xs_si_code), &xs_si_status, sizeof(xs_si_status));
+        }
+    }
+}
+
+static void fill_status_buffer6(char *buffer, service_record_t *service)
+{
+    fill_status_buffer5(buffer, service);
+    struct timespec mod_time = service_record_get_file_mod_time(service);
+    memcpy(buffer + 6 + 2 * sizeof(int), &mod_time, sizeof(mod_time));
+}
+
+static bool would_create_cycle(service_record_t *start, service_record_t *target)
+{
+    service_record_t **stack = nullptr;
+    size_t scount = 0, scap = 0;
+    service_record_t **visited = nullptr;
+    size_t vcount = 0, vcap = 0;
+    bool cycle = false;
+
+#define PUSH(s) do { \
+    if (scount == scap) { \
+        size_t ncap = scap ? scap * 2 : 4; \
+        service_record_t **na = realloc(stack, ncap * sizeof(*stack)); \
+        if (na == nullptr) { cycle = true; goto done; } \
+        stack = na; scap = ncap; \
+    } \
+    stack[scount++] = (s); \
+} while (0)
+
+    PUSH(start);
+
+    while (scount > 0 && !cycle) {
+        service_record_t *sr = stack[--scount];
+
+        bool seen = false;
+        for (size_t i = 0; i < vcount; i++) {
+            if (visited[i] == sr) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) {
+            continue;
+        }
+
+        if (vcount == vcap) {
+            size_t ncap = vcap ? vcap * 2 : 4;
+            service_record_t **na = realloc(visited, ncap * sizeof(*visited));
+            if (na == nullptr) {
+                cycle = true;
+                goto done;
+            }
+            visited = na;
+            vcap = ncap;
+        }
+        visited[vcount++] = sr;
+
+        service_dep_t **deps;
+        size_t dcount;
+        service_record_get_dependencies(sr, &deps, &dcount);
+        for (size_t i = 0; i < dcount && !cycle; i++) {
+            service_record_t *dep_to = deps[i]->to;
+            if (dep_to == target) {
+                cycle = true;
+                break;
+            }
+            PUSH(dep_to);
+        }
+    }
+
+#undef PUSH
+
+done:
+    free(stack);
+    free(visited);
+    return cycle;
+}
+
+/* --------------------------------------------------------------------------
+ * Per-packet handlers
+ * -------------------------------------------------------------------------- */
+
+static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType)
+{
+    if (conn->rbuf.length < 4) {
+        conn->chklen = 4;
+        return true;
+    }
+
+    dinit_srvname_len_t srvname_len;
+    cpbuffer_extract(&conn->rbuf, &srvname_len, 1, sizeof(srvname_len));
+    if (srvname_len == 0 || srvname_len > (1024 - 3)) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, 4);
+        return true;
+    }
+
+    conn->chklen = srvname_len + 3;
+    if (conn->rbuf.length < conn->chklen) {
+        return true;
+    }
+
+    char *service_name = cpbuffer_extract_string(&conn->rbuf, 3, srvname_len);
+    if (service_name == nullptr) {
+        return false;
+    }
+
+    if (!control_validate_service_name(service_name)) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            free(service_name);
+            return false;
+        }
+        conn->bad_conn_close = true;
+        free(service_name);
+        cpbuffer_consume(&conn->rbuf, conn->chklen);
+        conn->chklen = 0;
+        return true;
+    }
+
+    cp_rply_t fail_code = CP_RPLY_NOSERVICE;
+    service_record_t *record = nullptr;
+
+    if (pktType == CP_CMD_LOADSERVICE) {
+        unsigned errs_before = load_service_description_errors();
+        record = service_set_load_service(conn->services, service_name);
+        if (record == nullptr && load_service_description_errors() != errs_before) {
+            /* The description exists but is invalid; report that rather than
+             * claiming the service was not found. */
+            fail_code = load_service_last_error_was_dependency()
+                    ? CP_RPLY_SERVICE_LOAD_ERR : CP_RPLY_SERVICE_DESC_ERR;
+        }
+    }
+    else {
+        record = service_set_find_service(conn->services, service_name, false);
+    }
+    free(service_name);
+
+    if (record == nullptr) {
+        char rp[1] = { (char)fail_code };
+        if (!queue_packet_copy(conn, rp, 1)) {
+            return false;
+        }
+        cpbuffer_consume(&conn->rbuf, conn->chklen);
+        conn->chklen = 0;
+        return true;
+    }
+
+    dinit_handle_t handle = allocate_service_handle(conn, record);
+    if (handle == BAD_SERVICE_HANDLE) {
+        return false;
+    }
+
+    char reply[2 + sizeof(handle) + 1];
+    reply[0] = (char)CP_RPLY_SERVICERECORD;
+    reply[1] = (char)service_record_get_state(record);
+    memcpy(reply + 2, &handle, sizeof(handle));
+    reply[2 + sizeof(handle)] = (char)service_record_get_target_state(record);
+    if (!queue_packet_copy(conn, reply, sizeof(reply))) {
+        close_service_handle(conn, handle);
+        return false;
+    }
+
+    cpbuffer_consume(&conn->rbuf, conn->chklen);
+    conn->chklen = 0;
+    return true;
+}
+
+static bool process_close_handle(control_conn_t *conn)
+{
+    const unsigned pkt_size = 1 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 1, sizeof(handle));
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    close_service_handle(conn, handle);
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    char ack[1] = { (char)CP_RPLY_ACK };
+    return queue_packet_copy(conn, ack, 1);
+}
+
+static bool check_dependents(control_conn_t *conn, service_record_t *service, bool *had_dependents)
+{
+    service_dep_t **dependents;
+    size_t count;
+    service_record_get_dependents(service, &dependents, &count);
+
+    size_t num_depts = 0;
+    for (size_t i = 0; i < count; i++) {
+        service_dep_t *dep = dependents[i];
+        if ((dep->dep_type == DT_REGULAR || dep->dep_type == DT_PREPARED_BY) && dep->holding_acq) {
+            num_depts++;
+        }
+    }
+
+    if (num_depts != 0) {
+        *had_dependents = true;
+        size_t reply_size = 1 + sizeof(size_t) + num_depts * sizeof(dinit_handle_t);
+        char *reply = (char *)malloc(reply_size);
+        if (reply == nullptr) {
+            free(dependents);
+            return false;
+        }
+        reply[0] = (char)CP_RPLY_DEPENDENTS;
+        memcpy(reply + 1, &num_depts, sizeof(num_depts));
+        size_t pos = 1 + sizeof(num_depts);
+        for (size_t i = 0; i < count; i++) {
+            service_dep_t *dep = dependents[i];
+            if ((dep->dep_type == DT_REGULAR || dep->dep_type == DT_PREPARED_BY) && dep->holding_acq) {
+                dinit_handle_t h = allocate_service_handle(conn, dep->from);
+                if (h == BAD_SERVICE_HANDLE) {
+                    free(reply);
+                    free(dependents);
+                    return false;
+                }
+                memcpy(reply + pos, &h, sizeof(h));
+                pos += sizeof(h);
+            }
+        }
+        bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
+        free(reply);
+        free(dependents);
+        return ok;
+    }
+
+    free(dependents);
+    *had_dependents = false;
+    return true;
+}
+
+static bool process_start_stop(control_conn_t *conn, cp_cmd_t pktType)
+{
+    const unsigned pkt_size = 2 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    unsigned char flags = (unsigned char)cpbuffer_char_at(&conn->rbuf, 1);
+    bool do_pin = (flags & 1) != 0;
+    bool gentle = (flags & 2) != 0;
+    bool do_restart = (flags & 4) != 0;
+    bool preack = (flags & 128) != 0;
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 2, sizeof(handle));
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    char ack_byte = (char)CP_RPLY_PREACK;
+    if (preack) {
+        if (!queue_packet_copy(conn, &ack_byte, 1)) {
+            return false;
+        }
+    }
+
+    ack_byte = (char)CP_RPLY_ACK;
+
+    switch (pktType) {
+    case CP_CMD_STARTSERVICE:
+        if (service_set_is_shutting_down(conn->services)) {
+            ack_byte = (char)CP_RPLY_SHUTTINGDOWN;
+            break;
+        }
+        if ((service_record_get_state(service) == SS_STOPPED
+                || service_record_get_state(service) == SS_STOPPING)
+                && service_record_is_stop_pinned(service)) {
+            ack_byte = (char)CP_RPLY_PINNEDSTOPPED;
+            break;
+        }
+        if (do_pin) {
+            service_record_pin_start(service);
+        }
+        service_record_start(service);
+        service_set_process_queues(conn->services);
+        if (service_record_get_state(service) == SS_STARTED) {
+            ack_byte = (char)CP_RPLY_ALREADYSS;
+        }
+        break;
+
+    case CP_CMD_STOPSERVICE:
+    {
+        if (do_restart && service_set_is_shutting_down(conn->services)) {
+            ack_byte = (char)CP_RPLY_SHUTTINGDOWN;
+            break;
+        }
+        if ((service_record_get_state(service) == SS_STARTED
+                || service_record_get_state(service) == SS_STARTING)
+                && service_record_is_start_pinned(service)) {
+            ack_byte = (char)CP_RPLY_PINNEDSTARTED;
+            break;
+        }
+        if (gentle) {
+            bool has_dependents;
+            if (!check_dependents(conn, service, &has_dependents)) {
+                return false;
+            }
+            if (has_dependents) {
+                cpbuffer_consume(&conn->rbuf, pkt_size);
+                conn->chklen = 0;
+                return true;
+            }
+        }
+        service_state_t wanted_state;
+        if (do_restart) {
+            if (!service_record_restart(service)) {
+                ack_byte = (char)CP_RPLY_NAK;
+                break;
+            }
+            wanted_state = SS_STARTED;
+        }
+        else {
+            if (do_pin) {
+                service_record_pin_stop(service);
+            }
+            service_record_stop(service, true);
+            service_record_forced_stop(service);
+            wanted_state = SS_STOPPED;
+        }
+        service_set_process_queues(conn->services);
+        if (service_record_get_state(service) == wanted_state) {
+            ack_byte = (char)CP_RPLY_ALREADYSS;
+        }
+        break;
+    }
+
+    case CP_CMD_WAKESERVICE:
+    {
+        if (service_set_is_shutting_down(conn->services)) {
+            ack_byte = (char)CP_RPLY_SHUTTINGDOWN;
+            break;
+        }
+        if ((service_record_get_state(service) == SS_STOPPED
+                || service_record_get_state(service) == SS_STOPPING)
+                && service_record_is_stop_pinned(service)) {
+            ack_byte = (char)CP_RPLY_PINNEDSTOPPED;
+            break;
+        }
+        bool found_dpt = false;
+        service_dep_t **dependents;
+        size_t count;
+        service_record_get_dependents(service, &dependents, &count);
+        for (size_t i = 0; i < count; i++) {
+            service_dep_t *dpt = dependents[i];
+            if (service_dep_is_only_ordering(dpt)) {
+                continue;
+            }
+            service_record_t *from = dpt->from;
+            service_state_t from_state = service_record_get_state(from);
+            if (from_state == SS_STARTED || from_state == SS_STARTING) {
+                found_dpt = true;
+                if (!dpt->holding_acq) {
+                    service_record_start_dep(from, dpt);
+                }
+            }
+        }
+        free(dependents);
+        if (!found_dpt) {
+            ack_byte = (char)CP_RPLY_NAK;
+        }
+        if (do_pin) {
+            service_record_pin_start(service);
+        }
+        service_set_process_queues(conn->services);
+        if (service_record_get_state(service) == SS_STARTED) {
+            ack_byte = (char)CP_RPLY_ALREADYSS;
+        }
+        break;
+    }
+
+    case CP_CMD_RELEASESERVICE:
+        if (do_pin) {
+            service_record_pin_stop(service);
+        }
+        service_record_stop(service, false);
+        service_set_process_queues(conn->services);
+        if (service_record_get_state(service) == SS_STOPPED) {
+            ack_byte = (char)CP_RPLY_ALREADYSS;
+        }
+        break;
+
+    default:
+        return false;
+    }
+
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+    return queue_packet_copy(conn, &ack_byte, 1);
+}
+
+static bool process_unpin_service(control_conn_t *conn)
+{
+    const unsigned pkt_size = 1 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 1, sizeof(handle));
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    service_record_unpin(service);
+    service_set_process_queues(conn->services);
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    char ack[1] = { (char)CP_RPLY_ACK };
+    return queue_packet_copy(conn, ack, 1);
+}
+
+static bool process_unload_service(control_conn_t *conn)
+{
+    const unsigned pkt_size = 1 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 1, sizeof(handle));
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    if (!service_record_has_lone_ref(service, true)
+            || service_record_get_state(service) != SS_STOPPED) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        if (!queue_packet_copy(conn, nak, 1)) {
+            return false;
+        }
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    /* Drop all handles for this service.  The handles must not be released
+     * here: unloading destroys the record, and releasing it first would free it
+     * out from under service_set_unload_service(). */
+    for (size_t i = 0; i < conn->service_keys_count; ) {
+        if (conn->service_keys[i].service == service) {
+            conn->service_keys[i] = conn->service_keys[--conn->service_keys_count];
+        }
+        else {
+            i++;
+        }
+    }
+    for (size_t i = 0; i < conn->key_services_count; ) {
+        if (conn->key_services[i].service == service) {
+            conn->key_services[i] = conn->key_services[--conn->key_services_count];
+        }
+        else {
+            i++;
+        }
+    }
+    service_record_remove_listener(service, &conn->service_listener);
+
+    service_set_unload_service(conn->services, service);
+
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    char ack[1] = { (char)CP_RPLY_ACK };
+    return queue_packet_copy(conn, ack, 1);
+}
+
+static bool process_reload_service(control_conn_t *conn)
+{
+    const unsigned pkt_size = 1 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 1, sizeof(handle));
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    if (!service_record_has_lone_ref(service, false)) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        if (!queue_packet_copy(conn, nak, 1)) {
+            return false;
+        }
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    close_service_handle(conn, handle);
+
+    service_record_t *new_svc = service_set_reload_service(conn->services, service);
+    service_set_process_queues(conn->services);
+
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    if (new_svc == nullptr) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    char ack[1] = { (char)CP_RPLY_ACK };
+    return queue_packet_copy(conn, ack, 1);
+}
+
+static bool process_shutdown(control_conn_t *conn)
+{
+    if (conn->rbuf.length < 2) {
+        conn->chklen = 2;
+        return true;
+    }
+
+    unsigned char sd_byte = (unsigned char)cpbuffer_char_at(&conn->rbuf, 1);
+    shutdown_type_t sd_type = (shutdown_type_t)sd_byte;
+
+    if (!is_valid_shutdown_type(sd_type)) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, 2);
+        conn->chklen = 0;
+        return true;
+    }
+
+    service_set_stop_all_services(conn->services, sd_type);
+    char ack[1] = { (char)CP_RPLY_ACK };
+    if (!queue_packet_copy(conn, ack, 1)) {
+        return false;
+    }
+    cpbuffer_consume(&conn->rbuf, 2);
+    conn->chklen = 0;
+    return true;
+}
+
+static bool list_services(control_conn_t *conn)
+{
+    cpbuffer_consume(&conn->rbuf, 1);
+    conn->chklen = 0;
+
+    service_record_t **records;
+    size_t count;
+    service_set_list_services(conn->services, &records, &count);
+    for (size_t i = 0; i < count; i++) {
+        service_record_t *sptr = records[i];
+        if (service_record_get_type(sptr) == ST_PLACEHOLDER) {
+            continue;
+        }
+
+        const char *name = service_record_get_name(sptr);
+        size_t name_len = strlen(name);
+        if (name_len > 256) {
+            name_len = 256;
+        }
+
+        size_t pkt_size = 2 + STATUS_BUFFER_SIZE + name_len;
+        char *pkt = (char *)malloc(pkt_size);
+        if (pkt == nullptr) {
+            free(records);
+            control_conn_do_oom_close(conn);
+            return true;
+        }
+        pkt[0] = (char)CP_RPLY_SVCINFO;
+        pkt[1] = (char)name_len;
+        fill_status_buffer(pkt + 2, sptr);
+        memcpy(pkt + 2 + STATUS_BUFFER_SIZE, name, name_len);
+
+        bool ok = queue_packet_copy(conn, pkt, (unsigned)pkt_size);
+        free(pkt);
+        if (!ok) {
+            free(records);
+            return false;
+        }
+    }
+
+    free(records);
+    char done[1] = { (char)CP_RPLY_LISTDONE };
+    return queue_packet_copy(conn, done, 1);
+}
+
+static bool list_services5(control_conn_t *conn)
+{
+    cpbuffer_consume(&conn->rbuf, 1);
+    conn->chklen = 0;
+
+    service_record_t **records;
+    size_t count;
+    service_set_list_services(conn->services, &records, &count);
+
+    for (size_t i = 0; i < count; i++) {
+        service_record_t *sptr = records[i];
+        if (service_record_get_type(sptr) == ST_PLACEHOLDER) {
+            continue;
+        }
+
+        const char *name = service_record_get_name(sptr);
+        size_t name_len = strlen(name);
+        if (name_len > 256) {
+            name_len = 256;
+        }
+
+        size_t pkt_size = 2 + STATUS_BUFFER5_SIZE + name_len;
+        char *pkt = (char *)malloc(pkt_size);
+        if (pkt == nullptr) {
+            free(records);
+            control_conn_do_oom_close(conn);
+            return true;
+        }
+        pkt[0] = (char)CP_RPLY_SVCINFO;
+        pkt[1] = (char)name_len;
+        fill_status_buffer5(pkt + 2, sptr);
+        memcpy(pkt + 2 + STATUS_BUFFER5_SIZE, name, name_len);
+
+        bool ok = queue_packet_copy(conn, pkt, (unsigned)pkt_size);
+        free(pkt);
+        if (!ok) {
+            free(records);
+            return false;
+        }
+    }
+
+    free(records);
+
+    char done[1] = { (char)CP_RPLY_LISTDONE };
+    return queue_packet_copy(conn, done, 1);
+}
+
+static bool process_service_status(control_conn_t *conn)
+{
+    const unsigned pkt_size = 1 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 1, sizeof(handle));
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr || strlen(service_record_get_name(service)) > UINT16_MAX) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    char pkt[2 + STATUS_BUFFER_SIZE];
+    pkt[0] = (char)CP_RPLY_SERVICESTATUS;
+    pkt[1] = 0;
+    fill_status_buffer(pkt + 2, service);
+    return queue_packet_copy(conn, pkt, sizeof(pkt));
+}
+
+static bool process_service_status5(control_conn_t *conn)
+{
+    const unsigned pkt_size = 1 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 1, sizeof(handle));
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr || strlen(service_record_get_name(service)) > UINT16_MAX) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    char pkt[2 + STATUS_BUFFER5_SIZE];
+    pkt[0] = (char)CP_RPLY_SERVICESTATUS;
+    pkt[1] = 0;
+    fill_status_buffer5(pkt + 2, service);
+    return queue_packet_copy(conn, pkt, sizeof(pkt));
+}
+
+static bool process_service_status6(control_conn_t *conn)
+{
+    const unsigned pkt_size = 1 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 1, sizeof(handle));
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr || strlen(service_record_get_name(service)) > UINT16_MAX) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    char pkt[2 + STATUS_BUFFER6_SIZE];
+    pkt[0] = (char)CP_RPLY_SERVICESTATUS;
+    pkt[1] = 0;
+    fill_status_buffer6(pkt + 2, service);
+    return queue_packet_copy(conn, pkt, sizeof(pkt));
+}
+
+static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_status_response)
+{
+    const unsigned pkt_size = 2 + 2 * sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    int dep_type_int = (unsigned char)cpbuffer_char_at(&conn->rbuf, 1);
+    dinit_handle_t from_handle;
+    dinit_handle_t to_handle;
+    cpbuffer_extract(&conn->rbuf, &from_handle, 2, sizeof(from_handle));
+    cpbuffer_extract(&conn->rbuf, &to_handle, 2 + sizeof(from_handle), sizeof(to_handle));
+
+    service_record_t *from_service = find_service_for_key(conn, from_handle);
+    service_record_t *to_service = find_service_for_key(conn, to_handle);
+
+    if (from_service == nullptr || to_service == nullptr || from_service == to_service) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    if (!is_valid_control_dep_type(dep_type_int)) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+    dependency_type_t dep_type = (dependency_type_t)dep_type_int;
+
+    if (dep_type == DT_REGULAR) {
+        if (service_record_get_state(from_service) != SS_STOPPED
+                && service_record_get_state(to_service) != SS_STARTED) {
+            char nak[1] = { (char)CP_RPLY_NAK };
+            if (!queue_packet_copy(conn, nak, 1)) {
+                return false;
+            }
+            cpbuffer_consume(&conn->rbuf, pkt_size);
+            conn->chklen = 0;
+            return true;
+        }
+    }
+
+    bool dep_exists = false;
+    service_dep_t *dep_record = nullptr;
+
+    service_dep_t **deps;
+    size_t dep_count;
+    service_record_get_dependencies(from_service, &deps, &dep_count);
+    for (size_t i = 0; i < dep_count; i++) {
+        if (deps[i]->to == to_service && deps[i]->dep_type == dep_type) {
+            dep_exists = true;
+            dep_record = deps[i];
+            break;
+        }
+    }
+
+    if (!dep_exists) {
+        if (would_create_cycle(to_service, from_service)) {
+            char nak[1] = { (char)CP_RPLY_NAK };
+            if (!queue_packet_copy(conn, nak, 1)) {
+                return false;
+            }
+            cpbuffer_consume(&conn->rbuf, pkt_size);
+            conn->chklen = 0;
+            return true;
+        }
+
+        dep_record = service_record_add_dep(from_service, to_service, dep_type);
+        if (dep_record == nullptr) {
+            return false;
+        }
+
+        dep_depth_updater_t updater;
+        dep_depth_updater_init(&updater);
+        if (!dep_depth_updater_add_potential_update(&updater, from_service)) {
+            service_record_rm_dep(from_service, to_service, dep_type);
+            dep_depth_updater_destroy(&updater);
+            service_set_process_queues(conn->services);
+            return false;
+        }
+        dep_depth_updater_process_updates(&updater);
+        dep_depth_updater_commit(&updater);
+        dep_depth_updater_destroy(&updater);
+    }
+
+    if (do_enable && (service_record_get_state(from_service) == SS_STARTED
+            || service_record_get_state(from_service) == SS_STARTING)) {
+        if (!service_set_is_shutting_down(conn->services)) {
+            if (!dep_record->holding_acq) {
+                service_record_start_dep(from_service, dep_record);
+                service_set_process_queues(conn->services);
+            }
+        }
+    }
+
+    if (with_status_response) {
+        char pkt[2 + STATUS_BUFFER6_SIZE];
+        pkt[0] = (char)CP_RPLY_SERVICESTATUS;
+        pkt[1] = dep_exists ? 1 : 0;
+        fill_status_buffer6(pkt + 2, to_service);
+        if (!queue_packet_copy(conn, pkt, sizeof(pkt))) {
+            return false;
+        }
+    }
+    else {
+        char ack[1] = { (char)CP_RPLY_ACK };
+        if (!queue_packet_copy(conn, ack, 1)) {
+            return false;
+        }
+    }
+
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+    return true;
+}
+
+static bool rm_service_dep(control_conn_t *conn, bool with_status_resp)
+{
+    const unsigned pkt_size = 2 + 2 * sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    int dep_type_int = (unsigned char)cpbuffer_char_at(&conn->rbuf, 1);
+    dinit_handle_t from_handle;
+    dinit_handle_t to_handle;
+    cpbuffer_extract(&conn->rbuf, &from_handle, 2, sizeof(from_handle));
+    cpbuffer_extract(&conn->rbuf, &to_handle, 2 + sizeof(from_handle), sizeof(to_handle));
+
+    service_record_t *from_service = find_service_for_key(conn, from_handle);
+    service_record_t *to_service = find_service_for_key(conn, to_handle);
+
+    if (from_service == nullptr || to_service == nullptr || from_service == to_service) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    if (!is_valid_control_dep_type(dep_type_int)) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+    dependency_type_t dep_type = (dependency_type_t)dep_type_int;
+
+    unsigned orig_depth = service_record_get_dep_depth(from_service);
+    unsigned new_depth = 0;
+    bool dep_seen = false;
+
+    service_dep_t **deps;
+    size_t dep_count;
+    service_record_get_dependencies(from_service, &deps, &dep_count);
+    for (size_t i = 0; i < dep_count; i++) {
+        if (!dep_seen && deps[i]->to == to_service && deps[i]->dep_type == dep_type) {
+            dep_seen = true;
+        }
+        else {
+            unsigned d = service_record_get_dep_depth(deps[i]->to) + 1;
+            if (d < new_depth) {
+                new_depth = d;
+            }
+        }
+    }
+
+    if (new_depth != orig_depth) {
+        service_record_set_dep_depth(from_service, new_depth);
+        dep_depth_updater_t updater;
+        dep_depth_updater_init(&updater);
+        service_dep_t **dependents;
+        size_t dept_count;
+        service_record_get_dependents(from_service, &dependents, &dept_count);
+        for (size_t i = 0; i < dept_count; i++) {
+            dep_depth_updater_add_potential_update(&updater, dependents[i]->from);
+        }
+        dep_depth_updater_process_updates(&updater);
+        dep_depth_updater_commit(&updater);
+        dep_depth_updater_destroy(&updater);
+        free(dependents);
+    }
+
+    bool did_remove = service_record_rm_dep(from_service, to_service, dep_type);
+    service_set_process_queues(conn->services);
+
+    if (with_status_resp) {
+        char pkt[2 + STATUS_BUFFER6_SIZE];
+        pkt[0] = (char)CP_RPLY_SERVICESTATUS;
+        pkt[1] = did_remove ? 1 : 0;
+        fill_status_buffer6(pkt + 2, to_service);
+        if (!queue_packet_copy(conn, pkt, sizeof(pkt))) {
+            return false;
+        }
+    }
+    else {
+        char reply[1] = { did_remove ? (char)CP_RPLY_ACK : (char)CP_RPLY_NAK };
+        if (!queue_packet_copy(conn, reply, 1)) {
+            return false;
+        }
+    }
+
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+    return true;
+}
+
+static bool process_query_name(control_conn_t *conn)
+{
+    const unsigned pkt_size = 2 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 2, sizeof(handle));
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr || strlen(service_record_get_name(service)) > UINT16_MAX) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    const char *name = service_record_get_name(service);
+    uint16_t name_length = (uint16_t)strlen(name);
+    size_t reply_size = 2 + sizeof(uint16_t) + name_length;
+    char *reply = (char *)malloc(reply_size);
+    if (reply == nullptr) {
+        return false;
+    }
+    reply[0] = (char)CP_RPLY_SERVICENAME;
+    reply[1] = 0;
+    memcpy(reply + 2, &name_length, sizeof(name_length));
+    memcpy(reply + 2 + sizeof(name_length), name, name_length);
+
+    bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
+    free(reply);
+    return ok;
+}
+
+static bool process_setenv(control_conn_t *conn)
+{
+    if (conn->rbuf.length < 3) {
+        conn->chklen = 3;
+        return true;
+    }
+
+    dinit_envvar_len_t envvar_len;
+    cpbuffer_extract(&conn->rbuf, &envvar_len, 1, sizeof(envvar_len));
+    if (envvar_len == 0 || envvar_len > (1024 - 3)) {
+        goto badreq;
+    }
+
+    conn->chklen = envvar_len + 1 + sizeof(envvar_len);
+    if (conn->rbuf.length < conn->chklen) {
+        return true;
+    }
+
+    char *envVar = cpbuffer_extract_string(&conn->rbuf, 3, envvar_len);
+    if (envVar == nullptr) {
+        return false;
+    }
+
+    char *eq = strchr(envVar, '=');
+    if (eq == nullptr) {
+        environment_undefine_var(&main_env, envVar, true);
+    }
+    else if (eq != envVar) {
+        environment_set_var(&main_env, envVar, true);
+    }
+    else {
+        free(envVar);
+        goto badreq;
+    }
+
+    free(envVar);
+    char ok[1] = { (char)CP_RPLY_ACK };
+    if (!queue_packet_copy(conn, ok, 1)) {
+        return false;
+    }
+    cpbuffer_consume(&conn->rbuf, conn->chklen);
+    conn->chklen = 0;
+    return true;
+
+badreq:
+{
+    char bad[1] = { (char)CP_RPLY_BADREQ };
+    if (!queue_packet_copy(conn, bad, 1)) {
+        return false;
+    }
+    conn->bad_conn_close = true;
+    return true;
+}
+}
+
+static bool process_getallenv(control_conn_t *conn)
+{
+    const unsigned pkt_size = 2;
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    unsigned char reserved_byte = (unsigned char)cpbuffer_char_at(&conn->rbuf, 1);
+    if (reserved_byte != 0) {
+        char bad[1] = { (char)CP_RPLY_BADREQ };
+        if (!queue_packet_copy(conn, bad, 1)) {
+            return false;
+        }
+        conn->bad_conn_close = true;
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+
+    env_map_t env = environment_build(&main_env);
+    size_t data_size = 0;
+    for (const char **p = env.env_list; p != nullptr && *p != nullptr; p++) {
+        data_size += strlen(*p) + 1;
+    }
+
+    size_t reply_size = 1 + sizeof(size_t) + data_size;
+    char *reply = (char *)malloc(reply_size);
+    if (reply == nullptr) {
+        env_map_free(&env);
+        return false;
+    }
+    reply[0] = (char)CP_RPLY_ALLENV;
+    memcpy(reply + 1, &data_size, sizeof(data_size));
+    size_t pos = 1 + sizeof(size_t);
+    for (const char **p = env.env_list; p != nullptr && *p != nullptr; p++) {
+        size_t l = strlen(*p) + 1;
+        memcpy(reply + pos, *p, l);
+        pos += l;
+    }
+    env_map_free(&env);
+
+    bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
+    free(reply);
+    return ok;
+}
+
+static bool process_listenenv(control_conn_t *conn)
+{
+    cpbuffer_consume(&conn->rbuf, 1);
+    conn->chklen = 0;
+
+    if (!conn->env_listener_registered) {
+        if (!environment_add_listener(&main_env, &conn->env_listener)) {
+            return false;
+        }
+        conn->env_listener_registered = true;
+    }
+
+    char ack[1] = { (char)CP_RPLY_ACK };
+    return queue_packet_copy(conn, ack, 1);
+}
+
+static bool process_set_trigger(control_conn_t *conn)
+{
+    const unsigned pkt_size = 2 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_handle_t handle;
+    dinit_trigger_val_t trigger_val;
+    cpbuffer_extract(&conn->rbuf, &handle, 1, sizeof(handle));
+    cpbuffer_extract(&conn->rbuf, &trigger_val, 1 + sizeof(handle), sizeof(trigger_val));
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr || service_record_get_type(service) != ST_TRIGGERED) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    triggered_service_t *tservice = (triggered_service_t *)service;
+    triggered_service_set_trigger(tservice, trigger_val != 0);
+    service_set_process_queues(conn->services);
+
+    char ack[1] = { (char)CP_RPLY_ACK };
+    return queue_packet_copy(conn, ack, 1);
+}
+
+static bool process_catlog(control_conn_t *conn)
+{
+    const unsigned pkt_size = 2 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    unsigned char flags = (unsigned char)cpbuffer_char_at(&conn->rbuf, 1);
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 2, sizeof(handle));
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    service_type_t type = service_record_get_type(service);
+    if (type != ST_PROCESS && type != ST_BGPROCESS && type != ST_SCRIPTED) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    base_process_service_t *bps = (base_process_service_t *)service;
+    if (base_process_service_get_log_mode(bps) != LT_BUFFER) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    const char *bufaddr;
+    unsigned buflen;
+    base_process_service_get_log_buffer(bps, &bufaddr, &buflen);
+
+    size_t reply_size = 2 + sizeof(buflen) + buflen;
+    char *reply = (char *)malloc(reply_size);
+    if (reply == nullptr) {
+        return false;
+    }
+    reply[0] = (char)CP_RPLY_SERVICE_LOG;
+    reply[1] = 0; /* flags; reserved for future use */
+    memcpy(reply + 2, &buflen, sizeof(buflen));
+    memcpy(reply + 2 + sizeof(buflen), bufaddr, buflen);
+
+    bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
+    free(reply);
+    if ((flags & 1) != 0) {
+        base_process_service_clear_log_buffer(bps);
+    }
+    return ok;
+}
+
+static bool process_signal(control_conn_t *conn)
+{
+    const unsigned pkt_size = 1 + sizeof(dinit_sig_num_t) + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    dinit_sig_num_t sig_num;
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &sig_num, 1, sizeof(sig_num));
+    cpbuffer_extract(&conn->rbuf, &handle, 1 + sizeof(sig_num), sizeof(handle));
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    pid_t spid = service_record_get_pid(service);
+    if (spid == -1 || spid == 0) {
+        char nak[1] = { (char)CP_RPLY_SIGNAL_NOPID };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    if (bp_sys.kill(spid, sig_num) != 0) {
+        if (errno == EINVAL) {
+            log_parts(DLOG_ERROR, "Requested signal not in valid signal range.", nullptr);
+            char nak[1] = { (char)CP_RPLY_SIGNAL_BADSIG };
+            return queue_packet_copy(conn, nak, 1);
+        }
+        log_parts(DLOG_ERROR, "Error sending signal to process: ", strerror(errno), nullptr);
+        char nak[1] = { (char)CP_RPLY_SIGNAL_KILLERR };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    char ack[1] = { (char)CP_RPLY_ACK };
+    return queue_packet_copy(conn, ack, 1);
+}
+
+static bool process_query_dsc_dir(control_conn_t *conn)
+{
+    const unsigned pkt_size = 2 + sizeof(dinit_handle_t);
+
+    if (conn->rbuf.length < pkt_size) {
+        conn->chklen = pkt_size;
+        return true;
+    }
+
+    bool spare_ok = (cpbuffer_char_at(&conn->rbuf, 1) == 0);
+    dinit_handle_t handle;
+    cpbuffer_extract(&conn->rbuf, &handle, 2, sizeof(handle));
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+
+    service_record_t *service = find_service_for_key(conn, handle);
+    if (service == nullptr || !spare_ok) {
+        char nak[1] = { (char)CP_RPLY_NAK };
+        return queue_packet_copy(conn, nak, 1);
+    }
+
+    const char *sdir = service_record_get_service_dsc_dir(service);
+    uint32_t sdir_len = (uint32_t)strlen(sdir);
+    size_t reply_size = 1 + sizeof(uint32_t) + sdir_len;
+    char *reply = (char *)malloc(reply_size);
+    if (reply == nullptr) {
+        return false;
+    }
+    reply[0] = (char)CP_RPLY_SVCDSCDIR;
+    memcpy(reply + 1, &sdir_len, sizeof(sdir_len));
+    memcpy(reply + 1 + sizeof(sdir_len), sdir, sdir_len);
+
+    bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
+    free(reply);
+    return ok;
+}
+
+static bool query_load_mech(control_conn_t *conn)
+{
+    cpbuffer_consume(&conn->rbuf, 1);
+    conn->chklen = 0;
+
+    if (service_set_get_set_type_id(conn->services) == SSET_TYPE_DIRLOAD) {
+        dirload_service_set_t *dss = (dirload_service_set_t *)conn->services;
+
+        size_t size = 2 + 2 * sizeof(uint32_t);
+        char *pkt = (char *)malloc(size);
+        if (pkt == nullptr) {
+            return false;
+        }
+        pkt[0] = (char)CP_RPLY_LOADER_MECH;
+        pkt[1] = (char)SSET_TYPE_DIRLOAD;
+
+        uint32_t sdirs = (uint32_t)dirload_service_set_get_service_dir_count(dss);
+        memcpy(pkt + 2 + sizeof(uint32_t), &sdirs, sizeof(sdirs));
+
+        /* Daemon current working directory. */
+        char *cwd = getcwd(nullptr, 0);
+        uint32_t wd_len = cwd ? (uint32_t)strlen(cwd) : 0;
+        size_t new_size = size + sizeof(uint32_t) + wd_len;
+        char *npkt = realloc(pkt, new_size);
+        if (npkt == nullptr) {
+            free(cwd);
+            free(pkt);
+            return false;
+        }
+        pkt = npkt;
+        memcpy(pkt + size, &wd_len, sizeof(wd_len));
+        if (cwd != nullptr) {
+            memcpy(pkt + size + sizeof(wd_len), cwd, wd_len);
+        }
+        free(cwd);
+        size = new_size;
+
+        for (uint32_t i = 0; i < sdirs; i++) {
+            const char *sdir = dirload_service_set_get_service_dir(dss, (int)i);
+            uint32_t dlen = (uint32_t)strlen(sdir);
+            new_size = size + sizeof(uint32_t) + dlen;
+            npkt = realloc(pkt, new_size);
+            if (npkt == nullptr) {
+                free(pkt);
+                return false;
+            }
+            pkt = npkt;
+            memcpy(pkt + size, &dlen, sizeof(dlen));
+            memcpy(pkt + size + sizeof(dlen), sdir, dlen);
+            size = new_size;
+        }
+
+        uint32_t fsize = (uint32_t)size;
+        memcpy(pkt + 2, &fsize, sizeof(fsize));
+
+        bool ok = queue_packet_copy(conn, pkt, (unsigned)size);
+        free(pkt);
+        return ok;
+    }
+
+    char nak[1] = { (char)CP_RPLY_NAK };
+    return queue_packet_copy(conn, nak, 1);
+}

@@ -79,6 +79,10 @@ start-cancelled-mid-flight, and readiness-notification races, sampling the
 daemon's own `/proc/PID/fd` and `VmRSS`. It is tagged `long`; skip it with
 `meson test -C build --no-suite long`.
 
+`NOTES-for-a-future-init.md` collects what the port taught about writing a
+service manager in C — the layering that survives, the state machine, and the
+handful of traps that cost the most time.
+
 `CONVERSION-REPORT.md` documents the whole port: what was rewritten how, the 69
 bugs found by differential testing (each with the upstream code path it
 disagreed with), and the remaining known differences.

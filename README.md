@@ -109,3 +109,7 @@ those tests are the actual output; the code is the apparatus.
 
 It is not a drop-in replacement for production systems, it does not track
 upstream commits, and the port is Linux-only by design.
+
+This repository is a **finished study snapshot**, not the ancestor of anything.
+A from-scratch init would start in a new repository with a clean history —
+`NOTES-for-a-future-init.md` is the part meant to travel, the code is not.

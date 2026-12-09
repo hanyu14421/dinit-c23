@@ -4,6 +4,18 @@ What this port taught me, written for the version of me that starts an init
 system from scratch instead of translating one. Nothing here is about dinit
 specifically; it is about where a service manager written in C goes wrong.
 
+## How to use these notes
+
+Read this file. Do not read `src/` of this repository while writing the new one,
+and do not copy anything out of it.
+
+That is not packaging advice, it is the licensing condition: the new project gets
+a free choice of licence only if it does not inherit the expression of this one.
+Copying a function, a comment or a struct layout across, even into a new
+repository, makes the result a derived work again and drags Apache-2.0 along
+with it. The notes are prose written here, they carry no such constraint — take
+them, leave the code.
+
 ## Layering that survives
 
 The C++ original organises everything around inheritance: `service_record` →

@@ -22,8 +22,9 @@ produces a machine that will not boot, services that do not start, or processes
 that are never reaped. This code has never been run as the init of a real
 installed system, has no security review, and has no maintenance commitment.
 
-**Do not use it as PID 1 on any machine, virtual or physical, that holds data
-you want to keep.** If you ignore this, you do so at your own risk.
+**It should not be the init of a production machine, virtual or physical.** Use
+it in a VM you can throw away, in the initramfs tests it ships with, or on a
+machine whose loss costs you nothing. Beyond that, it is your risk.
 
 ## Commercial use
 
@@ -31,10 +32,10 @@ The licence permits commercial use, and nothing here restricts it. It does mean
 that commercial use carries the same defects with more at stake: if this code is
 shipped as part of a product or a paid service and it fails in production, the
 consequences are entirely your own. There is no support agreement, no warranty,
-no liability on the part of the author, and no obligation to fix anything,
-respond to an incident, or accept a bug report. Deploying it commercially
-without your own testing, your own rollback plan and your own support capacity
-is a decision only you are making.
+and no liability on the part of the author: a defect report will be read with
+interest, but there is no obligation to fix it, no response time, and no
+on-call. Deploying it commercially without your own testing, your own rollback
+plan and your own support capacity is a decision only you are making.
 
 ## No warranty
 

@@ -222,7 +222,6 @@ static inline size_t dinit_hash_cstr(const char *s)
     return dinit_hash_sv(&sv);
 }
 
-/* Hash environment variable name only (not including value). */
 static inline size_t dinit_hash_env_name(const char *s)
 {
     const char *p = s;
@@ -551,7 +550,6 @@ char *combine_paths_cstr(const char *p1, const char *p2);
  * view. For a root path, returns a view of length 1 pointing to '/'. */
 dinit_string_view_t parent_path(dinit_string_view_t p);
 
-/* Find the base name of a path (the name after the final '/'). */
 static inline const char *base_name(const char *path)
 {
     const char *basen = path;

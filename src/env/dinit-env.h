@@ -111,13 +111,11 @@ static inline void environment_notify_listeners(environment_t *env, const char *
 /* Return environment variable in form NAME=VALUE. Assumes the real environment is the parent. */
 dinit_string_view_t environment_get(const environment_t *env, const char *name);
 
-/* Build a mapping excluding named variables (only called if the parent is the real environment). */
 env_map_t environment_build_excluding(const environment_t *env, const dinit_hashset_t *exclude);
 
 /* Build a mapping using a parent environment object. */
 env_map_t environment_build_from_parent(const environment_t *env, const environment_t *parent_env);
 
-/* Build a mapping where parent is the real environment. */
 static inline env_map_t environment_build(const environment_t *env)
 {
     dinit_hashset_t empty;

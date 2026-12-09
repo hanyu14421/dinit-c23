@@ -57,7 +57,6 @@ bool is_log_flushed(void);
 void discard_console_log_buffer(void);
 
 /* Log a simple string (always includes a newline and "dinit: " prefix). */
-/* Log a simple string, optionally without logging to console. */
 void log_to_cons(loglevel_t lvl, bool to_cons, const char *msg);
 
 /* Asynchronous console writes (upstream writes console output from a watcher rather than
@@ -81,7 +80,6 @@ void dinit_log(loglevel_t lvl, const char *msg);
 /* Log a simple string. */
 void log_simple(loglevel_t lvl, const char *msg);
 
-/* Log a simple string, optionally without logging to console. */
 void log_simple_to_cons(loglevel_t lvl, bool to_cons, const char *msg);
 
 /* Log a message in parts; calls to these functions must not be interleaved. */

@@ -21,7 +21,7 @@
 /* Service states */
 typedef enum service_state {
     SS_STOPPED,    /* service is not running. */
-    SS_STARTING,   /* service is starting, and will start (or fail to start) in time. */
+    SS_STARTING,   /* startup in progress; whether it ends in started or failed is not decided yet */
     SS_STARTED,    /* service is running, */
     SS_STOPPING    /* service script is stopping and will stop. */
 } service_state_t;
@@ -31,8 +31,7 @@ typedef enum service_type {
     ST_PLACEHOLDER,  /* Placeholder service, used for various reasons */
     ST_PROCESS,      /* Service runs as a process, and can be stopped by
                         sending the process a signal (usually SIGTERM) */
-    ST_BGPROCESS,    /* Service runs as a process which "daemonizes" to run in the
-                        "background". */
+    ST_BGPROCESS,    /* process detaches and keeps running in the background */
     ST_SCRIPTED,     /* Service requires an external command to start,
                         and a second command to stop */
     ST_INTERNAL,     /* Internal service, runs no external process */
@@ -43,9 +42,9 @@ typedef enum service_type {
 typedef enum service_event {
     SEVT_STARTED,        /* Service was started (reached STARTED state) */
     SEVT_STOPPED,        /* Service was stopped (reached STOPPED state) */
-    SEVT_FAILEDSTART,    /* Service failed to start (possibly due to dependency failing) */
-    SEVT_STARTCANCELLED, /* Service was set to be started but a stop was requested */
-    SEVT_STOPCANCELLED   /* Service was set to be stopped but a start was requested */
+    SEVT_FAILEDSTART,    /* never reached running state; a dependency may be the cause */
+    SEVT_STARTCANCELLED, /* start requested, then cancelled by a stop before it settled */
+    SEVT_STOPCANCELLED   /* stop requested, then reversed by a start before it settled */
 } service_event_t;
 
 /* Shutdown types */
@@ -67,7 +66,7 @@ typedef enum stopped_reason {
     /* Failures (including start failures) */
     SRD_DEPFAILED,  /* A dependency failed */
     SRD_FAILED,     /* Failed to start or after starting */
-    SRD_EXECFAILED, /* failed to (re)start (couldn't launch process) */
+    SRD_EXECFAILED, /* launch failed, so neither the first start nor a restart happened */
     SRD_TIMEDOUT,   /* timed out when (re)starting */
 
     /* Non-failure unscheduled stop: */
@@ -92,7 +91,7 @@ typedef enum exec_stage {
     ES_ENTER_CGROUP,
     ES_SET_RLIMITS,
     ES_SET_UIDGID,
-    ES_OPEN_LOGFILE, /* this is used instead of SETUP_STDINOUTERR if output is to logfile */
+    ES_OPEN_LOGFILE, /* log goes to a file, so stdio is wired differently from the console case */
     ES_SET_CAPS,
     ES_SET_PRIO,
 
@@ -143,12 +142,12 @@ _Static_assert(sizeof(exec_stage_descriptions) / sizeof(exec_stage_descriptions[
 
 typedef enum dependency_type {
     DT_REGULAR,
-    DT_SOFT,        /* dependency starts in parallel, failure/stop does not affect dependent */
-    DT_WAITS_FOR,   /* as for SOFT, but dependent waits until dependency starts/fails before starting */
-    DT_MILESTONE,   /* dependency must start successfully, but once started the dependency becomes soft */
-    DT_BEFORE,      /* "before" ordering constraint (specified via the "to" service) */
-    DT_AFTER,       /* "after" ordering constraint (specified via the "from" service) */
-    DT_PREPARED_BY  /* as for REGULAR, but dependency must restart if dependent does */
+    DT_SOFT,        /* runs alongside the dependency; its failure or stop is not propagated */
+    DT_WAITS_FOR,   /* like a soft dependency, but the dependent holds until the outcome is known */
+    DT_MILESTONE,   /* must succeed once; after that the link behaves softly */
+    DT_BEFORE,      /* ordering only: this service runs before the named one */
+    DT_AFTER,       /* ordering only: this service runs after the named one */
+    DT_PREPARED_BY  /* hard dependency, and it is restarted whenever the dependent restarts */
 } dependency_type_t;
 
 typedef enum log_type_id {
@@ -161,13 +160,13 @@ typedef enum log_type_id {
 typedef enum auto_restart_mode {
     ARM_NEVER,      /* Never automatically restart */
     ARM_ALWAYS,     /* Always restart */
-    ARM_ON_FAILURE  /* Only restart when service fails (according to failure conditions for service) */
+    ARM_ON_FAILURE  /* restart on failure only, as classified by failure-conditions */
 } auto_restart_mode_t;
 
 typedef uint8_t failure_conditions_t;
 enum failure_conditions {
     FC_NONE = 0,               /* Nothing is considered failure (except dependency failure) */
-    FC_PROCESS_ERR = 1,        /* Process terminates with an error condition or fails to restart */
+    FC_PROCESS_ERR = 1,        /* process exited badly, or the restart itself failed */
     FC_PROCESS_TERMINATES = 2  /* Process terminates (at all) */
 };
 

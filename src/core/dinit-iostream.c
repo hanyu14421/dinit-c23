@@ -25,7 +25,6 @@
 #include <core/cpbuffer.h>
 #include <core/dinit-iostream.h>
 
-/* Wrapper for writev: don't fail (but retry instead) on EINTR. */
 static ssize_t writev_unintr(int fd, struct iovec *vec, int vec_count)
 {
     ssize_t r;
@@ -674,7 +673,6 @@ bool dio_istream_get_line_until_eof(dio_istream_t *is, ha_string_t *dest, char d
 
     bool r = dio_istream_get_line(is, dest, delim);
     if (!r) {
-        /* If we hit end-of-file and there is no other error, return success. */
         if (is->io_error == 0 && !is->string_failed) return true;
         return false;
     }

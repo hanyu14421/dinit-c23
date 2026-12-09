@@ -230,12 +230,10 @@ struct int_pair { int first; int second; };
 #define DINIT_CHECK_APPNAME "dinit-check"
 #define DINITCTL_APPNAME "dinitctl"
 
-// This utility communicates with the dinit daemon via a unix stream socket (as specified in
 // SYSCONTROLSOCKET, or $HOME/.dinitctl).
 
 // common communication datatypes
 
-// minimum and maximum protocol verions we can speak
 #define MIN_CP_VERSION 1
 #define MAX_CP_VERSION 7
 
@@ -562,7 +560,6 @@ int dinitctl_main(int argc, char **argv)
         cmdline_error |= (to_service_name == NULL);
     }
     else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
-        // Handle (UN)SETENV specially, since it needs arguments but they are not service names
         if ((cmd_args.count == 0)) {
             cmdline_error = true;
         }
@@ -589,7 +586,6 @@ int dinitctl_main(int argc, char **argv)
             }
             sig_num = signal_name_to_number(ha_string_cstr(&sigstr));
             if (sig_num <= 0) {
-                // (0 actually means "none"/"NONE", but we'll just fall through and error out when
                 // it fails to parse as an integer)
                 char *pos;
                 sig_num = (int)strtol(ha_string_cstr(&sigstr), &pos, 10);
@@ -622,7 +618,6 @@ int dinitctl_main(int argc, char **argv)
                 cmdline_error = true;
             }
             else {
-                // No command can currently accept more than one service argument:
                 if (cmd_args.count > 1) {
                     cmdline_error = true;
                 }
@@ -690,7 +685,6 @@ int dinitctl_main(int argc, char **argv)
         return 1;
     }
     
-    // SIG_LIST doesn't need a control socket connection so handle it specially.
     if (command == CTL_CMD_SIG_LIST) {
         return signal_list();
     }
@@ -804,7 +798,6 @@ int dinitctl_main(int argc, char **argv)
                     service_name, to_service_name, dep_type, verbose);
         }
         else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
-            // If only one service specified, assume that we enable for 'boot' service:
             if (daemon_protocol_ver < 3) {
                 // We need QUERYSERVICEDSCDIR
                 return 1;
@@ -856,7 +849,6 @@ static const char *describe_verb(bool stop)
     return stop ? "stop" : "start";
 }
 
-// Get the description of an execution stage, guarding against invalid stage codes.
 static const char *get_exec_stage_descr(unsigned launch_stage)
 {
     if (launch_stage >= ARRAY_SIZE(exec_stage_descriptions)
@@ -869,15 +861,8 @@ static const char *get_exec_stage_descr(unsigned launch_stage)
 
 }
 
-// Load a service: issue load command, wait for reply.
 // Parameters:
-//   dinit_conn - details of the connection to dinit server process
-//   name - the name of the service to load
-//   handle - where to store the handle of the loaded service
-//   state - where to store the state of the loaded service (may be null).
-//   write_error - whether to write an error message if the service can't be loaded
 // Returns:
-//   True on success, false on error (with error message output if write_error is true).
 static bool load_service(dinit_conn_t *dinit_conn, const char *name, handle_t *handle,
         service_state_t *state, bool write_error)
 {
@@ -895,7 +880,6 @@ static bool load_service(dinit_conn_t *dinit_conn, const char *name, handle_t *h
     return true;
 }
 
-// Get the service name for a given handle, by querying the daemon.
 static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
 {
     int socknum = dinit_conn->fd;
@@ -1030,19 +1014,12 @@ static void print_failure_details(stopped_reason_t stop_reason, uint16_t launch_
     }
 }
 
-// Process a SERVICEEVENT[5] packet if it is related to the specified service handle, and
-// optionally report the service status to the user (verbose == true). The caller must ensure that
-// a complete packet of type SERVICEEVENT[5] is present in the buffer before calling. The size of
 // the packet should be provided as pktlen.
 //
-// Returns 0 if the service started (do_stop == false) or stopped (do_stop == true), 1 if
-// start/stop was cancelled or failed, -1 when the service event is not related to given service
-// handle or does not correspond to a start (or stop) or failure.
 static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t handle,
         const char *service_name, bool do_stop, bool verbose)
 {
     
-    // earlier versions do not include status info, the size in that case is
     // base_pkt_size:
     const unsigned base_pkt_size = 2 + sizeof(handle_t) + 1;
     if (pktlen < base_pkt_size) {
@@ -1126,8 +1103,6 @@ static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t 
     return -1;
 }
 
-// Wait for a service to reached stopped (do_stop == true) or started (do_stop == false) state.
-// Returns 0 if the service started/stopped, 1 if start/stop was cancelled or failed.
 static int wait_service_state(dinit_conn_t *dinit_conn, handle_t handle,
         const char *service_name, bool do_stop, bool verbose)
 {
@@ -1213,8 +1188,6 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
     }
 
     if (dinit_conn->protocol_version >= 6 && !do_stop) {
-        // Check the service description file hasn't changed. We need to first locate said file,
-        // then stat it to find the modification time, and compare that with the modification time
         // according to dinit.
 
         struct stat sdf_statbuf;
@@ -1227,8 +1200,6 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
         ha_string_append_parts(&sd_dir, service_name, (size_t)((end_name_ptr) - (service_name)));
 
         if (stat(ha_string_cstr(&sd_dir), &sdf_statbuf) == 0) {
-            // Success; now we need to query dinit's own record of the modification time, then
-            // compare and warn if there is a difference.
 
             // Get modification time via SERVICESTATUS6 request:
             char status_req_id = (char)CP_CMD_SERVICESTATUS6;
@@ -1275,10 +1246,6 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
     observed_states_init(&seen_states);
 
     // Need to issue command (eg STOPSERVICE/STARTSERVICE)
-    // We'll do this regardless of the current service state / target state, since issuing
-    // start/stop also sets or clears the "explicitly started" flag on the service.
-    // (For other commands we could potentially avoid sending the command if we had more
-    // information about the service state, but it doesn't seem worth the effort to implement
     // that optimisation).
     {
         char flags = (do_pin ? 1 : 0) | ((pcommand == CP_CMD_STOPSERVICE && !do_force) ? 2 : 0);
@@ -1299,13 +1266,11 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
         cpbuffer_consume(rbuffer, 1); // consume header
 
         if (reply_pkt_h == CP_RPLY_PREACK) {
-            // We should consider state changes seen only after the PREACK (i.e. between the
             // PREACK and the main reply):
             seen_states.started = false;
             seen_states.stopped = false;
             seen_states.failed_start = false;
 
-            // PREACK will be followed by a 2nd reply, get that now:
             wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
             reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
             cpbuffer_consume(rbuffer, 1);
@@ -1423,7 +1388,6 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
     }
 
     if (command == CTL_CMD_RESTART_SERVICE) {
-        // for restart we want to display both "stopped" and "started" statuses
         if (seen_states.stopped) {
             if (verbose) {
                 COUT_CSTR("Service '");
@@ -1458,8 +1422,6 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
     return wait_service_state(dinit_conn, handle, service_name, do_stop, verbose);
 }
 
-// Issue a "load service" command (LOADSERVICE), without waiting for
-// a response. Returns 1 on failure (with error logged), 0 on success.
 static int issue_load_service(int socknum, const char *service_name, bool find_only)
 {
     // Build request buffer:
@@ -1488,7 +1450,6 @@ static int issue_load_service(int socknum, const char *service_name, bool find_o
     return 0;
 }
 
-// Check that a "load service" reply was received, and that the requested service was found.
 //   state_p may be null.
 static int check_load_reply(dinit_conn_t *dinit_conn, handle_t *handle_p,
         service_state_t *state_p, bool write_error)
@@ -1652,7 +1613,6 @@ static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
 
     if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
         cpbuffer_consume(rbuffer, 1);
-        // If the service isn't loaded yet at all, just do a basic load:
         if (issue_load_service(socknum, service_name, false) == 1) {
             return 1;
         }
@@ -1725,7 +1685,6 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
 
     wait_for_reply(rbuffer, socknum);
     while (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_SVCINFO) {
-        // Packet: SVCINFO (1), name length (1), status buffer (STATUS_BUFFER_SIZE), name (N)
         int hdrsize = 2 + status_buffer_size;
         fill_buffer_to(rbuffer, socknum, hdrsize);
         unsigned name_len = (unsigned char)cpbuffer_get_char(rbuffer, 1);
@@ -1774,7 +1733,6 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
         COUT_CSTR("[");
 
 
-        // [ ] if marked active; otherwise, { } if target state is STARTED
         //  +  if started, 's' if skipped, space otherwise
         char lbracket = target == SS_STARTED ? '{' : ' ';
         char rbracket = target == SS_STARTED ? '}' : ' ';
@@ -1961,8 +1919,6 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         fill_buffer_to(rbuffer, socknum, status_buf_size + 1 /* reserved */);
         cpbuffer_consume(rbuffer, 1);
 
-        // Check the service description file hasn't changed. We already located said file, so stat
-        // it to find the modification time, then compare that with the modification time according
         // to dinit.
         bool sdf_has_changed = false;
         if (proto_version >= 6) {
@@ -2312,7 +2268,6 @@ static int shutdown_dinit(dinit_conn_t *dinit_conn, bool verbose)
 
     }
 
-    // Now wait for rollback complete, by waiting for the connection to close:
     while (wait_for_info(rbuffer, socknum)) {
         cpbuffer_consume(rbuffer, cpbuffer_get_char(rbuffer, 1));
     }
@@ -2335,17 +2290,9 @@ static const char *strip_service_arg(const char *service_name)
     return at_ptr;
 }
 
-// Find (and open) a service description file in a set of paths, together with the directory in
 // which it was located.
 // Parameters:
-//   svc_name - the name of the service (possibly with '@<argument>' suffix).
-//   paths - the list of paths to search for the service description file.
-//   service_file_path (out) - contains the service description file path on return.
 // Returns:
-//   - The pair {-1, errno} if there was an error opening the service description file, or
-//   - The pair {dir_fd, sdf_fd} on success, where 'dir_fd' is a file descriptor for the parent
-//     directory and 'sdf_fd' is a descriptor for the file itself.
-//   If an SDF is found (whether opened successfully or not) its path will be stored in
 //   'service_file_path'.
 __attribute__((unused)) static struct int_pair find_service_desc(const char *svc_name, const dinit_vector_t *paths,
         ha_string_t *service_file_path)
@@ -2356,7 +2303,6 @@ __attribute__((unused)) static struct int_pair find_service_desc(const char *svc
     return (struct int_pair){-1, ENOENT};
 }
 
-// Scan a service description for the '@meta enable-via' directive, specifying that the service
 // should be enabled "from" another particular service.
 // TODO: service loader dependency not yet converted; stubbed.
 __attribute__((unused)) static char * get_enable_via(const char *service_name, const char *sd_file_name,

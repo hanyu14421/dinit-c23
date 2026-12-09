@@ -56,18 +56,6 @@
 
 #include <mconfig.h>
 
-/*
- * When running as the system init process, Dinit processes the following signals:
- *
- * SIGTERM - roll back services and then fork/exec /sbin/halt
- * SIGINT - roll back services and then fork/exec /sbin/reboot
- * SIGQUIT - exec() /sbin/shutdown without rolling back services
- *
- * It's an open question about whether Dinit should roll back services *before*
- * running halt/reboot, since those commands should prompt rollback of services
- * anyway. But it seems safe to do so, and it means the user can at least stop
- * services even if the halt/reboot commands are unavailable for some reason.
- */
 
 /* Global event loop pointer, declared extern in dinit.h. */
 dinit_event_loop_t *dinit_event_loop = nullptr;
@@ -153,7 +141,7 @@ static void print_version(void);
 static dirload_service_set_t *services;
 
 static bool am_system_mgr = false;     /* true if we are PID 1 */
-static bool am_system_init = false;    /* true if we are the system init process */
+static bool am_system_init = false;    
 static bool auto_recovery = false;     /* automatically run recovery service on boot failure */
 
 static bool did_log_boot = false;
@@ -173,7 +161,6 @@ static const char *env_file_path = "/etc/dinit/environment";
 static const char *log_path = "/dev/log";
 static bool log_is_syslog = true; /* if false, log is a file */
 
-/* Set to true (when console_input_watcher is active) if console input becomes available */
 static bool console_input_ready = false;
 
 #if SUPPORT_CGROUPS
@@ -356,7 +343,6 @@ static int process_commandline_arg(char **argv, int argc, int *i, struct options
                 }
                 socket_ready_fd = (int)fdn;
                 int fl = fcntl(socket_ready_fd, F_GETFD);
-                /* We also want to make sure stdin is not allowed */
                 if (socket_ready_fd == 0 || fl < 0) {
                     fprintf(stderr, "dinit: '--ready-fd' (-F) requires an open file descriptor\n");
                     return 1;
@@ -525,7 +511,6 @@ int dinit_main(int argc, char **argv)
     }
 
     if (am_system_mgr) {
-        /* setup STDIN, STDOUT, STDERR so that we can use them */
         int onefd = open("/dev/console", O_RDONLY, 0);
         if (onefd != -1) {
             dup2(onefd, 0);
@@ -543,7 +528,6 @@ int dinit_main(int argc, char **argv)
             opts.env_file = env_file_path;
         }
 
-        /* we will assume an empty cgroups root path */
 #if SUPPORT_CGROUPS
         have_cgroups_path = true;
 #endif
@@ -622,7 +606,6 @@ int dinit_main(int argc, char **argv)
         /* PID 1: we may ask for console input */
         console_input_watcher = dinit_event_loop_add_fd(dinit_event_loop, STDIN_FILENO,
                 DINIT_EV_READ, console_input_cb, nullptr);
-        /* (If not PID 1, we instead just let SIGQUIT perform the default action.) */
     }
 
     init_log(log_is_syslog);
@@ -635,8 +618,6 @@ int dinit_main(int argc, char **argv)
     }
 #endif
 
-    /* Try to open control socket (may fail due to readonly filesystem, we ignore that if we are
-     * system init) */
     if (!open_control_socket(!am_system_init)) {
         flush_log();
         dinit_event_loop_free(dinit_event_loop);
@@ -649,7 +630,6 @@ int dinit_main(int argc, char **argv)
     /* Disable non-critical kernel output to console */
     if (am_system_mgr) {
         klogctl(6 /* SYSLOG_ACTION_CONSOLE_OFF */, nullptr, 0);
-        /* Make ctrl+alt+del combination send SIGINT to PID 1 (this process) */
         reboot(RB_DISABLE_CAD);
     }
 
@@ -678,7 +658,6 @@ int dinit_main(int argc, char **argv)
         dinit_log(DLOG_NOTICE, "Starting system");
     }
 
-    /* If a log file was specified, open it now. */
     if (opts.log_specified) {
         setup_external_log();
         if (!am_system_mgr && !external_log_open) {
@@ -786,7 +765,6 @@ run_event_loop:
         if (shutdown_type == SDT_SOFTREBOOT) {
             do_soft_reboot(argv);
 
-            /* if we get here, soft reboot failed; reboot normally */
             dinit_log(DLOG_ERROR, "Could not soft-reboot. Will attempt reboot.");
             shutdown_type = SDT_REBOOT;
             need_log_flush = true;
@@ -795,7 +773,7 @@ run_event_loop:
         if (shutdown_type == SDT_NONE) {
             /* Services all stopped but there was no shutdown issued. Inform user, wait for ack, and
              * re-start boot sequence. */
-            sync(); /* Sync to minimise data loss if user elects to power off / hard reset */
+            sync(); 
             if (auto_recovery) {
                 /* Upstream calls start_service("recovery") inside a catch(std::exception&), but a
                  * failed load throws service_not_found/service_load_exc which are *not*
@@ -829,7 +807,6 @@ run_event_loop:
                     goto run_event_loop; /* yes, the "evil" goto */
                 }
                 else {
-                    /* Couldn't start boot service, let's reboot the system */
                     dinit_log(DLOG_ERROR, "Could not start 'boot' service. Will attempt reboot.");
                     need_log_flush = true;
                     shutdown_type = SDT_REBOOT;
@@ -838,7 +815,6 @@ run_event_loop:
         }
 
         if (need_log_flush) {
-            /* In case of error since the log was previously flushed, flush again now */
             flush_log();
         }
 
@@ -863,13 +839,11 @@ run_event_loop:
         execl(shutdown_exec, shutdown_exec, "--system", cmd_arg, nullptr);
         log_parts(DLOG_ERROR, "Error executing ", shutdown_exec, ": ", strerror(errno), nullptr);
 
-        /* PID 1 must not actually exit, although we should never reach this point: */
         while (true) {
             dinit_event_loop_run(dinit_event_loop);
         }
     }
     else if (shutdown_type == SDT_REBOOT) {
-        /* Non-system-process. If we got SIGINT, let's die due to it: */
         sigset_t sigwait_set_int;
         sigemptyset(&sigwait_set_int);
         sigaddset(&sigwait_set_int, SIGINT);
@@ -890,13 +864,11 @@ run_event_loop:
 
 static void confirm_restart_boot(void)
 {
-    /* Bypass log; we want to make certain the message is seen: */
     printf("All services have stopped with no shutdown issued; boot failure?\n");
     /* stdout is a file or a pipe when this runs unattended, i.e. fully buffered: without the
      * flush the message would be lost as soon as we exec the shutdown helper. */
     fflush(stdout);
 
-    /* Drain input, set non-canonical input mode (receive characters as they are typed) */
     struct termios term_attr;
     if (tcgetattr(STDIN_FILENO, &term_attr) != 0) {
         /* Not a terminal? */
@@ -923,11 +895,10 @@ do_prompt:
     } while (!console_input_ready && service_set_get_shutdown_type(&services->base) == SDT_NONE);
     dinit_event_loop_disable_fd(dinit_event_loop, console_input_watcher);
 
-    /* We either have input, or shutdown type has been set, or both. */
     if (console_input_ready) {
         console_input_ready = false;
         char buf[1];
-        int r = read(STDIN_FILENO, buf, 1);  /* read a single character, to make sure we wait for input */
+        int r = read(STDIN_FILENO, buf, 1);  
         if (r == 1) {
             printf("\n"); /* force new line after input */
             if (buf[0] == 'r' || buf[0] == 'R') {
@@ -970,9 +941,8 @@ do_prompt:
 
 static void do_soft_reboot(char **argv)
 {
-    sync(); /* Sync to minimise data loss in case soft-boot fails */
+    sync(); 
 
-    /* Fork-exec "shutdown --system -s", which will run any shutdown hooks. */
     int child_pid;
     if ((child_pid = fork()) == 0) {
         /* child */
@@ -1035,24 +1005,18 @@ static void control_socket_ready(void)
     }
     ssize_t wrc = write(socket_ready_fd, control_socket_path, strlen(control_socket_path) + 1);
     (void)wrc;
-    /* Once done with, close it (but leave stdout/stderr alone) */
     if (socket_ready_fd > 2) {
         close(socket_ready_fd);
     }
-    /* Ensure that we don't try to issue readiness again: */
     socket_ready_fd = -1;
 }
 
-/* --------------------------------------------------------------------------
- * Callback when the root filesystem is read/write
- * -------------------------------------------------------------------------- */
 
 void rootfs_is_rw(void)
 {
     open_control_socket(true);
     control_socket_ready();
     if (!log_is_syslog && !external_log_open) {
-        /* Try (again) to open log file if we couldn't do so earlier. */
         setup_external_log();
     }
     if (!did_log_boot) {
@@ -1234,8 +1198,6 @@ void setup_external_log(void)
                 external_log_open = true;
             }
             else {
-                /* log failure to log? It makes more sense than first appears, because we also log
-                 * to console: */
                 log_parts(DLOG_ERROR, "Opening log file failed: ", strerror(errno), nullptr);
             }
         }
@@ -1457,7 +1419,6 @@ static void print_version(void)
  * Signal callbacks
  * -------------------------------------------------------------------------- */
 
-/* handle SIGINT signal (generated by Linux kernel when ctrl+alt+del pressed) */
 static void sigint_reboot_cb(int signo, void *user)
 {
     (void)signo;
@@ -1470,14 +1431,12 @@ static void sigquit_cb(int signo, void *user)
 {
     (void)signo;
     (void)user;
-    /* This performs an immediate shutdown, without service rollback. */
     close_control_socket();
     execl(shutdown_exec, shutdown_exec, "--system", (char *)0);
     log_parts(DLOG_ERROR, "Error executing ", shutdown_exec, ": ", strerror(errno), nullptr);
-    sync(); /* since a hard poweroff might be required at this point... */
+    sync(); 
 }
 
-/* handle SIGTERM/SIGQUIT(non-system-daemon) - stop all services and shut down */
 static void sigterm_cb(int signo, void *user)
 {
     (void)signo;
@@ -1485,7 +1444,6 @@ static void sigterm_cb(int signo, void *user)
     service_set_stop_all_services(&services->base, SDT_HALT);
 }
 
-/* handle SIGUSR1 - attempt to (re)open control socket */
 static void sigusr1_cb(int signo, void *user)
 {
     (void)signo;

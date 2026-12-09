@@ -85,7 +85,6 @@ static inline unsigned cpbuffer_get_contiguous_length(const cpbuffer_t *pb, cons
     }
 }
 
-/* Fill by reading from the given fd, return positive if some was read or -1 on error. */
 static inline int cpbuffer_fill(cpbuffer_t *pb, int fd)
 {
     unsigned pos = pb->cur_idx + pb->length;
@@ -100,7 +99,6 @@ static inline int cpbuffer_fill(cpbuffer_t *pb, int fd)
     return (int)r;
 }
 
-/* Fill by reading up to the specified amount of bytes from the given fd. */
 static inline int cpbuffer_fill_limited(cpbuffer_t *pb, int fd, unsigned limit)
 {
     unsigned pos = pb->cur_idx + pb->length;
@@ -139,7 +137,6 @@ static inline char cpbuffer_get_char(const cpbuffer_t *pb, int idx)
     return pb->buf[dest_idx];
 }
 
-/* Remove the given number of bytes from the start of the buffer. */
 static inline void cpbuffer_consume(cpbuffer_t *pb, unsigned amount)
 {
     pb->cur_idx += amount;
@@ -147,7 +144,6 @@ static inline void cpbuffer_consume(cpbuffer_t *pb, unsigned amount)
     pb->length -= amount;
 }
 
-/* Extract bytes from the buffer. The bytes remain in the buffer. */
 static inline void cpbuffer_extract(const cpbuffer_t *pb, void *dest, unsigned index, unsigned length)
 {
     index += pb->cur_idx;

@@ -40,7 +40,6 @@ typedef struct control_conn control_conn_t;
 /* Forward declaration of callback used by the event loop. */
 dinit_rearm_t control_conn_cb(int fd, unsigned revents, void *user);
 
-/* Pointer to the control connection that is listening for rollback completion. */
 extern control_conn_t *rollback_handler_conn;
 
 extern int active_control_conns;
@@ -77,7 +76,6 @@ struct control_conn {
     bool bad_conn_close; /* close when finished output? */
     bool oom_close;      /* send final 'out of memory' indicator */
 
-    /* The packet length before we need to re-check if the packet is complete. */
     unsigned chklen;
 
     /* Receive buffer. */
@@ -131,8 +129,6 @@ void control_conn_service_event(service_listener_t *listener, struct service_rec
 void control_conn_environ_event(env_listener_t *listener, environment_t *env,
         const char *var_and_val, bool overridden);
 
-/* Notify that data is ready to be read from the socket. Returns true if the connection should
- * be closed. */
 bool control_conn_data_ready(control_conn_t *conn);
 
 /* Write queued outgoing data. Returns true if the connection should be closed. */

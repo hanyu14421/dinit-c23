@@ -280,8 +280,8 @@ static inline int proc_status_get_signal(const proc_status_t *ps)
 /* Result of reading a bgprocess pid-file. */
 typedef enum pid_result {
     PID_RESULT_OK,          /* pid read and watcher registered (or unsupervised) */
-    PID_RESULT_FAILED,      /* failed to read pid or read invalid pid */
-    PID_RESULT_TERMINATED   /* read pid successfully, but the process already terminated */
+    PID_RESULT_FAILED,      /* the pid file was unreadable or held junk */
+    PID_RESULT_TERMINATED   /* pid read fine, but that process was already gone */
 } pid_result_t;
 
 /* Event-loop watcher handles bound to their owning service.  The event-loop.h
@@ -409,7 +409,7 @@ struct base_process_service {
 typedef struct run_proc_params {
     const char * const *args; /* program arguments including executable (args[0]) */
     const char *working_dir;  /* working directory */
-    const char *logfile;      /* log file or nullptr (stdout/stderr); must be valid if !on_console */
+    const char *logfile;      /* target file for output, or null for stdio; required off-console */
     const char *env_file;     /* file with environment settings (or nullptr) */
 #if SUPPORT_CGROUPS
     const char *run_in_cgroup; /* cgroup path */
@@ -420,7 +420,7 @@ typedef struct run_proc_params {
     bool no_new_privs;
 #endif
     bool on_console;          /* whether to run on console */
-    bool in_foreground;       /* if on console: whether to run in foreground */
+    bool in_foreground;       /* console mode: run in the foreground or hand the terminal over */
     bool unmask_sigint;       /* if in foreground: whether to unmask SIGINT */
     bool nice_is_set;
     int nice;                 /* the process nice value */
@@ -431,18 +431,18 @@ typedef struct run_proc_params {
     bool oom_adj_is_set;
     short oom_adj;            /* oom score adjustment value */
 #endif
-    int wpipefd;              /* pipe to which error status will be sent (if error occurs) */
+    int wpipefd;              /* status pipe back to the parent, used when the launch goes wrong */
     int csfd;                 /* control socket fd (or -1); may be moved */
-    int socket_fd;            /* pre-opened socket fd (or -1); may be moved */
-    int notify_fd;            /* pipe for readiness notification message (or -1); may be moved */
-    int force_notify_fd;      /* if not -1, notification fd must be moved to this fd */
-    int output_fd;            /* if not -1, output will be directed here (rather than logfile) */
-    const char *notify_var;   /* environment variable name where notification fd will be stored, or nullptr */
+    int socket_fd;            /* inherited listening socket, already open; may be relocated */
+    int notify_fd;            /* readiness pipe, still to be moved into place */
+    int force_notify_fd;      /* the readiness descriptor gets relocated to this number */
+    int output_fd;            /* when set, this descriptor carries the output instead of the log file */
+    const char *notify_var;   /* variable that will carry the readiness descriptor number */
     uid_t uid;
     gid_t gid;
     const service_rlimits_t *rlimits;
     size_t rlimits_count;
-    int input_fd;             /* file descriptor to be used for input (STDIN) */
+    int input_fd;             /* descriptor wired to standard input */
 } run_proc_params_t;
 
 /* Run a child process (call after forking). File descriptors may be moved before exec. */

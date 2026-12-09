@@ -11,6 +11,10 @@ Apache-2.0 section 4 requires of a derived work.
 
 Upstream: `master` at 0.23.1pre · Licence: Apache-2.0 (see `LICENSE`, `NOTICE`)
 
+> **Research code, not a product.** No guarantee of behavioural equivalence with
+> upstream, and **not for use as PID 1 on any machine you care about**. Provided
+> "AS IS" without warranty of any kind — see [`DISCLAIMER.md`](DISCLAIMER.md).
+
 ## What this is
 
 The upstream implementation is C++17 with a portable OS abstraction layer

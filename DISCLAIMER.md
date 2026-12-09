@@ -25,6 +25,17 @@ installed system, has no security review, and has no maintenance commitment.
 **Do not use it as PID 1 on any machine, virtual or physical, that holds data
 you want to keep.** If you ignore this, you do so at your own risk.
 
+## Commercial use
+
+The licence permits commercial use, and nothing here restricts it. It does mean
+that commercial use carries the same defects with more at stake: if this code is
+shipped as part of a product or a paid service and it fails in production, the
+consequences are entirely your own. There is no support agreement, no warranty,
+no liability on the part of the author, and no obligation to fix anything,
+respond to an incident, or accept a bug report. Deploying it commercially
+without your own testing, your own rollback plan and your own support capacity
+is a decision only you are making.
+
 ## No warranty
 
 The software is provided "AS IS", without warranty of any kind, express or

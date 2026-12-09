@@ -13,7 +13,9 @@ Upstream: `master` at 0.23.1pre · Licence: Apache-2.0 (see `LICENSE`, `NOTICE`)
 
 > **Research code, not a product.** No guarantee of behavioural equivalence with
 > upstream, and **not for use as PID 1 on any machine you care about**. Provided
-> "AS IS" without warranty of any kind — see [`DISCLAIMER.md`](DISCLAIMER.md).
+> "AS IS" without warranty of any kind. Commercial use is permitted but carries
+> the same defects with more at stake: if it fails in production, the
+> consequences are yours alone — see [`DISCLAIMER.md`](DISCLAIMER.md).
 
 ## What this is
 

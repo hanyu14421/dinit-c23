@@ -95,8 +95,13 @@ disagreed with), and the remaining known differences.
 - The `shutdown` binary is compared as far as exec, arguments and exit path; the
   scripts it then runs belong to the host system and are out of scope.
 
-## Status
+## Scope
 
-Usable as a drop-in for upstream dinit on Linux for the paths covered above. It
-is not a fork with new features and it does not track upstream commits
-automatically.
+This is a study project. The question it answers is not "can a service manager
+be written in C" but "where exactly does a hand-rewritten C implementation
+diverge from the C++ original, and why" — which is why half the repository is
+tests that diff two binaries against each other. The 69 divergences found by
+those tests are the actual output; the code is the apparatus.
+
+It is not a drop-in replacement for production systems, it does not track
+upstream commits, and the port is Linux-only by design.

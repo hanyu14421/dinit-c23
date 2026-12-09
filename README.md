@@ -79,6 +79,10 @@ start-cancelled-mid-flight, and readiness-notification races, sampling the
 daemon's own `/proc/PID/fd` and `VmRSS`. It is tagged `long`; skip it with
 `meson test -C build --no-suite long`.
 
+`EXTRACTABLE.md` sorts the tree by engineering asset: what is pure scaffolding
+that can be lifted into a new project as-is, what is a fresh C implementation
+sitting on an upstream behaviour, and what is a port of an upstream test.
+
 `NOTES-for-a-future-init.md` collects what the port taught about writing a
 service manager in C — the layering that survives, the state machine, and the
 handful of traps that cost the most time.

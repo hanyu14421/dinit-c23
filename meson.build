@@ -223,6 +223,7 @@ if get_option('tests')
     'state-tests' : [test_base, files('tests/unit/state-tests.c')],
     'envtests' : [test_base, files('tests/unit/envtests.c')],
     'iostreamtests' : [test_base, files('tests/unit/iostreamtests.c')],
+    'timer-heap-tests' : [test_base, files('tests/unit/timer-heap-tests.c')],
     'proctests' : [test_base_noloop,
                    files('tests/unit/proctests.c', 'tests/unit/test-loop.c')],
     'cptests' : [test_base_noloop,

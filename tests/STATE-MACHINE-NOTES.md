@@ -553,3 +553,59 @@ either runs its own teardown first (control connection, console watcher) or is c
 caller afterwards (the shutdown subprocess pipe, by `run_process`). Closing from the
 dispatcher as well would have closed the shutdown pipe twice, since `run_process` also
 releases it once the child exits.
+
+## When the loop never comes back
+
+Two places could register a watcher and then wait for a notification that the event loop
+could never deliver.
+
+`shutdown.c:run_process()` used to fork, register a child watcher, and then spin on
+`while (!st.terminated) dinit_event_loop_run(loop)`. If `fork()` failed, or
+`dinit_event_loop_add_child()` refused the watcher, nothing would ever set `terminated` and
+shutdown would hang with no message. A failed fork now reports a warning and marks the
+process as finished; a refused watcher reaps the child synchronously through
+`wait_child_status_blocking()` (`waitid(P_PID, ..., WEXITED)`, filled the same way as the
+signalfd path) and then finishes. A shutdown script that cannot be started is a reportable
+condition, not a reason to stop responding.
+
+`service.c:service_record_all_deps_started()` calls `bring_up()` and ignores its result. So
+every failure inside a service type's `bring_up()` had to be reported by that type itself,
+and `base_process_service_bring_up()` did not: `open_socket()` failing and the launch's
+`fork()` failing both returned `false` and left the record in `STARTING` for good. The
+service then shows as starting, and `dinitctl start` waits for an event that will never be
+sent. Both paths now go through `service_record_failed_to_start()`, guarded by a
+`service_state == SS_STARTING` check because the auto-restart branch already reports its own
+failure and moves the state first.
+
+Found by fault injection rather than review: a preload shim that makes `fork()` fail on its
+Nth call. With `N=1`, the old binary printed "could not fork", left `a` in `{X}`-forever
+state, and `dinitctl start a` never returned; the same test now shows `[FAILED] a` and the
+daemon shuts down cleanly. The upstream C++ daemon hangs in the same place and also never
+clears the state, so `dinitctl start` still waits — that part is inherited, but the state
+machine no longer lies about it.
+
+## Registering a signal can fail too
+
+Both `dinit_event_loop_add_child()` and `dinit_event_loop_add_signal()` used to call
+`sigprocmask()` and `signalfd()` without looking at the result. If either failed, the
+watcher was registered and returned a valid id, but the signal would never appear in the
+signalfd mask and the callback would never run — a watcher that silently does nothing is
+worse than a failed registration. Both now save the old mask, roll back the entry and the
+mask on failure, and return `DINIT_WATCHER_INVALID`. `proc-service.c` checks that return at
+all three child-watcher call sites (launch, stop command, pid-file polling); at launch it
+kills and reaps the already-forked child rather than leave an untracked process behind.
+
+## The timer heap: an invariant fix that changes no observed behaviour
+
+`dinit_event_loop_remove_timer()` used to `sift_down()` only. Removing a non-root node
+replaces it with the last element, which can be earlier than the new parent's deadline, so
+the heap property needs `sift_up()` in that case. The new code compares the moved node with
+its parent and picks the direction, plus a bounds check on the index.
+
+`tests/unit/timer-heap-tests.c` builds eight timers and deletes the one at index 5 to
+construct exactly that case: 25 checks, all timers fire once except the deleted one, nothing
+fires before its deadline. The old implementation passes all 25 as well. In a single-threaded
+timer loop the corruption is invisible: removal never touches the root that `arm()` reads,
+and a root pop repairs the heap by itself before anything observes the order. So this is an
+invariant repair, not an observable bug fix — the test guards the invariant because it
+cannot demonstrate the failure.

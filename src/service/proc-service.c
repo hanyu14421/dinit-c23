@@ -207,19 +207,22 @@ static void proc_timer_stop(proc_timer_t *timer)
     }
 }
 
-static void proc_child_watch_add_cb(proc_child_watcher_t *watcher, pid_t pid,
+/* Returns false when the event loop could not take the watcher: the caller then owns a child
+ * whose exit it will never be notified of and must deal with it itself. */
+static bool proc_child_watch_add_cb(proc_child_watcher_t *watcher, pid_t pid,
         dinit_child_cb_t cb, void *user)
 {
     if (watcher->id != DINIT_WATCHER_INVALID) {
         dinit_event_loop_remove_child(dinit_event_loop, watcher->id);
     }
     watcher->id = dinit_event_loop_add_child(dinit_event_loop, pid, cb, user);
+    return watcher->id != DINIT_WATCHER_INVALID;
 }
 
-static void proc_child_watch_add(proc_child_watcher_t *watcher, pid_t pid)
+static bool proc_child_watch_add(proc_child_watcher_t *watcher, pid_t pid)
 {
     base_process_service_t *bps = (base_process_service_t *)watcher->service;
-    proc_child_watch_add_cb(watcher, pid, process_child_callback, bps);
+    return proc_child_watch_add_cb(watcher, pid, process_child_callback, bps);
 }
 
 static void proc_child_watch_stop(proc_child_watcher_t *watcher)
@@ -1399,7 +1402,17 @@ skip_enable_log_watch:
 #endif
 
         /* Supervise the child: SIGCHLD delivery is turned into a status callback. */
-        proc_child_watch_add(&bps->child_listener, bps->pid);
+        if (!proc_child_watch_add(&bps->child_listener, bps->pid)) {
+            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                    ": can't watch child process: ", strerror(errno), nullptr);
+            /* The child is already running and we would never learn it exited: terminate it
+             * here rather than leave an unreaped process behind an untracked service. */
+            kill(bps->pid, SIGKILL);
+            while (waitpid(bps->pid, nullptr, 0) < 0 && errno == EINTR) {
+            }
+            bps->pid = -1;
+            goto out_cs_h;
+        }
         bps->reserved_child_watch = true;
         bps->tracking_child = true;
         if (bps->base.record_type == ST_BGPROCESS) {
@@ -1486,12 +1499,11 @@ bool base_process_service_bring_up(service_record_t *svc)
 {
     base_process_service_t *bps = (base_process_service_t *)svc;
 
-    if (!base_process_service_open_socket(bps)) {
-        return false;
-    }
-
     bool start_success;
-    if (bps->base.start_kind == SVC_START_AUTO_RESTART) {
+    if (!base_process_service_open_socket(bps)) {
+        start_success = false;
+    }
+    else if (bps->base.start_kind == SVC_START_AUTO_RESTART) {
         start_success = base_process_service_restart_ps_process(bps);
         if (!start_success) {
             if (bps->base.stop_reason == SRD_NORMAL) {
@@ -1504,6 +1516,17 @@ bool base_process_service_bring_up(service_record_t *svc)
         bps->restart_interval_count = 0;
         start_success = base_process_service_launch_process(bps);
         bps->restart_interval_time = bps->last_start_time;
+    }
+
+    /* bring_up() is the last step of the start sequence and its caller ignores the result, so a
+     * failure has to be reported here or the service would stay in STARTING forever (and a
+     * dinitctl start would wait for an event that never comes). The auto-restart branch above
+     * already reported its own failure, which moved the state out of STARTING. */
+    if (!start_success && bps->base.service_state == SS_STARTING) {
+        if (bps->base.stop_reason == SRD_NORMAL) {
+            bps->base.stop_reason = SRD_FAILED;
+        }
+        service_record_failed_to_start(svc, false, true);
     }
 
     return start_success;
@@ -2478,7 +2501,15 @@ bool process_service_start_stop_process(process_service_t *ps, const char *const
     }
     else {
         ps->stop_pid = forkpid;
-        proc_child_watch_add_cb(&ps->stop_watcher, forkpid, stop_child_callback, ps);
+        if (!proc_child_watch_add_cb(&ps->stop_watcher, forkpid, stop_child_callback, ps)) {
+            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                    ": can't watch stop process: ", strerror(errno), nullptr);
+            ps->stop_pid = -1;
+            kill(forkpid, SIGKILL);
+            while (waitpid(forkpid, nullptr, 0) < 0 && errno == EINTR) {
+            }
+            goto out_cs_h;
+        }
         bp_close(pipefd[1]);
         bps->base.waiting_for_execstat = true;
         return true;
@@ -2746,7 +2777,12 @@ pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *e
                 return PID_RESULT_TERMINATED;
             }
 
-            proc_child_watch_add(&bps->child_listener, bps->pid);
+            if (!proc_child_watch_add(&bps->child_listener, bps->pid)) {
+                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                        ": can't watch process from pid file: ", strerror(errno), nullptr);
+                bps->pid = -1;
+                return PID_RESULT_FAILED;
+            }
             bps->tracking_child = true;
             bps->reserved_child_watch = true;
             bs->monitoring_daemon = true;

@@ -861,6 +861,11 @@ void service_record_start(service_record_t *svc)
     if (svc->pinned_stopped) {
         return;
     }
+    /* One user-visible reference. start_explicit is a one-shot token: it marks
+     * that this reference has not been released yet, so the decrement happens
+     * exactly once even when several teardown paths inspect the record.
+     * Clearing the token never implies a decrement by itself; only
+     * service_record_stop() / service_record_release() drop the count. */
     if (!svc->start_explicit) {
         svc->required_by++;
         svc->start_explicit = true;
@@ -871,6 +876,9 @@ void service_record_start(service_record_t *svc)
 void service_record_stop(service_record_t *svc, bool bring_down)
 {
     if (svc->start_explicit) {
+        /* Consume the token and drop its reference together, so a later
+         * teardown path that finds start_explicit clear will not release it a
+         * second time. */
         svc->start_explicit = false;
         svc->required_by--;
     }
@@ -1245,14 +1253,6 @@ void service_record_failed_to_start(service_record_t *svc, bool dep_failed,
         service_record_release(svc, false);
     }
 
-    { FILE *_f = fopen("/tmp/dbg_fail.txt", "a"); if (_f) {
-        fprintf(_f, "failed_to_start(%s) dependents=%zu\n", svc->service_name, svc->dependents_count);
-        for (size_t _i = 0; _i < svc->dependents_count; _i++) {
-            service_dep_t *_d = svc->dependents[_i];
-            fprintf(_f, "  dept[%zu] type=%d waiting_on=%d from=%s state=%d\n", _i,
-                    (int)_d->dep_type, (int)_d->waiting_on,
-                    _d->from->service_name, (int)_d->from->service_state);
-        } fclose(_f); } }
     for (size_t i = 0; i < svc->dependents_count; i++) {
         service_dep_t *dept = svc->dependents[i];
         switch (dept->dep_type) {

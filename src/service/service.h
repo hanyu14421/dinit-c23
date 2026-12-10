@@ -141,6 +141,12 @@ struct service_record {
 
     /* State. */
     bool run_once;   /* scripted: start command succeeded once; do not run it again */
+    /* Side flags: the four-state model cannot express every intermediate
+     * situation (for example "stopping while a start has already been
+     * requested"), so a few booleans carry that extra information. They are
+     * not states; nothing may decide behaviour from them alone without also
+     * consulting service_state. Register new ones here so the whole set stays
+     * visible in one place. */
     bool chain_to_issued;  /* chain-to target already started from the exit path */
     service_state_t service_state;
     service_state_t desired_state;

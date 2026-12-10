@@ -6,6 +6,7 @@
  * See service.h for details.
  */
 
+#include <assert.h>
 #include <string.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -1407,6 +1408,22 @@ static bool service_record_stop_dependents(service_record_t *svc, bool keep_soft
     return all_deps_stopped;
 }
 
+#ifndef NDEBUG
+/* Structural checks for the four-state model. It has no state for "stopping
+ * while a start has already been requested", so those situations live in side
+ * flags; the assertions below pin down combinations that must never occur. */
+static void service_record_check_invariants(const service_record_t *svc)
+{
+    if (svc->service_state == SS_STOPPED) {
+        assert(!svc->waiting_for_deps);
+        assert(!svc->waiting_for_console);
+    }
+    assert(svc->required_by >= 0);
+}
+#else
+#define service_record_check_invariants(svc) ((void)0)
+#endif
+
 void service_record_stopped(service_record_t *svc)
 {
     if (svc->have_console) {
@@ -1439,6 +1456,13 @@ void service_record_stopped(service_record_t *svc)
     }
 
     if (will_restart) {
+        /* Load-bearing: prepared_by dependencies are restarted below and their
+         * prepare step re-checks this record's state, so the record has to
+         * look stopped while that happens (see the prepared_by_restart unit
+         * test). Keep the window minimal and assert the surrounding states so
+         * a future reordering fails loudly instead of silently skipping the
+         * re-prepare. */
+        assert(svc->service_state == SS_STOPPING);
         svc->service_state = SS_STOPPED;
 
         for (size_t i = 0; i < svc->depends_on_count; i++) {
@@ -1453,6 +1477,11 @@ void service_record_stopped(service_record_t *svc)
     }
     else {
         svc->service_state = SS_STOPPED;
+        /* Transitional flags must not survive into the stopped state; a stale
+         * waiting_for_deps would be read by the next start before it is
+         * recomputed. */
+        svc->waiting_for_deps = false;
+        svc->waiting_for_console = false;
         call_becoming_inactive(svc);
 
         if (svc->start_explicit) {
@@ -1485,6 +1514,7 @@ void service_record_stopped(service_record_t *svc)
         }
     }
 
+    service_record_check_invariants(svc);
     service_record_notify_listeners(svc, SEVT_STOPPED);
 }
 

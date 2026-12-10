@@ -346,6 +346,51 @@ void service_record_init(service_record_t *svc, service_set_t *set, const char *
     environment_init(&svc->service_env);
 }
 
+/* Legal (from -> to) pairs for service_state. This table is the single place
+ * that defines which transitions exist; call sites go through
+ * service_set_state() instead of assigning the field, so the model can be
+ * reviewed and asserted in one spot. Adding a transition means adding a row. */
+struct service_state_transition { uint8_t from; uint8_t to; };
+
+static const struct service_state_transition service_state_transitions[] = {
+    { SS_STOPPED,  SS_STARTING },   /* start */
+    { SS_STOPPED,  SS_STOPPED  },   /* idempotent */
+    { SS_STOPPED,  SS_STOPPING },   /* stop requested on an inactive record */
+    { SS_STARTING, SS_STARTED  },   /* ready */
+    { SS_STARTING, SS_STOPPING },   /* stop requested while starting */
+    { SS_STARTING, SS_STOPPED  },   /* start failed / stopped before ready */
+    { SS_STARTING, SS_STARTING },   /* restart while starting */
+    { SS_STARTED,  SS_STOPPING },   /* stop */
+    { SS_STARTED,  SS_STOPPED  },   /* exited without passing through stop */
+    { SS_STARTED,  SS_STARTED  },   /* idempotent */
+    { SS_STOPPING, SS_STOPPED  },   /* reached stopped */
+    { SS_STOPPING, SS_STOPPING },   /* idempotent, and the prepared_by mask */
+    { SS_STOPPING, SS_STARTING },   /* auto restart after stop */
+};
+
+void service_set_state(service_record_t *svc, service_state_t new_state)
+{
+    service_state_t old_state = svc->service_state;
+
+#ifndef NDEBUG
+    if (old_state != new_state) {
+        bool legal = false;
+        for (size_t i = 0;
+                i < sizeof(service_state_transitions) / sizeof(service_state_transitions[0]);
+                i++) {
+            if (service_state_transitions[i].from == (uint8_t)old_state
+                    && service_state_transitions[i].to == (uint8_t)new_state) {
+                legal = true;
+                break;
+            }
+        }
+        assert(legal);
+    }
+#endif
+
+    svc->service_state = new_state;
+}
+
 void service_record_init_loading(service_record_t *svc, service_set_t *set, const char *name)
 {
     service_record_init(svc, set, name);
@@ -1065,7 +1110,7 @@ static void service_record_initiate_start(service_record_t *svc)
 
     svc->start_failed = false;
     svc->start_skipped = false;
-    svc->service_state = SS_STARTING;
+    service_set_state(svc, SS_STARTING);
     svc->waiting_for_deps = true;
 
     if (service_record_start_check_dependencies(svc)) {
@@ -1156,7 +1201,7 @@ void service_record_started(service_record_t *svc)
     }
 
     log_service_started(svc->service_name);
-    svc->service_state = SS_STARTED;
+    service_set_state(svc, SS_STARTED);
     service_record_notify_listeners(svc, SEVT_STARTED);
 
     if (svc->onstart_flags.rw_ready) {
@@ -1232,7 +1277,7 @@ void service_record_failed_to_start(service_record_t *svc, bool dep_failed,
     }
 
     if (svc->service_state != SS_STOPPED) {
-        svc->service_state = SS_STOPPING;
+        service_set_state(svc, SS_STOPPING);
     }
 
     svc->start_failed = true;
@@ -1314,7 +1359,7 @@ void service_record_do_stop(service_record_t *svc, bool with_restart)
         service_record_notify_listeners(svc, SEVT_STARTCANCELLED);
     }
 
-    svc->service_state = SS_STOPPING;
+    service_set_state(svc, SS_STOPPING);
     svc->waiting_for_deps = !all_deps_stopped;
     if (all_deps_stopped) {
         service_set_add_transition_queue(svc->services, svc);
@@ -1463,7 +1508,7 @@ void service_record_stopped(service_record_t *svc)
          * a future reordering fails loudly instead of silently skipping the
          * re-prepare. */
         assert(svc->service_state == SS_STOPPING);
-        svc->service_state = SS_STOPPED;
+        service_set_state(svc, SS_STOPPED);
 
         for (size_t i = 0; i < svc->depends_on_count; i++) {
             service_dep_t *dependency = svc->depends_on[i];
@@ -1472,11 +1517,11 @@ void service_record_stopped(service_record_t *svc)
             }
         }
 
-        svc->service_state = SS_STOPPING;
+        service_set_state(svc, SS_STOPPING);
         service_record_initiate_start(svc);
     }
     else {
-        svc->service_state = SS_STOPPED;
+        service_set_state(svc, SS_STOPPED);
         /* Transitional flags must not survive into the stopped state; a stale
          * waiting_for_deps would be read by the next start before it is
          * recomputed. */

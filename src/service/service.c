@@ -641,8 +641,14 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
         if (ph->vtable != nullptr && ph->vtable->transfer_output_pipe != nullptr) {
             ph->vtable->transfer_output_pipe(ph, &read_fd, &write_fd);
         }
+        /* Only a process-like record has the pipe fields. The default vtable carries a
+         * transfer_output_pipe callback for every record type, so testing the callback
+         * alone proves nothing: casting an internal service here writes past the end of
+         * its allocation. Records of any other type take the closing branch. */
         if ((read_fd != -1 || write_fd != -1) && svc->vtable != nullptr
-                && svc->vtable->transfer_output_pipe != nullptr) {
+                && svc->vtable->transfer_output_pipe != nullptr
+                && (svc->record_type == ST_PROCESS || svc->record_type == ST_BGPROCESS
+                    || svc->record_type == ST_SCRIPTED)) {
             /* transfer_output_pipe is a symmetric getter/setter pair in this port: reading
              * with -1 fds hands ownership over. Store them directly when possible. */
             base_process_service_set_output_pipe_fds((base_process_service_t *)svc,

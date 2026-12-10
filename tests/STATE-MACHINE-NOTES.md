@@ -175,3 +175,45 @@ another service references through `after` (the placeholder path) -- identical
 output to the reference. The allocation-failure branches themselves are argued from
 the code, not triggered: there is no fault-injection harness here, and a `malloc`
 failing inside dinit is close to the reference's `std::terminate` in outcome.
+
+## Reload over a placeholder: the pipe handoff assumed a process record
+
+When a service with a log consumer is unloaded, its output pipe moves to the
+placeholder; loading the description again moves the pipe onto the new record.
+That handover guarded on `vtable->transfer_output_pipe != nullptr`, and the
+default vtable carries that callback for *every* record type, so the guard was
+always true and the record was cast to `base_process_service_t` regardless of what
+it actually was.
+
+Reproduction: process service with `log-type = pipe`, a `consumer-of` client,
+start both, stop both, unload the consumed service (a placeholder takes the pipe),
+rewrite the description as `type = internal`, reload. The reference refuses the
+reload. This port accepted it and wrote `log_input_fd` / `log_output_fd` at
+process-service offsets inside an internal record:
+
+    ==9662==ERROR: AddressSanitizer: heap-buffer-overflow
+    WRITE of size 4
+    #0 base_process_service_set_output_pipe_fds ../src/service/proc-service.c:837
+    #1 service_record_absorb_placeholder ../src/service/service.c:648
+    #2 load_reload_inner ../src/service/load-service.c:3160
+    allocated by create_service_from_settings ../src/service/load-service.c:2451
+
+with the daemon aborting. After the fix the same scenario refuses the reload, the
+daemon survives, and ASan is clean.
+
+Three changes:
+
+1. `load_reload_inner` refuses the reload when the placeholder still has a log
+   consumer and the replacement cannot own the pipe -- the replacement must be a
+   process, bgprocess or scripted service with `log-type = pipe`. The new record is
+   rolled back and the placeholder stays in the set. The refusal is reported as a
+   load error, so `dinitctl` prints the same text as the reference ("error loading
+   service (or dependency of service)").
+2. A failed `service_record_absorb_placeholder()` no longer destroys the
+   placeholder: the call returned false without moving anything, so destroying it
+   left every link it held dangling.
+3. `service_record_absorb_placeholder()` itself checks `record_type` before the
+   cast, closing the fds instead of writing them when the replacement is not a
+   process-like record.
+
+Reloads that keep the type still succeed with identical output on both binaries.

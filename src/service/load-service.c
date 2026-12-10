@@ -3157,7 +3157,48 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             }
 
             if (absorb_ph != nullptr) {
-                service_record_absorb_placeholder(absorb_ph, rval);
+                /* A placeholder exists only because another service was consuming this
+                 * service's output. Refuse a reload whose result cannot carry that pipe --
+                 * in particular a change of service type -- instead of casting the new
+                 * record to a process service and writing pipe fields into it. */
+                bool ph_has_consumer = service_record_get_log_consumer(absorb_ph) != nullptr;
+                bool replacement_can_own_pipe =
+                        (rval->record_type == ST_PROCESS
+                         || rval->record_type == ST_BGPROCESS
+                         || rval->record_type == ST_SCRIPTED)
+                        && settings.log_type == LT_PIPE;
+
+                if (ph_has_consumer && !replacement_can_own_pipe) {
+                    log_fmt_unknown(DLOG_ERROR,
+                            "%s: cannot reload: service type or log type changed while it has "
+                            "a log consumer", name);
+                    service_set_remove_service(&sset->base, rval);
+                    service_record_destroy(rval);
+                    load_description_errors++;
+                    load_error_was_dep = true;
+                    if (load_first_error == nullptr) {
+                        load_first_error = strdup("service type changed while it has a log consumer");
+                    }
+                    daemon_settings_free(&settings);
+                    free(argval);
+                    return nullptr;
+                }
+                if (!service_record_absorb_placeholder(absorb_ph, rval)) {
+                    /* Nothing was moved out of the placeholder and it still owns the pipe, so
+                     * it is kept in place rather than destroyed under the links it holds. */
+                    log_fmt_unknown(DLOG_ERROR,
+                            "%s: out of memory absorbing the unloaded record", name);
+                    service_set_remove_service(&sset->base, rval);
+                    service_record_destroy(rval);
+                    load_description_errors++;
+                    load_error_was_dep = true;
+                    if (load_first_error == nullptr) {
+                        load_first_error = strdup("out of memory");
+                    }
+                    daemon_settings_free(&settings);
+                    free(argval);
+                    return nullptr;
+                }
                 service_set_remove_service(&sset->base, absorb_ph);
                 service_record_destroy(absorb_ph);
                 absorb_ph = nullptr;

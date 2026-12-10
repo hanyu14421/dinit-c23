@@ -638,3 +638,38 @@ anything the process had blocked before the loop existed. Both `add_child()` and
 `add_signal()` now take the thread's real previous mask from the `sigprocmask(SIG_BLOCK)`
 call itself and restore that on failure; when `sigprocmask()` is the call that failed, the
 mask is untouched and only the entry and count are rolled back.
+
+## The pipe had a non-blocking writer
+
+The previous note claimed that a shutdown script writing more than the pipe holds would block
+in `write()` and deadlock against the blocking wait. That premise was wrong:
+`run_process()` creates the pipe with `pipe2(pipefds, O_NONBLOCK)`, and `O_NONBLOCK` lives on
+the open file description, so the child inherited a non-blocking writer as well. Measured
+with a 4 MiB writer and a parent that does not read: `write()` succeeds for 65536 bytes,
+then returns `EAGAIN` every time, and 98% of the output is silently lost.
+
+The fix is to clear `O_NONBLOCK` on the writer in the child, right before `dup2()`. The
+parent end stays non-blocking so the event loop can still read opportunistically, and the
+child gets the usual blocking-writer semantics. Same measurement after the change: 4 MiB
+written, 0 `EAGAIN`, 4 MiB read by the parent.
+
+Two consequences for the fallback wait path, both now handled in
+`wait_child_status_blocking()`:
+
+- It must respect the ring buffer's capacity. `subproc_buffer_append_raw()` does not check
+  the free space, so a 4096-byte read appended to an already-full buffer could push `len`
+  past `SUBPROC_BUFSIZE` and desynchronise `pos`/`len`. The read is truncated to the free
+  space and `append_raw()` now clamps as well. Dropping output is acceptable; leaving bytes
+  unread is not, because with a blocking writer unread bytes stop the child.
+- It must stop polling once the child closes its end. With the writer blocked on the pipe,
+  a child that closes stdout early and keeps running made `poll()` report `POLLHUP` and
+  `read()` return 0 every 100 ms until it exited. EOF now closes the read end and the wait
+  switches to a plain blocking `waitid()`.
+
+`subproc_buffer_init()` also keeps a failed `add_fd()` as an invalid watcher instead of
+pretending it registered one: `flush_to_fd()` writes directly and `destroy()` skips the
+removal in that state, so output still works with only the notification missing.
+
+Note on reachability: this whole path runs only from the system-manager shutdown sequence
+(`shutdown-hook`, `umount`, `swapoff`), which needs PID 1. The 4 MiB measurement above is a
+standalone reproduction of the pipe semantics, not an end-to-end shutdown run.

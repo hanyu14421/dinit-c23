@@ -314,6 +314,9 @@ static void subproc_buffer_init(subproc_buffer_t *sub_buf, dinit_event_loop_t *l
 
     sub_buf->out_watch = dinit_event_loop_add_fd(loop, sub_buf->out_fd, DINIT_EV_WRITE,
             subproc_buffer_fd_cb, sub_buf);
+    /* A failed registration (fd or epoll resources exhausted) leaves out_watch invalid on
+     * purpose: flush_to_fd() and set_enabled() both tolerate that, output is written
+     * directly, and destroy() skips the removal. Keep the result of add_fd() as-is. */
 }
 
 static void subproc_buffer_destroy(subproc_buffer_t *sub_buf)
@@ -358,6 +361,11 @@ static int subproc_buffer_get_contiguous_length(const subproc_buffer_t *sub_buf,
 static void subproc_buffer_append_raw(subproc_buffer_t *sub_buf, const char *data, int n)
 {
     dinit_event_loop_enable_fd(sub_buf->loop, sub_buf->out_watch, DINIT_EV_WRITE);
+    /* Keep len within the ring: letting it pass SUBPROC_BUFSIZE would make pos and len
+     * disagree about the buffer's shape. Callers that can overflow should truncate first. */
+    if (n > SUBPROC_BUFSIZE - sub_buf->len) {
+        n = SUBPROC_BUFSIZE - sub_buf->len;
+    }
     for (int i = 0; i < n; i++) {
         int p = (sub_buf->pos + sub_buf->len) % SUBPROC_BUFSIZE;
         sub_buf->buf[p] = data[i];
@@ -493,38 +501,61 @@ static bool wait_child_status_blocking(pid_t pid, int read_fd, subproc_buffer_t 
     siginfo_t info;
     memset(&info, 0, sizeof info);
 
+    bool drainable = read_fd >= 0;
+
     for (;;) {
-        pid_t r = waitid(P_PID, pid, &info, WEXITED | WNOHANG);
+        pid_t r = waitid(P_PID, pid, &info, drainable ? (WEXITED | WNOHANG) : WEXITED);
         if (r == 0) {
             if (info.si_pid != 0) break;
         }
         else if (errno != EINTR) {
             return false;
         }
-
-        if (read_fd < 0) {
-            poll(nullptr, 0, 50);
+        if (!drainable) {
+            /* No pipe to service: the blocking waitid() above cannot have returned without a
+             * status, so this only runs after an EINTR. */
             continue;
         }
 
+        /* Keep the pipe drained. The child's stdout/stderr is this pipe and the only reader
+         * was the event loop watcher that failed to register. The parent end is non-blocking
+         * but the child end is not, so a chatty child blocks in write() until we read here;
+         * not reading would turn the wait into a deadlock. */
         struct pollfd pfd;
         pfd.fd = read_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        int pr = poll(&pfd, 1, 100);
-        if (pr <= 0) continue;
+        poll(&pfd, 1, 100);
 
         char buf[4096];
         ssize_t n = read(read_fd, buf, sizeof buf);
-        if (n > 0) {
-            subproc_buffer_append_raw(sub_buf, buf, (int)n);
-            while (sub_buf->len > 0) {
-                int before = sub_buf->len;
-                subproc_buffer_flush_to_fd(sub_buf->out_fd, sub_buf);
-                if (sub_buf->len == before) break;
+        if (n == 0) {
+            /* EOF: the child closed (or inherited no copy of) its end but has not exited.
+             * Nothing more will ever arrive, so stop polling this fd entirely -- otherwise
+             * every 100 ms would report POLLHUP and read 0 again until the child exits. */
+            close(read_fd);
+            drainable = false;
+        }
+        else if (n > 0) {
+            /* Respect the ring buffer's capacity: append_raw does not check it, and letting
+             * len pass SUBPROC_BUFSIZE would corrupt pos/len. Output beyond the buffer is
+             * dropped rather than left unread -- unread bytes would block the child. */
+            int free = subproc_buffer_get_free(sub_buf);
+            if (free < (int)n) {
+                if (free < 0) free = 0;
+                n = free;
+            }
+            if (n > 0) {
+                subproc_buffer_append_raw(sub_buf, buf, (int)n);
+                while (sub_buf->len > 0) {
+                    int before = sub_buf->len;
+                    subproc_buffer_flush_to_fd(sub_buf->out_fd, sub_buf);
+                    if (sub_buf->len == before) break;
+                }
             }
         }
     }
+
     if (info.si_code == CLD_EXITED) {
         out->did_exit = true;
         out->exit_status = info.si_status;
@@ -572,6 +603,12 @@ static dinit_proc_status_t run_process(const char *prog_args[], dinit_event_loop
     if (ch_pid == 0) {
         /* child */
         if (st.have_pipe) {
+            /* The parent end is non-blocking so the event loop can read opportunistically;
+             * the child end must be blocking, or a program writing more than the pipe holds
+             * gets EAGAIN and silently loses the tail of its output. O_NONBLOCK lives on the
+             * open file description, so it has to be cleared here, in the writer. */
+            int fl = fcntl(pipefds[1], F_GETFL);
+            if (fl != -1) fcntl(pipefds[1], F_SETFL, fl & ~O_NONBLOCK);
             dup2(pipefds[1], STDOUT_FILENO);
             dup2(pipefds[1], STDERR_FILENO);
             close(pipefds[0]);

@@ -3,7 +3,9 @@
  *   OOM_GATE_FILE=<path>  start counting only once this file exists. Without it the
  *                         counter runs from the first allocation, which for dinit means
  *                         the allocator of the startup path, not the one under test.
- *   OOM_FAIL_AT=<n>       the Nth counted allocation returns NULL (exactly once).
+ *   OOM_FAIL_AT=<n>       the Nth counted allocation returns NULL.
+ *   OOM_FAIL_REPEAT=<k>   how many consecutive allocations fail from there on (default 1,
+ *                         0 = every allocation from there on, until the process exits).
  *   OOM_VERBOSE=1         also announce the failure on stderr.
  *   OOM_BACKTRACE=1       dump a backtrace of the failing allocation on stderr.
  *
@@ -31,10 +33,11 @@ static void *(*real_calloc)(size_t, size_t);
 static void *(*real_realloc)(void *, size_t);
 
 static int fail_at = -1;
+static int fail_repeat = 1;
 static const char *gate_file = NULL;
 static long counter = 0;
 static int armed = 0;
-static int already_failed = 0;
+static int failed_times = 0;
 
 __attribute__((constructor))
 static void oom_init(void)
@@ -47,12 +50,19 @@ static void oom_init(void)
     if (s != NULL) {
         fail_at = atoi(s);
     }
+    s = getenv("OOM_FAIL_REPEAT");
+    if (s != NULL) {
+        fail_repeat = atoi(s);
+    }
     gate_file = getenv("OOM_GATE_FILE");
 }
 
 static int oom_should_fail(void)
 {
-    if (fail_at <= 0 || already_failed) {
+    if (fail_at <= 0) {
+        return 0;
+    }
+    if (fail_repeat > 0 && failed_times >= fail_repeat) {
         return 0;
     }
     if (!armed) {
@@ -67,14 +77,14 @@ static int oom_should_fail(void)
         }
     }
     counter++;
-    if (counter == fail_at) {
-        already_failed = 1;
-        if (getenv("OOM_BACKTRACE") != NULL) {
+    if (counter >= fail_at) {
+        failed_times++;
+        if (failed_times == 1 && getenv("OOM_BACKTRACE") != NULL) {
             void *bt[16];
             int n = backtrace(bt, 16);
             backtrace_symbols_fd(bt, n, 2);
         }
-        if (getenv("OOM_VERBOSE") != NULL) {
+        if (failed_times == 1 && getenv("OOM_VERBOSE") != NULL) {
             char buf[64];
             int n = snprintf(buf, sizeof buf, "[oom] failing allocation #%d\n", fail_at);
             ssize_t ignored = write(2, buf, (size_t)n);

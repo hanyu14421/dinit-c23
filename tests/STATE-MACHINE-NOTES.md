@@ -513,3 +513,43 @@ memory)` when the socket closes with nothing on it.
 Sweep after both changes, N=1..400: **400 ok, 0 crashes**. The five points that previously
 produced no reply (N=1..5) now print the OOM message, leave the daemon running and leave
 `b` on its old dependency — the reload is refused, not half-applied.
+
+## What the OOM sweep actually asserts
+
+The first version of `tests/oom-scan.sh` recorded only "is `b` still running after `a` was
+stopped", and read a running `b` as success in every branch. That is the wrong question.
+Stopping `a` is itself the measurement: with the dependency intact it is *refused*, and the
+service stays up. The two outcomes therefore differ in the stop, not in `b`:
+
+| reload | stop a | b | means |
+|---|---|---|---|
+| took effect | succeeds | still running | the dependency on `a` was replaced |
+| refused / OOM | refused: "cannot stop service 'a' due to the following dependents: b" | still running | the old dependency survived the failed reload |
+
+The script now records both and requires one of those two pairs; anything else is reported.
+N=1..400 gives exactly two combinations: 395 × (reload ok, stop succeeds) and 5 × (OOM,
+stop refused by dependent). The five are N=1..5, the control-connection allocations.
+
+## Sustained allocation failure
+
+`tests/oom-inject.c` grew `OOM_FAIL_REPEAT=<k>` (default 1, `0` = never recover) so the
+daemon can be run with no allocator left at all. With `OOM_FAIL_REPEAT=0` from N=1, 3, 7, 20
+and 60: the daemon never dies, `reload` is refused, `dinitctl` says either "the daemon is
+out of memory" or the ordinary "could not reload", and the old dependency stays in place.
+Nothing degrades into a half-applied reload.
+
+`env_map_ensure_table()` was described in the previous commit as degrading to an empty
+environment. That was wrong: the table is only an index; `env_list` still holds every
+`NAME=value`, so the child gets a complete environment either way. What is lost is name
+lookup and the reuse-an-existing-slot path — a repeated name can end up twice in the list,
+and `env_map_lookup()` finds nothing. Measured with `OOM_FAIL_REPEAT=2` at the table
+allocation: the reload succeeds and the restarted child still has all 226 variables.
+
+## Removal and closure are now fully separated
+
+`fd_dispatch_id()` no longer closes anything, even when the callback returns
+`DINIT_REARM_NONE`: it unregisters and nothing more. Every callback that returns `NONE`
+either runs its own teardown first (control connection, console watcher) or is closed by its
+caller afterwards (the shutdown subprocess pipe, by `run_process`). Closing from the
+dispatcher as well would have closed the shutdown pipe twice, since `run_process` also
+releases it once the child exits.

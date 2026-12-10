@@ -136,7 +136,15 @@ void env_map_init(env_map_t *map)
 /* env_map_init() allocates the lookup table and cannot report failure: when that allocation
  * fails the map is left with a null table, which env_map_free() and env_map_lookup() already
  * tolerate but env_map_table_insert() does not. Retry once before using the map, so that a
- * transient failure does not turn every subsequent insert into a null dereference. */
+ * transient failure does not turn every subsequent insert into a null dereference.
+ *
+ * The table is an index, not the variable storage: env_list keeps holding every NAME=value.
+ * With no table the map still yields a complete environment, but name lookup and the
+ * reuse-an-existing-slot path stop working, so a repeated name can appear twice and
+ * env_map_lookup() returns nothing. Upstream lets the allocation failure abort the load
+ * instead; making that happen here would mean an error channel out of
+ * environment_build_excluding() and its six callers, which is not worth the churn for a
+ * case that only arises when memory is already exhausted. */
 static bool env_map_ensure_table(env_map_t *map)
 {
     if (map->var_map_opaque != nullptr) {

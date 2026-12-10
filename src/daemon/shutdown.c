@@ -283,6 +283,8 @@ static dinit_rearm_t subproc_buffer_fd_cb(int fd, unsigned revents, void *user)
     (void)revents;
     subproc_buffer_t *sub_buf = (subproc_buffer_t *)user;
     if (fd != sub_buf->out_fd) {
+        /* Unreachable: the dispatcher passes the fd the watcher was registered with. If it
+         * ever happened, the fd belongs to someone else and must not be closed here. */
         return DINIT_REARM_NONE;
     }
     subproc_buffer_flush_to_fd(fd, sub_buf);

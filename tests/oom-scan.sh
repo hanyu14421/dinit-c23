@@ -18,7 +18,7 @@ printf 'type = internal\n' > $D/svc/boot
 printf 'type = process\ncommand = /bin/sleep 300\n' > $D/svc/a
 printf 'type = process\ncommand = /bin/sleep 300\n' > $D/svc/c
 cd /tmp
-printf 'N\treload\tb_after_stop_a\tverdict\n' > $TRACE
+printf 'N\treload\tstop_a\tb_state\tverdict\n' > $TRACE
 for N in $(seq ${LO:-1} $MAX); do
     pkill -x dinit 2>/dev/null; sleep 0.12
     rm -f $SOCK $GATE
@@ -33,7 +33,12 @@ for N in $(seq ${LO:-1} $MAX); do
     out=$(timeout 5 $B/dinitctl -p $SOCK reload b 2>&1)
     rm -f $GATE
     alive=$(pgrep -x dinit >/dev/null && echo yes || echo no)
-    timeout 5 $B/dinitctl -p $SOCK stop a >/dev/null 2>&1
+    stopout=$(timeout 5 $B/dinitctl -p $SOCK stop a 2>&1)
+    case "$stopout" in
+        *dependents*) st=blocked ;;
+        "") st=none ;;
+        *) st=stopped ;;
+    esac
     sleep 0.3
     # is b still running?
     bstate=$(timeout 5 $B/dinitctl -p $SOCK list 2>/dev/null | grep -E ' b( |$)' | head -1)
@@ -48,17 +53,23 @@ for N in $(seq ${LO:-1} $MAX); do
         "") r=none ;;
         *) r=other ;;
     esac
-    v=""
-    if [ "$alive" = no ]; then v=CRASH
-    elif [ "$r" = ok ] && [ "$bst" = stopped ]; then v=INCONSISTENT
-    elif [ "$r" = refused ] && [ "$bst" = running ]; then v=INCONSISTENT
-    elif [ "$r" = oom ] && [ "$bst" = running ]; then v=ok
-    elif [ "$r" = none ]; then v=NO_REPLY
-    elif [ "$r" = other ]; then v=OTHER
-    else v=ok
+    # Expected outcome: a reload that took effect drops the dependency on a, so stopping a
+    # succeeds and b keeps running. A reload that was refused or failed on OOM leaves the old
+    # dependency in place, so stopping a is blocked by that dependent and b keeps running.
+    # Either way b must still be running; only the stop result distinguishes the two.
+    if [ "$alive" = no ]; then
+        v=CRASH
+    elif [ "$bst" != running ]; then
+        v=INCONSISTENT_DEP_GONE
+    elif [ "$r" = ok ] && [ "$st" = stopped ]; then
+        v=ok
+    elif { [ "$r" = refused ] || [ "$r" = oom ]; } && [ "$st" = blocked ]; then
+        v=ok
+    else
+        v=INCONSISTENT_OTHER
     fi
-    printf '%s\t%s\t%s\t%s\n' "$N" "$r" "$bst" "$v" >> $TRACE
+    printf '%s\t%s\t%s\t%s\t%s\n' "$N" "$r" "$st" "$bst" "$v" >> $TRACE
 done
 pkill -x dinit 2>/dev/null
-awk -F'\t' 'NR>1{c[$4]++} END{for (k in c) printf "%s=%d ", k, c[k]; print ""}' $TRACE
-awk -F'\t' 'NR>1 && $4!="ok"{print}' $TRACE | head -30
+awk -F'\t' 'NR>1{c[$5]++} END{for (k in c) printf "%s=%d ", k, c[k]; print ""}' $TRACE
+awk -F'\t' 'NR>1 && $5!="ok"{print}' $TRACE | head -30

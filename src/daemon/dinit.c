@@ -1478,10 +1478,47 @@ static void print_version(void)
  * Signal callbacks
  * -------------------------------------------------------------------------- */
 
+/* Kill everything still running so that a shutdown which cannot finish the
+ * normal way still finishes. Reached when the operator interrupts a shutdown
+ * that is already in progress; upstream has no such escape and leaves the
+ * machine waiting out the full stop-timeout of every stuck service. */
+static void emergency_kill_all(void)
+{
+    service_record_t **recs = nullptr;
+    size_t count = 0;
+    service_set_list_services(&services->base, &recs, &count);
+
+    unsigned killed = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (service_record_get_state(recs[i]) == SS_STOPPED) continue;
+        pid_t pid = service_record_get_pid(recs[i]);
+        if (pid <= 0) continue;
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        killed++;
+    }
+    free(recs);
+
+    if (killed != 0) {
+        char numbuf[24];
+        snprintf(numbuf, sizeof numbuf, "%u", killed);
+        log_parts(DLOG_WARN, "Forcing shutdown: SIGKILL sent to ", numbuf,
+                " service(s)", nullptr);
+        flush_log();
+    }
+}
+
 static void sigint_reboot_cb(int signo, void *user)
 {
     (void)signo;
     (void)user;
+    shutdown_type_t st = service_set_get_shutdown_type(&services->base);
+    if (st != SDT_NONE && st != SDT_REMAIN
+            && service_set_count_active_services(&services->base) != 0) {
+        /* Already shutting down and something will not go away: stop waiting. */
+        emergency_kill_all();
+        return;
+    }
     service_set_stop_all_services(&services->base, SDT_REBOOT);
 }
 
@@ -1500,6 +1537,12 @@ static void sigterm_cb(int signo, void *user)
 {
     (void)signo;
     (void)user;
+    shutdown_type_t st = service_set_get_shutdown_type(&services->base);
+    if (st != SDT_NONE && st != SDT_REMAIN
+            && service_set_count_active_services(&services->base) != 0) {
+        emergency_kill_all();
+        return;
+    }
     service_set_stop_all_services(&services->base, SDT_HALT);
 }
 

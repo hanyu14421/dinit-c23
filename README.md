@@ -105,6 +105,10 @@ disagreed with), and the remaining known differences.
   own `TODO` as an open issue. Everything else in this list is a gap; this one is
   an intentional addition and is the only place where behaviour goes beyond the
   reference.
+- **Second deliberate addition:** interrupting a shutdown that is already in
+  progress sends `SIGKILL` to whatever is still running, so `^C` twice ends a
+  shutdown that a stuck service would otherwise hold for its full
+  `stop-timeout`. Upstream lists this as an open item in its `TODO`.
 - PID 1 keeps one fewer `timerfd` than upstream (7 vs. 8 file descriptors at
   steady state). Not a leak — nothing grows under churn — but upstream's event
   loop reserves a second timer descriptor that this one does not.

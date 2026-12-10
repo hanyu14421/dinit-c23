@@ -471,3 +471,45 @@ injection cannot tell the two apart (the retry always succeeds), so this shows u
 `ok` where the reference reports `protocol error`. Making the port refuse the reload
 would mean threading an error flag out of `environment_build_excluding()`, which has
 six call sites that do not all care; not done.
+
+## Who closes the descriptor: watchers borrow, callers own
+
+`dinit_event_loop_remove_fd()` used to `close(e->fd)` behind the caller's back. Every call
+site had then to be written against that rule, and most were, with comments saying so. The
+service layer was not: `proc_fd_watch_deregister()` was followed by `bp_close(fd)` in a
+dozen places, so the second close hit an already-released number, and
+`base_process_service_transfer_output_pipe()` handed the caller a read end that had just
+been closed underneath it.
+
+The watcher now only unregisters (upstream's dasynq watchers behave the same way), and the
+owner closes. Concretely:
+
+- `fd_dispatch_id()` closes the fd only when the callback returned `DINIT_REARM_NONE` and
+  did *not* remove the watcher itself; if the callback already unregistered and closed (the
+  control connection and console watcher both do) the entry is gone and nothing is closed.
+- `control_conn_free()`, `close_control_socket()`, `log_console_watch_cb()`,
+  `subproc_buffer_destroy()` and the subprocess-output path each close what they registered.
+- `proc_fd_watch_add()` returns `bool`; the status pipe, notification pipe and stop pipe
+  now fail the launch instead of registering nothing and waiting forever for a callback.
+  The `TODO: deregister readiness watcher` on the launch error path is gone.
+
+`tests/fd-leak-loop.sh` runs 100 start/stop cycles plus 20 reloads and prints the daemon's
+`/proc/<pid>/fd` count every 20 iterations: 8 fds throughout, before and after.
+
+## Out of memory gets an answer
+
+An allocation failure inside a request used to drop the connection: `process_packet()`
+returned false, `control_conn_data_ready()` returned "close", and the client saw a closed
+socket with no bytes — `dinitctl` exited 1 printing nothing. The daemon already had an
+`CP_RPLY_OOM` indicator and `control_conn_do_oom_close()`; the request paths never called it.
+
+Now every `queue_packet_copy()` failure, a failed service-handle allocation, and a failed
+request-name extraction all go through `control_conn_do_oom_close()`. The connection is kept
+alive just long enough for the indicator to flush (`oom_replied` tracks whether it is
+queued, since queueing is itself an allocation), and `wait_for_reply()` in `dinitctl`
+prints `the daemon is out of memory`, or `no response from the daemon (it may be out of
+memory)` when the socket closes with nothing on it.
+
+Sweep after both changes, N=1..400: **400 ok, 0 crashes**. The five points that previously
+produced no reply (N=1..5) now print the OOM message, leave the daemon running and leave
+`b` on its old dependency — the reload is refused, not half-applied.

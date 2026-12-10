@@ -300,7 +300,7 @@ static void subproc_buffer_init(subproc_buffer_t *sub_buf, dinit_event_loop_t *l
     sub_buf->out_fd = out_fd;
     sub_buf->own_out_fd = false;
 
-    /* The event loop closes watched fds on removal, so duplicate std fds. */
+    /* subproc_buffer_destroy() closes the fd it watches, so duplicate std fds. */
     if (out_fd == STDOUT_FILENO || out_fd == STDERR_FILENO) {
         int dupfd = dup(out_fd);
         if (dupfd >= 0) {
@@ -318,6 +318,9 @@ static void subproc_buffer_destroy(subproc_buffer_t *sub_buf)
     if (sub_buf->out_watch != DINIT_WATCHER_INVALID) {
         dinit_event_loop_remove_fd(sub_buf->loop, sub_buf->out_watch);
         sub_buf->out_watch = DINIT_WATCHER_INVALID;
+        if (sub_buf->own_out_fd && sub_buf->out_fd >= 0) {
+            close(sub_buf->out_fd);
+        }
     } else if (sub_buf->own_out_fd && sub_buf->out_fd >= 0) {
         close(sub_buf->out_fd);
     }
@@ -544,6 +547,7 @@ static dinit_proc_status_t run_process(const char *prog_args[], dinit_event_loop
         }
         subproc_buffer_set_enabled(sub_buf, true);
         dinit_event_loop_remove_fd(loop, st.out_watcher);
+        close(st.pipe_read_fd);
     }
     if (ch_pid > 0) {
         dinit_event_loop_remove_child(loop, st.watcher);

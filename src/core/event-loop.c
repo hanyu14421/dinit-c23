@@ -328,8 +328,12 @@ static void fd_dispatch_id(dinit_event_loop_t *loop, int id, int fd, unsigned re
     struct fd_entry *e = fd_entry_by_id(loop, id);
     if (e == nullptr || e->pending_remove || e->fd != fd || !e->cb) return;
     dinit_rearm_t action = e->cb(fd, revents, e->user);
-    if (action == DINIT_REARM_NONE) {
+    if (action == DINIT_REARM_NONE && fd_entry_by_id(loop, id) != nullptr) {
+        /* The callback asked to stop watching and did not unregister itself: do it here, and
+         * close the descriptor since nobody else is left holding it. If the callback already
+         * removed the watcher (and closed the fd) the entry is gone and this is skipped. */
         dinit_event_loop_remove_fd(loop, id);
+        close(fd);
     }
 }
 
@@ -340,9 +344,11 @@ __attribute__((unused)) static void fd_dispatch(dinit_event_loop_t *loop, int fd
         struct fd_entry *e = &loop->fds[i];
         if (e->fd != fd || e->pending_remove) continue;
         if (!e->cb) continue;
+        dinit_fd_watcher_t id = e->id;
         dinit_rearm_t action = e->cb(fd, revents, e->user);
-        if (action == DINIT_REARM_NONE) {
-            dinit_event_loop_remove_fd(loop, e->id);
+        if (action == DINIT_REARM_NONE && fd_entry_by_id(loop, id) != nullptr) {
+            dinit_event_loop_remove_fd(loop, id);
+            close(fd);
         }
         return;
     }
@@ -525,7 +531,8 @@ void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
         if (e->active) {
             epoll_ctl(loop->epoll_fd, EPOLL_CTL_DEL, e->fd, nullptr);
         }
-        close(e->fd); /* dinit owns watched fds */
+        /* The descriptor is left open: the watcher only borrows it. Callers that own the fd
+         * close it themselves, which is also what upstream's dasynq watchers do. */
         fd_entry_remove_at(loop, i);
         return;
     }

@@ -166,7 +166,9 @@ void control_conn_do_oom_close(control_conn_t *conn)
     conn->oom_close = true;
     conn->bad_conn_close = true;
     char oom_pkt[] = { (char)CP_RPLY_OOM };
-    queue_packet_copy(conn, oom_pkt, 1);
+    /* Queueing can itself fail (this whole path is running out of memory); the write path
+     * then falls back to emitting the single indicator byte directly. */
+    conn->oom_replied = queue_packet_copy(conn, oom_pkt, 1);
     control_conn_set_watches(conn);
 }
 
@@ -474,6 +476,7 @@ void control_conn_free(control_conn_t *conn)
 
     if (conn->fd_watcher != DINIT_WATCHER_INVALID) {
         dinit_event_loop_remove_fd(conn->loop, conn->fd_watcher);
+        close(conn->fd);
         conn->fd_watcher = DINIT_WATCHER_INVALID;
     }
 
@@ -519,7 +522,7 @@ void control_conn_set_watches(control_conn_t *conn)
 bool control_conn_send_data(control_conn_t *conn)
 {
     if (dlist_is_empty(&conn->outbuf) && conn->bad_conn_close) {
-        if (conn->oom_close) {
+        if (conn->oom_close && !conn->oom_replied) {
             char oom_pkt[] = { (char)CP_RPLY_OOM };
             (void)bp_sys.write(conn->fd, oom_pkt, 1);
         }
@@ -585,6 +588,12 @@ bool control_conn_data_ready(control_conn_t *conn)
 
     while (!conn->bad_conn_close && conn->rbuf.length >= conn->chklen) {
         if (!process_packet(conn) || conn->bad_conn_close) {
+            /* An out-of-memory abort still owes the client a reply: report that instead of
+             * dropping the connection, which leaves the caller with nothing to print. The
+             * write path closes the connection once the reply has been flushed. */
+            if (conn->oom_close && !conn->oom_replied) {
+                return false;
+            }
             return true;
         }
         if (conn->chklen < 1) {
@@ -653,6 +662,7 @@ static bool process_packet(control_conn_t *conn)
         }
         char nak[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, nak, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1007,6 +1017,7 @@ static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType)
     if (srvname_len == 0 || srvname_len > (1024 - 3)) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1021,6 +1032,7 @@ static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType)
 
     char *service_name = cpbuffer_extract_string(&conn->rbuf, 3, srvname_len);
     if (service_name == nullptr) {
+        control_conn_do_oom_close(conn);
         return false;
     }
 
@@ -1028,6 +1040,7 @@ static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType)
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
             free(service_name);
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1058,6 +1071,7 @@ static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType)
     if (record == nullptr) {
         char rp[1] = { (char)fail_code };
         if (!queue_packet_copy(conn, rp, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         cpbuffer_consume(&conn->rbuf, conn->chklen);
@@ -1067,6 +1081,7 @@ static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType)
 
     dinit_handle_t handle = allocate_service_handle(conn, record);
     if (handle == BAD_SERVICE_HANDLE) {
+        control_conn_do_oom_close(conn);
         return false;
     }
 
@@ -1077,6 +1092,7 @@ static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType)
     reply[2 + sizeof(handle)] = (char)service_record_get_target_state(record);
     if (!queue_packet_copy(conn, reply, sizeof(reply))) {
         close_service_handle(conn, handle);
+            control_conn_do_oom_close(conn);
         return false;
     }
 
@@ -1101,6 +1117,7 @@ static bool process_close_handle(control_conn_t *conn)
     if (service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1188,6 +1205,7 @@ static bool process_start_stop(control_conn_t *conn, cp_cmd_t pktType)
     if (service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1199,6 +1217,7 @@ static bool process_start_stop(control_conn_t *conn, cp_cmd_t pktType)
     char ack_byte = (char)CP_RPLY_PREACK;
     if (preack) {
         if (!queue_packet_copy(conn, &ack_byte, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
     }
@@ -1353,6 +1372,7 @@ static bool process_unpin_service(control_conn_t *conn)
     if (service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1386,6 +1406,7 @@ static bool process_unload_service(control_conn_t *conn)
     if (service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1398,6 +1419,7 @@ static bool process_unload_service(control_conn_t *conn)
             || service_record_get_state(service) != SS_STOPPED) {
         char nak[1] = { (char)CP_RPLY_NAK };
         if (!queue_packet_copy(conn, nak, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         cpbuffer_consume(&conn->rbuf, pkt_size);
@@ -1417,6 +1439,7 @@ static bool process_unload_service(control_conn_t *conn)
 
         char nak[1] = { (char)CP_RPLY_NAK };
         if (!queue_packet_copy(conn, nak, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         cpbuffer_consume(&conn->rbuf, pkt_size);
@@ -1468,6 +1491,7 @@ static bool process_reload_service(control_conn_t *conn)
     if (service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1479,6 +1503,7 @@ static bool process_reload_service(control_conn_t *conn)
     if (!service_record_has_lone_ref(service, false)) {
         char nak[1] = { (char)CP_RPLY_NAK };
         if (!queue_packet_copy(conn, nak, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         cpbuffer_consume(&conn->rbuf, pkt_size);
@@ -1516,6 +1541,7 @@ static bool process_shutdown(control_conn_t *conn)
     if (!is_valid_shutdown_type(sd_type)) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1527,6 +1553,7 @@ static bool process_shutdown(control_conn_t *conn)
     service_set_stop_all_services(conn->services, sd_type);
     char ack[1] = { (char)CP_RPLY_ACK };
     if (!queue_packet_copy(conn, ack, 1)) {
+            control_conn_do_oom_close(conn);
         return false;
     }
     cpbuffer_consume(&conn->rbuf, 2);
@@ -1728,6 +1755,7 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
     if (from_service == nullptr || to_service == nullptr || from_service == to_service) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1739,6 +1767,7 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
     if (!is_valid_control_dep_type(dep_type_int)) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1753,6 +1782,7 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
                 && service_record_get_state(to_service) != SS_STARTED) {
             char nak[1] = { (char)CP_RPLY_NAK };
             if (!queue_packet_copy(conn, nak, 1)) {
+                    control_conn_do_oom_close(conn);
                 return false;
             }
             cpbuffer_consume(&conn->rbuf, pkt_size);
@@ -1779,6 +1809,7 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
         if (would_create_cycle(to_service, from_service)) {
             char nak[1] = { (char)CP_RPLY_NAK };
             if (!queue_packet_copy(conn, nak, 1)) {
+                    control_conn_do_oom_close(conn);
                 return false;
             }
             cpbuffer_consume(&conn->rbuf, pkt_size);
@@ -1820,12 +1851,14 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
         pkt[1] = dep_exists ? 1 : 0;
         fill_status_buffer6(pkt + 2, to_service);
         if (!queue_packet_copy(conn, pkt, sizeof(pkt))) {
+                control_conn_do_oom_close(conn);
             return false;
         }
     }
     else {
         char ack[1] = { (char)CP_RPLY_ACK };
         if (!queue_packet_copy(conn, ack, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
     }
@@ -1856,6 +1889,7 @@ static bool rm_service_dep(control_conn_t *conn, bool with_status_resp)
     if (from_service == nullptr || to_service == nullptr || from_service == to_service) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1867,6 +1901,7 @@ static bool rm_service_dep(control_conn_t *conn, bool with_status_resp)
     if (!is_valid_control_dep_type(dep_type_int)) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;
@@ -1920,12 +1955,14 @@ static bool rm_service_dep(control_conn_t *conn, bool with_status_resp)
         pkt[1] = did_remove ? 1 : 0;
         fill_status_buffer6(pkt + 2, to_service);
         if (!queue_packet_copy(conn, pkt, sizeof(pkt))) {
+                control_conn_do_oom_close(conn);
             return false;
         }
     }
     else {
         char reply[1] = { did_remove ? (char)CP_RPLY_ACK : (char)CP_RPLY_NAK };
         if (!queue_packet_copy(conn, reply, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
     }
@@ -1992,6 +2029,7 @@ static bool process_setenv(control_conn_t *conn)
 
     char *envVar = cpbuffer_extract_string(&conn->rbuf, 3, envvar_len);
     if (envVar == nullptr) {
+        control_conn_do_oom_close(conn);
         return false;
     }
 
@@ -2010,6 +2048,7 @@ static bool process_setenv(control_conn_t *conn)
     free(envVar);
     char ok[1] = { (char)CP_RPLY_ACK };
     if (!queue_packet_copy(conn, ok, 1)) {
+            control_conn_do_oom_close(conn);
         return false;
     }
     cpbuffer_consume(&conn->rbuf, conn->chklen);
@@ -2020,6 +2059,7 @@ badreq:
 {
     char bad[1] = { (char)CP_RPLY_BADREQ };
     if (!queue_packet_copy(conn, bad, 1)) {
+            control_conn_do_oom_close(conn);
         return false;
     }
     conn->bad_conn_close = true;
@@ -2040,6 +2080,7 @@ static bool process_getallenv(control_conn_t *conn)
     if (reserved_byte != 0) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
+                control_conn_do_oom_close(conn);
             return false;
         }
         conn->bad_conn_close = true;

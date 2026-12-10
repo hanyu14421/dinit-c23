@@ -235,7 +235,9 @@ static void proc_child_watch_deregister(proc_child_watcher_t *watcher)
     proc_child_watch_stop(watcher);
 }
 
-static void proc_fd_watch_add(proc_fd_watcher_t *watcher, int fd, int events)
+/* Register a watcher for fd. Returns false when the event loop refused the descriptor: the
+ * watcher is then left unregistered rather than holding DINIT_WATCHER_INVALID as if it worked. */
+static bool proc_fd_watch_add(proc_fd_watcher_t *watcher, int fd, int events)
 {
     if (watcher->id != DINIT_WATCHER_INVALID) {
         dinit_event_loop_remove_fd(dinit_event_loop, watcher->id);
@@ -243,6 +245,7 @@ static void proc_fd_watch_add(proc_fd_watcher_t *watcher, int fd, int events)
     unsigned ev = 0;
     if (events == 0 || (events & 1)) ev |= DINIT_EV_READ;
     watcher->id = dinit_event_loop_add_fd(dinit_event_loop, fd, ev, watcher->cb, watcher->service);
+    return watcher->id != DINIT_WATCHER_INVALID;
 }
 
 static void proc_fd_watch_set_enabled(proc_fd_watcher_t *watcher, bool enabled)
@@ -601,6 +604,10 @@ static void log_output_event(base_process_service_t *service, int fd)
     unsigned new_size = service->log_buf_size + (unsigned)max_read;
     if (!base_process_service_ensure_log_buffer_backing(service, new_size)) {
         proc_fd_watch_deregister(&service->log_output_listener);
+        bp_close(fd);
+        bp_close(service->log_output_fd);
+        service->log_input_fd = -1;
+        service->log_output_fd = -1;
         return;
     }
 
@@ -1221,8 +1228,17 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
             }
             bps->log_input_fd = logfd[0];
             bps->log_output_fd = logfd[1];
-            if (bps->log_type == LT_BUFFER) {
-                proc_fd_watch_add(&bps->log_output_listener, logfd[0], 0 /* IN_EVENTS */);
+            if (bps->log_type == LT_BUFFER
+                    && !proc_fd_watch_add(&bps->log_output_listener, logfd[0], 0 /* IN_EVENTS */)) {
+                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                        ": can't watch output pipe: ", strerror(errno), nullptr);
+                bp_close(logfd[0]);
+                bp_close(logfd[1]);
+                bps->log_input_fd = -1;
+                bps->log_output_fd = -1;
+                bp_close(pipefd[0]);
+                bp_close(pipefd[1]);
+                return false;
             }
         }
     }
@@ -1271,9 +1287,13 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
 
         if (bps->base.record_type == ST_PROCESS) {
             process_service_t *ps = (process_service_t *)bps;
-            proc_fd_watch_add(&ps->readiness_watcher, notify_pipe[0], 0 /* IN_EVENTS */);
+            if (!proc_fd_watch_add(&ps->readiness_watcher, notify_pipe[0], 0 /* IN_EVENTS */)) {
+                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                        ": can't watch notification pipe: ", strerror(errno), nullptr);
+                goto out_cs_h;
+            }
+            ready_watcher_registered = true;
         }
-        ready_watcher_registered = true;
     }
 
     if (bps->log_type == LT_BUFFER) {
@@ -1300,7 +1320,11 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
     }
 skip_enable_log_watch:
 
-    proc_fd_watch_add(&bps->child_status_listener, pipefd[0], 0 /* IN_EVENTS */);
+    if (!proc_fd_watch_add(&bps->child_status_listener, pipefd[0], 0 /* IN_EVENTS */)) {
+        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                ": can't watch status pipe: ", strerror(errno), nullptr);
+        goto out_cs_h;
+    }
     child_status_registered = true;
 
     pid_t forkpid = bp_fork();
@@ -1395,11 +1419,11 @@ out_cs_h:
         proc_fd_watch_deregister(&bps->child_status_listener);
     }
 
+    if (ready_watcher_registered) {
+        proc_fd_watch_deregister(&((process_service_t *)bps)->readiness_watcher);
+    }
     if (notify_pipe[0] != -1) bp_close(notify_pipe[0]);
     if (notify_pipe[1] != -1) bp_close(notify_pipe[1]);
-    if (ready_watcher_registered) {
-        /* TODO: deregister readiness watcher. */
-    }
 
     if (bps->base.onstart_flags.pass_cs_fd) {
         control_conn_free(control_conn);
@@ -2389,7 +2413,13 @@ bool process_service_start_stop_process(process_service_t *ps, const char *const
 
     bool child_status_registered = false;
 
-    proc_fd_watch_add(&ps->stop_pipe_watcher, pipefd[0], 0 /* IN_EVENTS */);
+    if (!proc_fd_watch_add(&ps->stop_pipe_watcher, pipefd[0], 0 /* IN_EVENTS */)) {
+        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                ": can't watch stop pipe: ", strerror(errno), nullptr);
+        bp_close(pipefd[0]);
+        bp_close(pipefd[1]);
+        return false;
+    }
     child_status_registered = true;
 
     pid_t forkpid = bp_fork();

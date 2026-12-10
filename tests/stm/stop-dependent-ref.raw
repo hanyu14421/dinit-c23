@@ -7,4 +7,4 @@ Service: top
 Service: slow
     File: /home/user/Doubao/chats/38459328866063362/dinit-c23/tests/stm/stop-dependent-ref/svc/slow
     State: STARTING (target state: STOPPED)
-    Process ID: 24107
+    Process ID: 59391

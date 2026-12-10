@@ -78,9 +78,9 @@ static dinit_rearm_t log_console_watch_cb(int fd, unsigned revents, void *user)
 {
     (void)fd; (void)revents; (void)user;
     if (log_console_drain()) {
-        /* The event loop closes the watched fd when the watcher is removed. */
         dinit_event_loop_remove_fd(dinit_event_loop, log_console_watcher);
         log_console_watcher = DINIT_WATCHER_INVALID;
+        close(log_console_dupfd);
         log_console_dupfd = -1;
         log_console_mark_disarmed();
         return DINIT_REARM_NONE;
@@ -92,8 +92,8 @@ static void log_console_watch(int fd)
 {
     if (dinit_event_loop == nullptr) return;
 
-    /* Watch a duplicate: the event loop closes fds when their watcher is removed, and the
-     * console fd itself must stay open. */
+    /* Watch a duplicate: this watcher owns the descriptor it registers, and the console fd
+     * itself must stay open. */
     if (log_console_dupfd < 0) {
         log_console_dupfd = dup(fd);
         if (log_console_dupfd < 0) {
@@ -118,6 +118,7 @@ static void log_console_unwatch(void)
     if (log_console_watcher != DINIT_WATCHER_INVALID) {
         dinit_event_loop_remove_fd(dinit_event_loop, log_console_watcher);
         log_console_watcher = DINIT_WATCHER_INVALID;
+        close(log_console_dupfd);
         log_console_dupfd = -1;
     }
 }
@@ -1096,6 +1097,10 @@ static dinit_rearm_t control_socket_cb(int fd, unsigned revents, void *user)
         control_conn_t *conn = control_conn_create(dinit_event_loop, &services->base, newfd);
         if (conn == nullptr) {
             dinit_log(DLOG_ERROR, "Error accepting control connection: out of memory");
+            /* There is no connection object to reply through, but the socket exists: report
+             * the failure directly instead of closing it silently. */
+            char oom_pkt[] = { (char)CP_RPLY_OOM };
+            (void)write(newfd, oom_pkt, 1);
             close(newfd);
         }
     }
@@ -1138,8 +1143,9 @@ static bool open_control_socket(bool report_ro_failure)
         struct stat stat_buf;
         if (stat(control_socket_path, &stat_buf) != 0 && errno == ENOENT) {
             /* Looks like our control socket has disappeared from the filesystem. Close our control
-             * socket and re-create it (the event-loop removes/closed the fd for us). */
+             * socket and re-create it. */
             dinit_event_loop_remove_fd(dinit_event_loop, control_socket_watcher);
+            close(control_socket_fd);
             control_socket_watcher = DINIT_WATCHER_INVALID;
             control_socket_fd = -1;
             control_socket_open = false; /* now re-open below */
@@ -1237,8 +1243,8 @@ static bool open_control_socket(bool report_ro_failure)
 static void close_control_socket(void)
 {
     if (control_socket_open) {
-        /* The event-loop removes the watcher and closes the fd for us. */
         dinit_event_loop_remove_fd(dinit_event_loop, control_socket_watcher);
+        close(control_socket_fd);
 
         /* Unlink the socket: */
         unlink(control_socket_path);

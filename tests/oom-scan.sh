@@ -44,6 +44,7 @@ for N in $(seq ${LO:-1} $MAX); do
     case "$out" in
         *reloaded*) r=ok ;;
         *"could not reload"*) r=refused ;;
+        *"out of memory"*) r=oom ;;
         "") r=none ;;
         *) r=other ;;
     esac
@@ -51,6 +52,7 @@ for N in $(seq ${LO:-1} $MAX); do
     if [ "$alive" = no ]; then v=CRASH
     elif [ "$r" = ok ] && [ "$bst" = stopped ]; then v=INCONSISTENT
     elif [ "$r" = refused ] && [ "$bst" = running ]; then v=INCONSISTENT
+    elif [ "$r" = oom ] && [ "$bst" = running ]; then v=ok
     elif [ "$r" = none ]; then v=NO_REPLY
     elif [ "$r" = other ]; then v=OTHER
     else v=ok

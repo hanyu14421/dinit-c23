@@ -75,6 +75,7 @@ struct control_conn {
 
     bool bad_conn_close; /* close when finished output? */
     bool oom_close;      /* send final 'out of memory' indicator */
+    bool oom_replied;    /* the OOM reply has been queued or written */
 
     unsigned chklen;
 

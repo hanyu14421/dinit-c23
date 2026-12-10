@@ -2874,7 +2874,16 @@ static bool fill_some(cpbuffer_t *buf, int fd)
 
 static bool wait_for_reply(cpbuffer_t *rbuffer, int fd)
 {
-    if (!fill_buffer_to(rbuffer, fd, 1)) return false;
+    if (!fill_buffer_to(rbuffer, fd, 1)) {
+        /* No reply at all. The daemon usually only drops a connection like this when it could
+         * not allocate the request buffer, so say that rather than exiting silently. */
+        CERR_CSTR(DINITCTL_APPNAME ": no response from the daemon (it may be out of memory)\n");
+        exit(EXIT_FAILURE);
+    }
+    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) == (unsigned char)CP_RPLY_OOM) {
+        CERR_CSTR(DINITCTL_APPNAME ": the daemon is out of memory\n");
+        exit(EXIT_FAILURE);
+    }
     while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
         if (!fill_buffer_to(rbuffer, fd, 2)) return false;
         unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);

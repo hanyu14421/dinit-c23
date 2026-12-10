@@ -119,6 +119,11 @@ disagreed with), and the remaining known differences.
   so children that `setsid()`'d out of the process group die too. Upstream
   lists this as an open item. Needs kernel 5.14+; on older kernels the write
   fails silently and the process-group signal still applies.
+- **Stale cgroup v1 lines are ignored** (same issue as upstream #587): when
+  `/proc/self/cgroup` lists v1 controllers but no v1 hierarchy is actually
+  mounted in the namespace, the first (v2) line is used instead of refusing to
+  resolve a path. Decided with `statfs` on `/sys/fs/cgroup/*`, not by parsing
+  `/proc/self/mountinfo`. Only applies when the first line really is the v2 one.
 - PID 1 keeps one fewer `timerfd` than upstream (7 vs. 8 file descriptors at
   steady state). Not a leak — nothing grows under churn — but upstream's event
   loop reserves a second timer descriptor that this one does not.

@@ -32,6 +32,9 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+#include <dirent.h>
+#include <limits.h>
 #include <sys/un.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -129,6 +132,41 @@ static dinit_rearm_t console_input_cb(int fd, unsigned revents, void *user);
 static void log_flush_timer_cb(void *user);
 
 #if SUPPORT_CGROUPS
+#define CGROUP_V1_SUPER_MAGIC 0x27e0eb
+
+/* Some containers (Droidspaces on Android kernels) expose v1 controller lines
+ * in /proc/self/cgroup even though no v1 hierarchy is mounted in that
+ * namespace. Those lines are stale, and treating them as "multiple cgroups"
+ * makes dinit refuse to resolve a cgroup path for no good reason.
+ *
+ * Decided with statfs rather than by parsing /proc/self/mountinfo: a v1 entry
+ * only counts if the matching mount under /sys/fs/cgroup really is a "cgroup"
+ * filesystem. A handful of statfs calls, no text parsing. */
+static bool cgroup_v1_is_usable(void)
+{
+    DIR *d = opendir("/sys/fs/cgroup");
+    if (d == nullptr) {
+        return false;
+    }
+
+    bool found = false;
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+        if (e->d_name[0] == '.') continue;
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof path, "/sys/fs/cgroup/%s", e->d_name);
+        if (n < 0 || (size_t)n >= sizeof path) continue;
+        struct statfs sf;
+        if (statfs(path, &sf) == 0
+                && (unsigned long)sf.f_type == (unsigned long)CGROUP_V1_SUPER_MAGIC) {
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 static void find_cgroup_path(void);
 #endif
 
@@ -1325,6 +1363,7 @@ static void find_cgroup_path(void)
     size_t line_end_pos = (size_t)-1;
     size_t colon_count = 0; /* how many colons have we seen? */
     size_t second_colon_pos = 0;
+    bool stale_v1_lines = !cgroup_v1_is_usable();
     char *cgroup_line = (char *)malloc(cgroup_line_sz);
     if (cgroup_line == nullptr) {
         close(pfd);
@@ -1352,6 +1391,13 @@ static void find_cgroup_path(void)
                 line_end_pos = cur_read + i;
             }
             else if (line_end_pos != (size_t)-1) {
+                /* Only ignore the extra lines if the first one really is the
+                 * v2 line; otherwise stay conservative and warn as before. */
+                if (stale_v1_lines && cgroup_line[0] == '0') {
+                    /* v1 entries are not mounted here; the first line is the
+                     * v2 one and is all we need. */
+                    goto first_line_only;
+                }
                 dinit_log(DLOG_WARN, "In multiple cgroups, cannot determine cgroup root path");
                 close(pfd);
                 free(cgroup_line);
@@ -1383,6 +1429,7 @@ static void find_cgroup_path(void)
         }
     };
 
+first_line_only:
     close(pfd);
     pfd = -1;
 

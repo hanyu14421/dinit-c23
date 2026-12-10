@@ -86,6 +86,9 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
         unsigned events);
 
 /* Timer watcher (one-shot). */
+/* Test hook: reports whether the internal timer heap still satisfies heap order. */
+bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop);
+
 dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
         const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user);
 void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t watcher);

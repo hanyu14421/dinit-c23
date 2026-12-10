@@ -86,10 +86,17 @@ int main(void)
         }
         ids[i] = dinit_event_loop_add_timer(loop, &deadline, timer_cb, (void *)(long)i);
         CHECK(ids[i] != DINIT_WATCHER_INVALID, "add timer %d", i);
+        CHECK(dinit_event_loop_timer_heap_is_valid(loop), "heap ordered after adding timer %d", i);
     }
 
     /* Remove the node that makes the last element move ahead of its new parent. */
     dinit_event_loop_remove_timer(loop, ids[5]);
+
+    /* Assert the invariant itself, not just the timers that eventually fire: the ordering bug
+     * this test targets is invisible in firing order on a single-threaded loop, because the
+     * next root pop repairs the heap before any timer can be armed out of order. */
+    CHECK(dinit_event_loop_timer_heap_is_valid(loop),
+            "heap must stay ordered after removing non-root timer 5");
 
     /* Drive the loop until everything has fired, with a hard stop well past the last deadline. */
     while (now_ms() - start_ms < 600) {

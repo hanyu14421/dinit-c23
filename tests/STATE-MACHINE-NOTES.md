@@ -603,9 +603,38 @@ the heap property needs `sift_up()` in that case. The new code compares the move
 its parent and picks the direction, plus a bounds check on the index.
 
 `tests/unit/timer-heap-tests.c` builds eight timers and deletes the one at index 5 to
-construct exactly that case: 25 checks, all timers fire once except the deleted one, nothing
-fires before its deadline. The old implementation passes all 25 as well. In a single-threaded
-timer loop the corruption is invisible: removal never touches the root that `arm()` reads,
-and a root pop repairs the heap by itself before anything observes the order. So this is an
-invariant repair, not an observable bug fix — the test guards the invariant because it
-cannot demonstrate the failure.
+construct exactly that case. In a single-threaded timer loop the corruption is invisible in
+firing order: removal never touches the root that `arm()` reads, and a root pop repairs the
+heap before anything observes the order. So checking "which timers fired" proved nothing —
+the first version of this test passed 25/25 against the old code as well.
+
+It now asks the heap itself: `dinit_event_loop_timer_heap_is_valid()` walks the array and
+reports whether every node is no later than its children (a test-only export, declared in
+`event-loop.h`). Every insertion is checked, and the removal at index 5 is checked right
+after it. 34 checks. Reversing the fix to plain `sift_down()` and rebuilding makes the test
+fail on exactly the heap-order assertion, which is the difference between a test that guards
+an invariant and a test that merely exercises the code.
+
+## A blocking wait still has to read
+
+The fallback added for "the child watcher could not be registered" was a blocking
+`waitid()`. The child's stdout and stderr are the pipe whose only reader was the watcher that
+just failed to register, so a shutdown script writing more than the pipe buffer would block
+in `write()` while the parent blocked in `waitid()` — each waiting for the other. The wait
+now polls the pipe every 100 ms, appends whatever arrives to the subprocess buffer and
+flushes it, and only then checks `waitid(..., WNOHANG)`. A child that exits silently costs a
+few extra wakeups; a chatty one no longer deadlocks.
+
+This path is only reachable from the system-manager shutdown sequence (`shutdown-hook`,
+`umount`, `swapoff`), which needs PID 1 and the real hook paths, so it could not be
+exercised end to end here — the reasoning is in the code comment and the pipe is drained by
+construction rather than by a test.
+
+## Rolling back a signal mask without clobbering the rest
+
+The rollback for a failed `signalfd()` restored `loop->signal_mask`, which is the loop's own
+list of managed signals, not the thread's mask. `SIG_SETMASK` with it would also unblock
+anything the process had blocked before the loop existed. Both `add_child()` and
+`add_signal()` now take the thread's real previous mask from the `sigprocmask(SIG_BLOCK)`
+call itself and restore that on failure; when `sigprocmask()` is the call that failed, the
+mask is untouched and only the entry and count are rolled back.

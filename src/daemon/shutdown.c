@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <poll.h>
 
 #include <sys/reboot.h>
 #include <sys/types.h>
@@ -480,14 +481,49 @@ static void run_process_child_cb(pid_t pid, const dinit_proc_status_t *status, v
 
 /* Block until pid exits and report its status the same way the signalfd path does. Used only
  * when the child watcher could not be registered: without it there is no callback to set
- * run_process_state_t.terminated, and waiting for the event loop would never return. */
-static bool wait_child_status_blocking(pid_t pid, dinit_proc_status_t *out)
+ * run_process_state_t.terminated, and waiting for the event loop would never return.
+ *
+ * The wait must keep the output pipe drained. The child's stdout/stderr are the pipe and the
+ * only reader was the event loop watcher that just failed to register, so a script that
+ * writes more than the pipe holds would block in write() while we block in waitid() -- a
+ * deadlock with each side waiting for the other. */
+static bool wait_child_status_blocking(pid_t pid, int read_fd, subproc_buffer_t *sub_buf,
+        dinit_proc_status_t *out)
 {
     siginfo_t info;
     memset(&info, 0, sizeof info);
-    while (waitid(P_PID, pid, &info, WEXITED) < 0) {
-        if (errno == EINTR) continue;
-        return false;
+
+    for (;;) {
+        pid_t r = waitid(P_PID, pid, &info, WEXITED | WNOHANG);
+        if (r == 0) {
+            if (info.si_pid != 0) break;
+        }
+        else if (errno != EINTR) {
+            return false;
+        }
+
+        if (read_fd < 0) {
+            poll(nullptr, 0, 50);
+            continue;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = read_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 100);
+        if (pr <= 0) continue;
+
+        char buf[4096];
+        ssize_t n = read(read_fd, buf, sizeof buf);
+        if (n > 0) {
+            subproc_buffer_append_raw(sub_buf, buf, (int)n);
+            while (sub_buf->len > 0) {
+                int before = sub_buf->len;
+                subproc_buffer_flush_to_fd(sub_buf->out_fd, sub_buf);
+                if (sub_buf->len == before) break;
+            }
+        }
     }
     if (info.si_code == CLD_EXITED) {
         out->did_exit = true;
@@ -563,7 +599,8 @@ static dinit_proc_status_t run_process(const char *prog_args[], dinit_event_loop
         if (st.watcher == DINIT_WATCHER_INVALID) {
             /* No exit notification will arrive, so the loop below would spin forever and
              * shutdown would hang. Reap the child synchronously instead. */
-            if (!wait_child_status_blocking(ch_pid, &st.status)) {
+            if (!wait_child_status_blocking(ch_pid, st.have_pipe ? st.pipe_read_fd : -1,
+                    sub_buf, &st.status)) {
                 subproc_buffer_append(sub_buf, "Warning: could not wait for ");
                 subproc_buffer_append(sub_buf, prog_args[0]);
                 subproc_buffer_append(sub_buf, "\n");

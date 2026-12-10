@@ -183,6 +183,21 @@ static void timer_heap_sift_down(dinit_event_loop_t *loop, size_t idx)
     }
 }
 
+/* Verification hook: true when every node in the timer heap is no later than its children.
+ * The heap order is an internal invariant; a unit test cannot observe it through timers firing
+ * (a single-threaded loop repairs the order on the next root pop), so it checks this instead. */
+bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop)
+{
+    for (size_t i = 1; i < loop->timer_count; i++) {
+        size_t parent = (i - 1) / 2;
+        if (dinit_timeval_compare(&loop->timers[i].deadline,
+                                  &loop->timers[parent].deadline) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int timer_entry_alloc(dinit_event_loop_t *loop)
 {
     if (loop->timer_count == loop->timer_capacity) {
@@ -603,9 +618,8 @@ void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher
                 /* The element moved into the hole can be earlier or later than its new parent.
                  * Sifting only downwards leaves it in place when it is earlier, which breaks
                  * the heap order for every later deadline comparison. */
-                size_t parent = (i - 1) / 2;
                 if (i > 0 && dinit_timeval_compare(&loop->timers[i].deadline,
-                            &loop->timers[parent].deadline) < 0) {
+                            &loop->timers[(i - 1) / 2].deadline) < 0) {
                     timer_heap_sift_up(loop, i);
                 }
                 else {
@@ -644,12 +658,19 @@ dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t
     /* Ensure SIGCHLD is in the signalfd mask. Without it this watcher would never be
      * notified, so report the failure instead of handing back a watcher that never fires. */
     if (!sigismember(&loop->signal_mask, SIGCHLD)) {
-        sigset_t saved = loop->signal_mask;
+        /* previous is the thread's real mask, which is what a rollback must restore:
+         * loop->signal_mask only lists the signals the loop manages, so setting the mask
+         * back to it would also unblock anything blocked before the loop was created. */
+        sigset_t previous;
         sigaddset(&loop->signal_mask, SIGCHLD);
-        if (sigprocmask(SIG_BLOCK, &loop->signal_mask, nullptr) < 0
-                || signalfd(loop->signalfd_fd, &loop->signal_mask, 0) < 0) {
-            loop->signal_mask = saved;
-            sigprocmask(SIG_SETMASK, &saved, nullptr);
+        if (sigprocmask(SIG_BLOCK, &loop->signal_mask, &previous) < 0) {
+            sigdelset(&loop->signal_mask, SIGCHLD);
+            loop->child_count--;
+            return DINIT_WATCHER_INVALID;
+        }
+        if (signalfd(loop->signalfd_fd, &loop->signal_mask, 0) < 0) {
+            sigdelset(&loop->signal_mask, SIGCHLD);
+            sigprocmask(SIG_SETMASK, &previous, nullptr);
             loop->child_count--;
             return DINIT_WATCHER_INVALID;
         }
@@ -692,12 +713,16 @@ dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int
     e->user = user;
 
     if (!sigismember(&loop->signal_mask, signo)) {
-        sigset_t saved = loop->signal_mask;
+        sigset_t previous;
         sigaddset(&loop->signal_mask, signo);
-        if (sigprocmask(SIG_BLOCK, &loop->signal_mask, nullptr) < 0
-                || signalfd(loop->signalfd_fd, &loop->signal_mask, 0) < 0) {
-            loop->signal_mask = saved;
-            sigprocmask(SIG_SETMASK, &saved, nullptr);
+        if (sigprocmask(SIG_BLOCK, &loop->signal_mask, &previous) < 0) {
+            sigdelset(&loop->signal_mask, signo);
+            loop->signal_count--;
+            return DINIT_WATCHER_INVALID;
+        }
+        if (signalfd(loop->signalfd_fd, &loop->signal_mask, 0) < 0) {
+            sigdelset(&loop->signal_mask, signo);
+            sigprocmask(SIG_SETMASK, &previous, nullptr);
             loop->signal_count--;
             return DINIT_WATCHER_INVALID;
         }

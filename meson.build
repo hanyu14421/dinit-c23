@@ -180,6 +180,7 @@ monitor_src = files(
 
 shutdown_src = files(
   src / 'daemon' / 'shutdown.c',
+  src / 'daemon' / 'subproc-buffer.c',
 ) + core_src + files(
   src / 'service' / 'baseproc-sys.c',
 )
@@ -224,6 +225,7 @@ if get_option('tests')
     'envtests' : [test_base, files('tests/unit/envtests.c')],
     'iostreamtests' : [test_base, files('tests/unit/iostreamtests.c')],
     'timer-heap-tests' : [test_base, files('tests/unit/timer-heap-tests.c')],
+    'subproc-buffer-tests' : [test_base, files('tests/unit/subproc-buffer-tests.c', 'src/daemon/subproc-buffer.c')],
     'proctests' : [test_base_noloop,
                    files('tests/unit/proctests.c', 'tests/unit/test-loop.c')],
     'cptests' : [test_base_noloop,

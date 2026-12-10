@@ -37,6 +37,8 @@
 #include <service/baseproc-sys.h>
 #include <core/event-loop.h>
 #include <service/service-constants.h>
+
+#include "subproc-buffer.h"
 #include <control/control-datatypes.h>
 
 /* --------------------------------------------------------------------------
@@ -253,174 +255,6 @@ static int get_passed_cfd(void)
     }
     return socknum;
 }
-
-/* --------------------------------------------------------------------------
- * Subprocess output buffer
- * -------------------------------------------------------------------------- */
-
-#define SUBPROC_BUFSIZE 4096
-
-static const char output_lost_msg[] __attribute__((unused)) = "[Some output has not been shown due to buffer overflow]\n";
-
-typedef struct subproc_buffer {
-    char buf[SUBPROC_BUFSIZE];
-    int len;
-    int pos;
-
-    int overflow_marker;
-    int last_overflow;
-    const char *overflow_msg_ptr;
-
-    dinit_event_loop_t *loop;
-    dinit_fd_watcher_t out_watch;
-    int out_fd;       /* fd we are watching (duped if necessary) */
-    bool own_out_fd;  /* true if we should close out_fd on destroy */
-} subproc_buffer_t;
-
-static void subproc_buffer_flush_to_fd(int fd, subproc_buffer_t *sub_buf);
-
-static dinit_rearm_t subproc_buffer_fd_cb(int fd, unsigned revents, void *user)
-{
-    (void)revents;
-    subproc_buffer_t *sub_buf = (subproc_buffer_t *)user;
-    if (fd != sub_buf->out_fd) {
-        /* Unreachable: the dispatcher passes the fd the watcher was registered with. If it
-         * ever happened, the fd belongs to someone else and must not be closed here. */
-        return DINIT_REARM_NONE;
-    }
-    subproc_buffer_flush_to_fd(fd, sub_buf);
-    return DINIT_REARM_REARM;
-}
-
-static void subproc_buffer_init(subproc_buffer_t *sub_buf, dinit_event_loop_t *loop, int out_fd)
-{
-    sub_buf->len = 0;
-    sub_buf->pos = 0;
-    sub_buf->overflow_marker = -1;
-    sub_buf->last_overflow = -1;
-    sub_buf->overflow_msg_ptr = nullptr;
-    sub_buf->loop = loop;
-    sub_buf->out_fd = out_fd;
-    sub_buf->own_out_fd = false;
-
-    /* subproc_buffer_destroy() closes the fd it watches, so duplicate std fds. */
-    if (out_fd == STDOUT_FILENO || out_fd == STDERR_FILENO) {
-        int dupfd = dup(out_fd);
-        if (dupfd >= 0) {
-            sub_buf->out_fd = dupfd;
-            sub_buf->own_out_fd = true;
-        }
-    }
-
-    sub_buf->out_watch = dinit_event_loop_add_fd(loop, sub_buf->out_fd, DINIT_EV_WRITE,
-            subproc_buffer_fd_cb, sub_buf);
-    /* A failed registration (fd or epoll resources exhausted) leaves out_watch invalid on
-     * purpose: flush_to_fd() and set_enabled() both tolerate that, output is written
-     * directly, and destroy() skips the removal. Keep the result of add_fd() as-is. */
-}
-
-static void subproc_buffer_destroy(subproc_buffer_t *sub_buf)
-{
-    if (sub_buf->out_watch != DINIT_WATCHER_INVALID) {
-        dinit_event_loop_remove_fd(sub_buf->loop, sub_buf->out_watch);
-        sub_buf->out_watch = DINIT_WATCHER_INVALID;
-        if (sub_buf->own_out_fd && sub_buf->out_fd >= 0) {
-            close(sub_buf->out_fd);
-        }
-    } else if (sub_buf->own_out_fd && sub_buf->out_fd >= 0) {
-        close(sub_buf->out_fd);
-    }
-    sub_buf->out_fd = -1;
-    sub_buf->own_out_fd = false;
-}
-
-static int subproc_buffer_get_free(const subproc_buffer_t *sub_buf)
-{
-    return SUBPROC_BUFSIZE - sub_buf->len;
-}
-
-static char *subproc_buffer_get_ptr(subproc_buffer_t *sub_buf, int index)
-{
-    int p = (sub_buf->pos + index) % SUBPROC_BUFSIZE;
-    return &sub_buf->buf[p];
-}
-
-__attribute__((unused)) static char subproc_buffer_get(const subproc_buffer_t *sub_buf, int index)
-{
-    return sub_buf->buf[(sub_buf->pos + index) % SUBPROC_BUFSIZE];
-}
-
-static int subproc_buffer_get_contiguous_length(const subproc_buffer_t *sub_buf, const char *ptr)
-{
-    int offset = (int)(ptr - sub_buf->buf);
-    if (offset < 0 || offset >= SUBPROC_BUFSIZE) return 0;
-    if (offset + sub_buf->len <= SUBPROC_BUFSIZE) return sub_buf->len;
-    return SUBPROC_BUFSIZE - offset;
-}
-
-static void subproc_buffer_append_raw(subproc_buffer_t *sub_buf, const char *data, int n)
-{
-    dinit_event_loop_enable_fd(sub_buf->loop, sub_buf->out_watch, DINIT_EV_WRITE);
-    /* Keep len within the ring: letting it pass SUBPROC_BUFSIZE would make pos and len
-     * disagree about the buffer's shape. Callers that can overflow should truncate first. */
-    if (n > SUBPROC_BUFSIZE - sub_buf->len) {
-        n = SUBPROC_BUFSIZE - sub_buf->len;
-    }
-    for (int i = 0; i < n; i++) {
-        int p = (sub_buf->pos + sub_buf->len) % SUBPROC_BUFSIZE;
-        sub_buf->buf[p] = data[i];
-        sub_buf->len++;
-    }
-}
-
-static void subproc_buffer_append(subproc_buffer_t *sub_buf, const char *msg)
-{
-    dinit_event_loop_enable_fd(sub_buf->loop, sub_buf->out_watch, DINIT_EV_WRITE);
-    int len = (int)strlen(msg);
-    if (SUBPROC_BUFSIZE - sub_buf->len >= len) {
-        subproc_buffer_append_raw(sub_buf, msg, len);
-    } else {
-        /* TODO: full mark_overflow logic from the C++ original.  Truncate for now. */
-        sub_buf->len = 0;
-        sub_buf->pos = 0;
-    }
-}
-
-static void subproc_buffer_consume(subproc_buffer_t *sub_buf, int n)
-{
-    if (n > sub_buf->len) n = sub_buf->len;
-    sub_buf->pos = (sub_buf->pos + n) % SUBPROC_BUFSIZE;
-    sub_buf->len -= n;
-}
-
-static void subproc_buffer_flush_to_fd(int fd, subproc_buffer_t *sub_buf)
-{
-    if (sub_buf->len == 0) {
-        dinit_event_loop_disable_fd(sub_buf->loop, sub_buf->out_watch);
-        return;
-    }
-
-    int to_write = subproc_buffer_get_contiguous_length(sub_buf,
-            subproc_buffer_get_ptr(sub_buf, 0));
-    ssize_t r = write(fd, subproc_buffer_get_ptr(sub_buf, 0), (size_t)to_write);
-    if (r > 0) {
-        subproc_buffer_consume(sub_buf, (int)r);
-    }
-
-    if (sub_buf->len == 0) {
-        dinit_event_loop_disable_fd(sub_buf->loop, sub_buf->out_watch);
-    }
-}
-
-static void subproc_buffer_set_enabled(subproc_buffer_t *sub_buf, bool enabled)
-{
-    if (enabled) {
-        dinit_event_loop_enable_fd(sub_buf->loop, sub_buf->out_watch, DINIT_EV_WRITE);
-    } else {
-        dinit_event_loop_disable_fd(sub_buf->loop, sub_buf->out_watch);
-    }
-}
-
 /* --------------------------------------------------------------------------
  * Process execution helpers
  * -------------------------------------------------------------------------- */
@@ -462,6 +296,9 @@ static dinit_rearm_t run_process_out_cb(int fd, unsigned revents, void *user)
 
     int fr = subproc_buffer_get_free(sub_buf);
     if (fr == 0) {
+        /* Full: keep what is in the buffer (up to the last complete line), record that output
+         * was dropped, and discard input until the next newline so the notice stays truthful. */
+        subproc_buffer_mark_overflow(sub_buf);
         st->in_overflow = true;
         return DINIT_REARM_REARM;
     }

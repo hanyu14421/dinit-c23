@@ -688,3 +688,27 @@ exec the program with a non-blocking writer again — the exact silent-truncatio
 change exists to prevent. The child now reports it on its own stderr (already the pipe by
 then) and continues, because refusing to run a shutdown script is worse than running it with
 possible truncation.
+
+## Overflow keeps the lines, not the whole buffer
+
+`subproc_buffer_append()` used to answer "no room" by resetting `len` and `pos`, so one message
+too many erased every line already collected — exactly the lines that explain why a shutdown
+failed. The overflow scheme from the C++ original is now in place:
+
+- when a message does not fit, `mark_overflow()` truncates the buffer back to its last
+  newline, leaving a complete-line prefix, and stores a 16-bit marker at the end;
+- draining emits the kept lines, then `[Some output has not been shown due to buffer
+  overflow]`, then continues after the marker;
+- repeated overflow rewrites the previous marker instead of appending another, so noise
+  cannot fill the buffer with markers;
+- a message longer than the whole buffer fills it first, so the marker still has something to
+  mark (an empty buffer cannot hold one).
+
+The code moved to `src/daemon/subproc-buffer.{c,h}` for one reason: it was static inside
+`shutdown.c`, and everything in that file is only reachable from the PID 1 shutdown sequence,
+which made the behaviour untestable. `tests/unit/subproc-buffer-tests.c` (17 checks) covers
+plain output, overflow keeping complete lines with exactly one notice, ten consecutive
+overflows collapsing into one notice, and an oversized single message keeping its head.
+
+Against the old "reset len and pos" behaviour the same test reports 8 failures, so it does
+distinguish the two implementations rather than merely running the code.

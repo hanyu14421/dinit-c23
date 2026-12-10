@@ -532,8 +532,10 @@ static bool wait_child_status_blocking(pid_t pid, int read_fd, subproc_buffer_t 
         if (n == 0) {
             /* EOF: the child closed (or inherited no copy of) its end but has not exited.
              * Nothing more will ever arrive, so stop polling this fd entirely -- otherwise
-             * every 100 ms would report POLLHUP and read 0 again until the child exits. */
-            close(read_fd);
+             * every 100 ms would report POLLHUP and read 0 again until the child exits.
+             * The descriptor is not closed here: run_process() owns it and closes it once,
+             * after removing the watcher. Closing it in both places could close an unrelated
+             * descriptor that reused the number in between. */
             drainable = false;
         }
         else if (n > 0) {
@@ -607,12 +609,22 @@ static dinit_proc_status_t run_process(const char *prog_args[], dinit_event_loop
              * the child end must be blocking, or a program writing more than the pipe holds
              * gets EAGAIN and silently loses the tail of its output. O_NONBLOCK lives on the
              * open file description, so it has to be cleared here, in the writer. */
+            bool blocking_writer = false;
             int fl = fcntl(pipefds[1], F_GETFL);
-            if (fl != -1) fcntl(pipefds[1], F_SETFL, fl & ~O_NONBLOCK);
+            if (fl != -1 && fcntl(pipefds[1], F_SETFL, fl & ~O_NONBLOCK) != -1) {
+                blocking_writer = true;
+            }
             dup2(pipefds[1], STDOUT_FILENO);
             dup2(pipefds[1], STDERR_FILENO);
             close(pipefds[0]);
             close(pipefds[1]);
+            if (!blocking_writer) {
+                /* Not fatal: the program still runs, it may just lose output that exceeds
+                 * the pipe. Say so instead of leaving the operator to wonder. */
+                dprintf(STDERR_FILENO,
+                        "Warning: could not set the output pipe to blocking mode; "
+                        "output may be truncated\n");
+            }
         }
         execv(prog_args[0], (char *const *)prog_args);
         printf("Failed to execute subprocess: ");

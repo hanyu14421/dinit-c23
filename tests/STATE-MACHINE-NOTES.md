@@ -673,3 +673,18 @@ removal in that state, so output still works with only the notification missing.
 Note on reachability: this whole path runs only from the system-manager shutdown sequence
 (`shutdown-hook`, `umount`, `swapoff`), which needs PID 1. The 4 MiB measurement above is a
 standalone reproduction of the pipe semantics, not an end-to-end shutdown run.
+
+## Ownership in the fallback wait, once more
+
+Two follow-ups on the same path, both about who owns what:
+
+The EOF branch in `wait_child_status_blocking()` closed the read end, but `run_process()`
+also closes it while cleaning up. Two closes of the same number are harmless only until the
+number is reused in between, so the wait now only stops polling and leaves closure to
+`run_process()`.
+
+Clearing `O_NONBLOCK` on the child's end can fail (`F_GETFL`/`F_SETFL`). Ignoring that would
+exec the program with a non-blocking writer again — the exact silent-truncation case the
+change exists to prevent. The child now reports it on its own stderr (already the pipe by
+then) and continues, because refusing to run a shutdown script is worse than running it with
+possible truncation.

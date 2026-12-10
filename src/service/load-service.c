@@ -2798,6 +2798,23 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         memcpy(old_deps, old_view, old_n * sizeof(service_dep_t *));
     }
 
+    /* Snapshot the dependents as well, here and not in phase 3: get_dependents() allocates,
+     * and an allocation failure down there would silently skip removing the stale 'before'
+     * links while the function still reported success. Taken before any link is added, which
+     * is fine: the additions are all in the new before list and must survive the cleanup. */
+    service_dep_t **dependents = nullptr;
+    size_t dependents_n = 0;
+    if (service->dependents_count > 0) {
+        service_record_get_dependents(service, &dependents, &dependents_n);
+        if (dependents == nullptr) {
+            log_fmt_unknown(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
+            free(old_deps);
+            free(after_list);
+            free(before_list);
+            return false;
+        }
+    }
+
     /* ---- Phase 2: add the new links; each addition is remembered so it can be undone ---- */
 
     size_t max_new = settings->depends.count + settings->waits_for.count;
@@ -2805,6 +2822,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
     if (max_new > 0) {
         added = (service_dep_t **)malloc(max_new * sizeof(service_dep_t *));
         if (added == nullptr) {
+            free(dependents);
             free(old_deps);
             free(after_list);
             free(before_list);
@@ -2905,6 +2923,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         free(undo);
         free(added);
         free(old_deps);
+        free(dependents);
         free(after_list);
         free(before_list);
         log_fmt_unknown(DLOG_ERROR, "%s: out of memory adding dependency", svc_name);
@@ -2949,10 +2968,8 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
     }
 
     /* 'before' links live on the record that has to start first: it holds a DT_BEFORE entry
-     * pointing at us, so they show up as our dependents. Drop the ones no longer listed. */
-    service_dep_t **dependents = nullptr;
-    size_t dependents_n = 0;
-    service_record_get_dependents(service, &dependents, &dependents_n);
+     * pointing at us, so they show up as our dependents. Drop the ones no longer listed. The
+     * snapshot was taken in phase 1 so that this loop cannot fail. */
     for (size_t i = 0; i < dependents_n; i++) {
         service_dep_t *d = dependents[i];
         if (d->dep_type != DT_BEFORE) continue;

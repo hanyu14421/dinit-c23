@@ -391,3 +391,37 @@ One known divergence surfaced while doing this: the reload path loads the
 `before`/`after` target records and keeps them in the set, so `dinitctl list`
 shows them (as `STOPPED`) where the reference does not. It does not change any
 state transition, and the tests filter it out.
+
+### The cleanup had its own allocation, and its own blind spot
+
+Phase 3 was described as "cannot fail", but the `before` half of it called
+`service_record_get_dependents()`, which does a `malloc`. On failure it returns a
+null array and a zero count with no error, so the loop was simply skipped and the
+reload still reported success -- a stale `before` link and an accurate-looking
+"Service 'b' reloaded.".
+
+The snapshot now happens in phase 1, next to the dependency snapshot, where a
+failure returns false and takes the normal "nothing was changed" exit. Taking it
+before the additions is safe: everything added in phase 2 is in the new `before`
+list and therefore survives the cleanup by definition.
+
+### Verifying the ordering graph directly
+
+`before` cannot be observed from outside: an ordering link never forces its
+target to start, so a stale one has no visible effect on any state transition --
+which is why the shell cases in `tests/run5.sh` for `before` only guard against
+regression. The graph itself is checked in `tests/unit/load-tests.c`
+(`case_ordering_reload`, 20 checks): load `b` with `before = a`, count the
+`DT_BEFORE` dependents, reload onto `before = e`, and require that the count
+for `a` has gone to zero and the count for `e` is one; then the same for `after`
+through `service_record_get_dependencies()`, plus a repeated-reload case for each.
+
+Against the 7ada5ca build the same test binary **segfaults**: the stale link stays in
+the old record's `dependents`, and the graph is already inconsistent by the time the
+set is torn down. So the defect was not only "links accumulate" -- left alone it
+ends in a wild pointer, which the shell-level cases could not show.
+
+Note the direction, which is easy to get wrong: `b` with `before = a` stores the
+dependency on **`a`**, so from `b`'s side it is a dependent with `from = a`, and
+that is the list the cleanup has to walk. An assertion written against `a`'s
+dependents silently passes whatever the code does.

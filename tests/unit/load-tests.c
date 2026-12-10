@@ -844,6 +844,105 @@ static void case_path_env_subst(void)
  * entries become waits-for dependencies, and the directory name is variable-substituted.
  * Entries that do not resolve to a loadable service are ignored (upstream catches
  * service_not_found and only logs a warning). */
+/* Count the DT_BEFORE dependents of 'svc' whose owner is 'from'. A 'before = x' link is stored
+ * on x's depends_on array pointing back at the service, so it shows up on the service's side as
+ * a dependent (from = x). */
+static int count_before_dependents(service_record_t *svc, service_record_t *from)
+{
+    service_dep_t **deps = NULL;
+    size_t n = 0;
+    service_record_get_dependents(svc, &deps, &n);
+    int c = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (deps[i]->dep_type == DT_BEFORE && deps[i]->from == from) {
+            c++;
+        }
+    }
+    free(deps);
+    return c;
+}
+
+/* Count the DT_AFTER dependencies of 'svc' that point at 'to'. */
+static int count_after_deps(service_record_t *svc, service_record_t *to)
+{
+    service_dep_t **deps = NULL;
+    size_t n = 0;
+    service_record_get_dependencies(svc, &deps, &n);
+    int c = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (deps[i]->dep_type == DT_AFTER && deps[i]->to == to) {
+            c++;
+        }
+    }
+    return c;
+}
+
+/* A reload that changes 'before'/'after' must replace the link, not add a second one. The
+ * ordering graph is not visible from dinitctl, so it is asserted directly here. */
+static void case_ordering_reload(void)
+{
+    current_case = "ordering-reload";
+    write_service("ord-a", "type = process\ncommand = /bin/sleep 100\n");
+    write_service("ord-e", "type = process\ncommand = /bin/sleep 100\n");
+    write_service("ord-b", "type = process\ncommand = /bin/sleep 100\nbefore = ord-a\n");
+
+    service_record_t *b = load("ord-b");
+    CHECK(b != NULL);
+    if (b == NULL) return;
+    service_record_t *a = service_set_find_service(&sset->base, "ord-a", false);
+    service_record_t *e = service_set_find_service(&sset->base, "ord-e", false);
+    CHECK(a != NULL);
+    CHECK(count_before_dependents(b, a) == 1);
+
+    /* before: a -> e */
+    write_service("ord-b", "type = process\ncommand = /bin/sleep 100\nbefore = ord-e\n");
+    service_record_t *r = dirload_service_set_reload_service(sset, b);
+    CHECK(r == b);
+    e = service_set_find_service(&sset->base, "ord-e", false);
+    CHECK(e != NULL);
+    CHECK(count_before_dependents(b, a) == 0);
+    CHECK(count_before_dependents(b, e) == 1);
+
+    /* the same reload again must not accumulate */
+    write_service("ord-b", "type = process\ncommand = /bin/sleep 100\nbefore = ord-e\n");
+    r = dirload_service_set_reload_service(sset, b);
+    CHECK(r == b);
+    e = service_set_find_service(&sset->base, "ord-e", false);
+    CHECK(count_before_dependents(b, e) == 1);
+
+    /* dropping the option entirely */
+    write_service("ord-b", "type = process\ncommand = /bin/sleep 100\n");
+    r = dirload_service_set_reload_service(sset, b);
+    CHECK(r == b);
+    e = service_set_find_service(&sset->base, "ord-e", false);
+    CHECK(count_before_dependents(b, e) == 0);
+
+    /* after: a -> e, then a repeat, then removal */
+    write_service("ord-b", "type = process\ncommand = /bin/sleep 100\nafter = ord-a\n");
+    r = dirload_service_set_reload_service(sset, b);
+    CHECK(r == b);
+    CHECK(a != NULL && count_after_deps(b, a) == 1);
+
+    write_service("ord-b", "type = process\ncommand = /bin/sleep 100\nafter = ord-e\n");
+    r = dirload_service_set_reload_service(sset, b);
+    CHECK(r == b);
+    e = service_set_find_service(&sset->base, "ord-e", false);
+    CHECK(a != NULL && count_after_deps(b, a) == 0);
+    CHECK(e != NULL && count_after_deps(b, e) == 1);
+
+    write_service("ord-b", "type = process\ncommand = /bin/sleep 100\nafter = ord-e\n");
+    r = dirload_service_set_reload_service(sset, b);
+    CHECK(r == b);
+    e = service_set_find_service(&sset->base, "ord-e", false);
+    CHECK(e != NULL && count_after_deps(b, e) == 1);
+
+    write_service("ord-b", "type = process\ncommand = /bin/sleep 100\n");
+    r = dirload_service_set_reload_service(sset, b);
+    CHECK(r == b);
+    e = service_set_find_service(&sset->base, "ord-e", false);
+    CHECK(e != NULL && count_after_deps(b, e) == 0);
+}
+
 static void case_dir_env_subst(void)
 {
     current_case = "dir-env-subst";
@@ -917,6 +1016,7 @@ int main(void)
     case_subst_error();
     case_path_env_subst();
     case_dir_env_subst();
+    case_ordering_reload();
 
     /* Release the loaded service set so that an ASan run reports leaks in the loader rather than
      * the (intentional) accumulation of records in this test binary. */

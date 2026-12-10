@@ -1054,6 +1054,8 @@ static void service_record_do_start(service_record_t *svc)
 
 static void service_record_initiate_start(service_record_t *svc)
 {
+    svc->chain_to_issued = false;
+
     if (svc->service_state == SS_STOPPING
             && (svc->stop_reason == SRD_TERMINATED || svc->stop_reason == SRD_TERMINATED_FAILED)
             && !svc->start_failed) {

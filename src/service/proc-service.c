@@ -1137,6 +1137,14 @@ void base_process_service_kill_pg(base_process_service_t *bps, int signo)
     if (signo == SIGKILL) {
         cgroup_kill_all(bps);
     }
+
+    /* pid == -1 means the child has already been reaped. Deriving a process
+     * group from it would give pgid 1, and bp_kill(-pgid) would then signal
+     * PID 1; with pid 0 it would signal the daemon's own group. Refuse to do
+     * either. Callers that legitimately race with exit rely on this guard. */
+    if (bps->pid <= 0) {
+        return;
+    }
     if (bps->base.onstart_flags.signal_process_only) {
         bp_kill(bps->pid, signo);
     }

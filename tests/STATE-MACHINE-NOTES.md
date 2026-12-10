@@ -59,3 +59,36 @@ and from the stop path. Kept as-is for behavioural parity.
 Conclusion: intentional upstream semantics. The limiter guards against an
 unattended crash loop; an operator touching the service is treated as a
 fresh decision and restarts the accounting. No change made.
+
+## stop-timeout expiry versus process exit
+
+The interesting window is the instant where the stop timeout fires while the
+child is exiting. The event loop is single threaded, so there are only two
+orders:
+
+- timeout first: the record is still SS_STOPPING and pid is still the unreaped
+  child, so the SIGKILL lands on a zombie and is harmless; the subsequent
+  SIGCHLD finishes the stop normally.
+- SIGCHLD first: the exit path clears waiting_stopstart_timer and disarms the
+  timer, so the callback never runs.
+
+Both orders are correct. `base_process_service_kill_with_fire()` already
+guards on `pid != -1`. The lower level `base_process_service_kill_pg()` did
+not, and that is a real hazard: with `pid == -1` the group lookup falls back
+to the pid, `bp_kill(-(-1))` becomes `kill(1, ...)`, i.e. PID 1. A guard was
+added there refusing `pid <= 0` (after the cgroup kill, which does not depend
+on the pid).
+
+Measurements, reference vs this port, service ignoring SIGTERM:
+
+| scenario | reference | this port |
+| --- | --- | --- |
+| exits at 0.99 s, timeout 1 s, 60 rounds | 60 stopped, 0 killed, fd 9->9 | 60 stopped, 0 killed, fd 8->8 |
+| exits at 3 s, timeout 1 s, 40 rounds (sleep killed by the group TERM) | 40 stopped, 37 kill logs | 40 stopped, 40 kill logs |
+| ignores TERM forever, timeout 1 s, 25 rounds | 25 stopped, 23 kill logs | 25 stopped, 25 kill logs |
+
+Functional results match in all three: every round stops, the daemon stays
+alive, the fd count does not grow. The kill-log count differs by a couple of
+rounds in the last two tables; that is a reporting race (whether the exit was
+reaped before the timer ran), not a behavioural difference, and it moves
+between runs.

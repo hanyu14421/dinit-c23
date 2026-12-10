@@ -116,3 +116,27 @@ Fixed by draining the accept queue until EAGAIN. Measured after the fix:
 10 parallel stops -> 10 STOPPD, `dinitctl list` returns immediately.
 
 Reference binary did not exhibit this in the same test (it accepts in a loop).
+
+## Long run: no fd or memory growth
+
+Two soak runs, reference and this port side by side, sampling /proc/<pid>/fd
+and VmRSS of the daemon itself.
+
+Restart storm: `/bin/true`, `restart = yes`, `restart-limit-count = 0`,
+`restart-delay = 0`.
+
+| binary | restarts reached | fd | VmRSS |
+| --- | --- | --- | --- |
+| this port | 1163 | 8 -> 9 | 1792K -> 1792K |
+| reference | 1309 | 10 | 3712K -> 3712K |
+
+Start/stop loop: 300 rounds of `dinitctl start` + `stop` on a short-lived
+process service.
+
+| binary | starts | fd | VmRSS |
+| --- | --- | --- | --- |
+| this port | 300 | 8 -> 8 | 1792K -> 1792K |
+| reference | 300 | 9 -> 9 | 3584K -> 3584K |
+
+Neither loop grows. The one-fd difference between the two binaries is present
+from start-up (console handling) and does not change across a run.

@@ -133,6 +133,19 @@ void env_map_init(env_map_t *map)
     map->var_map_opaque = t;
 }
 
+/* env_map_init() allocates the lookup table and cannot report failure: when that allocation
+ * fails the map is left with a null table, which env_map_free() and env_map_lookup() already
+ * tolerate but env_map_table_insert() does not. Retry once before using the map, so that a
+ * transient failure does not turn every subsequent insert into a null dereference. */
+static bool env_map_ensure_table(env_map_t *map)
+{
+    if (map->var_map_opaque != nullptr) {
+        return true;
+    }
+    env_map_init(map);
+    return map->var_map_opaque != nullptr;
+}
+
 void env_map_free(env_map_t *map)
 {
     free(map->env_list);
@@ -322,7 +335,9 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
         }
         memcpy(name_z, name.s, name.len);
         name_z[name.len] = '\0';
-        if (!env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z, map.env_list_count - 1)) {
+        if (!env_map_ensure_table(&map)
+                || !env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
+                        map.env_list_count - 1)) {
             free(name_z);
             env_map_free(&map);
             env_map_init(&map);
@@ -344,7 +359,8 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
         }
         memcpy(name_z, name.s, name.len);
         name_z[name.len] = '\0';
-        ssize_t idx = env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name_z);
+        ssize_t idx = env_map_ensure_table(&map)
+                ? env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name_z) : -1;
         if (idx >= 0) {
             map.env_list[idx] = var;
             free(name_z);
@@ -356,7 +372,9 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
                 env_map_init(&map);
                 return map;
             }
-            if (!env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z, map.env_list_count - 1)) {
+            if (!env_map_ensure_table(&map)
+                    || !env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
+                            map.env_list_count - 1)) {
                 free(name_z);
                 env_map_free(&map);
                 env_map_init(&map);

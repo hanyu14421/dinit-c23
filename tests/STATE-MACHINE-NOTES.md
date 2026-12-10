@@ -425,3 +425,49 @@ Note the direction, which is easy to get wrong: `b` with `before = a` stores the
 dependency on **`a`**, so from `b`'s side it is a dependent with `from = a`, and
 that is the list the cleanup has to walk. An assertion written against `a`'s
 dependents silently passes whatever the code does.
+
+## Allocation failure: the hook, the sweep, and the crash it found
+
+`tests/oom-inject.c` is an `LD_PRELOAD` shim that makes the Nth counted allocation
+return `NULL` exactly once. Counting only starts once `OOM_GATE_FILE` exists, so the
+daemon gets to come up normally and the injected failure lands in the path under test
+instead of the startup allocator. `tests/oom-scan.sh` sweeps N and records, per run,
+whether the reload was acknowledged, whether the daemon survived, and whether `b`
+followed `a` when `a` was stopped afterwards.
+
+    cc -shared -fPIC -O1 -g -o /tmp/liboom.so tests/oom-inject.c -ldl
+    bash tests/oom-scan.sh 400
+
+The scenario: `b` depends on `a`; the file is rewritten to depend on `c`; `reload b`;
+then `stop a`. A reload that took effect means `b` keeps running.
+
+Before the fix, N=7 took the daemon down with `segfault at 8`. The seventh counted
+allocation is `daemon_settings_init() -> environment_build() -> env_map_init()`; when
+that `malloc` for the lookup table fails, `env_map_init()` leaves `var_map_opaque` as
+`NULL` and returns. `env_map_free()` and `env_map_lookup()` already checked for that,
+but the three `env_map_table_insert()` calls in `environment_build_excluding()` did
+not, and `bucket_count` sits eight bytes into the table struct, which is exactly what
+the fault address says.
+
+The fix is `env_map_ensure_table()`: before touching the table, retry `env_map_init()`
+once, and treat a table that still cannot be allocated as "no table" rather than
+dereferencing it. This is a general defect, not a reload-only one: any service load
+that pins its environment hits the same window. Older revisions (`e6d6cae`,
+`7ada5ca`) crash identically under the same injection.
+
+Sweep result after the fix, N=1..400: 395 ok, 5 no-reply (N=1..5), no crash.
+
+N=1..5 is the control-connection path: the reload never reaches the loader, the daemon
+stays up, the client gets no reply and exits 1. The reference implementation behaves
+the same way at those points (`dinitctl: protocol error.`), so this is inherited
+behaviour in the control layer, not something this port introduced.
+
+### Known divergence under sustained allocation failure
+
+The retry buys one recovered allocation. If the table still cannot be obtained, the
+map degrades to an empty environment rather than aborting the load; upstream instead
+lets the failure propagate out of the load and refuses the reload. Single-failure
+injection cannot tell the two apart (the retry always succeeds), so this shows up as
+`ok` where the reference reports `protocol error`. Making the port refuse the reload
+would mean threading an error flag out of `environment_build_excluding()`, which has
+six call sites that do not all care; not done.

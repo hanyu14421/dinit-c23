@@ -474,6 +474,56 @@ static int process_commandline_arg(char **argv, int argc, int *i, struct options
  * Main entry point
  * -------------------------------------------------------------------------- */
 
+/* --------------------------------------------------------------------------
+ * Shutdown stall reporting
+ *
+ * Upstream gives no feedback while a shutdown waits: a stop script that hangs
+ * leaves the console silent and the operator with no idea what is holding
+ * things up. Watch the wait from the outside and name the services that have
+ * not stopped yet.
+ * -------------------------------------------------------------------------- */
+
+static dinit_timer_watcher_t shutdown_watch_watcher = DINIT_WATCHER_INVALID;
+static unsigned shutdown_watch_reports = 0;
+
+static void shutdown_watch_cb(void *user)
+{
+    (void)user;
+    shutdown_watch_watcher = DINIT_WATCHER_INVALID;
+
+    shutdown_type_t st = service_set_get_shutdown_type(&services->base);
+    if (st != SDT_NONE) {
+        service_record_t **recs = nullptr;
+        size_t count = 0;
+        service_set_list_services(&services->base, &recs, &count);
+        size_t pending = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (service_record_get_state(recs[i]) != SS_STOPPED) pending++;
+        }
+        if (pending != 0) {
+            log_msg_begin(DLOG_WARN, "Shutdown waiting on: ");
+            bool first = true;
+            for (size_t i = 0; i < count; i++) {
+                if (service_record_get_state(recs[i]) == SS_STOPPED) continue;
+                if (!first) log_msg_end(", ");
+                const char *nm = service_record_get_name(recs[i]);
+                log_msg_end(nm != nullptr ? nm : "(unnamed)");
+                first = false;
+            }
+            log_msg_end("");
+            flush_log();
+            shutdown_watch_reports++;
+        }
+        free(recs);
+    }
+
+    dinit_timeval_t deadline;
+    dinit_timeval_now(&deadline);
+    deadline.sec += (shutdown_watch_reports == 0) ? 10 : 30;
+    shutdown_watch_watcher = dinit_event_loop_add_timer(dinit_event_loop, &deadline,
+            shutdown_watch_cb, nullptr);
+}
+
 int dinit_main(int argc, char **argv)
 {
     snprintf(shutdown_exec, sizeof(shutdown_exec), "%s/%sshutdown", SBINDIR, SHUTDOWN_PREFIX);
@@ -717,6 +767,15 @@ int dinit_main(int argc, char **argv)
      * are scheduled to start). If the socket is not ready yet (may be in case
      * of read-only file system), we will report it when it is. */
     control_socket_ready();
+
+    /* First stall check ten seconds in; the callback re-arms itself. */
+    {
+        dinit_timeval_t deadline;
+        dinit_timeval_now(&deadline);
+        deadline.sec += 10;
+        shutdown_watch_watcher = dinit_event_loop_add_timer(dinit_event_loop, &deadline,
+                shutdown_watch_cb, nullptr);
+    }
 
 run_event_loop:
 

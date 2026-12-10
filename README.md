@@ -99,6 +99,12 @@ disagreed with), and the remaining known differences.
 
 ## Known differences
 
+- **Deliberate improvement, not a copy artefact:** when a shutdown stalls, this
+  implementation logs `Shutdown waiting on: <services>` after ten seconds and
+  every thirty seconds after that. Upstream stays silent, which is listed in its
+  own `TODO` as an open issue. Everything else in this list is a gap; this one is
+  an intentional addition and is the only place where behaviour goes beyond the
+  reference.
 - PID 1 keeps one fewer `timerfd` than upstream (7 vs. 8 file descriptors at
   steady state). Not a leak — nothing grows under churn — but upstream's event
   loop reserves a second timer descriptor that this one does not.

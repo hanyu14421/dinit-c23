@@ -217,3 +217,30 @@ Three changes:
    process-like record.
 
 Reloads that keep the type still succeed with identical output on both binaries.
+
+## Reload validation: settings that must be refused, not dropped
+
+The in-place update only rewrites the command, stop-command, working directory and
+dependencies (that is what the reference does as well). Everything else in a
+description is therefore either applied by nothing or must be *refused* when it
+changes. The reference refuses four of them for a running service; the port checked
+only the type, the state, the log mode and newly added regular dependencies, so a
+changed setting was accepted and then quietly lost.
+
+Added to `check_settings_for_reload()`, matching the reference:
+
+- `starts-on-console` / `shares-console` changed
+- `pid-file` changed on a bgprocess
+- `inittab-id` / `inittab-line` changed on a process service (utmp builds)
+
+Verified with a running bgprocess: rewrite `pid-file` from `bg1.pid` to `bg2.pid`
+and reload. Both binaries now answer `could not reload service; service in wrong
+state, incompatible change, or bad service description.` Before the change the port
+answered `Service 'bg' reloaded.` and kept running with the old pid file. A
+legitimate reload (running process service, new `command`) still succeeds on both.
+
+Not addressed, from the same review round: `service_record_add_dep()` returns a
+pointer that `update_depenencies()` ignores, and the update sequence is
+parse -> remove old -> add new with no rollback if an allocation fails in the last
+step. Both are allocation-failure paths; the reference wraps the same sequence in
+its exception machinery.

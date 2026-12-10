@@ -2825,6 +2825,15 @@ static void update_command_and_dependencies(base_process_service_t *service,
  * check_settings_for_reload
  * -------------------------------------------------------------------------- */
 
+/* Equality for settings that may be unset (nullptr meaning 'not specified'). */
+static bool nullable_str_equal(const char *a, const char *b)
+{
+    if (a == nullptr || b == nullptr) {
+        return a == b;
+    }
+    return strcmp(a, b) == 0;
+}
+
 static bool check_settings_for_reload(service_record_t *service, daemon_settings_t *settings,
         service_load_error_t *err)
 {
@@ -2872,6 +2881,39 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
             }
         }
     }
+
+    /* Flags and settings a running service cannot change. Upstream rejects the reload for
+     * these; without the check the new value is accepted and then silently dropped, because
+     * the in-place update only rewrites the command, stop-command, working directory and
+     * dependencies. */
+    service_flags_t cur_flags = service_record_get_flags(service);
+    if (cur_flags.starts_on_console != settings->onstart_flags.starts_on_console
+            || cur_flags.shares_console != settings->onstart_flags.shares_console) {
+        service_load_error_init(err, name, nullptr, 0,
+                SERVICE_LOAD_ERROR_DESCRIPTION);
+        return false;
+    }
+
+    if (service->record_type == ST_BGPROCESS) {
+        const char *cur_pid_file = bgproc_service_get_pid_file((bgproc_service_t *)service);
+        if (!nullable_str_equal(cur_pid_file, settings->pid_file)) {
+            service_load_error_init(err, name, nullptr, 0,
+                    SERVICE_LOAD_ERROR_DESCRIPTION);
+            return false;
+        }
+    }
+
+#if USE_UTMPX
+    if (service->record_type == ST_PROCESS) {
+        process_service_t *ps = (process_service_t *)service;
+        if (!nullable_str_equal(ps->inittab_id, settings->inittab_id)
+                || !nullable_str_equal(ps->inittab_line, settings->inittab_line)) {
+            service_load_error_init(err, name, nullptr, 0,
+                    SERVICE_LOAD_ERROR_DESCRIPTION);
+            return false;
+        }
+    }
+#endif
 
     if (service->record_type == ST_PROCESS || service->record_type == ST_BGPROCESS
             || service->record_type == ST_SCRIPTED) {

@@ -1,0 +1,7 @@
+start during stop:
+Service 'job' started.
+status after:
+Service: job
+    File: /DIR/svc/job
+    State: STARTED
+    Activation: explicitly started

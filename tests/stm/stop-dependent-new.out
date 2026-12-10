@@ -1,0 +1,10 @@
+stop top while slow is starting:
+Service stopped.
+status:
+Service: top
+    File: /DIR/svc/top
+    State: STOPPED
+Service: slow
+    File: /DIR/svc/slow
+    State: STARTING (target state: STOPPED)
+    Process ID N

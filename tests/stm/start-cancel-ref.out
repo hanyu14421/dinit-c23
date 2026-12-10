@@ -1,0 +1,6 @@
+stop during start:
+Service 'job' stopped.
+status after:
+Service: job
+    File: /DIR/svc/job
+    State: STOPPED

@@ -1,0 +1,13 @@
+start top:
+Service 'top' failed to start.
+Reason: a dependency of the service failed to start. Check dinit log.
+status top:
+Service: top
+    File: /home/user/Doubao/chats/38459328866063362/dinit-c23/tests/stm/dep-fail-new/svc/top
+    State: STOPPED (dependency failed/terminated)
+status bad:
+Service: bad
+    File: /home/user/Doubao/chats/38459328866063362/dinit-c23/tests/stm/dep-fail-new/svc/bad
+    State: STOPPED (could not be launched)
+        Stage: executing command
+        Error: No such file or directory

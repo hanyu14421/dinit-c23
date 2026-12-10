@@ -1,0 +1,7 @@
+start during stop:
+Service 'job' started.
+status after:
+Service: job
+    File: /home/user/Doubao/chats/38459328866063362/dinit-c23/tests/stm/stop-cancel-ref/svc/job
+    State: STARTED
+    Activation: explicitly started

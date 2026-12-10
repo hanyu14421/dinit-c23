@@ -1,0 +1,10 @@
+stop top while slow is starting:
+Service stopped.
+status:
+Service: top
+    File: /home/user/Doubao/chats/38459328866063362/dinit-c23/tests/stm/stop-dependent-new/svc/top
+    State: STOPPED
+Service: slow
+    File: /home/user/Doubao/chats/38459328866063362/dinit-c23/tests/stm/stop-dependent-new/svc/slow
+    State: STARTING (target state: STOPPED)
+    Process ID: 1247

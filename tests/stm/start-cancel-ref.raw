@@ -1,0 +1,6 @@
+stop during start:
+Service 'job' stopped.
+status after:
+Service: job
+    File: /home/user/Doubao/chats/38459328866063362/dinit-c23/tests/stm/start-cancel-ref/svc/job
+    State: STOPPED

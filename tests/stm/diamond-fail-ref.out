@@ -1,0 +1,16 @@
+start top:
+dinitctl: error loading service (or dependency of service).
+dinitctl: try 'dinit-check <service-name>' or check log for more information.
+status:
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+stop top:
+dinitctl: error loading service (or dependency of service).
+dinitctl: try 'dinit-check <service-name>' or check log for more information.
+status after stop:
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+dinitctl: service not loaded.

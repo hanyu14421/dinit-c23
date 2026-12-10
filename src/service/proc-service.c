@@ -2134,7 +2134,20 @@ void process_service_handle_unexpected_termination(process_service_t *ps)
     /* Honour chain-to before the stop propagates. Doing it afterwards lets a
      * dependency shared with the new target be torn down and re-executed
      * (upstream issue #603). */
-    if (bps->base.auto_restart == ARM_NEVER && !bps->base.chain_to_issued
+    /* Chain only when this exit will not lead to a restart. Testing
+     * auto_restart == ARM_NEVER alone is too narrow: with restart=on-failure a
+     * clean exit also ends the service, and the late chain-to in
+     * service_record_stopped() then runs after the dependency was released
+     * (upstream #603 again). Mirror the decision do_stop() makes. */
+    bool will_restart = bps->base.desired_state == SS_STARTED
+            && !bps->base.pinned_stopped
+            && (bps->base.auto_restart == ARM_ALWAYS
+                || (bps->base.auto_restart == ARM_ON_FAILURE
+                    && (bps->base.stop_reason == SRD_FAILED
+                        || bps->base.stop_reason == SRD_DEPFAILED
+                        || bps->base.stop_reason == SRD_TERMINATED_FAILED)));
+
+    if (!will_restart && !bps->base.chain_to_issued
             && bps->base.start_on_completion != nullptr
             && bps->base.start_on_completion[0] != '\0'
             && (bps->base.onstart_flags.always_chain

@@ -2692,6 +2692,11 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
     (void)before_deps;
     dirload_service_set_t *sset = (dirload_service_set_t *)settings->get_service_set;
 
+    /* Anything that fails below -- dependency resolution, an allocation for a dependency or
+     * for an ordering link -- must fail the whole update. Logging it and continuing would
+     * let a reload report success with part of the description missing. */
+    unsigned errs_on_entry = load_description_errors;
+
     /* Resolve depends-on / waits-for. */
     for (size_t i = 0; i < settings->depends.count; i++) {
         prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->depends, i);
@@ -2859,12 +2864,19 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         }
     }
 
-    return true;
+    return load_description_errors == errs_on_entry;
 }
 
 static bool update_command_and_dependencies(base_process_service_t *service,
         daemon_settings_t *settings, dinit_vector_t *before_deps)
 {
+    /* Dependencies first: that step allocates and can fail, and a command already written
+     * into a live record cannot be put back. Doing it in this order means a failed update
+     * leaves the record exactly as it was. */
+    if (!update_depenencies(&service->base, settings, before_deps)) {
+        return false;
+    }
+
     if (service != nullptr) {
         if (ha_string_length(&settings->command) > 0) {
             const char **cmd_parts = separate_args(&settings->command, settings->command_offsets);
@@ -2884,7 +2896,7 @@ static bool update_command_and_dependencies(base_process_service_t *service,
             settings->working_dir = nullptr;
         }
     }
-    return update_depenencies(&service->base, settings, before_deps);
+    return true;
 }
 
 /* --------------------------------------------------------------------------

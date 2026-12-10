@@ -274,3 +274,18 @@ and reloading into a dependency that is not started is still refused by both.
 The rollback branch itself is not exercised by these tests -- it needs malloc to
 fail -- but it is the only path that can now leave the graph untouched by
 construction rather than by luck.
+
+Two gaps remained after the first version of this change, both closed here:
+
+- an ordering-link (`before`/`after`) allocation failure only incremented the
+  error counter while the function still returned true, so a reload reported
+  success with the link missing. The function now returns whether the counter is
+  where it was on entry, which also covers failed dependency resolution.
+- `update_command_and_dependencies()` wrote the command, stop-command and working
+  directory before updating dependencies, so a dependency failure refused the
+  reload with the new command already installed on the live record. Dependencies
+  are updated first; the command is only touched once that has succeeded.
+
+Ordering does not make the pair transactional in every sense -- commands are not
+snapshotted and restored -- but it puts the failing step before the destructive
+one, which is the same shape as the reference.

@@ -2686,7 +2686,7 @@ static bool dep_graph_reaches_self(service_record_t *node, service_record_t *tar
     return false;
 }
 
-static void update_depenencies(service_record_t *service, daemon_settings_t *settings,
+static bool update_depenencies(service_record_t *service, daemon_settings_t *settings,
         dinit_vector_t *before_deps)
 {
     (void)before_deps;
@@ -2726,10 +2726,79 @@ static void update_depenencies(service_record_t *service, daemon_settings_t *set
         }
     }
 
-    /* Remove existing dependencies that are no longer wanted. */
-    service_dep_t **old_deps = nullptr;
+    /* Snapshot the current dependencies: the array is the record's own storage and is
+     * reallocated by the additions below. */
+    service_dep_t **old_view = nullptr;
     size_t old_n = 0;
-    service_record_get_dependencies(service, &old_deps, &old_n);
+    service_record_get_dependencies(service, &old_view, &old_n);
+    service_dep_t **old_deps = nullptr;
+    if (old_n > 0) {
+        old_deps = (service_dep_t **)malloc(old_n * sizeof(service_dep_t *));
+        if (old_deps == nullptr) {
+            log_fmt_unknown(DLOG_ERROR, "%s: out of memory updating dependencies",
+                    service_record_get_name(service));
+            return false;
+        }
+        memcpy(old_deps, old_view, old_n * sizeof(service_dep_t *));
+    }
+
+    /* Add the new dependencies before removing the old ones. Adding allocates and can fail;
+     * doing every addition first means a failure anywhere leaves the previous graph fully
+     * intact (upstream gets the same effect by inserting first, then clearing stale links).
+     * The additions are remembered so that they can be undone on failure. */
+    size_t max_new = settings->depends.count + settings->waits_for.count;
+    service_dep_t **added = nullptr;
+    if (max_new > 0) {
+        added = (service_dep_t **)malloc(max_new * sizeof(service_dep_t *));
+        if (added == nullptr) {
+            free(old_deps);
+            log_fmt_unknown(DLOG_ERROR, "%s: out of memory updating dependencies",
+                    service_record_get_name(service));
+            return false;
+        }
+    }
+    size_t added_n = 0;
+    bool add_ok = true;
+
+    for (size_t i = 0; add_ok && i < settings->depends.count; i++) {
+        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->depends, i);
+        if (pd->to == nullptr) continue;
+        if (service_has_dependency(service, pd->to, pd->dep_type)) continue;
+        service_dep_t *nd = service_record_add_dep(service, pd->to, pd->dep_type);
+        if (nd == nullptr) {
+            add_ok = false;
+        }
+        else {
+            added[added_n++] = nd;
+        }
+    }
+    for (size_t i = 0; add_ok && i < settings->waits_for.count; i++) {
+        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->waits_for, i);
+        if (pd->to == nullptr) continue;
+        if (service_has_dependency(service, pd->to, DT_WAITS_FOR)) continue;
+        service_dep_t *nd = service_record_add_dep(service, pd->to, DT_WAITS_FOR);
+        if (nd == nullptr) {
+            add_ok = false;
+        }
+        else {
+            added[added_n++] = nd;
+        }
+    }
+
+    if (!add_ok) {
+        /* Nothing was removed yet, so undoing the additions restores the graph exactly. */
+        for (size_t k = added_n; k > 0; k--) {
+            service_record_rm_dep(service, added[k - 1]->to, added[k - 1]->dep_type);
+        }
+        free(added);
+        free(old_deps);
+        log_fmt_unknown(DLOG_ERROR, "%s: out of memory adding dependency",
+                service_record_get_name(service));
+        return false;
+    }
+    free(added);
+
+    /* Every addition succeeded; now drop the dependencies that are no longer wanted. */
     for (size_t i = old_n; i > 0; i--) {
         service_dep_t *od = old_deps[i - 1];
         if (od->dep_type != DT_REGULAR && od->dep_type != DT_MILESTONE
@@ -2746,22 +2815,7 @@ static void update_depenencies(service_record_t *service, daemon_settings_t *set
             service_record_rm_dep(service, od->to, od->dep_type);
         }
     }
-
-    /* Add new dependencies. */
-    for (size_t i = 0; i < settings->depends.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->depends, i);
-        if (pd->to == nullptr) continue;
-        if (!service_has_dependency(service, pd->to, pd->dep_type)) {
-            service_record_add_dep(service, pd->to, pd->dep_type);
-        }
-    }
-    for (size_t i = 0; i < settings->waits_for.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->waits_for, i);
-        if (pd->to == nullptr) continue;
-        if (!service_has_dependency(service, pd->to, DT_WAITS_FOR)) {
-            service_record_add_dep(service, pd->to, DT_WAITS_FOR);
-        }
-    }
+    free(old_deps);
 
     /* Handle 'before' services. */
     for (size_t i = 0; i < settings->before_svcs.count; i++) {
@@ -2773,7 +2827,12 @@ static void update_depenencies(service_record_t *service, daemon_settings_t *set
             continue;
         }
         if (!service_has_dependency(before_svc, service, DT_BEFORE)) {
-            service_record_add_dep(before_svc, service, DT_BEFORE);
+            if (service_record_add_dep(before_svc, service, DT_BEFORE) == nullptr) {
+                log_fmt_unknown(DLOG_ERROR, "%s: out of memory adding ordering link to '%s'",
+                        service_record_get_name(service), *pp);
+                load_description_errors++;
+                load_error_was_dep = true;
+            }
         }
         if (before_deps != nullptr) {
             service_record_t **slot = (service_record_t **)dvec_push_back(before_deps);
@@ -2791,12 +2850,19 @@ static void update_depenencies(service_record_t *service, daemon_settings_t *set
             continue;
         }
         if (!service_has_dependency(service, after_svc, DT_AFTER)) {
-            service_record_add_dep(service, after_svc, DT_AFTER);
+            if (service_record_add_dep(service, after_svc, DT_AFTER) == nullptr) {
+                log_fmt_unknown(DLOG_ERROR, "%s: out of memory adding ordering link to '%s'",
+                        service_record_get_name(service), *pp);
+                load_description_errors++;
+                load_error_was_dep = true;
+            }
         }
     }
+
+    return true;
 }
 
-static void update_command_and_dependencies(base_process_service_t *service,
+static bool update_command_and_dependencies(base_process_service_t *service,
         daemon_settings_t *settings, dinit_vector_t *before_deps)
 {
     if (service != nullptr) {
@@ -2818,7 +2884,7 @@ static void update_command_and_dependencies(base_process_service_t *service,
             settings->working_dir = nullptr;
         }
     }
-    update_depenencies(&service->base, settings, before_deps);
+    return update_depenencies(&service->base, settings, before_deps);
 }
 
 /* --------------------------------------------------------------------------
@@ -3138,15 +3204,27 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         service_load_error_t err;
         service_load_error_init(&err, nullptr, nullptr, 0, SERVICE_LOAD_ERROR_GENERIC);
         if (check_settings_for_reload(reload_svc, &settings, &err)) {
+            bool updated;
             if (settings.service_type == ST_PROCESS || settings.service_type == ST_BGPROCESS
                     || settings.service_type == ST_SCRIPTED) {
-                update_command_and_dependencies((base_process_service_t *)reload_svc, &settings, nullptr);
-                rval = reload_svc;
+                updated = update_command_and_dependencies((base_process_service_t *)reload_svc,
+                        &settings, nullptr);
             }
             else {
-                update_depenencies(reload_svc, &settings, nullptr);
-                rval = reload_svc;
+                updated = update_depenencies(reload_svc, &settings, nullptr);
             }
+
+            if (!updated) {
+                /* The dependency update rolled itself back, but the command (if any) has
+                 * already been replaced on the live record; that is the state the running
+                 * process was started with and cannot be undone, so the reload is refused
+                 * rather than half-applied. */
+                daemon_settings_free(&settings);
+                free(argval);
+                service_load_error_free(&err);
+                return nullptr;
+            }
+            rval = reload_svc;
         }
         service_load_error_free(&err);
     }
@@ -3154,7 +3232,13 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         rval = create_service_from_settings(sset, &settings, argval);
         if (rval != nullptr) {
             service_set_add_service(&sset->base, rval);
-            update_depenencies(rval, &settings, nullptr);
+            if (!update_depenencies(rval, &settings, nullptr)) {
+                service_set_remove_service(&sset->base, rval);
+                service_record_destroy(rval);
+                daemon_settings_free(&settings);
+                free(argval);
+                return nullptr;
+            }
 
             /* Refuse to keep a service whose dependencies (including ordering constraints)
              * form a cycle; upstream detects this while adding dependencies. */

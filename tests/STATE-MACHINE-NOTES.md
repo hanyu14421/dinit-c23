@@ -244,3 +244,33 @@ pointer that `update_depenencies()` ignores, and the update sequence is
 parse -> remove old -> add new with no rollback if an allocation fails in the last
 step. Both are allocation-failure paths; the reference wraps the same sequence in
 its exception machinery.
+
+## Dependency updates: insert first, then clear, and undo on failure
+
+`update_depenencies()` used to remove the stale dependencies and only then add the
+new ones, ignoring `service_record_add_dep()`'s NULL return. A failure in the add
+step therefore left a service that had already lost dependencies it still needed,
+with the new links missing and nothing restored.
+
+It now follows the same shape as the reference (insert, then clear):
+
+1. snapshot the current dependencies -- a real copy, because the record's array is
+   reallocated by the additions that follow (the old code walked the record's own
+   array while adding to it);
+2. add every new dependency, remembering each `service_dep_t` in a scratch array;
+   the first failure undoes exactly the additions of this call and returns false,
+   with nothing else touched;
+3. only once every addition succeeded, remove the dependencies no longer wanted;
+4. report ordering-link (`before`/`after`) allocation failures instead of
+   dropping them silently.
+
+The callers propagate the result: a failed dependency update on a reload refuses
+the reload, and on a fresh load the partially built record is removed from the set
+and destroyed.
+
+Behaviour is unchanged on the normal paths: a running service can still gain a
+dependency that is already started (both binaries answer `Service 'b' reloaded.`),
+and reloading into a dependency that is not started is still refused by both.
+The rollback branch itself is not exercised by these tests -- it needs malloc to
+fail -- but it is the only path that can now leave the graph untouched by
+construction rather than by luck.

@@ -1919,48 +1919,45 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 "socket-gid");
     }
     else if (strcmp(setting, "depends-on") == 0) {
-        for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
-            char *dn = strndup(ha_string_cstr(&val) + p->start, p->end - p->start);
-            if (dn == nullptr) goto cleanup;
-            if (!dep_name_is_valid(dn)) {
-                /* Upstream throws with the offending *dependency* name attached, but falls back
-                 * to the service being loaded when that name is empty. */
-                report_parse_error(position, dn[0] != '\0' ? dn : service_name,
-                        "invalid dependency name '%s'", dn);
-                free(dn);
-                continue;
-            }
-            if (!daemon_settings_add_dep(s, dn, DT_REGULAR)) goto cleanup;
+        /* One dependency per setting. Upstream does not split the value on
+         * whitespace: a list written on one line is a single (invalid) name. */
+        char *dn = strdup(ha_string_cstr(&val));
+        if (dn == nullptr) goto cleanup;
+        if (!dep_name_is_valid(dn)) {
+            report_parse_error(position, dn[0] != '\0' ? dn : service_name,
+                    "invalid dependency name '%s'", dn);
+            free(dn);
+        }
+        else if (!daemon_settings_add_dep(s, dn, DT_REGULAR)) {
+            goto cleanup;
         }
     }
     else if (strcmp(setting, "depends-ms") == 0) {
-        for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
-            char *dn = strndup(ha_string_cstr(&val) + p->start, p->end - p->start);
-            if (dn == nullptr) goto cleanup;
-            if (!dep_name_is_valid(dn)) {
-                /* Upstream throws with the offending *dependency* name attached, but falls back
-                 * to the service being loaded when that name is empty. */
-                report_parse_error(position, dn[0] != '\0' ? dn : service_name,
-                        "invalid dependency name '%s'", dn);
-                free(dn);
-                continue;
-            }
-            if (!daemon_settings_add_dep(s, dn, DT_MILESTONE)) goto cleanup;
+        /* One dependency per setting. Upstream does not split the value on
+         * whitespace: a list written on one line is a single (invalid) name. */
+        char *dn = strdup(ha_string_cstr(&val));
+        if (dn == nullptr) goto cleanup;
+        if (!dep_name_is_valid(dn)) {
+            report_parse_error(position, dn[0] != '\0' ? dn : service_name,
+                    "invalid dependency name '%s'", dn);
+            free(dn);
+        }
+        else if (!daemon_settings_add_dep(s, dn, DT_MILESTONE)) {
+            goto cleanup;
         }
     }
     else if (strcmp(setting, "waits-for") == 0) {
-        for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
-            char *dn = strndup(ha_string_cstr(&val) + p->start, p->end - p->start);
-            if (dn == nullptr) goto cleanup;
-            if (!dep_name_is_valid(dn)) {
-                /* Upstream throws with the offending *dependency* name attached, but falls back
-                 * to the service being loaded when that name is empty. */
-                report_parse_error(position, dn[0] != '\0' ? dn : service_name,
-                        "invalid dependency name '%s'", dn);
-                free(dn);
-                continue;
-            }
-            if (!daemon_settings_add_dep(s, dn, DT_WAITS_FOR)) goto cleanup;
+        /* One dependency per setting. Upstream does not split the value on
+         * whitespace: a list written on one line is a single (invalid) name. */
+        char *dn = strdup(ha_string_cstr(&val));
+        if (dn == nullptr) goto cleanup;
+        if (!dep_name_is_valid(dn)) {
+            report_parse_error(position, dn[0] != '\0' ? dn : service_name,
+                    "invalid dependency name '%s'", dn);
+            free(dn);
+        }
+        else if (!daemon_settings_add_dep(s, dn, DT_WAITS_FOR)) {
+            goto cleanup;
         }
     }
     else if (strcmp(setting, "waits-for.d") == 0 || strcmp(setting, "depends-on.d") == 0
@@ -1971,20 +1968,18 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         *slot = strdup(ha_string_cstr(&val));
     }
     else if (strcmp(setting, "before") == 0) {
-        for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
-            char *dn = strndup(ha_string_cstr(&val) + p->start, p->end - p->start);
-            char **slot = (char **)dvec_push_back(&s->before_svcs);
-            if (slot == nullptr) { free(dn); goto cleanup; }
-            *slot = dn;
-        }
+        /* Same rule as the dependency settings: the whole value is one name. */
+        char *dn = strdup(ha_string_cstr(&val));
+        char **slot = (char **)dvec_push_back(&s->before_svcs);
+        if (slot == nullptr) { free(dn); goto cleanup; }
+        *slot = dn;
     }
     else if (strcmp(setting, "after") == 0) {
-        for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
-            char *dn = strndup(ha_string_cstr(&val) + p->start, p->end - p->start);
-            char **slot = (char **)dvec_push_back(&s->after_svcs);
-            if (slot == nullptr) { free(dn); goto cleanup; }
-            *slot = dn;
-        }
+        /* Same rule as the dependency settings: the whole value is one name. */
+        char *dn = strdup(ha_string_cstr(&val));
+        char **slot = (char **)dvec_push_back(&s->after_svcs);
+        if (slot == nullptr) { free(dn); goto cleanup; }
+        *slot = dn;
     }
     else if (strcmp(setting, "prepared-by") == 0) {
         char *dn = strdup(ha_string_cstr(&val));

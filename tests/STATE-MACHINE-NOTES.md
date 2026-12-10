@@ -4,9 +4,9 @@
 start/stop sequences never reach, and compares the normalised output of both
 implementations.
 
-Current result: **5 passed, 1 failed**.
+Current result: **6 passed, 0 failed**.
 
-## The failure is a real difference, not a harness bug
+## Fixed: depends-on split on whitespace
 
 `diamond-fail` uses `depends-on = left right` (two names separated by a space).
 
@@ -21,6 +21,7 @@ Current result: **5 passed, 1 failed**.
 list is silently accepted here and rejected upstream. Upstream's own service
 files write one `depends-on:` line per dependency.
 
-Not fixed yet: changing the parse affects four settings at once and every
-service description in the tree would need re-checking. Recorded rather than
-patched in a hurry.
+Fixed: `depends-on`, `depends-ms`, `waits-for`, `before` and `after` now take
+the whole value as a single name, matching upstream. The multi-value loop was
+removed from all five; `prepared-by` already worked this way. Regression after
+the change: 6/6 unit suites, 40/40 dinitctl differential, 6/6 here.

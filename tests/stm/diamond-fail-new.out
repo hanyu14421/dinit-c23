@@ -1,35 +1,16 @@
 start top:
-Service 'top' failed to start.
-Reason: a dependency of the service failed to start. Check dinit log.
+dinitctl: error loading service (or dependency of service).
+dinitctl: try 'dinit-check <service-name>' or check log for more information.
 status:
-Service: top
-    File: /DIR/svc/top
-    State: STOPPED (dependency failed/terminated)
-Service: left
-    File: /DIR/svc/left
-    State: STOPPED (dependency failed/terminated)
-Service: right
-    File: /DIR/svc/right
-    State: STOPPED (dependency failed/terminated)
-Service: base
-    File: /DIR/svc/base
-    State: STOPPED (could not be launched)
-        Stage: executing command
-        Error: No such file or directory
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+dinitctl: service not loaded.
 stop top:
-Service (already) stopped.
+dinitctl: error loading service (or dependency of service).
+dinitctl: try 'dinit-check <service-name>' or check log for more information.
 status after stop:
-Service: top
-    File: /DIR/svc/top
-    State: STOPPED (dependency failed/terminated)
-Service: left
-    File: /DIR/svc/left
-    State: STOPPED (dependency failed/terminated)
-Service: right
-    File: /DIR/svc/right
-    State: STOPPED (dependency failed/terminated)
-Service: base
-    File: /DIR/svc/base
-    State: STOPPED (could not be launched)
-        Stage: executing command
-        Error: No such file or directory
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+dinitctl: service not loaded.
+dinitctl: service not loaded.

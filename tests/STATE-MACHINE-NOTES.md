@@ -289,3 +289,24 @@ Two gaps remained after the first version of this change, both closed here:
 Ordering does not make the pair transactional in every sense -- commands are not
 snapshotted and restored -- but it puts the failing step before the destructive
 one, which is the same shape as the reference.
+
+A third review round pointed out that returning false at the end of the function is
+not the same as undoing what happened before it. The function is now split into
+three phases:
+
+1. everything that can fail without touching the graph -- dependency resolution and
+   loading the `before`/`after` targets. A resolution failure returns false here,
+   with the old graph intact. A target that cannot be loaded is only logged, which
+   is what the reference does (a service with `after = nonexistent` still starts).
+2. adding the new links: plain dependencies and ordering links, each recorded in an
+   undo list. Any failure undoes them in reverse order; since no stale link has been
+   removed yet, entry and exit states are identical.
+3. removing the stale links, which cannot fail.
+
+The distinction that matters: phases 2 and 3 are only reachable once every allocation
+in phase 1 and 2 has succeeded, so "return false" now always means "nothing changed".
+
+Verified against the reference on the normal paths: adding a started dependency
+(`reloaded`), reloading onto an unstarted one (refused), `after = nonexistent`
+(starts), `before = nonexistent` (starts). All 40 differential cases and 6 unit
+binaries unchanged.

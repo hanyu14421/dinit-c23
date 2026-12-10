@@ -92,3 +92,19 @@ alive, the fd count does not grow. The kill-log count differs by a couple of
 rounds in the last two tables; that is a reporting race (whether the exit was
 reaped before the timer ran), not a behavioural difference, and it moves
 between runs.
+
+## Concurrent control connections (fixed)
+
+Ten dinitctl clients issuing stop in parallel wedged the control channel: the
+daemon stayed alive and idle in epoll_wait, `dinitctl list` hung, and only two
+of the ten services had stopped.
+
+Cause: the listener is registered edge-triggered (event-loop.c uses EPOLLET)
+but control_socket_cb() accepted exactly one connection per wakeup. When
+several clients connect between two wakeups, the extra connections stay in the
+kernel queue and no further edge is reported, so they are never accepted.
+
+Fixed by draining the accept queue until EAGAIN. Measured after the fix:
+10 parallel stops -> 10 STOPPD, `dinitctl list` returns immediately.
+
+Reference binary did not exhibit this in the same test (it accepts in a loop).

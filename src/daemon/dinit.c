@@ -1081,16 +1081,23 @@ static dinit_rearm_t control_socket_cb(int fd, unsigned revents, void *user)
      * able to establish a control connection is as much a denial-of-service as is not being
      * able to start a service due to lack of fd's. */
 
-    /* Accept a connection */
-    int newfd = dinit_accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    /* Drain the accept queue. The listener is registered edge-triggered, so
+     * accepting a single connection per wakeup leaves the rest queued until some
+     * later connection happens to arrive. With several clients connecting at
+     * once (a shell loop of dinitctl calls, a test harness), that stalls every
+     * pending command and the control channel looks wedged while the daemon
+     * sits idle in epoll_wait. Loop until EAGAIN instead. */
+    for (;;) {
+        int newfd = dinit_accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (newfd == -1) {
+            break;
+        }
 
-    if (newfd != -1) {
         control_conn_t *conn = control_conn_create(dinit_event_loop, &services->base, newfd);
         if (conn == nullptr) {
             dinit_log(DLOG_ERROR, "Error accepting control connection: out of memory");
             close(newfd);
         }
-
     }
     return DINIT_REARM_REARM;
 }

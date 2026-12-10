@@ -114,6 +114,11 @@ disagreed with), and the remaining known differences.
   report success without running it again. Meant for operations that cannot be
   undone, such as mounting a filesystem. Defaults to off, so service
   descriptions that do not use it behave exactly as upstream.
+- **cgroup descendants are killed on force-stop:** when a service runs inside a
+  cgroup (`run-in-cgroup`) and is force-killed, `cgroup.kill` is written first,
+  so children that `setsid()`'d out of the process group die too. Upstream
+  lists this as an open item. Needs kernel 5.14+; on older kernels the write
+  fails silently and the process-group signal still applies.
 - PID 1 keeps one fewer `timerfd` than upstream (7 vs. 8 file descriptors at
   steady state). Not a leak — nothing grows under churn — but upstream's event
   loop reserves a second timer descriptor that this one does not.

@@ -1105,8 +1105,38 @@ bool base_process_service_open_socket(base_process_service_t *bps)
     return true;
 }
 
+/* Ask the kernel to kill every process in the service's cgroup. Unlike
+ * kill(-pgid) this also reaches descendants that called setsid() or changed
+ * their process group, which upstream lists as an open item in its TODO. */
+static void cgroup_kill_all(base_process_service_t *bps)
+{
+#if SUPPORT_CGROUPS
+    if (bps->run_in_cgroup == nullptr || bps->run_in_cgroup[0] == '\0') return;
+    if (cgroups_state_path == nullptr) return;
+
+    const char *rel = bps->run_in_cgroup;
+    while (*rel == '/') rel++;
+
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s/cgroup.kill", cgroups_state_path, rel);
+    if (n < 0 || (size_t)n >= sizeof path) return;
+
+    /* Kernels before 5.14 have no cgroup.kill; failing here is expected and
+     * harmless, the process-group signal below still applies. */
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    if (write(fd, "1", 1) < 0) { /* ignore */ }
+    close(fd);
+#else
+    (void)bps;
+#endif
+}
+
 void base_process_service_kill_pg(base_process_service_t *bps, int signo)
 {
+    if (signo == SIGKILL) {
+        cgroup_kill_all(bps);
+    }
     if (bps->base.onstart_flags.signal_process_only) {
         bp_kill(bps->pid, signo);
     }

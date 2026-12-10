@@ -2915,23 +2915,56 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
 
     /* ---- Phase 3: nothing can fail from here on ---- */
 
-    /* Drop the dependencies that are no longer wanted. */
+    /* Drop the dependencies that are no longer wanted. DT_BEFORE entries are the other side
+     * of somebody else's 'before = <this service>' link and are removed with the dependents
+     * below, not here. */
     for (size_t i = old_n; i > 0; i--) {
         service_dep_t *od = old_deps[i - 1];
+        if (od->dep_type == DT_BEFORE) {
+            continue;
+        }
         if (od->dep_type != DT_REGULAR && od->dep_type != DT_MILESTONE
-                && od->dep_type != DT_WAITS_FOR && od->dep_type != DT_SOFT) {
+                && od->dep_type != DT_WAITS_FOR && od->dep_type != DT_SOFT
+                && od->dep_type != DT_AFTER) {
             continue;
         }
         bool found = false;
-        dinit_vector_t *src = (od->dep_type == DT_WAITS_FOR) ? &settings->waits_for : &settings->depends;
-        for (size_t j = 0; j < src->count; j++) {
-            prelim_dep_t *pd = (prelim_dep_t *)dvec_get(src, j);
-            if (pd->to == od->to) { found = true; break; }
+        if (od->dep_type == DT_AFTER) {
+            /* 'after' links live on this record, pointing at the service to wait for. */
+            for (size_t j = 0; j < after_n; j++) {
+                if (after_list[j] == od->to) { found = true; break; }
+            }
+        }
+        else {
+            dinit_vector_t *src = (od->dep_type == DT_WAITS_FOR)
+                    ? &settings->waits_for : &settings->depends;
+            for (size_t j = 0; j < src->count; j++) {
+                prelim_dep_t *pd = (prelim_dep_t *)dvec_get(src, j);
+                if (pd->to == od->to) { found = true; break; }
+            }
         }
         if (!found) {
             service_record_rm_dep(service, od->to, od->dep_type);
         }
     }
+
+    /* 'before' links live on the record that has to start first: it holds a DT_BEFORE entry
+     * pointing at us, so they show up as our dependents. Drop the ones no longer listed. */
+    service_dep_t **dependents = nullptr;
+    size_t dependents_n = 0;
+    service_record_get_dependents(service, &dependents, &dependents_n);
+    for (size_t i = 0; i < dependents_n; i++) {
+        service_dep_t *d = dependents[i];
+        if (d->dep_type != DT_BEFORE) continue;
+        bool found = false;
+        for (size_t j = 0; j < before_n; j++) {
+            if (before_list[j] == d->from) { found = true; break; }
+        }
+        if (!found) {
+            service_record_rm_dep(d->from, service, DT_BEFORE);
+        }
+    }
+    free(dependents);
     free(old_deps);
     free(after_list);
     free(before_list);
@@ -2951,11 +2984,11 @@ static bool update_command_and_dependencies(base_process_service_t *service,
 
     if (service != nullptr) {
         if (ha_string_length(&settings->command) > 0) {
+            /* set_command takes ownership of the parts array (it becomes bps->exec_arg_parts):
+             * freeing it here would leave the record with a dangling argv. */
             const char **cmd_parts = separate_args(&settings->command, settings->command_offsets);
             base_process_service_set_command(service, &settings->command, cmd_parts);
             settings->command_offsets = nullptr;
-            ha_string_clear(&settings->command);
-            free(cmd_parts);
         }
         if (ha_string_length(&settings->stop_command) > 0) {
             base_process_service_set_stop_command(service, &settings->stop_command,
@@ -3299,10 +3332,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             }
 
             if (!updated) {
-                /* The dependency update rolled itself back, but the command (if any) has
-                 * already been replaced on the live record; that is the state the running
-                 * process was started with and cannot be undone, so the reload is refused
-                 * rather than half-applied. */
+                /* The dependency update rolled itself back and the command update runs after
+                 * it, so nothing has been applied: the live record is exactly as it was and
+                 * the reload is simply refused. */
                 daemon_settings_free(&settings);
                 free(argval);
                 service_load_error_free(&err);

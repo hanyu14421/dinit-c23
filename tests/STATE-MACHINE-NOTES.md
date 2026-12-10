@@ -310,3 +310,84 @@ Verified against the reference on the normal paths: adding a started dependency
 (`reloaded`), reloading onto an unstarted one (refused), `after = nonexistent`
 (starts), `before = nonexistent` (starts). All 40 differential cases and 6 unit
 binaries unchanged.
+
+## Ordering links: replacing `before`/`after` must remove the old link
+
+The three-phase dependency update had a hole in phase 3: the loop that drops
+stale dependencies only looked at `DT_REGULAR`, `DT_MILESTONE`, `DT_WAITS_FOR`
+and `DT_SOFT`, and skipped `DT_BEFORE` and `DT_AFTER` by construction. So
+
+```
+after = network     ->  reload  ->  after = storage
+```
+
+added the link to `storage` and kept the one to `network` forever. Repeated
+reloads accumulated links without bound.
+
+`before` is worse, because the link is not stored on the service that names it.
+`b` with `before = a` puts a `DT_BEFORE` dependency on **`a`'s** `depends_on`
+array (pointing back at `b`), so it appears in `b`'s dependents. Clearing it
+means walking `b`'s dependents, keeping the `DT_BEFORE` entries whose `from` is
+still in the new `before` list, and removing the rest from their owner.
+
+Phase 3 now does both: old `DT_AFTER` entries whose target is no longer listed
+are removed from the service itself, and old `DT_BEFORE` dependents whose owner
+is no longer listed are removed from that owner. Both are plain `rm_dep` calls,
+so they stay in the "cannot fail" phase.
+
+### Reproducing it
+
+A `bgprocess` whose `pid-file` never appears stays in `STARTING` indefinitely,
+which makes an ordering link observable from outside:
+
+```
+a: type = bgprocess, command = /bin/sleep 300, pid-file = <dir>/a.pid
+b: type = process,    command = /bin/sleep 300, after = a
+```
+
+1. start `a` (never becomes ready), start `b` -- `b` waits in `STARTING`.
+2. stop `b`, rewrite its description to `after = e`, `dinitctl reload b`.
+3. start `b` again.
+
+Before the fix `b` was still `STARTING` (blocked by the stale link to `a`);
+the reference and the fixed build both report `b` running immediately. Removing
+the option entirely (`after` deleted) behaves the same way.
+
+### A dangling argv on the same path
+
+Turning that reproduction green exposed a second, older bug in the same
+function: `update_command_and_dependencies()` did
+
+```c
+const char **cmd_parts = separate_args(&settings->command, settings->command_offsets);
+base_process_service_set_command(service, &settings->command, cmd_parts);
+...
+free(cmd_parts);
+```
+
+but `base_process_service_set_command()` takes ownership of the array (it becomes
+`bps->exec_arg_parts`). The free left the record pointing at released memory, so
+the next start of the service -- after any reload that changed the command, or
+just reloaded it -- forked a child that died with `SIGSEGV` before `exec`:
+
+```
+[STOPPD] b
+dinit: Service b terminated due to signal 11
+```
+
+The fix is to drop the `free()` and let the record own the array; the string
+itself is already re-initialised by `set_command()`.
+
+### Coverage
+
+`tests/run5.sh` (5 differential cases): `after` replaced, `after` removed,
+`before` replaced, the same reload repeated three times, and swapping the two
+targets in one reload. Against the pre-fix build 3 of the 5 fail, which is what
+makes them worth keeping; `before` has no externally visible effect here because
+an ordering link never forces the target to start, so that case is a regression
+guard rather than a reproduction.
+
+One known divergence surfaced while doing this: the reload path loads the
+`before`/`after` target records and keeps them in the set, so `dinitctl list`
+shows them (as `STOPPED`) where the reference does not. It does not change any
+state transition, and the tests filter it out.

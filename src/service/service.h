@@ -141,6 +141,7 @@ struct service_record {
 
     /* State. */
     bool run_once;   /* scripted: start command succeeded once; do not run it again */
+    bool chain_to_issued;  /* chain-to target already started from the exit path */
     service_state_t service_state;
     service_state_t desired_state;
 

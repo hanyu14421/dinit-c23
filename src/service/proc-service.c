@@ -2099,6 +2099,7 @@ void process_service_exec_succeeded(process_service_t *ps)
 void process_service_handle_unexpected_termination(process_service_t *ps)
 {
     base_process_service_t *bps = &ps->base;
+
     bps->base.stop_reason = SRD_TERMINATED;
 
     if (bps->base.failure_conditions == FC_PROCESS_TERMINATES) {
@@ -2120,6 +2121,28 @@ void process_service_handle_unexpected_termination(process_service_t *ps)
 
     if (!process_service_check_restart(ps)) {
         service_record_set_target_state(&bps->base, SS_STOPPED);
+    }
+
+    /* Honour chain-to before the stop propagates. Doing it afterwards lets a
+     * dependency shared with the new target be torn down and re-executed
+     * (upstream issue #603). */
+    if (bps->base.auto_restart == ARM_NEVER && !bps->base.chain_to_issued
+            && bps->base.start_on_completion != nullptr
+            && bps->base.start_on_completion[0] != '\0'
+            && (bps->base.onstart_flags.always_chain
+                    || (bps->base.vtable->did_exit_clean != nullptr
+                            && bps->base.vtable->did_exit_clean(&bps->base)))
+            && !service_set_is_shutting_down(bps->base.services)) {
+        bps->base.chain_to_issued = true;
+        service_record_t *chain_to = service_set_load_service(bps->base.services,
+                bps->base.start_on_completion);
+        if (chain_to != nullptr) {
+            service_record_start(chain_to);
+        }
+        else {
+            log_parts(DLOG_ERROR, "Couldn't chain to service ",
+                    bps->base.start_on_completion, ": couldn't load", nullptr);
+        }
     }
 
     bps->base.force_stop = true;

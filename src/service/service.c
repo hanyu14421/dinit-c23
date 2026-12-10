@@ -1465,7 +1465,7 @@ void service_record_stopped(service_record_t *svc)
     if (!svc->start_failed) {
         log_service_stopped(svc->service_name);
 
-        if ((svc->onstart_flags.always_chain
+        if (!svc->chain_to_issued && (svc->onstart_flags.always_chain
                         || (did_finish(svc->stop_reason) && !will_restart
                                 && svc->vtable->did_exit_clean != nullptr
                                 && svc->vtable->did_exit_clean(svc)))

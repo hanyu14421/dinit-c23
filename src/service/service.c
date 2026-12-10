@@ -1800,22 +1800,82 @@ static placeholder_service_t *create_placeholder(service_set_t *sset, const char
         return nullptr;
     }
     placeholder_service_init(ph, sset, name);
+
+    /* service_set_add_service() cannot fail loudly (it is void), so verify that the
+     * record really entered the set: a placeholder the set does not track would never
+     * be found again nor freed, and would keep pointing at migrated dependencies. */
+    size_t before = sset->records_count;
     service_set_add_service(sset, &ph->base);
+    if (sset->records_count == before) {
+        log_simple(DLOG_ERROR, "Out of memory adding placeholder to service set");
+        service_record_destroy_record(&ph->base);
+        return nullptr;
+    }
     return ph;
 }
 
-void service_set_unload_service(service_set_t *sset, service_record_t *svc)
+bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
 {
-    placeholder_service_t *placeholder = nullptr;
+    /* Everything needed to move the ordering links is allocated up front, before
+     * any link is touched. If an allocation fails, the dependency graph is left
+     * exactly as it was rather than half migrated. */
+    size_t n_after = 0;
+    size_t n_before = 0;
+    for (size_t i = 0; i < svc->dependents_count; i++) {
+        if (svc->dependents[i]->dep_type == DT_AFTER) {
+            n_after++;
+        }
+    }
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        if (svc->depends_on[i]->dep_type == DT_BEFORE) {
+            n_before++;
+        }
+    }
 
     process_service_t *consumer = service_record_get_log_consumer(svc);
-    if (consumer != nullptr) {
+    placeholder_service_t *placeholder = nullptr;
+    service_dep_t **new_deps = nullptr;
+
+    if (consumer != nullptr || n_after > 0 || n_before > 0) {
         placeholder = create_placeholder(sset, service_record_get_name(svc));
         if (placeholder == nullptr) {
             log_simple(DLOG_ERROR, "Out of memory creating placeholder during unload");
-            return;
+            return false;
         }
 
+        bool ok = true;
+        if (n_after > 0) {
+            ok = ensure_dependent_capacity(&placeholder->base,
+                    placeholder->base.dependents_count + n_after);
+        }
+        if (ok && n_before > 0) {
+            ok = ensure_dep_capacity(&placeholder->base,
+                    placeholder->base.depends_on_count + n_before);
+        }
+        if (ok && n_before > 0) {
+            new_deps = (service_dep_t **)calloc(n_before, sizeof(service_dep_t *));
+            ok = new_deps != nullptr;
+            for (size_t k = 0; ok && k < n_before; k++) {
+                new_deps[k] = (service_dep_t *)malloc(sizeof(service_dep_t));
+                ok = new_deps[k] != nullptr;
+            }
+        }
+
+        if (!ok) {
+            log_simple(DLOG_ERROR, "Out of memory moving dependencies during unload");
+            if (new_deps != nullptr) {
+                for (size_t k = 0; k < n_before; k++) {
+                    free(new_deps[k]);
+                }
+                free(new_deps);
+            }
+            service_set_remove_service(sset, &placeholder->base);
+            service_record_destroy_record(&placeholder->base);
+            return false;
+        }
+    }
+
+    if (consumer != nullptr) {
         int read_fd = -1;
         int write_fd = -1;
         if (svc->vtable && svc->vtable->transfer_output_pipe) {
@@ -1829,29 +1889,13 @@ void service_set_unload_service(service_set_t *sset, service_record_t *svc)
         /* The consumer must now read from the placeholder, which owns the pipe until the
          * service is loaded again. */
         process_service_set_consumer_for(consumer, &placeholder->base);
-        /* TODO: process_service_set_consumer_for(consumer, &placeholder->base)
-         * needs proc-service API not yet converted. */
     }
 
-    /* Move AFTER dependents to placeholder. */
+    /* Move AFTER dependents to the placeholder; capacity is already reserved. */
     for (size_t i = 0; i < svc->dependents_count; ) {
         service_dep_t *dept = svc->dependents[i];
         if (dept->dep_type == DT_AFTER) {
-            if (placeholder == nullptr) {
-                placeholder = create_placeholder(sset, service_record_get_name(svc));
-                if (placeholder == nullptr) {
-                    log_simple(DLOG_ERROR, "Out of memory creating placeholder during unload");
-                    return;
-                }
-            }
-
             dept->to = &placeholder->base;
-
-            if (!ensure_dependent_capacity(&placeholder->base,
-                        placeholder->base.dependents_count + 1)) {
-                log_simple(DLOG_ERROR, "Out of memory moving dependents to placeholder");
-                return;
-            }
             placeholder->base.dependents[placeholder->base.dependents_count++] = dept;
 
             memmove(&svc->dependents[i], &svc->dependents[i + 1],
@@ -1862,31 +1906,14 @@ void service_set_unload_service(service_set_t *sset, service_record_t *svc)
         i++;
     }
 
-    /* Move BEFORE dependencies to placeholder. */
+    /* Move BEFORE dependencies to the placeholder, consuming the pre-allocated copies. */
+    size_t next_new_dep = 0;
     for (size_t i = 0; i < svc->depends_on_count; ) {
         service_dep_t *dep = svc->depends_on[i];
         if (dep->dep_type == DT_BEFORE) {
-            if (placeholder == nullptr) {
-                placeholder = create_placeholder(sset, service_record_get_name(svc));
-                if (placeholder == nullptr) {
-                    log_simple(DLOG_ERROR, "Out of memory creating placeholder during unload");
-                    return;
-                }
-            }
-
-            if (!ensure_dep_capacity(&placeholder->base,
-                        placeholder->base.depends_on_count + 1)) {
-                log_simple(DLOG_ERROR, "Out of memory moving dependencies to placeholder");
-                return;
-            }
-
             /* Copy the dependency into the placeholder and repoint the target's
              * dependents entry to the new dependency object. */
-            service_dep_t *new_dep = (service_dep_t *)malloc(sizeof(service_dep_t));
-            if (new_dep == nullptr) {
-                log_simple(DLOG_ERROR, "Out of memory moving dependencies to placeholder");
-                return;
-            }
+            service_dep_t *new_dep = new_deps[next_new_dep++];
             *new_dep = *dep;
             new_dep->from = &placeholder->base;
             placeholder->base.depends_on[placeholder->base.depends_on_count++] = new_dep;
@@ -1906,10 +1933,12 @@ void service_set_unload_service(service_set_t *sset, service_record_t *svc)
         }
         i++;
     }
+    free(new_deps);
 
     service_record_prepare_for_unload(svc);
     service_set_remove_service(sset, svc);
     service_record_destroy_record(svc);
+    return true;
 }
 
 /*

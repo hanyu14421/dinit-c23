@@ -1405,11 +1405,31 @@ static bool process_unload_service(control_conn_t *conn)
         return true;
     }
 
-    /* Drop all handles for this service.  The handles must not be released
-     * here: unloading destroys the record, and releasing it first would free it
-     * out from under service_set_unload_service(). */
+    /* Detach the listener first: the record is still alive at this point, and it is
+     * destroyed by a successful unload. */
+    service_record_remove_listener(service, &conn->service_listener);
+
+    if (!service_set_unload_service(conn->services, service)) {
+        /* The unload left the dependency graph untouched. Restore the listener and
+         * report the failure, rather than acknowledging an unload that did not
+         * happen (the client would then hold handles to a service still in the set). */
+        service_record_add_listener(service, &conn->service_listener);
+
+        char nak[1] = { (char)CP_RPLY_NAK };
+        if (!queue_packet_copy(conn, nak, 1)) {
+            return false;
+        }
+        cpbuffer_consume(&conn->rbuf, pkt_size);
+        conn->chklen = 0;
+        return true;
+    }
+
+    /* The record has been destroyed; drop all handles for it.  The handles must not
+     * be released here.  The service pointers are dangling now, so they are compared
+     * as integers rather than dereferenced. */
+    const uintptr_t gone = (uintptr_t)service;
     for (size_t i = 0; i < conn->service_keys_count; ) {
-        if (conn->service_keys[i].service == service) {
+        if ((uintptr_t)conn->service_keys[i].service == gone) {
             conn->service_keys[i] = conn->service_keys[--conn->service_keys_count];
         }
         else {
@@ -1417,16 +1437,13 @@ static bool process_unload_service(control_conn_t *conn)
         }
     }
     for (size_t i = 0; i < conn->key_services_count; ) {
-        if (conn->key_services[i].service == service) {
+        if ((uintptr_t)conn->key_services[i].service == gone) {
             conn->key_services[i] = conn->key_services[--conn->key_services_count];
         }
         else {
             i++;
         }
     }
-    service_record_remove_listener(service, &conn->service_listener);
-
-    service_set_unload_service(conn->services, service);
 
     cpbuffer_consume(&conn->rbuf, pkt_size);
     conn->chklen = 0;

@@ -654,7 +654,7 @@ void service_set_add_service(service_set_t *sset, service_record_t *svc);
 void service_set_remove_service(service_set_t *sset, service_record_t *svc);
 void service_set_replace_service(service_set_t *sset, service_record_t *orig,
         service_record_t *replacement);
-void service_set_unload_service(service_set_t *sset, service_record_t *svc);
+bool service_set_unload_service(service_set_t *sset, service_record_t *svc);
 void service_set_list_services(service_set_t *sset, service_record_t ***out_records, size_t *out_count);
 void service_set_add_prop_queue(service_set_t *sset, service_record_t *service);
 void service_set_add_transition_queue(service_set_t *sset, service_record_t *service);

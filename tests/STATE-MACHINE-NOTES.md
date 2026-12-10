@@ -140,3 +140,38 @@ process service.
 
 Neither loop grows. The one-fd difference between the two binaries is present
 from start-up (console handling) and does not change across a run.
+
+## Unload: allocation failure must leave the graph intact
+
+The reference builds the placeholder with a `unique_ptr` and calls `add_service()`,
+which can throw; `unload_service()` is therefore all-or-nothing, and the control
+channel would see an exception rather than a false success. The port is written in
+C and used to report success unconditionally, so the three places below were
+hardened.
+
+1. `create_placeholder()` returned the record even when `service_set_add_service()`
+   (void) had failed to grow the set, leaving a placeholder known to nobody: never
+   found by name, never freed, yet already the target of migrated links. It now
+   checks that `records_count` actually advanced and destroys the record otherwise.
+
+2. `service_set_unload_service()` wrote `dept->to = &placeholder->base` *before*
+   `ensure_dependent_capacity()`, so an allocation failure left three disagreeing
+   views of the same link (the old record still lists it, `dept->to` already points
+   at the placeholder, the placeholder does not contain it), and any links moved
+   earlier in the loop stayed moved. All the work that can fail -- the two capacity
+   reservations and the `service_dep_t` copies for the BEFORE side -- is now done up
+   front; only then is the first link touched. On failure the placeholder is removed
+   from the set and destroyed, and the graph is exactly as before.
+
+3. `process_unload_service()` dropped the client handles and then acknowledged
+   unconditionally. It now calls the unload first and answers NAK (restoring the
+   service listener) when it fails; the handle table and the ACK follow only on
+   success. Handles are matched by integer value, since the service pointer is
+   dangling by then.
+
+The success path is unchanged: `unload` after `stop` succeeds, `list` no longer
+shows the service, and a later `start` reloads it. Verified with a service that
+another service references through `after` (the placeholder path) -- identical
+output to the reference. The allocation-failure branches themselves are argued from
+the code, not triggered: there is no fault-injection harness here, and a `malloc`
+failing inside dinit is close to the reference's `std::terminate` in outcome.

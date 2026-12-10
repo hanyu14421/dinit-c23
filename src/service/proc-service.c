@@ -1459,7 +1459,7 @@ bool base_process_service_bring_up(service_record_t *svc)
     }
 
     bool start_success;
-    if (bps->base.in_auto_restart) {
+    if (bps->base.start_kind == SVC_START_AUTO_RESTART) {
         start_success = base_process_service_restart_ps_process(bps);
         if (!start_success) {
             if (bps->base.stop_reason == SRD_NORMAL) {

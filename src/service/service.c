@@ -365,7 +365,12 @@ static const struct service_state_transition service_state_transitions[] = {
     { SS_STARTED,  SS_STARTED  },   /* idempotent */
     { SS_STOPPING, SS_STOPPED  },   /* reached stopped */
     { SS_STOPPING, SS_STOPPING },   /* idempotent, and the prepared_by mask */
-    { SS_STOPPING, SS_STARTING },   /* auto restart after stop */
+    /* Leaving SS_STOPPING for SS_STARTING has three distinct sources, which
+     * start_kind distinguishes: an automatic restart after an exit
+     * (SVC_START_AUTO_RESTART), an explicit restart (SVC_START_USER_RESTART),
+     * and a start that lands during stopping and cancels it before the
+     * process is gone (SVC_START_NORMAL). All three are legal. */
+    { SS_STOPPING, SS_STARTING },
 };
 
 void service_set_state(service_record_t *svc, service_state_t new_state)
@@ -1105,7 +1110,7 @@ static void service_record_initiate_start(service_record_t *svc)
     if (svc->service_state == SS_STOPPING
             && (svc->stop_reason == SRD_TERMINATED || svc->stop_reason == SRD_TERMINATED_FAILED)
             && !svc->start_failed) {
-        svc->in_auto_restart = true;
+        svc->start_kind = SVC_START_AUTO_RESTART;
     }
 
     svc->start_failed = false;
@@ -1310,8 +1315,7 @@ void service_record_do_stop(service_record_t *svc, bool with_restart)
         return;
     }
 
-    svc->in_auto_restart = false;
-    svc->in_user_restart = false;
+    svc->start_kind = SVC_START_NORMAL;
 
     bool do_auto_restart = false;
     if (svc->desired_state == SS_STARTED) {
@@ -1416,7 +1420,7 @@ static bool service_record_stop_dependents(service_record_t *svc, bool keep_soft
                                 || !service_record_is_fundamentally_stopped(dep_from))) {
                     if (restart_deps) {
                         dep_from->stop_reason = SRD_DEPRESTART;
-                        dep_from->in_user_restart = restart_deps;
+                        dep_from->start_kind = SVC_START_USER_RESTART;
                     }
                     else {
                         bool did_fail = svc->stop_reason == SRD_FAILED
@@ -1617,7 +1621,7 @@ void service_record_do_propagation(service_record_t *svc)
 
     if (svc->prop_stop) {
         svc->prop_stop = false;
-        service_record_do_stop(svc, svc->in_user_restart);
+        service_record_do_stop(svc, svc->start_kind == SVC_START_USER_RESTART);
     }
 
     if (svc->prop_pin_dpt) {

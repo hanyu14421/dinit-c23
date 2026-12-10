@@ -182,8 +182,7 @@ struct service_record {
     bool start_failed : 1;
     bool start_skipped : 1;
 
-    bool in_auto_restart : 1;
-    bool in_user_restart : 1;
+    service_start_kind_t start_kind;  /* why the current/last start happened */
 
     bool is_loading : 1;
 

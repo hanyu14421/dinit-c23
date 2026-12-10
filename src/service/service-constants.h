@@ -157,6 +157,17 @@ typedef enum log_type_id {
     LT_PIPE     /* pipe to another process (service) */
 } log_type_id_t;
 
+/* Why a start is happening. This replaces the former in_auto_restart /
+ * in_user_restart boolean pair: the three cases are mutually exclusive, and
+ * carrying them as one value makes that explicit. The kind is meaningful for
+ * the STOPPING -> STARTING transition, where it records that the start is a
+ * restart rather than a fresh request. */
+typedef enum service_start_kind {
+    SVC_START_NORMAL = 0,     /* fresh start, requested by a user or a dependency */
+    SVC_START_AUTO_RESTART,   /* the service exited by itself and is being restarted */
+    SVC_START_USER_RESTART,   /* a restart was requested explicitly */
+} service_start_kind_t;
+
 typedef enum auto_restart_mode {
     ARM_NEVER,      /* Never automatically restart */
     ARM_ALWAYS,     /* Always restart */

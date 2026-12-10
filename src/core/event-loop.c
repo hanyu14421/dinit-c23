@@ -503,7 +503,7 @@ dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, uns
     e->user = user;
 
     struct epoll_event ev = {0};
-    ev.events = EPOLLET;
+    ev.events = 0;
     if (events & DINIT_EV_READ) ev.events |= EPOLLIN;
     if (events & DINIT_EV_WRITE) ev.events |= EPOLLOUT;
     ev.data.u32 = ((unsigned)fd << 16) | ((unsigned)id & 0xffffu);
@@ -550,7 +550,7 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
     if (!e) return;
 
     struct epoll_event ev = {0};
-    ev.events = EPOLLET;
+    ev.events = 0;
     if (events & DINIT_EV_READ) ev.events |= EPOLLIN;
     if (events & DINIT_EV_WRITE) ev.events |= EPOLLOUT;
     ev.data.u32 = ((unsigned)e->fd << 16) | ((unsigned)e->id & 0xffffu);

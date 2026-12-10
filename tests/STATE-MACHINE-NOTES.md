@@ -95,6 +95,14 @@ between runs.
 
 ## Concurrent control connections (fixed)
 
+Update: the root cause was one level lower. The event loop registered every
+fd with EPOLLET, while upstream (dasynq) uses level-triggered. Under edge
+triggering, every callback that performs a single read is a latent event
+loss: control connections, log output pipes, readiness fds, child status
+pipes, console input and the shutdown helper pipes. The accept-queue fix
+above was correct but only cured one instance. The loop now registers without
+EPOLLET, which restores upstream semantics and removes the whole class.
+
 Ten dinitctl clients issuing stop in parallel wedged the control channel: the
 daemon stayed alive and idle in epoll_wait, `dinitctl list` hung, and only two
 of the ten services had stopped.

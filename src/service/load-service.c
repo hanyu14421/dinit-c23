@@ -1475,6 +1475,7 @@ typedef struct daemon_settings {
     auto_restart_mode_t auto_restart;
     failure_conditions_t failure_conditions;
     bool smooth_recovery;
+    bool run_once;
 
     char *socket_path;
     int socket_perms;
@@ -2035,6 +2036,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             report_parse_error(position, service_name,
                     "restart must be one of: \"yes\", \"true\", \"no\", \"false\" or \"on-failure\"");
     }
+    else if (strcmp(setting, "run-once") == 0) {
+        const char *v = ha_string_cstr(&val);
+        s->run_once = (*v == 'y' || *v == 'Y' || *v == '1' || strcmp(v, "true") == 0);
+    }
     else if (strcmp(setting, "smooth-recovery") == 0) {
         const char *v = ha_string_cstr(&val);
         s->smooth_recovery = (*v == 'y' || *v == 'Y' || *v == '1' || strcmp(v, "true") == 0);
@@ -2479,6 +2484,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
 
     rval->auto_restart = settings->auto_restart;
     rval->smooth_recovery = settings->smooth_recovery;
+    rval->run_once = settings->run_once;
     rval->onstart_flags = settings->onstart_flags;
     rval->term_signal = settings->term_signal;
     rval->failure_conditions = settings->failure_conditions;

@@ -235,6 +235,7 @@ extern const service_record_vtable_t bgproc_service_vtable;
 struct scripted_service {
     base_process_service_t base;
     bool interrupting_start;
+    bool has_run;
 };
 
 void scripted_service_init(scripted_service_t *ss, service_set_t *sset, const char *name,

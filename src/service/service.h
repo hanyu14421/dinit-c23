@@ -140,6 +140,7 @@ struct service_record {
     service_type_t record_type;
 
     /* State. */
+    bool run_once;   /* scripted: start command succeeded once; do not run it again */
     service_state_t service_state;
     service_state_t desired_state;
 

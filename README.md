@@ -109,6 +109,11 @@ disagreed with), and the remaining known differences.
   progress sends `SIGKILL` to whatever is still running, so `^C` twice ends a
   shutdown that a stuck service would otherwise hold for its full
   `stop-timeout`. Upstream lists this as an open item in its `TODO`.
+- **New setting `run-once`** (scripted services only, upstream has no
+  equivalent): once the start command has succeeded, later start requests
+  report success without running it again. Meant for operations that cannot be
+  undone, such as mounting a filesystem. Defaults to off, so service
+  descriptions that do not use it behave exactly as upstream.
 - PID 1 keeps one fewer `timerfd` than upstream (7 vs. 8 file descriptors at
   steady state). Not a leak — nothing grows under churn — but upstream's event
   loop reserves a second timer descriptor that this one does not.

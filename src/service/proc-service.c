@@ -2823,6 +2823,7 @@ void scripted_service_init(scripted_service_t *ss, service_set_t *sset, const ch
             depends_p, depends_count);
     ss->base.base.vtable = &scripted_service_vtable;
     ss->interrupting_start = false;
+    ss->has_run = false;
 }
 
 void scripted_service_destroy(scripted_service_t *ss)
@@ -2904,6 +2905,7 @@ void scripted_service_handle_exit_status(scripted_service_t *ss)
     }
     else {
         if (proc_status_did_exit_clean(&bps->exit_status)) {
+            ss->has_run = true;
             service_record_started(&bps->base);
         }
         else if (was_signalled
@@ -3011,8 +3013,22 @@ const service_record_vtable_t bgproc_service_vtable = {
     .did_exit_clean = base_process_service_did_exit_clean,
 };
 
+/* run-once: a start command that succeeded once is not run a second time.
+ * Intended for operations that cannot be undone, such as mounting a
+ * filesystem, which must not execute twice across a stop/start cycle. */
+static bool scripted_service_bring_up(service_record_t *svc)
+{
+    scripted_service_t *ss = (scripted_service_t *)svc;
+    if (svc->run_once && ss->has_run) {
+        service_record_set_state(svc, SS_STARTING);
+        service_record_started(svc);
+        return true;
+    }
+    return base_process_service_bring_up(svc);
+}
+
 const service_record_vtable_t scripted_service_vtable = {
-    .bring_up = base_process_service_bring_up,
+    .bring_up = scripted_service_bring_up,
     .bring_down = scripted_service_bring_down,
     .can_interrupt_start = base_process_service_can_interrupt_start,
     .issue_start_interrupt = scripted_service_issue_start_interrupt,

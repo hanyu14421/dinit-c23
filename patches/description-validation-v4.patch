@@ -1,0 +1,321 @@
+diff --git a/src/service/load-service.c b/src/service/load-service.c
+index 0c0add2..01c06d8 100644
+--- a/src/service/load-service.c
++++ b/src/service/load-service.c
+@@ -92,6 +92,11 @@ unsigned load_service_description_errors(void)
+ /* Optional hook used by dinit-check to print each problem as it is found. */
+ static const char *current_service_name;
+ 
++typedef struct desc_error {
++    char *msg;
++    bool load_failure;
++} desc_error_t;
++
+ static load_report_fn report_hook;
+ static void *report_hook_ctx;
+ 
+@@ -1056,8 +1061,11 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
+                     if (fds.file_fd < 0) {
+                         int err = -fds.file_fd;
+                         if (!is_include_opt || err != ENOENT) {
+-                            log_fmt_unknown(DLOG_ERROR, "Service '%s': %s: cannot open: %s",
+-                                    name, include_name, strerror(err));
++                            /* Must go through report_parse_error(): logging this left the error
++                             * counter untouched, so dinit-check answered "No problems found"
++                             * for a description the daemon could not load. */
++                            report_parse_error(input_pos, name, "%s: cannot open: %s",
++                                    include_name, strerror(err));
+                         }
+                     }
+                     else {
+@@ -1463,6 +1471,7 @@ typedef struct daemon_settings {
+ 
+     log_type_id_t log_type;
+     bool log_type_set;
++    bool any_setting_seen;        /* false for an empty or comment-only description */
+     char *logfile;
+     int logfile_perms;
+     uid_t logfile_uid;
+@@ -1665,24 +1674,35 @@ static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency
+  * process_service_line - parses one line of a service description.
+  * -------------------------------------------------------------------------- */
+ 
+-static void handle_log_type(daemon_settings_t *s, const char *val)
++static void handle_log_type(daemon_settings_t *s, const char *val, file_pos_ref_t position,
++        const char *service_name)
+ {
+     s->log_type_set = true;
+     if (strcmp(val, "none") == 0) s->log_type = LT_NONE;
+     else if (strcmp(val, "buffer") == 0) s->log_type = LT_BUFFER;
+     else if (strcmp(val, "file") == 0) s->log_type = LT_LOGFILE;
+     else if (strcmp(val, "pipe") == 0) s->log_type = LT_PIPE;
+-    else log_fmt_unknown(DLOG_WARN, "Service '%s': unknown log type '%s'", s->name, val);
++    else
++        /* Upstream: load-service.h:2277. */
++        report_parse_error(position, service_name,
++                "log type must be one of: \"file\", \"buffer\", \"pipe\", or \"none\"");
+ }
+ 
+-static void handle_service_type(daemon_settings_t *s, const char *val)
++static void handle_service_type(daemon_settings_t *s, const char *val, file_pos_ref_t position,
++        const char *service_name)
+ {
+     if (strcmp(val, "process") == 0) s->service_type = ST_PROCESS;
+     else if (strcmp(val, "bgprocess") == 0) s->service_type = ST_BGPROCESS;
+     else if (strcmp(val, "scripted") == 0) s->service_type = ST_SCRIPTED;
+     else if (strcmp(val, "internal") == 0) s->service_type = ST_INTERNAL;
+     else if (strcmp(val, "triggered") == 0) s->service_type = ST_TRIGGERED;
+-    else log_fmt_unknown(DLOG_WARN, "Service '%s': unknown service type '%s'", s->name, val);
++    else
++        /* Upstream: load-service.h:2378. An unrecognised type is a description error, not a
++         * warning: falling back to the default type would silently run the service as
++         * something the author did not ask for. */
++        report_parse_error(position, service_name,
++                "service type must be one of: \"scripted\", \"process\", \"bgprocess\", "
++                "\"internal\" or \"triggered\"");
+ }
+ 
+ static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_op_t op)
+@@ -1784,6 +1804,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
+         return;
+     }
+ 
++    s->any_setting_seen = true;
++
+     if (s->env_only_pass && strcmp(setting, "load-options") != 0
+             && strcmp(setting, "env-file") != 0) {
+         /* Pre-pass: only the settings which define the substitution environment matter
+@@ -1797,15 +1819,21 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
+      * inside read_setting_value(); here it is a separate pass over the finished
+      * value so that the part list stays in sync with the substituted text. */
+     load_set_value_pos(position);
++    unsigned errs_before_subst = load_description_errors;
+     if (s->res_fn != nullptr) {
+         value_var_subst(setting, &val, &parts, s->res_fn, s->res_ctx, s->argval);
+     }
+     else {
+         value_var_subst(setting, &val, &parts, resolve_env_var, &s->settings_envmap, s->argval);
+     }
++    /* A value whose substitution failed must not be acted on: upstream throws at this point,
++     * so no handler ever sees a half-expanded value. Applied to every setting, not just the
++     * one that first exposed the problem. */
++    bool subst_ok = (load_description_errors == errs_before_subst);
++    if (!subst_ok) goto cleanup;
+ 
+     if (strcmp(setting, "type") == 0) {
+-        handle_service_type(s, ha_string_cstr(&val));
++        handle_service_type(s, ha_string_cstr(&val), position, service_name);
+     }
+     else if (strcmp(setting, "command") == 0) {
+         if (op != SO_PLUSASSIGN) {
+@@ -1882,17 +1910,14 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
+             }
+         }
+         else {
+-            /* Upstream throws service_load_exc here, which the daemon reports as
+-             *   <service>: error loading: could not load environment file: <path>: <error> */
++            /* Upstream throws service_load_exc here. Report through report_parse_error() rather
++             * than setting load_first_error by hand: the checker decides whether there were
++             * errors from its report hook, so a hand-rolled message made dinit-check answer
++             * "No problems found" for a description the daemon refuses to load. */
+             int env_errno = errno;
+-            load_description_errors++;
+-            load_error_was_dep = false;
+-            if (load_first_error == nullptr) {
+-                char env_msg[512];
+-                snprintf(env_msg, sizeof(env_msg), "could not load environment file: %s: %s",
+-                        ha_string_cstr(&val), strerror(env_errno != 0 ? env_errno : ENOENT));
+-                load_first_error = strdup(env_msg);
+-            }
++            report_parse_error(position, service_name,
++                    "could not load environment file: %s: %s", ha_string_cstr(&val),
++                    strerror(env_errno != 0 ? env_errno : ENOENT));
+         }
+     }
+     else if (strcmp(setting, "socket-listen") == 0) {
+@@ -1997,7 +2022,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
+         s->consumer_of_name = strdup(ha_string_cstr(&val));
+     }
+     else if (strcmp(setting, "log-type") == 0) {
+-        handle_log_type(s, ha_string_cstr(&val));
++        handle_log_type(s, ha_string_cstr(&val), position, service_name);
+     }
+     else if (strcmp(setting, "logfile") == 0) {
+         free(s->logfile);
+@@ -2378,21 +2403,110 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
+     base_process_service_set_extra_termination_signal(bps, settings->term_signal);
+ }
+ 
++/* --------------------------------------------------------------------------
++ * Description-level validation.
++ *
++ * The daemon and dinit-check each used to decide these rules for themselves, in
++ * create_service_from_settings() and in the checker's finalise_settings(). Two copies of one
++ * rule drift: dinit-check answered "No problems found" for a description the daemon refused
++ * to load. Both sides now ask this function, so a rule can only be wrong in one place.
++ *
++ * `load_failure` marks the errors upstream raises as service_load_exc rather than
++ * service_description_exc; it only affects the control-plane wording, not the verdict.
++ * -------------------------------------------------------------------------- */
++
++static bool settings_are_proc_type(service_type_t t)
++{
++    return t == ST_PROCESS || t == ST_BGPROCESS || t == ST_SCRIPTED;
++}
++
++static desc_error_t *desc_error_add(desc_error_t *list, size_t *count, size_t *cap,
++        bool load_failure, const char *msg)
++{
++    if (*count == *cap) {
++        size_t ncap = *cap == 0 ? 4 : *cap * 2;
++        desc_error_t *nlist = (desc_error_t *)realloc(list, ncap * sizeof(desc_error_t));
++        if (nlist == nullptr) return list;
++        list = nlist;
++        *cap = ncap;
++    }
++    list[*count].msg = strdup(msg);
++    list[*count].load_failure = load_failure;
++    if (list[*count].msg != nullptr) (*count)++;
++    return list;
++}
++
++static size_t validate_daemon_settings(const daemon_settings_t *s, desc_error_t **out)
++{
++    desc_error_t *list = nullptr;
++    size_t count = 0, cap = 0;
++
++    if (!s->any_setting_seen) {
++        /* Deliberate deviation from upstream, which accepts an empty description and then
++         * reports the service as started. "I forgot to write the file" and "I wrote a file
++         * with nothing in it" should not look the same to an operator. */
++        list = desc_error_add(list, &count, &cap, true,
++                "empty service description (no settings)");
++    }
++
++    /* Order matters: the checker prints these before its lint warnings, and operators have
++     * been reading them in this order. */
++    if (settings_are_proc_type(s->service_type) && ha_string_empty(&s->command)) {
++        /* Upstream raises this as a load failure, not a parse error: the file is well formed,
++         * the description is not loadable. dinitctl words the two cases differently. */
++        list = desc_error_add(list, &count, &cap, true, "'command' setting not specified.");
++    }
++    if (s->service_type == ST_BGPROCESS && s->pid_file == nullptr) {
++        /* Upstream: load-service.h:1839. Without a PID file the daemon has no way to track the
++         * process it started, so this is an unloadable description rather than a start-time
++         * failure. */
++        list = desc_error_add(list, &count, &cap, true,
++                "process ID file ('pid-file') not specified for bgprocess service.");
++    }
++
++    *out = list;
++    return count;
++}
++
++static void desc_error_list_free(desc_error_t *list, size_t count)
++{
++    for (size_t i = 0; i < count; i++) free(list[i].msg);
++    free(list);
++}
++
+ static service_record_t *create_service_from_settings(dirload_service_set_t *sset,
+         daemon_settings_t *settings, const char *service_arg)
+ {
+     (void)service_arg;
+     service_record_t *rval = nullptr;
++    unsigned errs_on_entry = load_description_errors;
+ 
+-    if (settings->service_type == ST_PROCESS || settings->service_type == ST_BGPROCESS
+-            || settings->service_type == ST_SCRIPTED) {
+-        if (ha_string_empty(&settings->command)) {
+-            if (load_first_error == nullptr) {
+-                load_first_error = strdup("'command' setting not specified.");
++    /* If parsing already failed, the value a rule would look at may never have been set:
++     * reporting "command not specified" for a command whose substitution failed blames the
++     * wrong thing. Upstream aborts at the first error, so validation never runs either. */
++    desc_error_t *desc_errs = nullptr;
++    size_t desc_n = (load_description_errors == errs_on_entry)
++            ? validate_daemon_settings(settings, &desc_errs) : 0;
++    if (desc_n > 0) {
++        if (load_first_error == nullptr) {
++            load_first_error = strdup(desc_errs[0].msg);
++        }
++        load_description_errors += (unsigned)desc_n;
++        /* Upstream reports a load failure if *any* of the accumulated errors is one, not
++         * just the first: a description can carry both kinds at once. */
++        for (size_t i = 0; i < desc_n; i++) {
++            if (desc_errs[i].load_failure) {
++                load_error_was_dep = true;
++                break;
+             }
+-            load_description_errors++;
+-            return nullptr;
+         }
++        desc_error_list_free(desc_errs, desc_n);
++        return nullptr;
++    }
++    free(desc_errs);
++
++    if (settings->service_type == ST_PROCESS || settings->service_type == ST_BGPROCESS
++            || settings->service_type == ST_SCRIPTED) {
+         if (settings->service_type == ST_BGPROCESS) {
+             bgproc_service_t *bs = (bgproc_service_t *)malloc(sizeof(bgproc_service_t));
+             if (bs == nullptr) return nullptr;
+@@ -3682,6 +3796,8 @@ void check_service_info_free(check_service_info_t *info)
+     free(info->command);
+     free(info->stop_command);
+     free(info->working_dir);
++    for (size_t i = 0; i < info->desc_error_count; i++) free(info->desc_errors[i]);
++    free(info->desc_errors);
+     memset(info, 0, sizeof(*info));
+ }
+ 
+@@ -3768,6 +3884,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
+     settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
+ 
+     /* Second pass: the real parse, reporting every problem as it is found. */
++    unsigned errs_before_parse = load_description_errors;
+     dio_istream_t stream2;
+     dio_istream_init(&stream2);
+     int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
+@@ -3800,6 +3917,24 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
+     out->has_working_dir = settings.working_dir != nullptr;
+     out->has_run_as = settings.run_as_uid != (uid_t)-1 || settings.run_as_gid != (gid_t)-1;
+     out->has_socket_listen = settings.socket_path != nullptr;
++    out->has_pid_file = settings.pid_file != nullptr;
++
++    /* See the daemon-side comment: a value that failed substitution must not also be reported
++     * as a missing setting. */
++    desc_error_t *desc_errs = nullptr;
++    size_t desc_n = (load_description_errors == errs_before_parse)
++            ? validate_daemon_settings(&settings, &desc_errs) : 0;
++    if (desc_n > 0) {
++        out->desc_errors = calloc(desc_n, sizeof(char *));
++        if (out->desc_errors != nullptr) {
++            for (size_t i = 0; i < desc_n; i++) {
++                out->desc_errors[i] = desc_errs[i].msg;
++                desc_errs[i].msg = nullptr;   /* ownership moves to the caller */
++            }
++            out->desc_error_count = desc_n;
++        }
++    }
++    desc_error_list_free(desc_errs, desc_n);
+ 
+     size_t ncmd = ha_string_length(&settings.command);
+     out->has_command = ncmd > 0;
+@@ -3843,13 +3978,13 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
+     daemon_settings_free(&settings);
+     if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
+ 
++    free(argval);
++    return CHECK_LOAD_OK;
++}
+ 
+ int load_service_for_check(const service_dir_pathlist_t *dirs, const char *fullname,
+         const char *service_arg, check_service_info_t *out)
+ {
+     /* Default variable resolution: the service's own environment (including inherited values). */
+     return load_service_for_check_res(dirs, fullname, service_arg, NULL, NULL, out);
+-}
+-    free(argval);
+-    return CHECK_LOAD_OK;
+ }

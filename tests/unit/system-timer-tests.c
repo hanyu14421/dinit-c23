@@ -8,7 +8,7 @@
  * that: the descriptor budget (two timerfds, permanently) and the fact that the realtime
  * queue actually works when something arms it.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #ifndef _GNU_SOURCE

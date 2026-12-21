@@ -1,3 +1,8 @@
+/* Translated from dinit's C++ unit test suite (upstream src/tests/state-tests.cc).
+ * Upstream: Copyright (c) 2017-2024 The dinit authors, Apache License 2.0.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* state-tests.c - white-box port of the upstream C++ service state-machine tests.
  *
  * Upstream ships these as src/tests/tests.cc (47 cases). They drive service_record and

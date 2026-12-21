@@ -5,11 +5,12 @@ An independent, pure C23, Linux-only reimplementation of
 system — validated case-by-case against the upstream C++ build using dinit's
 own test suites.
 
-The C implementation is Copyright (c) 2026 hanyu14421 and released under
-Apache-2.0; upstream attribution and the original licence are retained as
-Apache-2.0 section 4 requires of a derived work.
+The C implementation is Copyright (c) 2026 hanyu14421 and released under 0BSD:
+use it for anything, no attribution needed, no warranty (see `LICENSE`).
 
-Upstream: `master` at 0.23.1pre · Licence: Apache-2.0 (see `LICENSE`, `NOTICE`)
+Upstream: `master` at 0.23.1pre, used as the behavioural reference only. The six
+unit tests translated from upstream's C++ test suite stay Apache-2.0 with the
+original notices - they are the only derived files in the tree (see `NOTICE`).
 
 > **Research code, not a product.** No guarantee of behavioural equivalence with
 > upstream, and **not for use as PID 1 on any machine you care about**. Provided

@@ -4,7 +4,7 @@
  * "deliver" file descriptor, child and timer events on demand instead, so this file provides
  * the same dinit_event_loop_* API backed by simple tables plus hooks for the tests.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #ifndef _GNU_SOURCE

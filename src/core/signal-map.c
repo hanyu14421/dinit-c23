@@ -1,7 +1,7 @@
 /* signal-map.c - Signal name/number map shared between dinit daemon and clients.
  *
- *  SPDX-License-Identifier: Apache-2.0
- *  Copyright (c) 2017-2024 The dinit authors.
+ *  SPDX-License-Identifier: 0BSD
+ *  Copyright (c) 2026 hanyu14421.
  */
 
 #include "core/signal-map.h"

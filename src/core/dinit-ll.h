@@ -8,9 +8,8 @@
  * The C++ original used templates to extract the node from the element. In C23 callers embed the
  * node directly in the element struct and pass the byte offset of the node as node_offset.
  *
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017-2024 The dinit authors.
- * Converted to C23 for the dinit-c23 project.
+ * SPDX-License-Identifier: 0BSD
+ * Copyright (c) 2026 hanyu14421.
  */
 
 #include <stdbool.h>

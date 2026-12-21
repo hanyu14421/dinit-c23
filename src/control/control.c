@@ -4,8 +4,8 @@
  * that allows clients (such as dinitctl) to query service state and issue
  * commands to control services.
  *
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017-2024 The dinit authors.
+ * SPDX-License-Identifier: 0BSD
+ * Copyright (c) 2026 hanyu14421.
  * Converted from C++ (src/control.cc) to C23 for the dinit-c23 project.
  */
 

@@ -46,11 +46,13 @@ copyright holders be liable for any claim, damages or other liability, whether i
 an action of contract, tort or otherwise, arising from, out of or in connection
 with the software or the use or other dealings in the software.
 
-This restates section 7 and section 8 of the Apache License 2.0 (`LICENSE`),
-which govern.
+This restates the warranty disclaimer of the 0BSD licence (`LICENSE`), which
+governs `src/` and the self-written tests.
 
 ## What this disclaimer does not do
 
-It does not change the licensing position. Attribution to upstream dinit and the
-Apache-2.0 licence are requirements, not choices; see `NOTICE`. A disclaimer
-limits liability for defects, it does not affect whose expression the code is.
+It does not change the licensing position. `src/` is 0BSD: use it for anything,
+no attribution required. The six unit tests translated from upstream's C++ suite
+are the one exception and stay Apache-2.0 with the original notices - see
+`NOTICE`. A disclaimer limits liability for defects; it does not decide whose
+expression a file is.

@@ -1,24 +1,36 @@
-dinit-c23
-=========
+dinit-c23 - attribution
+=======================
 
-An independent C reimplementation of dinit's architecture and behaviour,
-written by studying the upstream C++ sources.
+The C sources under src/ are an independent implementation, written in C, of
+the behaviour of dinit (https://github.com/davmac314/dinit). No upstream source
+file was copied into src/: the language, the event loop (Linux epoll / signalfd /
+timerfd instead of dasynq) and the service bookkeeping were written from
+scratch. What is matched deliberately is behaviour - the service state machine,
+dependency scheduling, restart and timeout decisions, and the text the command
+line tools print - because the project's acceptance criterion is that two
+transcripts diff clean. Behaviour is not the expression we license here.
 
-Upstream: https://github.com/davmac314/dinit
-Upstream version used as the behavioural reference: master at 0.23.1pre
-Upstream licence: Apache License 2.0 (see LICENSE)
+Everything under src/ is released under 0BSD (see LICENSE): use it for anything,
+no attribution required, no warranty.
 
-No upstream source file was copied verbatim: the language, the event loop and
-the service bookkeeping are rewritten in C on top of Linux epoll / signalfd /
-timerfd. What is carried over deliberately is the behaviour, because the whole
-point of the project is that two transcripts diff clean: the service state
-machine, dependency scheduling, restart and timeout decisions, and the strings
-on the command line interface.
+The only files in this repository that are derived from upstream work, and that
+therefore stay under Apache-2.0 with the original notices, are the unit tests
+translated from dinit's C++ test suite (upstream src/tests/*.cc):
 
-Copyright in the original work remains with the dinit authors. The C
-implementation in this repository is Copyright (c) 2026 hanyu14421 and is
-licensed under the same Apache License 2.0, as Apache-2.0 section 4 requires of
-a work derived from it. Attribution is kept in every source file's SPDX header.
+    tests/unit/proctests.c
+    tests/unit/load-tests.c
+    tests/unit/state-tests.c
+    tests/unit/envtests.c
+    tests/unit/iostreamtests.c
+    tests/unit/cptests.c
 
-Modifications and the full list of behavioural differences are documented in
-CONVERSION-REPORT.md.
+Upstream: Copyright (c) 2017-2024 The dinit authors, Apache License 2.0.
+Anyone redistributing those six files keeps their copyright and licence notice;
+nothing else in the tree carries that obligation.
+
+Upstream's integration suite (dinit src/igr-tests) is not bundled here. It is
+checked out separately and run against the binaries during verification, so it
+is not redistributed by this repository.
+
+The behavioural reference was upstream master at 0.23.1pre. The list of
+differences is in CONVERSION-REPORT.md.

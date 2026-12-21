@@ -1,3 +1,8 @@
+/* Translated from dinit's C++ unit test suite (upstream src/tests/envtests.cc).
+ * Upstream: Copyright (c) 2017-2024 The dinit authors, Apache License 2.0.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* envtests.c - unit tests for the environment object.
  *
  * Ported from upstream src/tests/envtests.cc (test_env_1, test_env_2). Those tests exercise the

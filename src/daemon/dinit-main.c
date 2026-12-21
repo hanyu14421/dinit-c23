@@ -1,6 +1,6 @@
 /* Dinit entry point - C23 conversion.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #include <stdio.h>

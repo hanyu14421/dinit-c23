@@ -5,7 +5,7 @@
  * last newline is dropped, and a marker records where output was lost; draining then emits a
  * notice at that point instead of silently concatenating unrelated lines.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 #ifndef DINIT_SUBPROC_BUFFER_H
 #define DINIT_SUBPROC_BUFFER_H

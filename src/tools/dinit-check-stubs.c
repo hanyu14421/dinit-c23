@@ -3,7 +3,7 @@
  * dinit-check only parses service descriptions and never starts services,
  * so these symbols are never actually called at runtime.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #include <stdbool.h>

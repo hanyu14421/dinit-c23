@@ -1,6 +1,6 @@
 /* subproc-buffer.c - see subproc-buffer.h.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #include <stdbool.h>

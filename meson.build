@@ -1,6 +1,6 @@
 project('dinit-c23', 'c',
   version : '0.23.1pre',
-  license : 'Apache-2.0',
+  license : '0BSD',
   meson_version : '>=0.60.0',
   default_options : [
     'c_std=c18',

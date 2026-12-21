@@ -6,7 +6,7 @@
  * sifting down leaves the heap unordered when the element is earlier, and a later timer can
  * then be armed ahead of an earlier one.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #ifndef _GNU_SOURCE

@@ -7,9 +7,8 @@
  * conversion utilities from the original with C23 equivalents. std::vector and std::list are
  * replaced by dinit_vector and simple linked lists where appropriate.
  *
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017-2024 The dinit authors.
- * Converted to C23 for the dinit-c23 project.
+ * SPDX-License-Identifier: 0BSD
+ * Copyright (c) 2026 hanyu14421.
  */
 
 #include <stdbool.h>

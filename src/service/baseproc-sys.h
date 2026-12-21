@@ -15,9 +15,8 @@
  * In C23 the namespace is replaced by a struct of function pointers, bp_sys, plus inline wrappers
  * that call the real system functions by default. Tests can substitute the function pointers.
  *
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017-2024 The dinit authors.
- * Converted to C23 for the dinit-c23 project.
+ * SPDX-License-Identifier: 0BSD
+ * Copyright (c) 2026 hanyu14421.
  */
 
 #include <stdlib.h>

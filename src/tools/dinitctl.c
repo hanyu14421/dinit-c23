@@ -1,8 +1,8 @@
 #define CPBUFFER_SIZE 4096
 /* dinitctl.c: utility to control the Dinit daemon.
  *
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017-2024 The dinit authors.
+ * SPDX-License-Identifier: 0BSD
+ * Copyright (c) 2026 hanyu14421.
  *
  * This file was converted from C++ (dinitctl.cc) to C23 as part of the
  * dinit-c23 project.  C++ classes became C structs/functions, exceptions

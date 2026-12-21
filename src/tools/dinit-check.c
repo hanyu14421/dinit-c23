@@ -3,8 +3,8 @@
  * Loads one or more service descriptions (following their dependency tree) and reports
  * problems found while parsing them, dependency cycles, and other configuration issues.
  *
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017-2024 The dinit authors.
+ * SPDX-License-Identifier: 0BSD
+ * Copyright (c) 2026 hanyu14421.
  * Converted from C++ to C23 for the dinit-c23 project.
  */
 

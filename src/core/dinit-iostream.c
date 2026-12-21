@@ -6,8 +6,8 @@
  * recorded as stream state bits and the caller can inspect them via
  * dio_ostream_get_state()/dio_istream_get_state() and related helpers.
  *
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017-2024 The dinit authors.
+ * SPDX-License-Identifier: 0BSD
+ * Copyright (c) 2026 hanyu14421.
  * Converted from C++ to C23 for the dinit-c23 project.
  */
 

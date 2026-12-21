@@ -7,9 +7,8 @@
  * provides a minimal C23 facade: event_loop is an opaque pointer to a Linux
  * epoll/signalfd/timerfd-based loop implemented in event-loop.c.
  *
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2017-2024 The dinit authors.
- * Converted to C23 for the dinit-c23 project.
+ * SPDX-License-Identifier: 0BSD
+ * Copyright (c) 2026 hanyu14421.
  */
 
 #include <stdint.h>

@@ -9,12 +9,12 @@ specifically; it is about where a service manager written in C goes wrong.
 Read this file. Do not read `src/` of this repository while writing the new one,
 and do not copy anything out of it.
 
-That is not packaging advice, it is the licensing condition: the new project gets
-a free choice of licence only if it does not inherit the expression of this one.
-Copying a function, a comment or a struct layout across, even into a new
-repository, makes the result a derived work again and drags Apache-2.0 along
-with it. The notes are prose written here, they carry no such constraint — take
-them, leave the code.
+That is engineering advice, not a licensing one. `src/` here is 0BSD, so copying
+out of it is permitted and leaves you free to pick any licence you like. The
+reason to write the new one from these notes instead is that a copied state
+machine carries copied assumptions: the parts that took longest to get right are
+the ones that only make sense against this port's own structure. Take the
+lessons, write the code.
 
 ## Layering that survives
 

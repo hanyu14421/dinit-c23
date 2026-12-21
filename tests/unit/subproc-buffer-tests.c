@@ -4,7 +4,7 @@
  * where output was lost, and emit a notice at that point once drained. Discarding the whole
  * buffer (the old behaviour) loses the context that makes a shutdown failure diagnosable.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #ifndef _GNU_SOURCE

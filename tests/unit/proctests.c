@@ -1,3 +1,8 @@
+/* Translated from dinit's C++ unit test suite (upstream src/tests/proctests.cc).
+ * Upstream: Copyright (c) 2017-2024 The dinit authors, Apache License 2.0.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 /* proctests.c - port of the upstream C++ process-service tests (src/tests/proctests.cc).
  *
  * Upstream replaces the whole base_process_service system-call layer (bp_sys) and the dasynq

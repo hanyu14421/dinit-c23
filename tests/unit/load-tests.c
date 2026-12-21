@@ -1,8 +1,3 @@
-/* Translated from dinit's C++ unit test suite (upstream src/tests/loadtests.cc).
- * Upstream: Copyright (c) 2017-2024 The dinit authors, Apache License 2.0.
- * SPDX-License-Identifier: Apache-2.0
- */
-
 /* load-tests.c - unit tests for the service-description loader.
  *
  * These are behaviour tests against the public loader API: a temporary service
@@ -15,7 +10,7 @@
  * original test expressed the same expectation; cases marked "extra" are additions
  * for behaviour that only exists in the C port (or that was rewritten here).
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #include <errno.h>

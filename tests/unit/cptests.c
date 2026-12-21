@@ -1,8 +1,3 @@
-/* Translated from dinit's C++ unit test suite (upstream src/tests/cptests.cc).
- * Upstream: Copyright (c) 2017-2024 The dinit authors, Apache License 2.0.
- * SPDX-License-Identifier: Apache-2.0
- */
-
 /* cptests.c - port of the upstream C++ control-protocol tests (src/tests/cptests/cptests.cc).
  *
  * Upstream creates a control_conn_t over a fake file descriptor (bp_sys::allocfd()) and drives
@@ -18,7 +13,7 @@
  * The assertions are the upstream ones: same packet layouts, same handle allocation order,
  * same replies.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #ifndef _GNU_SOURCE

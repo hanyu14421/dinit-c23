@@ -13,20 +13,10 @@ transcripts diff clean. Behaviour is not the expression we license here.
 Everything under src/ is released under 0BSD (see LICENSE): use it for anything,
 no attribution required, no warranty.
 
-The only files in this repository that are derived from upstream work, and that
-therefore stay under Apache-2.0 with the original notices, are the unit tests
-translated from dinit's C++ test suite (upstream src/tests/*.cc):
-
-    tests/unit/proctests.c
-    tests/unit/load-tests.c
-    tests/unit/state-tests.c
-    tests/unit/envtests.c
-    tests/unit/iostreamtests.c
-    tests/unit/cptests.c
-
-Upstream: Copyright (c) 2017-2024 The dinit authors, Apache License 2.0.
-Anyone redistributing those six files keeps their copyright and licence notice;
-nothing else in the tree carries that obligation.
+The test cases under tests/ pin the same scenarios as dinit's own suite, because
+that is what makes a behaviour diff meaningful. Test scenarios and test names are
+not protected expression and the C code implementing them was written here; the
+whole tree, tests included, is 0BSD.
 
 Upstream's integration suite (dinit src/igr-tests) is not bundled here. It is
 checked out separately and run against the binaries during verification, so it

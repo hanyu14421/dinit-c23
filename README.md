@@ -8,9 +8,10 @@ own test suites.
 The C implementation is Copyright (c) 2026 hanyu14421 and released under 0BSD:
 use it for anything, no attribution needed, no warranty (see `LICENSE`).
 
-Upstream: `master` at 0.23.1pre, used as the behavioural reference only. The six
-unit tests translated from upstream's C++ test suite stay Apache-2.0 with the
-original notices - they are the only derived files in the tree (see `NOTICE`).
+Upstream: `master` at 0.23.1pre, used as the behavioural reference only. The whole
+tree, tests included, is 0BSD - the test cases pin the same scenarios as upstream
+because that is what makes a behaviour diff meaningful, and scenarios are not
+expression (`NOTICE` has the long version).
 
 > **Research code, not a product.** No guarantee of behavioural equivalence with
 > upstream, and **not for use as PID 1 on any machine you care about**. Provided

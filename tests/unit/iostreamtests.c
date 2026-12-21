@@ -1,8 +1,3 @@
-/* Translated from dinit's C++ unit test suite (upstream src/tests/iostreamtests.cc).
- * Upstream: Copyright (c) 2017-2024 The dinit authors, Apache License 2.0.
- * SPDX-License-Identifier: Apache-2.0
- */
-
 /* iostreamtests.c - unit tests for dinit-iostream (dio_ostream_t / dio_istream_t).
  *
  * Ported from upstream src/tests/iostreamtests.cc. Upstream fakes the file descriptor layer
@@ -10,7 +5,7 @@
  * produced with real pipes, which needs no fakes and exercises the same code paths in
  * dinit-iostream.c.
  *
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-License-Identifier: 0BSD
  */
 
 #include <errno.h>

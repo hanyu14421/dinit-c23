@@ -1,17 +1,12 @@
-/* cptests.c - port of the upstream C++ control-protocol tests (src/tests/cptests/cptests.cc).
+/* cptests.c - tests for the control-protocol connection (control_conn_t).
  *
- * Upstream creates a control_conn_t over a fake file descriptor (bp_sys::allocfd()) and drives
- * it by handing it input with supply_read_data() and collecting the output with
- * extract_written_data().
+ * A real AF_UNIX socketpair stands in for the daemon: the daemon side is handed to
+ * control_conn_create(), the test side is written to and read from. Input is delivered
+ * by firing the connection's fd watcher (the event loop is tests/unit/test-loop.c), and
+ * output is drained by calling control_conn_send_data() the way the loop would after a
+ * write-ready event.
  *
- * This port uses a real AF_UNIX socketpair instead: the daemon side is handed to
- * control_conn_create(), the test side is written to and read from. Input is delivered by
- * firing the connection's fd watcher (the event loop is tests/unit/test-loop.c, the same
- * stand-in used by proctests), and the output is drained by calling control_conn_send_data()
- * the way the loop would after a write-ready event.
- *
- * The assertions are the upstream ones: same packet layouts, same handle allocation order,
- * same replies.
+ * Assertions cover packet layouts, handle allocation order and replies.
  *
  * SPDX-License-Identifier: 0BSD
  */
@@ -69,7 +64,7 @@ static const char *current_case = "";
     } \
 } while (0)
 
-/* Size of the status buffer carried by an event/status packet, as computed by upstream:
+/* Size of the status buffer carried by an event/status packet:
  * 6 fixed bytes + a union of {int, pid_t} (4 on Linux). */
 #define STATUS_BUFFER_SIZE  (6 + ((sizeof(pid_t) > sizeof(int)) ? sizeof(pid_t) : sizeof(int)))
 #define STATUS_BUFFER5_SIZE (6 + 2 * sizeof(int))
@@ -194,7 +189,7 @@ static void collect(cpt_t *c, rbuf_t *r)
  * -------------------------------------------------------------------------- */
 
 /* Plain internal service: the default vtable reports "started"/"stopped" immediately, which is
- * exactly what the upstream `service_record(..., INTERNAL, {})` does for these tests. */
+ * exactly what a `service_record(..., INTERNAL, {})` gives for these tests. */
 static service_record_t *add_sr(service_set_t *sset, const char *name)
 {
     service_record_t *svc = (service_record_t *)calloc(1, sizeof(service_record_t));
@@ -205,7 +200,7 @@ static service_record_t *add_sr(service_set_t *sset, const char *name)
     return svc;
 }
 
-/* Upstream's test_service: bring_up()/bring_down() only record that they were called. */
+/* test_service: bring_up()/bring_down() only record that they were called. */
 typedef struct tsvc {
     service_record_t base;
     bool bring_up_reqd;
@@ -467,7 +462,7 @@ static void cptest_findservice3(void)
     ctx_free(&c);
 }
 
-/* Upstream's test_service_set: load_service() creates records for two known names. */
+/* test_service_set: load_service() creates records for two known names. */
 static service_record_t *loaded1;
 static service_record_t *loaded2;
 
@@ -1345,7 +1340,7 @@ static void setup(void)
 /* --------------------------------------------------------------------------------------------
  * Port of src/tests/cptests/fuzz.cc (LLVMFuzzerTestOneInput) as a deterministic corpus replay.
  *
- * Upstream feeds arbitrary bytes into a control connection and expects the daemon side to
+ * Arbitrary bytes are fed into a control connection and the daemon side is expected to
  * survive: no crash, no out-of-bounds access, no stuck watcher. libFuzzer needs clang, so this
  * port drives the same entry point with a fixed pseudo-random corpus instead. Each input gets a
  * fresh connection, which is then torn down, so a leak or a stale event-loop watcher shows up as

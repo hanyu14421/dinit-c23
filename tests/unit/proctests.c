@@ -1,15 +1,13 @@
-/* proctests.c - port of the upstream C++ process-service tests (src/tests/proctests.cc).
+/* proctests.c - tests for the process-service state machine.
  *
- * Upstream replaces the whole base_process_service system-call layer (bp_sys) and the dasynq
- * event loop with mocks, then drives the service state machine and asserts on states, stop
- * reasons, signals sent and armed timers.
+ * The system-call layer (bp_sys) is driven through its function table and the event
+ * loop is replaced by tests/unit/test-loop.c, so the state machine can be stepped
+ * deterministically and states, stop reasons, signals sent and armed timers asserted
+ * after each step. Process start-up is faked (fork() returns a fixed pid) and the
+ * fd/child events are delivered by calling the corresponding process_service_*
+ * handlers directly - they are exactly the callbacks those events would invoke.
  *
- * This port works the same way but against the C implementation, which already routes every
- * system call through the bp_sys function table; the event loop is replaced by
- * tests/unit/test-loop.c. Process start-up is faked (fork() returns a fixed pid) and the
- * fd/child events that upstream supplies are delivered by calling the corresponding
- * process_service_* handlers directly - they are exactly the callbacks those events would
- * invoke.
+ * The behaviour pinned here is the behaviour documented in CONVERSION-REPORT.md.
  *
  * SPDX-License-Identifier: 0BSD
  */
@@ -142,7 +140,7 @@ static pid_t test_fork(void)
 }
 
 /* Data queued for a file descriptor, to stand in for bytes written by a (non-existent)
- * child process - upstream's bp_sys::supply_read_data(). */
+ * child process - the same contract bp_sys::supply_read_data() gives. */
 typedef struct supply_ent {
     int fd;
     unsigned char *data;
@@ -158,7 +156,7 @@ static ssize_t (*real_read_fn)(int, void *, size_t);
 static int (*real_close_fn)(int);
 static int (*real_open_fn)(const char *pathname, int flags, ...);
 
-/* Fake pid file contents (upstream's bp_sys::supply_file_content()). */
+/* Fake pid file contents (as bp_sys::supply_file_content() provides). */
 static void supply_read_data(int fd, const void *data, size_t len);
 
 static char supply_file_path[512];
@@ -234,7 +232,7 @@ static int test_close(int fd)
     return real_close_fn(fd);
 }
 
-/* Upstream mock: report "still running" for any pid (waitid success with si_pid == 0). */
+/* Fake: report "still running" for any pid (waitid success with si_pid == 0). */
 static int test_waitid(idtype_t idtype, id_t id, siginfo_t *info_p, int options)
 {
     (void)idtype; (void)id; (void)options;
@@ -250,7 +248,7 @@ static int test_kill(pid_t pid, int sig)
     return 0;
 }
 
-/* Signal listeners, mirroring bp_sys::signal_listener upstream (not used yet). */
+/* Signal listeners, as bp_sys::signal_listener provides (not used yet). */
 typedef struct signal_listener {
     void (*signal_sent)(pid_t pid, int signo, void *user);
     void *user;
@@ -295,7 +293,7 @@ static setting_part_position_t *make_offsets(size_t len)
     return p;
 }
 
-/* Defaults applied to every test service, as upstream's init_service_defaults(). */
+/* Defaults applied to every test service. */
 static void init_service_defaults_bp(base_process_service_t *base)
 {
     struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
@@ -370,7 +368,7 @@ static void make_bgproc_service(bgproc_service_t *bs, service_set_t *sset, const
     free(offsets);
 }
 
-/* Upstream supply_pid_contents(): launcher forks a daemon, whose pid goes into the pid file. */
+/* supply_pid_contents(): the launcher forks a daemon, whose pid goes into the pid file. */
 static pid_t supply_pid_contents(const char *pid_file)
 {
     pid_t daemon_instance = ++next_fake_pid;
@@ -499,7 +497,7 @@ static void stop(service_set_t *sset, process_service_t *ps)
     pq(sset);
 }
 
-/* Internal service with a dependency on the process service (upstream's plain service_record). */
+/* Plain service with a dependency on the process service. */
 static service_record_t *add_internal(service_set_t *sset, const char *name,
         process_service_t *dep_svc)
 {
@@ -515,7 +513,7 @@ static service_record_t *add_internal(service_set_t *sset, const char *name,
 }
 
 
-/* Upstream test_listener: records whether the service stopped. */
+/* test_listener: records whether the service stopped. */
 typedef struct {
     service_listener_t l;
     bool got_started;
@@ -535,7 +533,6 @@ static void test_listener_event(service_listener_t *listener, service_record_t *
  * Cases
  * -------------------------------------------------------------------------- */
 
-/* Upstream: test_proc_service_start */
 static void case_proc_service_start(void)
 {
     current_case = "proc_service_start";
@@ -563,7 +560,6 @@ static void case_proc_service_start(void)
 }
 
 
-/* Upstream: test_proc_notify_start */
 static void case_proc_notify_start(void)
 {
     current_case = "proc_notify_start";
@@ -599,7 +595,6 @@ static void case_proc_notify_start(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_unexpected_term */
 static void case_proc_unexpected_term(void)
 {
     current_case = "proc_unexpected_term";
@@ -630,7 +625,6 @@ static void case_proc_unexpected_term(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_start - unexpected termination until restarts are exhausted */
 static void case_proc_term_start(void)
 {
     current_case = "proc_term_start";
@@ -687,7 +681,6 @@ static void case_proc_term_start(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_restart */
 static void case_proc_term_restart(void)
 {
     current_case = "proc_term_restart";
@@ -727,7 +720,6 @@ static void case_proc_term_restart(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_restart2 - restart with a WAITS dependent */
 static void case_proc_term_restart2(void)
 {
     current_case = "proc_term_restart2";
@@ -789,7 +781,6 @@ static void case_proc_term_restart2(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_restart3 - restart due to dependent */
 static void case_proc_term_restart3(void)
 {
     current_case = "proc_term_restart3";
@@ -831,7 +822,6 @@ static void case_proc_term_restart3(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_restart4 - restart, then start times out */
 static void case_proc_term_restart4(void)
 {
     current_case = "proc_term_restart4";
@@ -875,7 +865,6 @@ static void case_proc_term_restart4(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_restart5 - only restart on failure exit code */
 static void case_proc_term_restart5(void)
 {
     current_case = "proc_term_restart5";
@@ -905,7 +894,6 @@ static void case_proc_term_restart5(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_restart6 - only restart on specific signals */
 static void case_proc_term_restart6(void)
 {
     current_case = "proc_term_restart6";
@@ -946,7 +934,6 @@ static void case_proc_term_restart6(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_restart7 - terminate for restart while dependent still stopping */
 static void case_proc_term_restart7(void)
 {
     current_case = "proc_term_restart7";
@@ -1022,7 +1009,6 @@ static void case_proc_term_restart7(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_restart_fail - excessive restarts propagate to dependents */
 static void case_proc_term_restart_fail(void)
 {
     current_case = "proc_term_restart_fail";
@@ -1075,7 +1061,6 @@ static void case_proc_term_restart_fail(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_restart_fail_2 - restart failure with a single internal dependent */
 static void case_proc_restart_fail_2(void)
 {
     current_case = "proc_restart_fail_2";
@@ -1120,7 +1105,6 @@ static void case_proc_restart_fail_2(void)
     teardown_loop();
 }
 
-/* Upstream: test_secondary_proc_fail - restart limits on both services take effect */
 static void case_secondary_proc_fail(void)
 {
     current_case = "secondary_proc_fail";
@@ -1166,7 +1150,7 @@ static void case_secondary_proc_fail(void)
 
     /* Final time: p2 shouldn't restart, and so p1 neither. */
     handle_exit(&p1, 1);
-    STATE(&p1.base.base, SS_STOPPING);   /* upstream notes: TODO should go straight to STOPPED */
+    STATE(&p1.base.base, SS_STOPPING);   /* NOTE: should go straight to STOPPED */
     STATE(&p2.base.base, SS_STOPPING);
     handle_exit(&p2, 0);
     STATE(&p2.base.base, SS_STOPPED);
@@ -1174,7 +1158,6 @@ static void case_secondary_proc_fail(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_via_stop1 */
 static void case_proc_term_via_stop1(void)
 {
     current_case = "proc_term_via_stop1";
@@ -1203,7 +1186,6 @@ static void case_proc_term_via_stop1(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_via_stop2 - stop reason is reset after a fresh start */
 static void case_proc_term_via_stop2(void)
 {
     current_case = "proc_term_via_stop2";
@@ -1235,7 +1217,6 @@ static void case_proc_term_via_stop2(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_term_via_stop3 - stop, restart, then stop again (signal re-sent) */
 static void case_proc_term_via_stop3(void)
 {
     current_case = "proc_term_via_stop3";
@@ -1281,7 +1262,6 @@ static void case_proc_term_via_stop3(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_start_timeout */
 static void case_proc_start_timeout(void)
 {
     current_case = "proc_start_timeout";
@@ -1315,7 +1295,6 @@ static void case_proc_start_timeout(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_start_timeout2 - timeout doesn't fail a WAITS_FOR dependent */
 static void case_proc_start_timeout2(void)
 {
     current_case = "proc_start_timeout2";
@@ -1357,7 +1336,6 @@ static void case_proc_start_timeout2(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_start_execfail */
 static void case_proc_start_execfail(void)
 {
     current_case = "proc_start_execfail";
@@ -1380,7 +1358,6 @@ static void case_proc_start_execfail(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_notify_fail - no readiness notification before the process terminates */
 static void case_proc_notify_fail(void)
 {
     current_case = "proc_notify_fail";
@@ -1415,7 +1392,6 @@ static void case_proc_notify_fail(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_stop_timeout */
 static void case_proc_stop_timeout(void)
 {
     current_case = "proc_stop_timeout";
@@ -1451,7 +1427,6 @@ static void case_proc_stop_timeout(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_stop_timeout_2 - stop command and process termination timeout */
 static void case_proc_stop_timeout_2(void)
 {
     current_case = "proc_stop_timeout_2";
@@ -1499,7 +1474,6 @@ static void case_proc_stop_timeout_2(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_stop_timeout_3 - stop command completes, primary process remains */
 static void case_proc_stop_timeout_3(void)
 {
     current_case = "proc_stop_timeout_3";
@@ -1547,7 +1521,6 @@ static void case_proc_stop_timeout_3(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_stop_timeout_4 - process terminates, stop command times out */
 static void case_proc_stop_timeout_4(void)
 {
     current_case = "proc_stop_timeout_4";
@@ -1595,7 +1568,6 @@ static void case_proc_stop_timeout_4(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_stop_timeout_5 - stop command times out before completing exec */
 static void case_proc_stop_timeout_5(void)
 {
     current_case = "proc_stop_timeout_5";
@@ -1644,7 +1616,6 @@ static void case_proc_stop_timeout_5(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_smooth_recovery1 */
 static void case_proc_smooth_recovery1(void)
 {
     current_case = "proc_smooth_recovery1";
@@ -1682,7 +1653,6 @@ static void case_proc_smooth_recovery1(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_smooth_recovery2 - without restart delay */
 static void case_proc_smooth_recovery2(void)
 {
     current_case = "proc_smooth_recovery2";
@@ -1716,7 +1686,6 @@ static void case_proc_smooth_recovery2(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_smooth_recovery3 - failure during smooth recovery is non-recoverable */
 static void case_proc_smooth_recovery3(void)
 {
     current_case = "proc_smooth_recovery3";
@@ -1755,7 +1724,6 @@ static void case_proc_smooth_recovery3(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_smooth_recovery4 - stop issued while waiting for the restart timer */
 static void case_proc_smooth_recovery4(void)
 {
     current_case = "proc_smooth_recovery4";
@@ -1792,7 +1760,6 @@ static void case_proc_smooth_recovery4(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_smooth_recovery5 - stop during smooth recovery, waiting for exec */
 static void case_proc_smooth_recovery5(void)
 {
     current_case = "proc_smooth_recovery5";
@@ -1836,7 +1803,6 @@ static void case_proc_smooth_recovery5(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_smooth_recovery6 - timeout waiting for readiness during smooth recovery */
 static void case_proc_smooth_recovery6(void)
 {
     current_case = "proc_smooth_recovery6";
@@ -1889,7 +1855,6 @@ static void case_proc_smooth_recovery6(void)
     teardown_loop();
 }
 
-/* Upstream: test_proc_smooth_recovery6a - termination while waiting for readiness */
 static void case_proc_smooth_recovery6a(void)
 {
     current_case = "proc_smooth_recovery6a";
@@ -1936,7 +1901,6 @@ static void case_proc_smooth_recovery6a(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_start */
 static void case_bgproc_start(void)
 {
     current_case = "bgproc_start";
@@ -1966,7 +1930,6 @@ static void case_bgproc_start(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_start_fail - launcher exits with failure status */
 static void case_bgproc_start_fail(void)
 {
     current_case = "bgproc_start_fail";
@@ -1992,7 +1955,6 @@ static void case_bgproc_start_fail(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_start_fail_pid - launcher succeeds but no pid file */
 static void case_bgproc_start_fail_pid(void)
 {
     current_case = "bgproc_start_fail_pid";
@@ -2018,7 +1980,6 @@ static void case_bgproc_start_fail_pid(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_restart_x2 */
 static void case_bgproc_restart_x2(void)
 {
     current_case = "bgproc_restart_x2";
@@ -2069,7 +2030,6 @@ static void case_bgproc_restart_x2(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_unexpected_term */
 static void case_bgproc_unexpected_term(void)
 {
     current_case = "bgproc_unexpected_term";
@@ -2107,7 +2067,6 @@ static void case_bgproc_unexpected_term(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_smooth_recover */
 static void case_bgproc_smooth_recover(void)
 {
     current_case = "bgproc_smooth_recover";
@@ -2174,7 +2133,6 @@ static void case_bgproc_smooth_recover(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_smooth_recove2 - stop during smooth recovery, with dependent */
 static void case_bgproc_smooth_recove2(void)
 {
     current_case = "bgproc_smooth_recove2";
@@ -2235,7 +2193,6 @@ static void case_bgproc_smooth_recove2(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_smooth_recove3 - smooth recovery failure */
 static void case_bgproc_smooth_recove3(void)
 {
     current_case = "bgproc_smooth_recove3";
@@ -2273,7 +2230,6 @@ static void case_bgproc_smooth_recove3(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_smooth_recove4 - stop while waiting for the restart timer */
 static void case_bgproc_smooth_recove4(void)
 {
     current_case = "bgproc_smooth_recove4";
@@ -2319,7 +2275,6 @@ static void case_bgproc_smooth_recove4(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_term_restart */
 static void case_bgproc_term_restart(void)
 {
     current_case = "bgproc_term_restart";
@@ -2365,7 +2320,6 @@ static void case_bgproc_term_restart(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_stop */
 static void case_bgproc_stop(void)
 {
     current_case = "bgproc_stop";
@@ -2397,7 +2351,6 @@ static void case_bgproc_stop(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_stop2 - launcher completes after stop was issued */
 static void case_bgproc_stop2(void)
 {
     current_case = "bgproc_stop2";
@@ -2435,7 +2388,6 @@ static void case_bgproc_stop2(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_stop3 - stop issued during smooth recovery */
 static void case_bgproc_stop3(void)
 {
     current_case = "bgproc_stop3";
@@ -2489,7 +2441,6 @@ static void case_bgproc_stop3(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_stop4 - stop via stop command */
 static void case_bgproc_stop4(void)
 {
     current_case = "bgproc_stop4";
@@ -2526,7 +2477,6 @@ static void case_bgproc_stop4(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_stop5 - daemon dies before the stop command */
 static void case_bgproc_stop5(void)
 {
     current_case = "bgproc_stop5";
@@ -2565,7 +2515,6 @@ static void case_bgproc_stop5(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_stop_timeout */
 static void case_bgproc_stop_timeout(void)
 {
     current_case = "bgproc_stop_timeout";
@@ -2604,7 +2553,6 @@ static void case_bgproc_stop_timeout(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_stop_timeout_2 */
 static void case_bgproc_stop_timeout_2(void)
 {
     current_case = "bgproc_stop_timeout_2";
@@ -2664,7 +2612,6 @@ static void case_bgproc_stop_timeout_2(void)
     teardown_loop();
 }
 
-/* Upstream: test_bgproc_stop_timeout_3 - daemon exits in time, stop command exceeds timeout */
 static void case_bgproc_stop_timeout_3(void)
 {
     current_case = "bgproc_stop_timeout_3";
@@ -2712,7 +2659,6 @@ static void case_bgproc_stop_timeout_3(void)
     teardown_loop();
 }
 
-/* Upstream: test_scripted_stop_timeout */
 static void case_scripted_stop_timeout(void)
 {
     current_case = "scripted_stop_timeout";
@@ -2753,7 +2699,6 @@ static void case_scripted_stop_timeout(void)
     teardown_loop();
 }
 
-/* Upstream: test_scripted_start_fail */
 static void case_scripted_start_fail(void)
 {
     current_case = "scripted_start_fail";
@@ -2794,7 +2739,6 @@ static void case_scripted_start_fail(void)
     teardown_loop();
 }
 
-/* Upstream: test_scripted_start_race - termination seen before the exec status */
 static void case_scripted_start_race(void)
 {
     current_case = "scripted_start_race";
@@ -2826,7 +2770,6 @@ static void case_scripted_start_race(void)
     teardown_loop();
 }
 
-/* Upstream: test_scripted_stop_fail */
 static void case_scripted_stop_fail(void)
 {
     current_case = "scripted_stop_fail";
@@ -2877,7 +2820,6 @@ static void case_scripted_stop_fail(void)
     teardown_loop();
 }
 
-/* Upstream: test_scripted_start_skip - interrupting the start of a skippable service */
 static void case_scripted_start_skip(void)
 {
     current_case = "scripted_start_skip";
@@ -2923,7 +2865,6 @@ static void case_scripted_start_skip(void)
     teardown_loop();
 }
 
-/* Upstream: test_scripted_start_skip2 - aborting startup of a skippable, interruptible service */
 static void case_scripted_start_skip2(void)
 {
     current_case = "scripted_start_skip2";
@@ -2965,7 +2906,6 @@ static void case_scripted_start_skip2(void)
     teardown_loop();
 }
 
-/* Upstream: test_waitsfor_restart - starting a waits-for dependent restarts a stopping service */
 static void case_waitsfor_restart(void)
 {
     current_case = "waitsfor_restart";
@@ -3017,7 +2957,6 @@ static void case_waitsfor_restart(void)
     teardown_loop();
 }
 
-/* Upstream: test_prepared_by_restart */
 static void case_prepared_by_restart(void)
 {
     current_case = "prepared_by_restart";
@@ -3100,7 +3039,6 @@ static void case_prepared_by_restart(void)
     teardown_loop();
 }
 
-/* Upstream: test_failure_cond */
 static void case_failure_cond(void)
 {
     current_case = "failure_cond";
@@ -3158,7 +3096,6 @@ static void case_failure_cond(void)
     teardown_loop();
 }
 
-/* Upstream: test_scripted_auto_restart - a scripted service with auto-restart does restart */
 static void case_scripted_auto_restart(void)
 {
     current_case = "scripted_auto_restart";

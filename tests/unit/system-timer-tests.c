@@ -2,11 +2,11 @@
  *
  * dasynq's timerfd backend creates two descriptors per loop, one CLOCK_MONOTONIC and one
  * CLOCK_REALTIME, and registers both for the loop's lifetime whether or not anything is
- * armed on the realtime queue (dasynq/timerfd.h, traits::full_timer_support). dinit itself
- * only ever arms monotonic timers, so the second queue is easy to leave out - the port did,
- * and PID 1 then held one descriptor fewer than upstream. This test fixes both halves of
- * that: the descriptor budget (two timerfds, permanently) and the fact that the realtime
- * queue actually works when something arms it.
+ * armed on the realtime queue (dasynq/timerfd.h, traits::full_timer_support). Only monotonic
+ * timers are armed in practice, so the second queue is easy to leave out - it was left out
+ * once, and PID 1 then held one descriptor short. This test covers both halves of that: the
+ * descriptor budget (two timerfds, permanently) and the fact that the realtime queue actually
+ * works when something arms it.
  *
  * SPDX-License-Identifier: 0BSD
  */

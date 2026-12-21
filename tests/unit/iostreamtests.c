@@ -1,9 +1,7 @@
 /* iostreamtests.c - unit tests for dinit-iostream (dio_ostream_t / dio_istream_t).
  *
- * Ported from upstream src/tests/iostreamtests.cc. Upstream fakes the file descriptor layer
- * through bp_sys (allocfd / extract_written_data / supply_file_content); here the same behaviour is
- * produced with real pipes, which needs no fakes and exercises the same code paths in
- * dinit-iostream.c.
+ * The descriptor layer here is real: pipes stand in for the fakes, so the code paths
+ * in dinit-iostream.c are exercised without any system-call shims.
  *
  * SPDX-License-Identifier: 0BSD
  */

@@ -1,9 +1,9 @@
 /* envtests.c - unit tests for the environment object.
  *
- * Ported from upstream src/tests/envtests.cc (test_env_1, test_env_2). Those tests exercise the
- * three-state model of an environment: variables inherited from the real environment, variables
- * explicitly imported, and variables set/undefined by the environment object itself; plus the
- * layering done when an environment is built "on top of" another environment object.
+ * These exercise the three-state model of an environment: variables inherited from
+ * the real environment, variables explicitly imported, and variables set/undefined by
+ * the environment object itself; plus the layering done when an environment is built
+ * "on top of" another environment object.
  *
  * SPDX-License-Identifier: 0BSD
  */
@@ -132,7 +132,7 @@ static void case_env_2(void)
 
     env_map_t mapping = environment_build_from_parent(&env2, &env1);
 
-    /* Upstream asserts size() == 6, i.e. five variables plus the null terminator. */
+    /* size() == 6: five variables plus the null terminator. */
     CHECK(mapping.env_list != NULL);
     size_t listed = 0;
     while (mapping.env_list[listed] != NULL) listed++;

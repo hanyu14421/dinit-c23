@@ -6,9 +6,7 @@
  * the tests cover read_setting_value(), value substitution, word splitting,
  * quoting/escaping and the settings-to-record mapping.
  *
- * Ported from the upstream C++ test-suite (src/tests/loadtests.cc) where the
- * original test expressed the same expectation; cases marked "extra" are additions
- * for behaviour that only exists in the C port (or that was rewritten here).
+ * Cases marked "extra" cover behaviour that is specific to this implementation.
  *
  * SPDX-License-Identifier: 0BSD
  */
@@ -453,13 +451,13 @@ static void case_settings(void)
         CHECK(rl->limits.rlim_max == 256);
     }
 
-    /* Upstream rejects the "SIG"-prefixed spelling (its table holds bare names), so a
+    /* The "SIG"-prefixed spelling is rejected (the table holds bare names), so a
      * description using it must fail to load rather than silently keep the default. */
     write_service("s2", "type = process\ncommand = /bin/sleep 1\nterm-signal = SIGTERM\n");
     bps = load_proc("s2");
     CHECK(bps == NULL);
 
-    /* The deprecated "termsignal" spelling is still accepted, as upstream does. */
+    /* The deprecated "termsignal" spelling is still accepted. */
     write_service("s3", "type = process\ncommand = /bin/sleep 1\ntermsignal = TERM\n");
     bps = load_proc("s3");
     CHECK(bps != NULL);
@@ -485,7 +483,7 @@ static void case_extra_settings(void)
     base_process_service_t *bps = load_proc("e1");
     CHECK(bps != NULL);
     if (bps != NULL) {
-        /* Naming a log file selects file logging, as upstream does. */
+        /* Naming a log file selects file logging. */
         CHECK(bps->log_type == LT_LOGFILE);
         CHECK(bps->logfile_perms == 0640);
         CHECK(bps->log_buf_max == 2048);
@@ -646,7 +644,7 @@ static void case_env_file(void)
 
 
 /* --------------------------------------------------------------------------
- * Cases ported from the remaining upstream loadtests.cc cases
+ * Remaining loader cases
  * -------------------------------------------------------------------------- */
 
 /* Last error seen through the loader's report hook. */
@@ -698,7 +696,7 @@ static void case_continuation(void)
 
 /* Ported from loadtests.cc test_newline_err: a continuation that runs into a comment-only
  * line, or off the end of the file, is an error, and the reported line number is the line
- * the continuation started on (upstream: 4 and 2 respectively). */
+ * the continuation started on (4 and 2 respectively). */
 static void case_continuation_err(void)
 {
     current_case = "continuation-err";
@@ -707,7 +705,7 @@ static void case_continuation_err(void)
     last_error_line = 0;
     load_set_report_hook(capture_report, NULL);
 
-    /* Continuation into a comment line: upstream reports line 4 (the "# comment without
+    /* Continuation into a comment line: line 4 is reported (the "# comment without
      * leading space" line begins after a continued comment). */
     write_service("nl-err1",
             "type = process\n"
@@ -717,7 +715,7 @@ static void case_continuation_err(void)
     (void)load("nl-err1");
     CHECK(last_error_line == 4);
 
-    /* Continuation at end of file: upstream reports line 2. */
+    /* Continuation at end of file: line 2 is reported. */
     last_error_line = 0;
     write_service("nl-err2",
             "type = process\n"
@@ -811,7 +809,7 @@ static void case_subst_error(void)
 
     (void)load("se1");
     CHECK(last_error_line == 3);
-    /* Upstream asserts the setting name in the exception is the interned spelling from
+    /* The setting name in the exception is the interned spelling from
      * its all_settings table; here the equivalent invariant is that the message names the
      * setting and carries no stale pointer. */
     CHECK(strstr(last_error_msg, "env-file") != NULL
@@ -842,7 +840,7 @@ static void case_path_env_subst(void)
 
 /* Ported from loadtests.cc test_dir_env_subst: "waits-for.d" names a directory whose
  * entries become waits-for dependencies, and the directory name is variable-substituted.
- * Entries that do not resolve to a loadable service are ignored (upstream catches
+ * Entries that do not resolve to a loadable service are ignored (the loader catches
  * service_not_found and only logs a warning). */
 /* Count the DT_BEFORE dependents of 'svc' whose owner is 'from'. A 'before = x' link is stored
  * on x's depends_on array pointing back at the service, so it shows up on the service's side as
@@ -952,7 +950,7 @@ static void case_dir_env_subst(void)
     write_service("dirtest1", "type = internal\nwaits-for.d = $DIR/d2\n");
     write_service("d1/d2/dirtest2", "type = internal\n");
     write_service("d1/d2/dirtest3", "type = internal\n");
-    /* Same names must resolve through the service directory, as upstream's test harness does. */
+    /* Same names must resolve through the service directory. */
     write_service("dirtest2", "type = internal\n");
     write_service("dirtest3", "type = internal\n");
     /* This one has no service of the same name: it must not break the load. */

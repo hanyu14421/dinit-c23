@@ -81,7 +81,7 @@ void test_loop_reset(void)
     }
 }
 
-/* Number of timers currently armed (upstream asserts on this after transitions). */
+/* Number of timers currently armed (asserted on after each transition). */
 size_t test_loop_active_timers(void)
 {
     size_t n = 0;

@@ -1,12 +1,9 @@
-/* state-tests.c - white-box port of the upstream C++ service state-machine tests.
+/* state-tests.c - white-box tests for the service state machine.
  *
- * Upstream ships these as src/tests/tests.cc (47 cases). They drive service_record and
- * service_set directly, with a "test service" whose bring_up()/bring_down() only record
- * that they were called, so the assertions are about state transitions, dependency
- * propagation, pinning and restart semantics - not about processes.
- *
- * This file mirrors that suite case by case; the assertions are the ones from the
- * upstream source (same expected states, same order of operations).
+ * Each case drives service_record and service_set directly, with a test service whose
+ * bring_up()/bring_down() only record that they were called, so the assertions are
+ * about state transitions, dependency propagation, pinning and restart semantics -
+ * not about processes.
  *
  * SPDX-License-Identifier: 0BSD
  */
@@ -197,13 +194,13 @@ static void dep(service_record_t *from, service_record_t *to, dependency_type_t 
 /* started()/stopped()/failed() equivalents of test_service */
 static void ts_started(test_service_t *ts)
 {
-    CHECK(ts->bring_up_reqd);      /* upstream asserts this */
+    CHECK(ts->bring_up_reqd);
     service_record_started(&ts->base);
 }
 
 static void ts_stopped(test_service_t *ts)
 {
-    /* upstream test_service::stopped() asserts all of these */
+    /* all of these hold when the service is stopped */
     CHECK(ts->base.service_state != SS_STOPPED);
     CHECK(ts->bring_down_reqd);
     CHECK(!ts->base.waiting_for_deps);
@@ -220,7 +217,7 @@ static void ts_failed(test_service_t *ts)
 static void ts_failed_to_start(test_service_t *ts)
 {
     ts->base.stop_reason = SRD_FAILED;
-    /* upstream test_service::failed_to_start() uses the default immediate_stop=true */
+    /* failed_to_start() uses the default immediate_stop=true */
     service_record_failed_to_start(&ts->base, false, true);
 }
 
@@ -235,7 +232,7 @@ static int active_count(service_set_t *sset)
 }
 
 /* --------------------------------------------------------------------------
- * basic_test1..10 (upstream tests.cc)
+ * basic_test1..10
  * -------------------------------------------------------------------------- */
 
 /* Starting a service starts dependencies; stopping it releases/stops them. */
@@ -1971,7 +1968,7 @@ static void test_service_failure(void)
 }
 
 /* --------------------------------------------------------------------------
- * test_sll / test_dll (upstream dinit-ll.h list tests)
+ * test_sll / test_dll (list primitives from dinit-ll.h)
  * -------------------------------------------------------------------------- */
 
 typedef struct list_elem {

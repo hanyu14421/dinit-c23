@@ -295,11 +295,15 @@ typedef struct setting_part_position {
     struct setting_part_position *next;
 } setting_part_position_t;
 
-void read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_pos_ref_t input_pos,
+/* Returns false when the value could not be read (unterminated quoted string, or an
+ * unseparated '#' comment). The error has already been reported in that case and the
+ * caller must discard the setting: upstream raises service_description_exc, which
+ * abandons the whole line, so the setting never takes effect. */
+bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_pos_ref_t input_pos,
         char **i, const char *end, setting_part_position_t **part_positions, char delimiter);
 
 ha_string_t read_setting_value_direct(file_pos_ref_t input_pos, char **i, const char *end,
-        setting_part_position_t **part_positions);
+        setting_part_position_t **part_positions, bool *ok);
 
 /* Fill environment block with user-specific variables. */
 void fill_environment_userinfo(uid_t uid, const char *service_name, environment_t *env);

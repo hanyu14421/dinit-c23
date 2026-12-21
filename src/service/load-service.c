@@ -343,7 +343,7 @@ static void part_positions_append(setting_part_position_t **head, unsigned start
  *
  * `delimiter` is only used to separate values on plus-assignment ("next = ..." appends).
  */
-void read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_pos_ref_t input_pos,
+bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_pos_ref_t input_pos,
         char **i, const char *end, setting_part_position_t **part_positions, char delimiter)
 {
     unsigned line_num = input_pos.line_num;
@@ -381,7 +381,7 @@ void read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
             if (*i == end) {
                 report_parse_error(input_pos, nullptr, "unterminated quoted string");
                 input_pos.line_num = line_num;
-                return;
+                return false;
             }
         }
         else if (c == '"') {
@@ -404,7 +404,7 @@ void read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
             if (*i == end) {
                 report_parse_error(input_pos, nullptr, "unterminated quoted string");
                 input_pos.line_num = line_num;
-                return;
+                return false;
             }
         }
         else if (c == '\\') {
@@ -432,7 +432,7 @@ void read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
             report_parse_error(input_pos, nullptr,
                     "hashmark (`#') comment must be separated from setting value by whitespace");
             input_pos.line_num = line_num;
-            return;
+            return false;
         }
         else {
             if (new_part) {
@@ -449,14 +449,16 @@ void read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
     }
 
     input_pos.line_num = line_num;
+    return true;
 }
 
 ha_string_t read_setting_value_direct(file_pos_ref_t input_pos, char **i, const char *end,
-        setting_part_position_t **part_positions)
+        setting_part_position_t **part_positions, bool *ok)
 {
     ha_string_t val;
     ha_string_init(&val);
-    read_setting_value(&val, SO_ASSIGN, input_pos, i, end, part_positions, ' ');
+    bool result = read_setting_value(&val, SO_ASSIGN, input_pos, i, end, part_positions, ' ');
+    if (ok != nullptr) *ok = result;
     return val;
 }
 
@@ -923,7 +925,11 @@ static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *e
     ha_string_t rval;
     ha_string_init(&rval);
     setting_part_position_t *parts = nullptr;
-    read_setting_value(&rval, SO_ASSIGN, input_pos, i, end, &parts, ' ');
+    if (!read_setting_value(&rval, SO_ASSIGN, input_pos, i, end, &parts, ' ')) {
+        ha_string_free(&rval);
+        part_positions_clear(&parts);
+        return nullptr;
+    }
 
     if (parts == nullptr || parts->next != nullptr) {
         report_parse_error(input_pos, nullptr, "'@include' requires a single argument");
@@ -1772,7 +1778,14 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     ha_string_t val;
     ha_string_init(&val);
     setting_part_position_t *parts = nullptr;
-    read_setting_value(&val, op, position, &i, end, &parts, ' ');
+    if (!read_setting_value(&val, op, position, &i, end, &parts, ' ')) {
+        /* The value was malformed (reported already); upstream abandons the line, so the
+         * setting must not take effect: a dependency must not be registered from a value
+         * that failed to parse. */
+        ha_string_free(&val);
+        part_positions_clear(&parts);
+        return;
+    }
 
     /* '+=' is only defined for the accumulating settings; upstream rejects it everywhere
      * else before the value is even looked at. Unknown settings are reported by the dispatch

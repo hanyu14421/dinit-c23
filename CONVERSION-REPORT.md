@@ -733,13 +733,21 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     写了 `pipe`，两侧都只是"同样地报错"，等于没测到东西；已改成 `pipefd:3`。
     这条记下来是因为它说明"两侧输出一致"不等于"用例有效"。
 
-69. **PID 1 模式下常驻 fd 少一个 `timerfd`**（已确认，未处理）：
+69. **PID 1 模式下常驻 fd 少一个 `timerfd`**（已修）：
     QEMU 里 boot 稳定后，上游是
-    `console ×3 + eventpoll + signalfd + timerfd ×2 + socket`（8 个），本移植是
+    `console ×3 + eventpoll + signalfd + timerfd ×2 + socket`（8 个），本移植原先是
     `… + timerfd ×1 + socket`（7 个）。200 次 start/stop 之后两侧都**不增长**，
-    所以不是泄漏，是启动时少建了一个定时器（上游 dasynq/事件循环为超时队列保留了
-    第二个 timerfd）。对外不可观测（`dinitctl` 输出、状态机、超时行为都一致），
-    已作为已知差异记录在 `churn-fds` 用例的注释里。
+    所以不是泄漏，是启动时少建了一个定时器：dasynq 的 timerfd 后端为**每个时钟**各建
+    一个描述符（`CLOCK_MONOTONIC` 一个、`CLOCK_REALTIME` 一个，
+    `dasynq/timerfd.h` 的 `init()`），两个都在事件循环生命周期内常驻注册；
+    本移植只建了 monotonic 那个。
+    现在事件循环按同样方式维护两个队列（`timer_queue_t timers_mono` / `timers_sys`，
+    各自一个 timerfd、各自一个最小堆、各自一个 epoll 监听），fd 数与上游逐项一致
+    （`5=timerfd clockid:1`、`6=timerfd clockid:0`、`7=signalfd`）。
+    dinit 自己仍然只用 monotonic 队列（上游也是 `clock_type::MONOTONIC` 贯穿），
+    新增的 `dinit_event_loop_add_timer_system()` 供需要墙钟截止时间的调用方使用，
+    `tests/unit/system-timer-tests.c` 覆盖：两个描述符的存在与数量、realtime 定时器
+    按时触发且不早触发、跨队列互不干扰、删除生效、100 次增删后描述符数量不变。
 
 ## 5. 已知未完成项
 
@@ -801,7 +809,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 | 用例 | 内容 | 结果 |
 | --- | --- | --- |
-| `churn-fds` | 200 次 start/stop 后看 daemon 自身 fd 与 RSS | 两侧均不增长；唯一差异是上游常驻多一个 `timerfd`（见第 69 条） |
+| `churn-fds` | 200 次 start/stop 后看 daemon 自身 fd 与 RSS | 两侧均不增长；常驻 fd 现已逐项一致（第二个 `timerfd` 已补，见第 69 条） |
 | `restart-churn` | 秒退服务连续自动重启 20 s（后台 start，前台 start 会一直等） | 重启数 ≥100，fd / RSS 均不增长，两侧一致 |
 | `cgroup-leak` | `run-in-cgroup` 服务反复起停 100 次 | 组目录仍在、`cgroup.procs` 为空、fd / RSS 不增长，两侧一致 |
 

@@ -32,23 +32,35 @@
 #define EVENT_LOOP_INITIAL_SIGNAL_CAPACITY 4
 #define EVENT_LOOP_MAX_EVENTS 64
 
+/* One queue per clock, each driven by its own timerfd. dasynq's timerfd backend creates a
+ * CLOCK_MONOTONIC and a CLOCK_REALTIME descriptor per loop and keeps both registered for the
+ * loop's lifetime (dasynq/timerfd.h, traits::full_timer_support), whether or not anything is
+ * armed on the system clock; mirroring that keeps the descriptor budget identical. */
+struct timer_entry {
+    int id;
+    dinit_timeval_t deadline;
+    dinit_timer_cb_t cb;
+    void *user;
+};
+
+typedef struct timer_queue {
+    struct timer_entry *entries;
+    size_t count;
+    size_t capacity;
+    int fd;
+    clockid_t clock;
+} timer_queue_t;
+
 struct dinit_event_loop {
     int epoll_fd;
     bool running;
     bool exit_requested;
 
-    /* Timer heap. */
-    struct timer_entry {
-        int id;
-        dinit_timeval_t deadline;
-        dinit_timer_cb_t cb;
-        void *user;
-    } *timers;
-    size_t timer_count;
-    size_t timer_capacity;
+    timer_queue_t timers_mono;   /* CLOCK_MONOTONIC: every deadline the daemon uses */
+    timer_queue_t timers_sys;    /* CLOCK_REALTIME: wall-clock deadlines */
     int timer_next_id;
-    int timer_fd;       /* single timerfd for the next deadline */
     dinit_fd_watcher_t timer_fd_watcher;
+    dinit_fd_watcher_t sys_timer_fd_watcher;
 
     /* FD watchers indexed by watcher id. */
     struct fd_entry {
@@ -145,92 +157,86 @@ static void fd_entry_remove_at(dinit_event_loop_t *loop, size_t idx)
     loop->fds[idx] = loop->fds[--loop->fd_count];
 }
 
-/* ---------- timer heap ---------- */
+/* ---------- timer queues ---------- */
 
 static void timer_heap_swap(struct timer_entry *a, struct timer_entry *b)
 {
     struct timer_entry t = *a; *a = *b; *b = t;
 }
 
-static void timer_heap_sift_up(dinit_event_loop_t *loop, size_t idx)
+static void timer_sift_up(struct timer_entry *heap, size_t idx)
 {
     while (idx > 0) {
         size_t parent = (idx - 1) / 2;
-        if (dinit_timeval_compare(&loop->timers[idx].deadline,
-                                  &loop->timers[parent].deadline) >= 0) break;
-        timer_heap_swap(&loop->timers[idx], &loop->timers[parent]);
+        if (dinit_timeval_compare(&heap[idx].deadline, &heap[parent].deadline) >= 0) break;
+        timer_heap_swap(&heap[idx], &heap[parent]);
         idx = parent;
     }
 }
 
-static void timer_heap_sift_down(dinit_event_loop_t *loop, size_t idx)
+static void timer_sift_down(struct timer_entry *heap, size_t count, size_t idx)
 {
     for (;;) {
         size_t left = idx * 2 + 1;
         size_t right = left + 1;
         size_t smallest = idx;
-        if (left < loop->timer_count &&
-            dinit_timeval_compare(&loop->timers[left].deadline,
-                                  &loop->timers[smallest].deadline) < 0)
+        if (left < count &&
+            dinit_timeval_compare(&heap[left].deadline, &heap[smallest].deadline) < 0)
             smallest = left;
-        if (right < loop->timer_count &&
-            dinit_timeval_compare(&loop->timers[right].deadline,
-                                  &loop->timers[smallest].deadline) < 0)
+        if (right < count &&
+            dinit_timeval_compare(&heap[right].deadline, &heap[smallest].deadline) < 0)
             smallest = right;
         if (smallest == idx) break;
-        timer_heap_swap(&loop->timers[idx], &loop->timers[smallest]);
+        timer_heap_swap(&heap[idx], &heap[smallest]);
         idx = smallest;
     }
 }
 
-/* Verification hook: true when every node in the timer heap is no later than its children.
- * The heap order is an internal invariant; a unit test cannot observe it through timers firing
- * (a single-threaded loop repairs the order on the next root pop), so it checks this instead. */
+/* Verification hook: true when every node in the monotonic timer heap is no later than its
+ * children. The heap order is an internal invariant; a unit test cannot observe it through
+ * timers firing (a single-threaded loop repairs the order on the next root pop), so it checks
+ * this instead. */
 bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop)
 {
-    for (size_t i = 1; i < loop->timer_count; i++) {
+    for (size_t i = 1; i < loop->timers_mono.count; i++) {
         size_t parent = (i - 1) / 2;
-        if (dinit_timeval_compare(&loop->timers[i].deadline,
-                                  &loop->timers[parent].deadline) < 0) {
+        if (dinit_timeval_compare(&loop->timers_mono.entries[i].deadline,
+                                  &loop->timers_mono.entries[parent].deadline) < 0) {
             return false;
         }
     }
     return true;
 }
 
-static int timer_entry_alloc(dinit_event_loop_t *loop)
+static int timer_entry_next_id(dinit_event_loop_t *loop)
 {
-    if (loop->timer_count == loop->timer_capacity) {
-        size_t new_cap = loop->timer_capacity ? loop->timer_capacity * 2
-                                              : EVENT_LOOP_INITIAL_TIMER_CAPACITY;
-        struct timer_entry *new_timers = realloc(loop->timers, new_cap * sizeof(*new_timers));
-        if (!new_timers) return -1;
-        loop->timers = new_timers;
-        loop->timer_capacity = new_cap;
-    }
     int id = loop->timer_next_id++;
     if (id == DINIT_WATCHER_INVALID) id = loop->timer_next_id++;
     return id;
 }
 
-__attribute__((unused)) static struct timer_entry *timer_entry_by_id(dinit_event_loop_t *loop, int id)
+static bool timer_queue_reserve(timer_queue_t *q)
 {
-    for (size_t i = 0; i < loop->timer_count; ++i) {
-        if (loop->timers[i].id == id) return &loop->timers[i];
-    }
-    return nullptr;
+    if (q->count < q->capacity) return true;
+    size_t new_cap = q->capacity ? q->capacity * 2 : EVENT_LOOP_INITIAL_TIMER_CAPACITY;
+    struct timer_entry *new_entries = realloc(q->entries, new_cap * sizeof(*new_entries));
+    if (!new_entries) return false;
+    q->entries = new_entries;
+    q->capacity = new_cap;
+    return true;
 }
 
-static void timer_arm(dinit_event_loop_t *loop)
+/* Arm q's timerfd for the earliest deadline on its clock. */
+static void timer_queue_arm(timer_queue_t *q)
 {
     struct itimerspec its = {0};
-    if (loop->timer_count > 0) {
+    if (q->count > 0) {
         struct timespec now_ts;
-        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        clock_gettime(q->clock, &now_ts);
         dinit_timeval_t now;
         dinit_timeval_from_timespec(&now, &now_ts);
 
-        const dinit_timeval_t *deadline = &loop->timers[0].deadline;
+        const dinit_timeval_t *deadline = &q->entries[0].deadline;
         if (dinit_timeval_compare(deadline, &now) > 0) {
             dinit_timeval_t diff;
             diff.sec = deadline->sec - now.sec;
@@ -247,11 +253,33 @@ static void timer_arm(dinit_event_loop_t *loop)
             its.it_value.tv_nsec = 1;
         }
     }
-    if (timerfd_settime(loop->timer_fd, 0, &its, nullptr) < 0) {
+    if (timerfd_settime(q->fd, 0, &its, nullptr) < 0) {
         log_msg_begin(DLOG_ERROR, "timerfd_settime failed: ");
         log_msg_part(strerror(errno));
         log_msg_end(nullptr);
     }
+}
+
+static void timer_queue_dispatch(timer_queue_t *q)
+{
+    uint64_t exp;
+    ssize_t r = read(q->fd, &exp, sizeof(exp));
+    (void)r;
+
+    struct timespec now_ts;
+    clock_gettime(q->clock, &now_ts);
+    dinit_timeval_t now;
+    dinit_timeval_from_timespec(&now, &now_ts);
+
+    while (q->count > 0 && dinit_timeval_compare(&q->entries[0].deadline, &now) <= 0) {
+        struct timer_entry e = q->entries[0];
+        /* remove from heap */
+        q->entries[0] = q->entries[--q->count];
+        if (q->count > 0) timer_sift_down(q->entries, q->count, 0);
+        timer_queue_arm(q);
+        if (e.cb) e.cb(e.user);
+    }
+    timer_queue_arm(q);
 }
 
 static dinit_rearm_t timer_fd_callback(int fd, unsigned revents, void *user)
@@ -259,23 +287,16 @@ static dinit_rearm_t timer_fd_callback(int fd, unsigned revents, void *user)
     (void)fd;
     (void)revents;
     dinit_event_loop_t *loop = (dinit_event_loop_t *)user;
-    uint64_t exp;
-    ssize_t r = read(loop->timer_fd, &exp, sizeof(exp));
-    (void)r;
+    timer_queue_dispatch(&loop->timers_mono);
+    return DINIT_REARM_REARM;
+}
 
-    dinit_timeval_t now;
-    dinit_timeval_now(&now);
-
-    while (loop->timer_count > 0 &&
-           dinit_timeval_compare(&loop->timers[0].deadline, &now) <= 0) {
-        struct timer_entry e = loop->timers[0];
-        /* remove from heap */
-        loop->timers[0] = loop->timers[--loop->timer_count];
-        if (loop->timer_count > 0) timer_heap_sift_down(loop, 0);
-        timer_arm(loop);
-        if (e.cb) e.cb(e.user);
-    }
-    timer_arm(loop);
+static dinit_rearm_t sys_timer_fd_callback(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)revents;
+    dinit_event_loop_t *loop = (dinit_event_loop_t *)user;
+    timer_queue_dispatch(&loop->timers_sys);
     return DINIT_REARM_REARM;
 }
 
@@ -374,7 +395,10 @@ dinit_event_loop_t *dinit_event_loop_new(void)
     if (!loop) return nullptr;
 
     loop->epoll_fd = -1;
-    loop->timer_fd = -1;
+    loop->timers_mono.fd = -1;
+    loop->timers_mono.clock = CLOCK_MONOTONIC;
+    loop->timers_sys.fd = -1;
+    loop->timers_sys.clock = CLOCK_REALTIME;
     loop->signalfd_fd = -1;
     loop->fd_next_id = 1;
     loop->timer_next_id = 1;
@@ -384,18 +408,25 @@ dinit_event_loop_t *dinit_event_loop_new(void)
     loop->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (loop->epoll_fd < 0) goto fail;
 
-    loop->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-    if (loop->timer_fd < 0) goto fail;
+    loop->timers_mono.fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (loop->timers_mono.fd < 0) goto fail;
+
+    loop->timers_sys.fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (loop->timers_sys.fd < 0) goto fail;
 
     sigemptyset(&loop->signal_mask);
 
     loop->signalfd_fd = signalfd(-1, &loop->signal_mask, SFD_CLOEXEC | SFD_NONBLOCK);
     if (loop->signalfd_fd < 0) goto fail;
 
-    /* Internal watchers for timerfd and signalfd. */
-    loop->timer_fd_watcher = dinit_event_loop_add_fd(loop, loop->timer_fd,
+    /* Internal watchers for the two timerfds and signalfd. */
+    loop->timer_fd_watcher = dinit_event_loop_add_fd(loop, loop->timers_mono.fd,
             DINIT_EV_READ, timer_fd_callback, loop);
     if (loop->timer_fd_watcher == DINIT_WATCHER_INVALID) goto fail;
+
+    loop->sys_timer_fd_watcher = dinit_event_loop_add_fd(loop, loop->timers_sys.fd,
+            DINIT_EV_READ, sys_timer_fd_callback, loop);
+    if (loop->sys_timer_fd_watcher == DINIT_WATCHER_INVALID) goto fail;
 
     loop->signalfd_watcher = dinit_event_loop_add_fd(loop, loop->signalfd_fd,
             DINIT_EV_READ, signalfd_callback, loop);
@@ -412,10 +443,12 @@ void dinit_event_loop_free(dinit_event_loop_t *loop)
 {
     if (!loop) return;
     if (loop->epoll_fd >= 0) close(loop->epoll_fd);
-    if (loop->timer_fd >= 0) close(loop->timer_fd);
+    if (loop->timers_mono.fd >= 0) close(loop->timers_mono.fd);
+    if (loop->timers_sys.fd >= 0) close(loop->timers_sys.fd);
     if (loop->signalfd_fd >= 0) close(loop->signalfd_fd);
     free(loop->fds);
-    free(loop->timers);
+    free(loop->timers_mono.entries);
+    free(loop->timers_sys.entries);
     free(loop->children);
     free(loop->signals);
     free(loop);
@@ -434,7 +467,7 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
     int timeout = -1;
 
     /* If we have timers or pending children, use a short timeout. */
-    if (loop->timer_count > 0 || loop->child_count > 0) {
+    if (loop->timers_mono.count > 0 || loop->timers_sys.count > 0 || loop->child_count > 0) {
         timeout = 1000; /* 1 second; refined by timerfd */
     }
 
@@ -480,8 +513,13 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
     }
 
     /* Fire any expired timers even if epoll returned early. */
-    if (!loop->exit_requested && loop->timer_count > 0) {
-        timer_fd_callback(loop->timer_fd, DINIT_EV_READ, loop);
+    if (!loop->exit_requested) {
+        if (loop->timers_mono.count > 0) {
+            timer_queue_dispatch(&loop->timers_mono);
+        }
+        if (loop->timers_sys.count > 0) {
+            timer_queue_dispatch(&loop->timers_sys);
+        }
     }
 
     return 0;
@@ -590,46 +628,67 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
     }
 }
 
-dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
+static dinit_timer_watcher_t timer_queue_add(dinit_event_loop_t *loop, timer_queue_t *q,
         const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user)
 {
-    if (!deadline || !cb) return DINIT_WATCHER_INVALID;
+    if (!timer_queue_reserve(q)) return DINIT_WATCHER_INVALID;
 
-    int id = timer_entry_alloc(loop);
+    int id = timer_entry_next_id(loop);
     if (id < 0) return DINIT_WATCHER_INVALID;
 
-    struct timer_entry *e = &loop->timers[loop->timer_count++];
+    struct timer_entry *e = &q->entries[q->count++];
     e->id = id;
     e->deadline = *deadline;
     e->cb = cb;
     e->user = user;
 
-    timer_heap_sift_up(loop, loop->timer_count - 1);
-    timer_arm(loop);
+    timer_sift_up(q->entries, q->count - 1);
+    timer_queue_arm(q);
     return id;
+}
+
+dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
+        const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user)
+{
+    if (!deadline || !cb) return DINIT_WATCHER_INVALID;
+    return timer_queue_add(loop, &loop->timers_mono, deadline, cb, user);
+}
+
+dinit_timer_watcher_t dinit_event_loop_add_timer_system(dinit_event_loop_t *loop,
+        const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user)
+{
+    if (!deadline || !cb) return DINIT_WATCHER_INVALID;
+    return timer_queue_add(loop, &loop->timers_sys, deadline, cb, user);
+}
+
+static bool timer_queue_remove(timer_queue_t *q, dinit_timer_watcher_t watcher)
+{
+    for (size_t i = 0; i < q->count; ++i) {
+        if (q->entries[i].id == watcher) {
+            q->entries[i] = q->entries[--q->count];
+            if (i < q->count) {
+                /* The element moved into the hole can be earlier or later than its new parent.
+                 * Sifting only downwards leaves it in place when it is earlier, which breaks
+                 * the heap order for every later deadline comparison. */
+                if (i > 0 && dinit_timeval_compare(&q->entries[i].deadline,
+                            &q->entries[(i - 1) / 2].deadline) < 0) {
+                    timer_sift_up(q->entries, i);
+                }
+                else {
+                    timer_sift_down(q->entries, q->count, i);
+                }
+            }
+            timer_queue_arm(q);
+            return true;
+        }
+    }
+    return false;
 }
 
 void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t watcher)
 {
-    for (size_t i = 0; i < loop->timer_count; ++i) {
-        if (loop->timers[i].id == watcher) {
-            loop->timers[i] = loop->timers[--loop->timer_count];
-            if (i < loop->timer_count) {
-                /* The element moved into the hole can be earlier or later than its new parent.
-                 * Sifting only downwards leaves it in place when it is earlier, which breaks
-                 * the heap order for every later deadline comparison. */
-                if (i > 0 && dinit_timeval_compare(&loop->timers[i].deadline,
-                            &loop->timers[(i - 1) / 2].deadline) < 0) {
-                    timer_heap_sift_up(loop, i);
-                }
-                else {
-                    timer_heap_sift_down(loop, i);
-                }
-            }
-            timer_arm(loop);
-            return;
-        }
-    }
+    if (timer_queue_remove(&loop->timers_mono, watcher)) return;
+    timer_queue_remove(&loop->timers_sys, watcher);
 }
 
 dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t pid,

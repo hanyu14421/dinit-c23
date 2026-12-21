@@ -15,3 +15,4 @@ tests/run*/
 *.zip
 compile_commands.json
 tests/stm/
+build-*/

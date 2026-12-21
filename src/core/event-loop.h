@@ -23,12 +23,17 @@ extern "C" {
 
 /* dinit_timeval_t and dinit_event_loop are defined in dinit.h. */
 
-static inline void dinit_timeval_now(dinit_timeval_t *tv)
+static inline void dinit_timeval_now_clock(clockid_t clock, dinit_timeval_t *tv)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(clock, &ts);
     tv->sec = ts.tv_sec;
     tv->nsec = ts.tv_nsec;
+}
+
+static inline void dinit_timeval_now(dinit_timeval_t *tv)
+{
+    dinit_timeval_now_clock(CLOCK_MONOTONIC, tv);
 }
 
 /* File descriptor events. */
@@ -89,8 +94,16 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
 /* Test hook: reports whether the internal timer heap still satisfies heap order. */
 bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop);
 
+/* Deadlines are on CLOCK_MONOTONIC; see dinit_event_loop_get_time(). */
 dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
         const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user);
+
+/* Same, but the deadline is on CLOCK_REALTIME (a wall-clock deadline, affected by clock
+ * steps). The loop keeps a realtime timerfd for it exactly as dasynq does; dinit itself
+ * arms only monotonic timers (upstream uses clock_type::MONOTONIC throughout). */
+dinit_timer_watcher_t dinit_event_loop_add_timer_system(dinit_event_loop_t *loop,
+        const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user);
+
 void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t watcher);
 
 /* Child process watcher. */

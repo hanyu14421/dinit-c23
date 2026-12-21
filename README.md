@@ -124,9 +124,6 @@ disagreed with), and the remaining known differences.
   mounted in the namespace, the first (v2) line is used instead of refusing to
   resolve a path. Decided with `statfs` on `/sys/fs/cgroup/*`, not by parsing
   `/proc/self/mountinfo`. Only applies when the first line really is the v2 one.
-- PID 1 keeps one fewer `timerfd` than upstream (7 vs. 8 file descriptors at
-  steady state). Not a leak — nothing grows under churn — but upstream's event
-  loop reserves a second timer descriptor that this one does not.
 - A few rarely used service settings (`smooth-recovery`, `oom-score-adj`,
   `nice`/`ionice`, `logfile-permissions`, `inittab-*`, `chain-to`) are
   implemented by direct comparison with upstream source but have no dedicated

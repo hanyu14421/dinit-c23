@@ -1,7 +1,0 @@
-restart during start:
-dinitctl: cannot restart service; service not started.
-status after:
-Service: job
-    File: /DIR/svc/job
-    State: STARTED
-    Activation: explicitly started

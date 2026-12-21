@@ -14,3 +14,4 @@ tests/run*/
 *.sock
 *.zip
 compile_commands.json
+tests/stm/

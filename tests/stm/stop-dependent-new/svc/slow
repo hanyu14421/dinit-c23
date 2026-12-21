@@ -1,3 +1,0 @@
-type = scripted
-command = /bin/sleep 2
-stop-command = /bin/true

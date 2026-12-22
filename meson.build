@@ -276,6 +276,17 @@ if get_option('tests')
       depends : [dinit_exe, dinit_check_exe],
       timeout : 300)
 
+    # Every setting in all_settings[] crossed with a corpus of edge-case values, both
+    # dinit-check binaries run on the same file, verdicts (exit status) compared and
+    # message text compared. Differences must be listed with a reason in
+    # tests/diff/known-divergences.txt.
+    test('settings-matrix', find_program('python3'),
+      args : [files('tests/diff/settings-matrix.py'),
+              '--reference', ref_bindir / 'dinit-check',
+              '--candidate', dinit_check_exe.full_path()],
+      depends : [dinit_check_exe],
+      timeout : 300)
+
     # PID 1 on a real kernel: QEMU boots the binary as rdinit and the serial
     # transcript is diffed against the reference build. Needs the sysroot from
     # tests/qemu/setup-qemu.sh; the script exits 77 (skip) when it is absent.

@@ -264,12 +264,37 @@ static void finalise_settings(check_service_info_t *info)
         }
     }
 
-    if (info->log_type != LT_LOGFILE && info->logfile != nullptr) {
+    /* Upstream tests the string, not the pointer: `logfile = ` (set, but empty) is not a
+     * configured log file and must not produce this warning. */
+    if (info->log_type != LT_LOGFILE && info->logfile != nullptr && info->logfile[0] != '\0') {
         report_lint(info->name, "option 'logfile' was specified, but selected log type is not "
                 "'file'");
     }
-    if (info->log_type == LT_LOGFILE && info->logfile == nullptr) {
+    if (info->log_type == LT_LOGFILE
+            && (info->logfile == nullptr || info->logfile[0] == '\0')) {
         report_lint(info->name, "option 'logfile' not set, but selected log type is 'file'");
+    }
+
+    if (info->working_dir != nullptr && info->working_dir[0] != '\0') {
+        /* Upstream opens the working directory while loading the description and treats
+         * failure as an error for the whole file, so a typo'd path is caught here instead
+         * of at start time. O_PATH is enough - nothing is read or written. */
+        int oflags = O_DIRECTORY;
+#ifdef O_PATH
+        oflags |= O_PATH;
+#else
+        oflags |= O_RDONLY;
+#endif
+        int dirfd = open(info->working_dir, oflags);
+        if (dirfd < 0) {
+            char wdmsg[420];
+            snprintf(wdmsg, sizeof(wdmsg),
+                    "warning: could not open service working directory: %s", strerror(errno));
+            report_err(info->name, wdmsg);
+        }
+        else {
+            close(dirfd);
+        }
     }
 
     if (info->has_command) {

@@ -123,12 +123,30 @@ typedef enum setting_id {
     SETTING_LAST
 } setting_id_t;
 
+/* What kind of service name a setting carries, if any. The parser validates the
+ * value against this before the setting is applied, so that "this is a name that
+ * will be resolved to another service" is a property of the table entry rather
+ * than a check someone has to remember to write in the case body. That is how
+ * `depends-on` came to be validated while `after`, `before`, `consumer-of` and
+ * `chain-to` were not: four identical checks, written four times, three of them
+ * forgotten.
+ *
+ * The three non-dep kinds differ only in the wording of the diagnostic, which
+ * upstream also treats as three separate messages. */
+typedef enum setting_name_kind {
+    SV_NONE = 0,        /* value is not a service name */
+    SV_SERVICE_NAME,    /* after / before / consumer-of: "invalid service name" */
+    SV_CHAIN_TO_NAME,   /* chain-to: "invalid chain-to service name" */
+    SV_DEP_NAME         /* depends-on / depends-ms / waits-for / prepared-by */
+} setting_name_kind_t;
+
 typedef struct setting_details {
     const char *setting_str; /* may be null for blank entry */
     setting_id_t setting_id;
     bool supp_colon : 1;
     bool supp_assign : 1;
     bool supp_plus_assign : 1;
+    unsigned name_kind : 2; /* setting_name_kind_t */
 } setting_details_t;
 
 extern setting_details_t all_settings[];

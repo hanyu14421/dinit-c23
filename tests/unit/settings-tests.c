@@ -213,6 +213,62 @@ static void test_port_only_settings(void)
     }
 }
 
+/* The class of name each setting holds is part of the table, and the parser trusts it
+ * instead of testing each case body. A setting that takes a service name and is left at
+ * SV_NONE therefore stops being validated at all, and one marked as a name that is not
+ * silently rejects valid input. Pin both directions. */
+static void test_name_kinds(void)
+{
+    struct { const char *name; setting_name_kind_t kind; } expected[] = {
+        { "after",        SV_SERVICE_NAME },
+        { "before",       SV_SERVICE_NAME },
+        { "consumer-of",  SV_SERVICE_NAME },
+        { "chain-to",     SV_CHAIN_TO_NAME },
+        { "depends-on",   SV_DEP_NAME },
+        { "depends-ms",   SV_DEP_NAME },
+        { "waits-for",    SV_DEP_NAME },
+        { "prepared-by",  SV_DEP_NAME },
+        { NULL, SV_NONE }
+    };
+
+    for (int i = 0; expected[i].name != NULL; i++) {
+        const setting_details_t *d = lookup_setting(expected[i].name);
+        CHECK_MSG(d != NULL, "'%s' missing from all_settings[]", expected[i].name);
+        if (d != NULL) {
+            CHECK_MSG(d->name_kind == (unsigned)expected[i].kind,
+                    "'%s' has name_kind %u, expected %u", expected[i].name,
+                    d->name_kind, (unsigned)expected[i].kind);
+        }
+    }
+
+    /* Everything else must be SV_NONE: a stray kind would validate a value that is not a
+     * name ("command = /bin/true" reported as an invalid service name). */
+    size_t n = 0;
+    while (all_settings[n].setting_str != NULL) {
+        const setting_details_t *d = &all_settings[n];
+        int matched = 0;
+        for (int i = 0; expected[i].name != NULL; i++) {
+            if (strcmp(d->setting_str, expected[i].name) == 0) {
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            CHECK_MSG(d->name_kind == SV_NONE, "'%s' has unexpected name_kind %u",
+                    d->setting_str, d->name_kind);
+        }
+        n++;
+    }
+
+    /* The directory settings describe a path, never a name. */
+    static const char *const dirs[] = { "depends-on.d", "depends-ms.d", "waits-for.d", NULL };
+    for (int i = 0; dirs[i] != NULL; i++) {
+        const setting_details_t *d = lookup_setting(dirs[i]);
+        CHECK_MSG(d != NULL, "'%s' missing", dirs[i]);
+        if (d != NULL) CHECK(d->name_kind == SV_NONE);
+    }
+}
+
 int main(void)
 {
     test_sentinel();
@@ -222,6 +278,7 @@ int main(void)
     test_plus_assign_whitelist();
     test_colon_assign_are_descriptive_only();
     test_port_only_settings();
+    test_name_kinds();
 
     printf("----\n%d checks, %d failures\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;

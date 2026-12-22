@@ -141,6 +141,35 @@ static void report_parse_error(file_pos_ref_t input_pos, const char *service_nam
     }
 }
 
+/* Report a problem with a service description that is not tied to one line. Same
+ * severity as report_parse_error, but the position is left empty so reporters print
+ * `Service '<name>': <msg>` -- the shape upstream uses for description-level errors such
+ * as an unreadable environment file or an unreadable dependency directory. */
+static void report_service_error(const char *service_name, const char *fmt, ...)
+{
+    if (service_name == nullptr) {
+        service_name = current_service_name;
+    }
+    load_description_errors++;
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    if (report_hook != nullptr) {
+        report_hook(service_name, "", 0, msg, false, report_hook_ctx);
+    }
+
+    load_error_was_dep = false;
+    if (load_first_error == nullptr) {
+        char full[700];
+        snprintf(full, sizeof(full), "Error in service description for '%s': %s",
+                service_name != nullptr ? service_name : "<unknown>", msg);
+        load_first_error = strdup(full);
+    }
+}
+
 /* Take (and clear) the first error message recorded for the description just loaded. */
 static char *take_load_first_error(void)
 {
@@ -511,21 +540,65 @@ void fill_environment_userinfo(uid_t uid, const char *service_name, environment_
  * Numeric / permission / timespec parsing
  * -------------------------------------------------------------------------- */
 
-static unsigned long long parse_uint_internal(const char *s, const char *end, bool *ok)
+/* strtoull(s, &end, 0) semantics, which is what upstream's std::stoull(..., 0) does:
+ * optional whitespace, optional sign, then decimal, 0x hex or leading-zero octal, and
+ * the whole string must be consumed. A sign is accepted and negated, exactly like
+ * stoull -- callers that care compare against a range afterwards ("-1" for a uid is a
+ * huge unsigned value, so it lands in the range error, same as upstream).
+ *
+ * Base 0 rather than base 10 matters: `stop-timeout = 010` is 8 seconds upstream and
+ * would be 10 here, and `nice = 0x10` is 16 there and an error here. Diverging on
+ * that silently is worse than the few lines it takes to match. */
+static unsigned long long parse_uint_internal(const char *s, const char *end, bool *ok,
+        bool *overflow)
 {
     *ok = false;
-    if (s == end) return 0;
+    if (overflow != nullptr) *overflow = false;
     unsigned long long v = 0;
+    bool neg = false;
     while (s != end && isspace((unsigned char)*s)) s++;
     if (s == end) return 0;
-    while (s != end && isdigit((unsigned char)*s)) {
-        int d = *s - '0';
-        if (v > (ULLONG_MAX - d) / 10) return 0;
-        v = v * 10 + d;
+    if (*s == '+' || *s == '-') {
+        neg = (*s == '-');
         s++;
     }
+    if (s == end) return 0;
+
+    int base = 10;
+    if (*s == '0' && (end - s) > 1) {
+        if ((s[1] == 'x' || s[1] == 'X') && (end - s) > 2) {
+            base = 16;
+            s += 2;
+        }
+        else {
+            base = 8;
+            s += 1; /* a single leading 0 is just zero; "00" and up are octal */
+        }
+    }
+
+    bool any = false;
+    while (s != end && !isspace((unsigned char)*s)) {
+        int d;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+        else return 0;
+        if (d >= base) return 0;
+        if (v > (ULLONG_MAX - (unsigned)d) / (unsigned)base) {
+            /* "Out of range" and "not a number" get different messages upstream (the
+             * former from std::out_of_range, the latter from invalid_argument), so the
+             * two cases must stay distinguishable here. */
+            if (overflow != nullptr) *overflow = true;
+            return 0;
+        }
+        v = v * (unsigned)base + (unsigned)d;
+        any = true;
+        s++;
+    }
+    if (!any) return 0;
     while (s != end && isspace((unsigned char)*s)) s++;
     if (s != end) return 0;
+    if (neg) v = (unsigned long long)0 - v;
     *ok = true;
     return v;
 }
@@ -538,12 +611,11 @@ uid_t parse_uid_param(file_pos_ref_t input_pos, const char *param, const char *s
 
     const char *p = param;
     while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\0') {
-        report_parse_error(input_pos, service_name,
-                "%s: specified user id contains invalid numeric characters or is outside allowed range.",
-                setting_name);
-        return (uid_t)-1;
-    }
+    /* No early return for an empty value: upstream's stoull("") throws
+     * invalid_argument, which drops through to the user database lookup, so
+     * `run-as = ` reports `specified user "" does not exist in system database.`
+     * Rejecting it as a malformed number instead sent readers looking at the
+     * numeric validation for a problem that was never there. */
 
     /* Upstream tries the numeric form first, so that a user who happens to have a numeric
      * name does not shadow the plain id. A value that merely STARTS with a digit but has
@@ -554,14 +626,25 @@ uid_t parse_uid_param(file_pos_ref_t input_pos, const char *param, const char *s
             || ((*p == '+' || *p == '-') && isdigit((unsigned char)p[1]));
     if (looks_numeric) {
         bool ok = false;
-        unsigned long long v = parse_uint_internal(p, p + strlen(p), &ok);
-        if (!ok || v > (unsigned long long)UID_MAX) {
-            report_parse_error(input_pos, service_name,
-                    "%s: specified user id contains invalid numeric characters or is outside allowed range.",
-                    setting_name);
-            return (uid_t)-1;
+        bool overflow = false;
+        unsigned long long v = parse_uint_internal(p, p + strlen(p), &ok, &overflow);
+        if (ok && v <= (unsigned long long)UID_MAX) {
+            return (uid_t)v;
         }
-        return (uid_t)v;
+        /* Upstream's std::stoull raises out_of_range for a number too large for the
+         * type and that message carries no "<setting>: " prefix; a number that fits
+         * but is beyond uid_t is reported with the prefix. Both are reproduced. */
+        if (overflow) {
+            report_parse_error(input_pos, service_name,
+                    "specified user id contains invalid numeric characters or is outside "
+                    "allowed range.");
+        }
+        else {
+            report_parse_error(input_pos, service_name,
+                    "%s: specified user id contains invalid numeric characters or is outside "
+                    "allowed range.", setting_name);
+        }
+        return (uid_t)-1;
     }
 
     errno = 0;
@@ -588,25 +671,22 @@ gid_t parse_gid_param(file_pos_ref_t input_pos, const char *param, const char *s
     if (setting_name == nullptr) setting_name = "run-as";
     const char *p = param;
     while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\0') {
-        report_parse_error(input_pos, service_name,
-                "%s: specified group id contains invalid numeric characters or is outside allowed range.",
-                setting_name);
-        return (gid_t)-1;
-    }
+    /* Same shape as parse_uid_param: an empty value is not a malformed number, it is a
+     * group name that the group database does not know. */
 
     bool looks_numeric = isdigit((unsigned char)*p)
             || ((*p == '+' || *p == '-') && isdigit((unsigned char)p[1]));
     if (looks_numeric) {
         bool ok = false;
-        unsigned long long v = parse_uint_internal(p, p + strlen(p), &ok);
-        if (!ok || v > (unsigned long long)GID_MAX) {
-            report_parse_error(input_pos, service_name,
-                    "%s: specified group id contains invalid numeric characters or is outside allowed range.",
-                    setting_name);
-            return (gid_t)-1;
+        bool overflow = false;
+        unsigned long long v = parse_uint_internal(p, p + strlen(p), &ok, &overflow);
+        if (ok && v <= (unsigned long long)GID_MAX) {
+            return (gid_t)v;
         }
-        return (gid_t)v;
+        report_parse_error(input_pos, service_name,
+                "%s: specified group id contains invalid numeric characters or is outside "
+                "allowed range.", setting_name);
+        return (gid_t)-1;
     }
 
     errno = 0;
@@ -629,19 +709,24 @@ gid_t parse_gid_param(file_pos_ref_t input_pos, const char *param, const char *s
 int parse_perms(file_pos_ref_t input_pos, const char *paramval, const char *service_name,
         const char *setting_name)
 {
-    (void)setting_name;
+    if (setting_name == nullptr) setting_name = "permissions";
+
+    /* Upstream: std::stoi(param, &ind, 8). Base 8, no "0" prefix needed, whitespace and a
+     * sign accepted, and anything beyond int range rejected. The value range is not
+     * restricted to 07777 there -- "076666" is accepted and then masked by the mode the
+     * kernel applies -- so it is not restricted here either; rejecting a value the daemon
+     * accepts would make dinit-check refuse a working service file. */
     const char *p = paramval;
     while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\0') {
-        report_parse_error(input_pos, service_name, "permissions parameter is empty");
-        return -1;
-    }
-
-    char *endptr;
+    char *endptr = nullptr;
     errno = 0;
-    unsigned long v = strtoul(p, &endptr, 8);
-    if (errno != 0 || *endptr != '\0' || v > 07777) {
-        report_parse_error(input_pos, service_name, "invalid permissions: %s", p);
+    long v = strtol(p, &endptr, 8);
+    if (endptr == p || *endptr != '\0' || errno == ERANGE || v < INT_MIN || v > INT_MAX) {
+        /* Upstream prints only the setting name here because the message it passes has no
+         * format specifier (a bug in the message, not in the check); the setting name is
+         * kept, the missing explanation is added. */
+        report_parse_error(input_pos, service_name,
+                "%s: badly-formed or out-of-range numeric value", setting_name);
         return -1;
     }
     return (int)v;
@@ -706,13 +791,13 @@ unsigned long long parse_unum_param(file_pos_ref_t input_pos, const char *param,
         const char *service_name, unsigned long long max)
 {
     bool ok = false;
-    unsigned long long v = parse_uint_internal(param, param + strlen(param), &ok);
-    if (!ok) {
-        report_parse_error(input_pos, service_name, "invalid unsigned number: %s", param);
-        return 0;
-    }
-    if (max != 0 && v > max) {
-        report_parse_error(input_pos, service_name, "numeric value out of range: %s", param);
+    bool overflow = false;
+    unsigned long long v = parse_uint_internal(param, param + strlen(param), &ok, &overflow);
+    /* One message for both "not a number" and "out of range" -- upstream has a single
+     * throw for the two, and the value is not echoed back. */
+    if (!ok || v > max) {
+        report_parse_error(input_pos, service_name,
+                "specified value contains invalid numeric characters or is outside allowed range.");
         return 0;
     }
     return v;
@@ -729,15 +814,35 @@ long long parse_snum_param(file_pos_ref_t input_pos, const char *param, const ch
         s++;
     }
     bool ok = false;
-    unsigned long long uv = parse_uint_internal(s, s + strlen(s), &ok);
+    bool overflow = false;
+    unsigned long long uv = parse_uint_internal(s, s + strlen(s), &ok, &overflow);
     if (!ok) {
-        report_parse_error(input_pos, service_name, "invalid signed number: %s", param);
+        report_parse_error(input_pos, service_name,
+                "specified value contains invalid numeric characters or is outside allowed range.");
         return 0;
     }
-    long long v = (long long)uv;
-    if (neg) v = -v;
+    long long v;
+    if (neg) {
+        /* (long long)uv is implementation-defined once uv exceeds LLONG_MAX; do the
+         * negation in unsigned space so "-9223372036854775808" still comes out right. */
+        if (uv > (unsigned long long)LLONG_MAX + 1) {
+            report_parse_error(input_pos, service_name,
+                    "specified value contains invalid numeric characters or is outside allowed range.");
+            return 0;
+        }
+        v = (long long)(0 - uv);
+    }
+    else {
+        if (uv > (unsigned long long)LLONG_MAX) {
+            report_parse_error(input_pos, service_name,
+                    "specified value contains invalid numeric characters or is outside allowed range.");
+            return 0;
+        }
+        v = (long long)uv;
+    }
     if (v < min || v > max) {
-        report_parse_error(input_pos, service_name, "signed numeric value out of range: %s", param);
+        report_parse_error(input_pos, service_name,
+                "specified value contains invalid numeric characters or is outside allowed range.");
         return 0;
     }
     return v;
@@ -1672,6 +1777,49 @@ static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency
     return add_prelim_dep(&s->depends, name, type);
 }
 
+/* Validate a value that names another service. The class comes from the table
+ * (setting_details_t::name_kind), so a setting cannot be added without deciding
+ * what kind of name it holds, and the parser enforces it in one place instead of
+ * each case body remembering. Upstream has three distinct messages here and uses
+ * the offending name as the report context for dependency names only; both are
+ * reproduced below.
+ *
+ * Returns false when the value was rejected (the error has been reported). */
+static bool validate_name_setting(const setting_details_t *details, const char *value,
+        const char *service_name, file_pos_ref_t position)
+{
+    if (details == nullptr) return true;
+
+    switch ((setting_name_kind_t)details->name_kind) {
+    case SV_NONE:
+        return true;
+    case SV_SERVICE_NAME:
+        if (!dep_name_is_valid(value)) {
+            report_parse_error(position, service_name, "invalid service name '%s'", value);
+            return false;
+        }
+        return true;
+    case SV_CHAIN_TO_NAME:
+        if (!dep_name_is_valid(value)) {
+            report_parse_error(position, service_name, "invalid chain-to service name '%s'",
+                    value);
+            return false;
+        }
+        return true;
+    case SV_DEP_NAME:
+        if (!dep_name_is_valid(value)) {
+            /* The name being rejected is the useful context here, not the service that
+             * asked for the dependency; upstream falls back to the asking service's
+             * name only when the dependency name is empty (and so cannot be shown). */
+            report_parse_error(position, value[0] != '\0' ? value : service_name,
+                    "invalid dependency name '%s'", value);
+            return false;
+        }
+        return true;
+    }
+    return true;
+}
+
 /* --------------------------------------------------------------------------
  * process_service_line - parses one line of a service description.
  * -------------------------------------------------------------------------- */
@@ -1703,22 +1851,88 @@ static void handle_service_type(daemon_settings_t *s, const char *val, file_pos_
             " \"process\", \"bgprocess\", \"internal\" or \"triggered\"");
 }
 
-static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_op_t op)
+/* Recognise one `options` word. Upstream matches each word exactly; the previous
+ * implementation used strstr over the whole value, so `options = xstarts-on-console` set
+ * the console flag and `starts-log` was silently impossible to spell (only "log-ready"
+ * matched). Words map to the same flags, including upstream's side effects: naming any
+ * console mode clears the other two. */
+static bool apply_onstart_flag(service_flags_t *flags, const char *word)
+{
+    if (strcmp(word, "starts-rwfs") == 0) {
+        flags->rw_ready = true;
+    }
+    else if (strcmp(word, "starts-log") == 0) {
+        flags->log_ready = true;
+    }
+    else if (strcmp(word, "runs-on-console") == 0) {
+        flags->runs_on_console = true;
+        flags->starts_on_console = true;
+    }
+    else if (strcmp(word, "starts-on-console") == 0) {
+        flags->starts_on_console = true;
+        flags->shares_console = false;
+    }
+    else if (strcmp(word, "shares-console") == 0) {
+        flags->shares_console = true;
+        flags->runs_on_console = false;
+        flags->starts_on_console = false;
+    }
+    else if (strcmp(word, "unmask-intr") == 0) {
+        flags->unmask_intr = true;
+    }
+    else if (strcmp(word, "pass-cs-fd") == 0) {
+        flags->pass_cs_fd = true;
+    }
+    else if (strcmp(word, "start-interruptible") == 0) {
+        flags->start_interruptible = true;
+    }
+    else if (strcmp(word, "skippable") == 0) {
+        flags->skippable = true;
+    }
+    else if (strcmp(word, "signal-process-only") == 0) {
+        flags->signal_process_only = true;
+    }
+    else if (strcmp(word, "always-chain") == 0) {
+        flags->always_chain = true;
+    }
+    else if (strcmp(word, "kill-all-on-stop") == 0) {
+        flags->kill_all_on_stop = true;
+    }
+    else if (strcmp(word, "no-new-privs") == 0) {
+        flags->no_new_privs = true;
+    }
+    else {
+        return false;
+    }
+    return true;
+}
+
+static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_op_t op,
+        const char *service_name, file_pos_ref_t position)
 {
     service_flags_t flags;
     service_flags_init(&flags);
-    if (strstr(val, "starts-on-console")) flags.starts_on_console = true;
-    if (strstr(val, "shares-console")) flags.shares_console = true;
-    if (strstr(val, "pass-cs-fd")) flags.pass_cs_fd = true;
-    if (strstr(val, "rw-ready")) flags.rw_ready = true;
-    if (strstr(val, "log-ready")) flags.log_ready = true;
-    if (strstr(val, "unmask-intr")) flags.unmask_intr = true;
-    if (strstr(val, "start-interruptible")) flags.start_interruptible = true;
-    if (strstr(val, "skippable")) flags.skippable = true;
-    if (strstr(val, "signal-process-only")) flags.signal_process_only = true;
-    if (strstr(val, "always-chain")) flags.always_chain = true;
-    if (strstr(val, "kill-all-on-stop")) flags.kill_all_on_stop = true;
-    if (strstr(val, "no-new-privs")) flags.no_new_privs = true;
+
+    const char *p = val;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *word = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+        if (p == word) break;
+
+        size_t wlen = (size_t)(p - word);
+        char buf[64];
+        if (wlen >= sizeof(buf)) wlen = sizeof(buf) - 1;
+        memcpy(buf, word, wlen);
+        buf[wlen] = '\0';
+
+        if (!apply_onstart_flag(&flags, buf)) {
+            /* Unknown words are a typo, not a hint to ignore: upstream rejects the line
+             * with exactly this text and no setting prefix, and stops at the first one. */
+            report_parse_error(position, service_name, "unknown option: %s", buf);
+            return;
+        }
+    }
 
     if (op == SO_PLUSASSIGN) {
         s->onstart_flags.rw_ready |= flags.rw_ready;
@@ -1788,11 +2002,29 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
      * inside read_setting_value(); here it is a separate pass over the finished
      * value so that the part list stays in sync with the substituted text. */
     load_set_value_pos(position);
+    unsigned errs_before_subst = load_description_errors;
     if (s->res_fn != nullptr) {
         value_var_subst(setting, &val, &parts, s->res_fn, s->res_ctx, s->argval);
     }
     else {
         value_var_subst(setting, &val, &parts, resolve_env_var, &s->settings_envmap, s->argval);
+    }
+    if (load_description_errors != errs_before_subst) {
+        /* Upstream throws out of the line at this point, so nothing from a value whose
+         * substitution failed is stored. Continuing anyway was storing the literal "$"
+         * and then reporting a second, unrelated error about it. Other errors in the file
+         * are still collected; it is the line that is abandoned, not the parse. */
+        ha_string_free(&val);
+        part_positions_clear(&parts);
+        return;
+    }
+
+    /* Names get validated before anything is stored, from the table's name_kind
+     * rather than from per-case checks. This is the one place the rule lives. */
+    if (!validate_name_setting(details, ha_string_cstr(&val), service_name, position)) {
+        ha_string_free(&val);
+        part_positions_clear(&parts);
+        return;
     }
 
     switch (sid) {
@@ -1862,6 +2094,14 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         }
     } break;
     case SETTING_ENV_FILE: {
+        if (ha_string_cstr(&val)[0] == '\0') {
+            /* Empty means "no environment file": upstream's read_env_file_inline on an
+             * empty name is a no-op, and treating it as a path to open made a blank line
+             * a hard error. */
+            free(s->env_file);
+            s->env_file = nullptr;
+            break;
+        }
         free(s->env_file);
         s->env_file = strdup(ha_string_cstr(&val));
         /* Variables from the env file take part in substitution of settings that
@@ -1877,14 +2117,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             /* Upstream throws service_load_exc here, which the daemon reports as
              *   <service>: error loading: could not load environment file: <path>: <error> */
             int env_errno = errno;
-            load_description_errors++;
-            load_error_was_dep = false;
-            if (load_first_error == nullptr) {
-                char env_msg[512];
-                snprintf(env_msg, sizeof(env_msg), "could not load environment file: %s: %s",
-                        ha_string_cstr(&val), strerror(env_errno != 0 ? env_errno : ENOENT));
-                load_first_error = strdup(env_msg);
-            }
+            report_service_error(service_name, "could not load environment file: %s",
+                    strerror(env_errno != 0 ? env_errno : ENOENT));
         }
     } break;
     case SETTING_SOCKET_LISTEN: {
@@ -1892,15 +2126,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         s->socket_path = strdup(ha_string_cstr(&val));
     } break;
     case SETTING_SOCKET_PERMISSIONS: {
-        const char *v = ha_string_cstr(&val);
-        char *endp = nullptr;
-        long mode = strtol(v, &endp, 8);
-        if (endp == v || *endp != '\0' || mode < 0 || mode > 0777) {
-            report_parse_error(position, service_name, "invalid socket permissions: %s", v);
-        }
-        else {
-            s->socket_perms = (int)mode;
-        }
+        s->socket_perms = parse_perms(position, ha_string_cstr(&val), service_name,
+                "socket-permissions");
     } break;
     case SETTING_SOCKET_UID: {
         s->socket_uid = parse_uid_param(position, ha_string_cstr(&val), service_name,
@@ -1912,45 +2139,27 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     } break;
     case SETTING_DEPENDS_ON: {
         /* One dependency per setting. Upstream does not split the value on
-         * whitespace: a list written on one line is a single (invalid) name. */
+         * whitespace: a list written on one line is a single (invalid) name.
+         * The name has already been validated against the table's SV_DEP_NAME. */
         char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr) goto cleanup;
-        if (!dep_name_is_valid(dn)) {
-            report_parse_error(position, dn[0] != '\0' ? dn : service_name,
-                    "invalid dependency name '%s'", dn);
-            free(dn);
-        }
-        else if (!daemon_settings_add_dep(s, dn, DT_REGULAR)) {
-            goto cleanup;
-        }
+        if (!daemon_settings_add_dep(s, dn, DT_REGULAR)) goto cleanup;
     } break;
     case SETTING_DEPENDS_MS: {
         /* One dependency per setting. Upstream does not split the value on
-         * whitespace: a list written on one line is a single (invalid) name. */
+         * whitespace: a list written on one line is a single (invalid) name.
+         * The name has already been validated against the table's SV_DEP_NAME. */
         char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr) goto cleanup;
-        if (!dep_name_is_valid(dn)) {
-            report_parse_error(position, dn[0] != '\0' ? dn : service_name,
-                    "invalid dependency name '%s'", dn);
-            free(dn);
-        }
-        else if (!daemon_settings_add_dep(s, dn, DT_MILESTONE)) {
-            goto cleanup;
-        }
+        if (!daemon_settings_add_dep(s, dn, DT_MILESTONE)) goto cleanup;
     } break;
     case SETTING_WAITS_FOR: {
         /* One dependency per setting. Upstream does not split the value on
-         * whitespace: a list written on one line is a single (invalid) name. */
+         * whitespace: a list written on one line is a single (invalid) name.
+         * The name has already been validated against the table's SV_DEP_NAME. */
         char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr) goto cleanup;
-        if (!dep_name_is_valid(dn)) {
-            report_parse_error(position, dn[0] != '\0' ? dn : service_name,
-                    "invalid dependency name '%s'", dn);
-            free(dn);
-        }
-        else if (!daemon_settings_add_dep(s, dn, DT_WAITS_FOR)) {
-            goto cleanup;
-        }
+        if (!daemon_settings_add_dep(s, dn, DT_WAITS_FOR)) goto cleanup;
     } break;
     case SETTING_WAITS_FOR_D: {
         free(s->waits_for_d);
@@ -1990,8 +2199,14 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         s->chain_to_name = strdup(ha_string_cstr(&val));
     } break;
     case SETTING_CONSUMER_OF: {
-        free(s->consumer_of_name);
-        s->consumer_of_name = strdup(ha_string_cstr(&val));
+        const char *v = ha_string_cstr(&val);
+        if (strcmp(v, service_name) == 0) {
+            report_parse_error(position, service_name, "service cannot be its own consumer");
+        }
+        else {
+            free(s->consumer_of_name);
+            s->consumer_of_name = strdup(v);
+        }
     } break;
     case SETTING_LOG_TYPE: {
         handle_log_type(s, ha_string_cstr(&val), position);
@@ -2033,11 +2248,22 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         s->run_once = (*v == 'y' || *v == 'Y' || *v == '1' || strcmp(v, "true") == 0);
     } break;
     case SETTING_SMOOTH_RECOVERY: {
+        /* Exact words only. The previous prefix test accepted "yellow"/"1abc", which is a
+         * silent behaviour change rather than a rejected typo. */
         const char *v = ha_string_cstr(&val);
-        s->smooth_recovery = (*v == 'y' || *v == 'Y' || *v == '1' || strcmp(v, "true") == 0);
+        if (strcmp(v, "yes") == 0 || strcmp(v, "true") == 0) {
+            s->smooth_recovery = true;
+        }
+        else if (strcmp(v, "no") == 0 || strcmp(v, "false") == 0) {
+            s->smooth_recovery = false;
+        }
+        else {
+            report_parse_error(position, service_name,
+                    "smooth-recovery must be one of: \"yes\", \"true\", \"no\" or \"false\"");
+        }
     } break;
     case SETTING_OPTIONS: {
-        handle_onstart_flags(s, ha_string_cstr(&val), op);
+        handle_onstart_flags(s, ha_string_cstr(&val), op, service_name, position);
     } break;
     case SETTING_TERM_SIGNAL:
     case SETTING_TERMSIGNAL: {
@@ -2058,12 +2284,19 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     } break;
     case SETTING_RESTART_LIMIT_INTERVAL:
     case SETTING_RESTART_INTERVAL: {
-        parse_timespec(position, ha_string_cstr(&val), service_name, "restart-interval",
-                &s->restart_interval);
+        /* An empty value here means "leave it at the default", which is what upstream's
+         * parser does with it and what a truncated line most likely meant; there is no
+         * waiting behaviour to get wrong. */
+        if (ha_string_cstr(&val)[0] != '\0') {
+            parse_timespec(position, ha_string_cstr(&val), service_name,
+                    details->setting_str, &s->restart_interval);
+        }
     } break;
     case SETTING_RESTART_DELAY: {
-        parse_timespec(position, ha_string_cstr(&val), service_name, "restart-delay",
-                &s->restart_delay);
+        if (ha_string_cstr(&val)[0] != '\0') {
+            parse_timespec(position, ha_string_cstr(&val), service_name, "restart-delay",
+                    &s->restart_delay);
+        }
     } break;
     case SETTING_RESTART_LIMIT_COUNT:
     case SETTING_MAX_RESTARTS: {
@@ -2087,7 +2320,12 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 "run-as-group");
     } break;
     case SETTING_NICE: {
-        s->nice = (int)parse_snum_param(position, ha_string_cstr(&val), service_name, -20, 19);
+        /* Upstream does not enforce the scheduler's -20..19 band here (the kernel clamps,
+         * and setpriority() is the place that can report it); it only rejects values that
+         * cannot be an int. Enforcing the narrow band made `nice = 077` -- a valid octal
+         * 63 upstream -- fail to load. */
+        s->nice = (int)parse_snum_param(position, ha_string_cstr(&val), service_name,
+                INT_MIN / 2, INT_MAX / 2);
         s->nice_is_set = true;
     } break;
     case SETTING_READY_NOTIFICATION: {
@@ -2208,14 +2446,27 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     } break;
     case SETTING_INITTAB_ID: {
 #if USE_UTMPX
-        free(s->inittab_id);
-        s->inittab_id = strdup(ha_string_cstr(&val));
+        const char *v = ha_string_cstr(&val);
+        /* Bounded by the utmp record field it is copied into, exactly like upstream. */
+        if (strlen(v) > sizeof(((struct utmpx *)0)->ut_id)) {
+            report_parse_error(position, service_name, "inittab-id setting is too long");
+        }
+        else {
+            free(s->inittab_id);
+            s->inittab_id = strdup(v);
+        }
 #endif
     } break;
     case SETTING_INITTAB_LINE: {
 #if USE_UTMPX
-        free(s->inittab_line);
-        s->inittab_line = strdup(ha_string_cstr(&val));
+        const char *v = ha_string_cstr(&val);
+        if (strlen(v) > sizeof(((struct utmpx *)0)->ut_line)) {
+            report_parse_error(position, service_name, "inittab-line setting is too long");
+        }
+        else {
+            free(s->inittab_line);
+            s->inittab_line = strdup(v);
+        }
 #endif
     } break;
     case SETTING_LAST: {
@@ -2601,9 +2852,20 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
 
     DIR *dir = opendir(depdir_path);
     if (dir == nullptr) {
-        if (errno != ENOENT) {
-            log_fmt_unknown(DLOG_ERROR, "Service '%s': cannot open dependency directory '%s': %s",
-                    service_name, depdir_path, strerror(errno));
+        int dir_errno = errno;
+        if (report_hook != nullptr) {
+            /* Offline checking is an audit: a dependency directory that cannot be read
+             * means the dependency set being checked is not the one that will be used, so
+             * it is an error there (upstream's checker does the same). The daemon keeps
+             * loading: refusing to start a service because an optional drop-in directory
+             * vanished would be worse than launching with fewer dependencies, and upstream
+             * only warns. */
+            report_service_error(service_name, "error reading dependencies from directory %s: %s",
+                    dirpath, strerror(dir_errno));
+        }
+        else {
+            log_fmt_unknown(DLOG_WARN, "Service '%s': could not open dependency directory '%s': %s",
+                    service_name, depdir_path, strerror(dir_errno));
         }
         return;
     }
@@ -2626,6 +2888,57 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         }
 
         char *dep_name = strdup(dn);
+        if (dep_name == nullptr) continue;
+        prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(deplist);
+        if (pd == nullptr) {
+            free(dep_name);
+            continue;
+        }
+        pd->to = (service_record_t *)dep_name;
+        pd->dep_type = dep_type;
+    }
+    closedir(dir);
+}
+
+/* Directory of dependencies declared by a `depends-on.d` / `depends-ms.d` /
+ * `waits-for.d` setting inside a service description, as seen from the checker: every
+ * entry whose name could be a service becomes a dependency name. Nothing is loaded here.
+ * An unreadable directory is reported (an empty one is not an error); a setting that is
+ * empty means "no directory", not "the directory this file lives in". */
+static void check_expand_dep_dir(const char *service_name, const char *service_filename,
+        const char *dirpath, dinit_vector_t *deplist, dependency_type_t dep_type)
+{
+    if (dirpath == nullptr || dirpath[0] == '\0') return;
+
+    char depdir_path[PATH_MAX];
+    if (dirpath[0] == '/') {
+        if (snprintf(depdir_path, sizeof(depdir_path), "%s", dirpath) >= (int)sizeof(depdir_path)) {
+            report_service_error(service_name, "dependency directory path too long: %s", dirpath);
+            return;
+        }
+    }
+    else {
+        const char *slash = service_filename != nullptr ? strrchr(service_filename, '/') : nullptr;
+        size_t dlen = slash != nullptr ? (size_t)(slash - service_filename) + 1 : 0;
+        if (dlen + strlen(dirpath) + 1 > sizeof(depdir_path)) {
+            report_service_error(service_name, "dependency directory path too long: %s", dirpath);
+            return;
+        }
+        memcpy(depdir_path, service_filename != nullptr ? service_filename : "", dlen);
+        snprintf(depdir_path + dlen, sizeof(depdir_path) - dlen, "%s", dirpath);
+    }
+
+    DIR *dir = opendir(depdir_path);
+    if (dir == nullptr) {
+        report_service_error(service_name, "error reading dependencies from directory %s: %s",
+                dirpath, strerror(errno));
+        return;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (!dep_name_is_valid(ent->d_name)) continue;
+        char *dep_name = strdup(ent->d_name);
         if (dep_name == nullptr) continue;
         prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(deplist);
         if (pd == nullptr) {
@@ -3820,6 +4133,17 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         unsigned e0 = settings.stop_command_offsets->end;
         out->stop_command = dup_substr(settings.stop_command.str_data + s0, e0 - s0);
     }
+
+    /* Expand `X.d` directory settings into dependency names before exporting them. The
+     * checker does not load those services (upstream's checker lists the names and leaves
+     * resolution to the daemon), but leaving the directories unread made a misspelt path
+     * look like a clean service description. */
+    check_expand_dep_dir(fullname, full_path, settings.depends_on_d, &settings.depends,
+            DT_REGULAR);
+    check_expand_dep_dir(fullname, full_path, settings.depends_ms_d, &settings.depends,
+            DT_MILESTONE);
+    check_expand_dep_dir(fullname, full_path, settings.waits_for_d, &settings.waits_for,
+            DT_WAITS_FOR);
 
     size_t ndeps = settings.depends.count + settings.waits_for.count;
     out->deps = ndeps ? calloc(ndeps, sizeof(check_dep_info_t)) : nullptr;

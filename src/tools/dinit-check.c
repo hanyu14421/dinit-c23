@@ -67,6 +67,7 @@ typedef struct check_svc {
     unsigned topology_index;
     bool visited;
     bool cycle_free;
+    bool smooth_recovery;
 } check_svc_t;
 
 static check_svc_t **services;      /* in load order */
@@ -380,6 +381,7 @@ static check_svc_t *load_service(const char *name)
     svc->log_type = info.log_type;
     svc->chain_to = info.chain_to != nullptr ? strdup(info.chain_to) : nullptr;
     svc->consumer_of = info.consumer_of != nullptr ? strdup(info.consumer_of) : nullptr;
+    svc->smooth_recovery = info.smooth_recovery;
 
     for (size_t i = 0; i < info.deps_count; i++) {
         svc_add_dep(svc, info.deps[i].name, info.deps[i].dep_type);
@@ -761,6 +763,22 @@ int main(int argc, char **argv)
             else {
                 fprintf(stderr, "Warning: Service '%s' specified as consumer of service '%s' which was not "
                         "found.\n", svc->name, svc->consumer_of);
+            }
+        }
+
+        /* 'prepared-by' asks for the preparation service to be re-run whenever this service is
+         * restarted; 'smooth-recovery' restarts the process without ever stopping the service, so
+         * the preparation step is skipped. Both settings are legal together (upstream documents
+         * the interaction rather than rejecting it), but the combination silently gives up the
+         * re-preparation, which is rarely what is intended. Warn, do not reject. */
+        if (svc->smooth_recovery) {
+            for (size_t d = 0; d < svc->deps_count; d++) {
+                if (svc->deps[d].dep_type == DT_PREPARED_BY) {
+                    fprintf(stderr, "Warning: Service '%s' has 'smooth-recovery' and is prepared by "
+                            "'%s'; smooth recovery restarts the process without stopping the service, "
+                            "so the preparation step will not be re-run.\n",
+                            svc->name, svc->deps[d].name);
+                }
             }
         }
 

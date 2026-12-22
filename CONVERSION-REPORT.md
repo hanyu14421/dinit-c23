@@ -1213,6 +1213,42 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      3 条断言红（proctests 866 → 887 checks）。
      **这是对上游的一处刻意改进**，已写进 `README.md` 的 Known differences。
 
+120. **`prepared-by` 与 restart-limit / failure-conditions / 多依赖的组合此前只有单项测试**（第 14 轮评审，
+     结论是"测试不足"而非"已知 Bug"——这个判断对）。补了四个用例，全部先跑出实际行为再写断言：
+     - `prepared_by_restart_limit`：主服务已经用完 `restart-limit-count` 时意外退出 → 不重启（`SRD_TERMINATED`），
+       它作为 dependent 先停，准备服务照常跑 cleanup，结束后无残留 timer。修复前的行为是"继续重启"，
+       这正是第 13 轮那条限制检查的延伸。
+     - `prepared_by_start_fail`：prepare 命令失败 → 主服务拿到 `SRD_DEPFAILED`、一个进程都没多 fork。
+       变异：把 `DT_PREPARED_BY` 从 `service_record_failed_to_start()` 的传播 switch 里去掉 →
+       主服务停在 `SS_STARTING`/`SRD_NORMAL`，2 条断言红。
+     - `prepared_by_two`：一个服务挂两个 `prepared-by`。启动时两个准备服务各跑一次 prepare，主服务最后起来
+       （3 次 fork）；自动重启时两个都 cleanup、都重新 prepare、主服务再起来（+5）；最后停止时两个都 cleanup。
+       变异：`service_record_stopped()` 里不再 restart `DT_PREPARED_BY` 依赖 → 旧用例 `prepared_by_restart`
+       先红，本用例跟着红。
+     - `prepared_by_cancel_restart`：重启 delay 还没到期就手动停止 → 主服务直接 `SS_STOPPED`、
+       准备服务补一次 cleanup，**时间推进 5 秒后没有任何新 fork、没有 timer**（"不留孤立的 prepare 重启"）。
+121. **`prepared-by` + `smooth-recovery` 是语义冲突，但两边都静默接受**（第 14 轮评审，成立；建议是
+     "至少让用户知道"）。`smooth-recovery` 原地重启进程、服务从不进入停止状态，因此 `prepared-by` 要求的
+     "重启前重新准备"不会发生——上游在文档里写了这条交互，但加载器与 `dinit-check` 一句话都不说。
+     这里选择在 **`dinit-check` 里告警**：`Warning: Service 'x' has 'smooth-recovery' and is prepared by 'y';
+     smooth recovery restarts the process without stopping the service, so the preparation step will not be
+     re-run.` 守护进程行为一点没变（不拒绝、不降级），退出码仍是 0——这条是"告知语义冲突"，
+     不是"禁止配置"，上游也只是建议不要这样配。
+     新脚本 `tests/prepared-by-check-tests.sh`（5 个断言组：两条一起 → 有告警且退出 0；只有 prepared-by →
+     无告警；只有 smooth-recovery → 无告警；参考实现同场景**不告警**（证明这是刻意偏离）；守护进程照样接受）。
+     已写进 `README.md` 的 Known differences。
+122. **第 14 轮另外三处"疑似继承"的复核结论：都不成立**（评审自己在截图里也标注为"未发现继承"，
+     这里补上证据，免得下一轮重复查）：
+     - stop command 与主进程的停止超时（上游 `6d715d4827` / `4da302fe90`）：`process_service_handle_exit_status()`
+       只有在 `stop_pid == -1` 时才取消停止定时器，`process_service_handle_stop_exit()` 在主进程仍存活且受监控时
+       不提前判定停止；上游为两个子进程退出顺序加的 `case_proc_stop_timeout_2` 至 `_5` 早已移植。
+     - smooth recovery 之后没收到 readiness 就退出（上游 `2d9f9076`）：`ready_notify_event()` 要求换行才算 READY，
+       `handle_exit_status()` 在 `doing_smooth_recovery` 期间再退出会走 `base_process_service_hard_failure()`；
+       `case_proc_smooth_recovery6` / `6a` 覆盖。
+     - `consumer-of` 自引用：评审说"只看到静默忽略，建议补充拒绝"。实测**早就显式拒绝**：
+       `dinit-check`/加载器都输出 `service cannot be its own consumer`（`load-service.c:2241`），
+       并且 `tests/consumer-of-tests.sh` 的第 1 个用例就是它，参考实现同一句话。这条是误判。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

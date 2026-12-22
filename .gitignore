@@ -5,6 +5,7 @@ build/
 tests/.qemu-work/
 tests/.longrun-work/
 tests/check-out/
+tests/prepared-by-check-out/
 tests/console-out/
 tests/monitor-out/
 tests/dinitctl-out/

@@ -153,6 +153,12 @@ disagreed with), and the remaining known differences.
   restart limit got one extra run. The exit is now checked against the limit
   first: at the limit the service stays stopped. Upstream restarts without
   checking, so this is a deliberate deviation (a strict improvement).
+- **`dinit-check` warns about `prepared-by` + `smooth-recovery`.** The two
+  settings do not compose: smooth recovery restarts the process without stopping
+  the service, so the preparation service is never re-run. Upstream documents the
+  interaction but says nothing at load time. This port prints a warning from
+  `dinit-check` (and nothing else changes: the daemon accepts the configuration
+  and the checker still exits 0), because a warning is advice, not a rejection.
 - **Dependency depth is the *longest* chain, counting only nesting edges.**
   `MAX_DEP_DEPTH` (32) bounds load recursion, so the deepest branch is what
   matters. Upstream's daemon takes the minimum instead (its own `dinit-check`

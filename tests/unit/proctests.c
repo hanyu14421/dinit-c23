@@ -3210,6 +3210,302 @@ static void case_prepared_by_restart(void)
     teardown_loop();
 }
 
+/* prepared-by combined with restart-limit: the main service exhausts its limit, so its
+ * unexpected exit must not restart it - and the preparation service must still be stopped
+ * cleanly (cleanup runs, nothing is left waiting or restarting). */
+static void case_prepared_by_restart_limit(void)
+{
+    current_case = "prepared_by_restart_limit";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t prep;
+    make_scripted_service(&prep, &sset, "prepsvc", "prepare");
+    set_stop_command((process_service_t *)&prep, "cleanup");
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_add_dep(&p.base.base, &prep.base.base, DT_PREPARED_BY);
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+    struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
+    base_process_service_set_restart_delay(&p.base, &zero);
+    struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_restart_interval(&p.base, &interval, 1);
+
+    pid_t p0 = last_forked_pid;
+
+    start(&sset, &p);
+    exec_succeeded_bp(&prep.base);
+    handle_exit_bp(&prep.base, 0);
+    STATE(&prep.base.base, SS_STARTED);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* Pretend the limit has already been used up in this interval. */
+    dinit_event_loop_get_time(dinit_event_loop, &p.base.restart_interval_time);
+    p.base.restart_interval_count = 1;
+
+    handle_exit(&p, 0);
+
+    /* Limit reached: the main service must not restart, but it still stopped first (it is the
+     * dependent), and the preparation service must run its cleanup. */
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_TERMINATED);
+    STATE(&prep.base.base, SS_STOPPING);
+    CHECK(last_forked_pid == p0 + 3);          /* prepare, main, cleanup - no restart */
+
+    exec_succeeded_bp(&prep.base);
+    handle_exit_bp(&prep.base, 0);
+    STATE(&prep.base.base, SS_STOPPED);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);     /* no leftover restart timer */
+
+    teardown_loop();
+}
+
+/* prepared-by combined with failure-conditions: a failing prepare step must fail the main
+ * service (it never gets to run). */
+static void case_prepared_by_start_fail(void)
+{
+    current_case = "prepared_by_start_fail";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t prep;
+    make_scripted_service(&prep, &sset, "prepsvc", "prepare");
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_add_dep(&p.base.base, &prep.base.base, DT_PREPARED_BY);
+
+    pid_t p0 = last_forked_pid;
+
+    start(&sset, &p);
+    STATE(&prep.base.base, SS_STARTING);
+    STATE(&p.base.base, SS_STARTING);
+
+    /* The prepare command runs and exits with an error. */
+    exec_succeeded_bp(&prep.base);
+    handle_exit_bp(&prep.base, 1);
+
+    /* The failure of the prepare step is propagated to the main service, which never runs. */
+    STATE(&p.base.base, SS_STOPPED);
+    REASON(&p.base.base, SRD_DEPFAILED);
+    STATE(&prep.base.base, SS_STOPPED);
+    CHECK(last_forked_pid == p0 + 1);          /* only the prepare command ran */
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
+/* Two prepared-by services on the same dependent: both must run their whole lifecycle. */
+static void case_prepared_by_two(void)
+{
+    current_case = "prepared_by_two";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t prep1;
+    make_scripted_service(&prep1, &sset, "prep1", "prepare1");
+    set_stop_command((process_service_t *)&prep1, "cleanup1");
+    scripted_service_t prep2;
+    make_scripted_service(&prep2, &sset, "prep2", "prepare2");
+    set_stop_command((process_service_t *)&prep2, "cleanup2");
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_add_dep(&p.base.base, &prep1.base.base, DT_PREPARED_BY);
+    service_record_add_dep(&p.base.base, &prep2.base.base, DT_PREPARED_BY);
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+    struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
+    base_process_service_set_restart_delay(&p.base, &zero);
+
+    pid_t p0 = last_forked_pid;
+
+    start(&sset, &p);
+    /* Both preparation services are started before the main service. */
+    exec_succeeded_bp(&prep1.base);
+    handle_exit_bp(&prep1.base, 0);
+    exec_succeeded_bp(&prep2.base);
+    handle_exit_bp(&prep2.base, 0);
+    STATE(&prep1.base.base, SS_STARTED);
+    STATE(&prep2.base.base, SS_STARTED);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(last_forked_pid == p0 + 3);          /* prepare1, prepare2, main */
+
+    /* Auto-restart: both preparation services must clean up, then both must re-prepare. */
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STARTING);
+    STATE(&prep1.base.base, SS_STOPPING);
+    STATE(&prep2.base.base, SS_STOPPING);
+    CHECK(last_forked_pid == p0 + 5);          /* + cleanup1, cleanup2 */
+
+    exec_succeeded_bp(&prep1.base);
+    handle_exit_bp(&prep1.base, 0);
+    exec_succeeded_bp(&prep2.base);
+    handle_exit_bp(&prep2.base, 0);
+
+    STATE(&prep1.base.base, SS_STARTING);
+    STATE(&prep2.base.base, SS_STARTING);
+    CHECK(last_forked_pid == p0 + 7);          /* + prepare1, prepare2 again */
+
+    exec_succeeded_bp(&prep1.base);
+    handle_exit_bp(&prep1.base, 0);
+    exec_succeeded_bp(&prep2.base);
+    handle_exit_bp(&prep2.base, 0);
+
+    STATE(&prep1.base.base, SS_STARTED);
+    STATE(&prep2.base.base, SS_STARTED);
+    CHECK(last_forked_pid == p0 + 8);          /* + the main service again */
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    /* Stopping the main service must clean up both preparation services. */
+    stop(&sset, &p);
+    handle_exit(&p, 0);
+    exec_succeeded_bp(&prep1.base);
+    handle_exit_bp(&prep1.base, 0);
+    exec_succeeded_bp(&prep2.base);
+    handle_exit_bp(&prep2.base, 0);
+    STATE(&prep1.base.base, SS_STOPPED);
+    STATE(&prep2.base.base, SS_STOPPED);
+    STATE(&p.base.base, SS_STOPPED);
+
+    teardown_loop();
+}
+
+/* A restart that is cancelled while the restart delay is still running: the service must not
+ * start again later, and the preparation service must not be left restarting on its own. */
+static void case_prepared_by_cancel_restart(void)
+{
+    current_case = "prepared_by_cancel_restart";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t prep;
+    make_scripted_service(&prep, &sset, "prepsvc", "prepare");
+    set_stop_command((process_service_t *)&prep, "cleanup");
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_add_dep(&p.base.base, &prep.base.base, DT_PREPARED_BY);
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+    struct timespec delay = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_restart_delay(&p.base, &delay);
+
+    start(&sset, &p);
+    exec_succeeded_bp(&prep.base);
+    handle_exit_bp(&prep.base, 0);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+    STATE(&prep.base.base, SS_STARTED);
+
+    /* Unexpected exit: cleanup, then prepare, then the restart delay. */
+    handle_exit(&p, 0);
+    STATE(&prep.base.base, SS_STOPPING);
+    exec_succeeded_bp(&prep.base);
+    handle_exit_bp(&prep.base, 0);
+    STATE(&prep.base.base, SS_STARTING);
+    exec_succeeded_bp(&prep.base);
+    handle_exit_bp(&prep.base, 0);
+    STATE(&prep.base.base, SS_STARTED);
+    STATE(&p.base.base, SS_STARTING);
+    CHECK(test_loop_active_timers() == 1);     /* the restart delay */
+
+    /* Cancel the restart while the delay is pending. */
+    stop(&sset, &p);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(&prep.base.base, SS_STOPPING);       /* the preparation service still cleans up */
+
+    exec_succeeded_bp(&prep.base);
+    handle_exit_bp(&prep.base, 0);
+    STATE(&prep.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    pid_t forks_at_cancel = last_forked_pid;
+
+    /* Nothing may start again, even if the restart delay would have expired long ago. */
+    test_loop_advance(0, 5000000000);
+    STATE(&p.base.base, SS_STOPPED);
+    STATE(&prep.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(last_forked_pid == forks_at_cancel);
+
+    teardown_loop();
+}
+
+/* The failure-conditions matrix: each setting, each way the process can die. */
+static void case_failure_cond_matrix(void)
+{
+    current_case = "failure_cond_matrix";
+
+    static const struct { failure_conditions_t fc; int signo; int code; bool fails; } cases[] = {
+        { FC_NONE,               0,     0, false },
+        { FC_NONE,               SIGTERM, 0, false },
+        { FC_NONE,               SIGKILL, 0, false },
+        { FC_NONE,               0,     1, false },
+        { FC_PROCESS_ERR,        0,     0, false },
+        { FC_PROCESS_ERR,        SIGTERM, 0, false },
+        { FC_PROCESS_ERR,        SIGHUP,  0, false },
+        { FC_PROCESS_ERR,        SIGKILL, 0, true },
+        { FC_PROCESS_ERR,        0,     1, true },
+        { FC_PROCESS_TERMINATES, 0,     0, true },
+        { FC_PROCESS_TERMINATES, SIGTERM, 0, true },
+        { FC_PROCESS_TERMINATES, SIGKILL, 0, true },
+        { FC_PROCESS_TERMINATES, 0,     1, true },
+    };
+
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
+        setup_loop();
+        service_set_t sset;
+        service_set_init(&sset);
+
+        process_service_t p;
+        make_process_service(&p, &sset, "testproc", "test-command");
+        service_record_set_failure_conditions(&p.base.base, cases[i].fc);
+        service_record_set_auto_restart(&p.base.base, ARM_NEVER);
+
+        service_record_t *tp = add_internal(&sset, "test-service", &p);
+        service_record_set_auto_restart(tp, ARM_ON_FAILURE);
+
+        service_set_start_service(&sset, tp);
+        pq(&sset);
+        exec_succeeded(&p);
+        STATE(&p.base.base, SS_STARTED);
+        STATE(tp, SS_STARTED);
+
+        if (cases[i].signo != 0) {
+            handle_signal_exit(&p, cases[i].signo);
+        }
+        else {
+            handle_exit(&p, cases[i].code);
+        }
+
+        if (cases[i].fails) {
+            /* A failure restarts the on-failure dependent, which brings the process back up. */
+            REASON(&p.base.base, SRD_TERMINATED_FAILED);
+            STATE(&p.base.base, SS_STARTING);
+            STATE(tp, SS_STARTING);
+        }
+        else {
+            REASON(&p.base.base, SRD_TERMINATED);
+            STATE(&p.base.base, SS_STOPPED);
+            STATE(tp, SS_STOPPED);
+        }
+
+        teardown_loop();
+    }
+}
+
 static void case_failure_cond(void)
 {
     current_case = "failure_cond";
@@ -3416,6 +3712,11 @@ int main(void)
     case_scripted_auto_restart();
     case_waitsfor_restart();
     case_prepared_by_restart();
+    case_prepared_by_restart_limit();
+    case_prepared_by_start_fail();
+    case_prepared_by_two();
+    case_prepared_by_cancel_restart();
+    case_failure_cond_matrix();
     case_failure_cond();
 
     printf("%d checks, %d failures\n", checks_run, checks_failed);

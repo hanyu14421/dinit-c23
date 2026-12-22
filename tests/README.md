@@ -41,7 +41,7 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 
 ```bash
 meson compile -C meson-glibc proctests && ./meson-glibc/proctests
-# 887 checks, 0 failures
+# 1033 checks, 0 failures
 ```
 
 按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted
@@ -56,6 +56,15 @@ meson compile -C meson-glibc proctests && ./meson-glibc/proctests
 `stopped()` → 自动重启，`restart-limit-count` 被绕过一次；修复后同样先 `check_restart()`。用例
 用白盒把 `restart_interval_count` 顶到上限、`restart_interval_time` 设成"现在"，断言 A 停在
 `SS_STOPPED`、没有再次 fork、无残留 timer。
+
+`prepared_by_*` 这一组补的是 `prepared-by` 与别的机制**组合**时的行为（单独跑 `prepared_by_restart`
+只有"重启时重新准备"这一条线）：`prepared_by_restart_limit`（主服务已到重启上限 → 不重启，准备服务
+照常 cleanup）、`prepared_by_start_fail`（prepare 失败 → 主服务 `SRD_DEPFAILED`，一个进程都不多 fork）、
+`prepared_by_two`（两个准备服务都要各自 prepare/cleanup）、`prepared_by_cancel_restart`（重启 delay
+未到期就停止 → 时间推进 5 秒也没有任何新 fork）。`failure_cond_matrix` 把
+`failure-conditions` × 4 种退出方式（exit 0 / 1、SIGTERM、SIGKILL）的 13 个组合跑一遍，
+断言 stop reason 是 `SRD_TERMINATED` 还是 `SRD_TERMINATED_FAILED`，以及 `ARM_ON_FAILURE`
+的 dependent 会不会因此重启。
 
 `proc_notify_start` 额外把 readiness 通知**拆成三段喂进去**（`"ok"` → `" started"` → `"\n"`），
 每段之后都断言仍是 `SS_STARTING`，只有换行到达才转 `SS_STARTED`。上游原本一次喂整行
@@ -148,6 +157,18 @@ meson test -C build dinitctl-enable-tests
 状态行一起关掉。曾经有一个"console 级别被判了两次"的 bug 让所有 `[  OK  ]` 消失、
 只留 `[FAILED]`，全部 40 个差分用例和 1,938 项单测断言都没发现它。同理，状态行漏进主日志
 （每个事件在 `-l` 文件里出现两遍）也只有 `logfile` 用例能抓到。
+
+## `prepared-by` / `smooth-recovery` 的检查器告警
+
+`prepared-by-check-tests.sh` 检查两条设置的语义冲突：`prepared-by` 要求"重启前重新准备"，
+`smooth-recovery` 却原地重启、服务从不进入停止状态，于是准备步骤被静默跳过。上游文档写了这条交互，
+加载时却什么都不说；这里让 `dinit-check` 告警（守护进程行为不变，退出码仍为 0）。5 个断言组：
+两条一起 → 有告警且退出 0；只有 `prepared-by` → 无告警；只有 `smooth-recovery` → 无告警；
+参考实现在同一棵树上**不告警**（证明这是刻意偏离）；守护进程照样接受并启动这组服务。
+
+```bash
+DINIT_NEW=meson-glibc DINIT_REF=<上游 src> bash tests/prepared-by-check-tests.sh
+```
 
 ## 事件循环单元测试
 

@@ -4427,6 +4427,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     out->has_ready_notification = settings.readiness_fd != -1
             || (settings.readiness_var != nullptr && settings.readiness_var[0] != '\0');
     out->kill_all_on_stop = settings.onstart_flags.kill_all_on_stop;
+    out->smooth_recovery = settings.smooth_recovery;
 
     size_t ncmd = ha_string_length(&settings.command);
     out->has_command = ncmd > 0;

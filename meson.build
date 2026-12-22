@@ -311,6 +311,18 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe],
       timeout : 300)
 
+    # prepared-by vs smooth-recovery: the combination is legal (upstream documents the
+    # interaction) but silently skips the re-preparation, so dinit-check warns about it. The
+    # daemon must keep accepting the configuration.
+    test('prepared-by-check-tests', find_program('bash'),
+      args : [files('tests/prepared-by-check-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+        'DINIT_REF' : ref_bindir,
+      },
+      depends : [dinit_exe, dinit_check_exe],
+      timeout : 120)
+
     # Environment-file read failures. A failed read can only be produced with an LD_PRELOAD
     # shim (an ordinary file either reads cleanly or fails before returning any byte), so the
     # case builds tests/read-inject.c itself and skips when no C compiler is available.

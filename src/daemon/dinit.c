@@ -564,6 +564,14 @@ static void shutdown_watch_cb(void *user)
     deadline.sec += (shutdown_watch_reports == 0) ? 10 : 30;
     shutdown_watch_watcher = dinit_event_loop_add_timer(dinit_event_loop, &deadline,
             shutdown_watch_cb, nullptr);
+    if (shutdown_watch_watcher == DINIT_WATCHER_INVALID) {
+        /* Stop here rather than retrying: the handle stays invalid, so nothing calls in
+         * again. A shutdown that hangs is still worse than a missing report, but it must
+         * not fail the shutdown itself. */
+        log_msg_begin(DLOG_WARN, "Cannot re-arm the shutdown stall timer: ");
+        log_msg_end("a hanging shutdown will not be reported again.");
+        flush_log();
+    }
 }
 
 int dinit_main(int argc, char **argv)
@@ -816,13 +824,19 @@ int dinit_main(int argc, char **argv)
      * of read-only file system), we will report it when it is. */
     control_socket_ready();
 
-    /* First stall check ten seconds in; the callback re-arms itself. */
+    /* First stall check ten seconds in; the callback re-arms itself. A timer that cannot be
+     * created costs the stall report, not the daemon: say so once and carry on. */
     {
         dinit_timeval_t deadline;
         dinit_timeval_now(&deadline);
         deadline.sec += 10;
         shutdown_watch_watcher = dinit_event_loop_add_timer(dinit_event_loop, &deadline,
                 shutdown_watch_cb, nullptr);
+        if (shutdown_watch_watcher == DINIT_WATCHER_INVALID) {
+            log_msg_begin(DLOG_WARN, "Cannot arm the shutdown stall timer: ");
+            log_msg_end("a hanging shutdown will not be reported.");
+            flush_log();
+        }
     }
 
 run_event_loop:

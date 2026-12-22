@@ -1325,7 +1325,7 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
         }
 
         int fdflags = bp_fcntl(control_socket[0], F_GETFD);
-        bp_fcntl(control_socket[0], F_SETFD, fdflags | FD_CLOEXEC);
+        bp_fcntl_arg(control_socket[0], F_SETFD, fdflags | FD_CLOEXEC);
 
         control_conn = control_conn_create(dinit_event_loop, bps->base.services, control_socket[0]);
         if (control_conn == nullptr) {
@@ -1347,7 +1347,7 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
         }
 
         int fdflags = bp_fcntl(notify_pipe[0], F_GETFD);
-        bp_fcntl(notify_pipe[0], F_SETFD, fdflags | FD_CLOEXEC);
+        bp_fcntl_arg(notify_pipe[0], F_SETFD, fdflags | FD_CLOEXEC);
 
         if (bps->base.record_type == ST_PROCESS) {
             process_service_t *ps = (process_service_t *)bps;

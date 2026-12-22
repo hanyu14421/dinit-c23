@@ -17,6 +17,9 @@
 #endif
 
 #include <stdbool.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,6 +186,15 @@ static void supply_file_content(const char *path, const char *content, size_t le
 
 static int test_open(const char *pathname, int flags, ...)
 {
+    /* Forward the mode argument: a test double that drops it is exactly the bug the
+     * wrapper split in baseproc-sys.h was meant to remove. */
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t) va_arg(ap, int);
+        va_end(ap);
+    }
     if (supply_file_path[0] != '\0' && strcmp(pathname, supply_file_path) == 0) {
         int fd = real_open_fn("/dev/null", O_RDONLY);
         if (fd != -1) {
@@ -190,7 +202,7 @@ static int test_open(const char *pathname, int flags, ...)
         }
         return fd;
     }
-    return real_open_fn(pathname, flags);
+    return real_open_fn(pathname, flags, mode);
 }
 
 static void supply_read_data(int fd, const void *data, size_t len)
@@ -3933,8 +3945,71 @@ static int oom_main(void)
     return oom_sweep("argv", oom_argv_sequence);
 }
 
+/* case_baseproc_wrappers: every inline syscall wrapper must forward all its arguments.
+ *
+ * bp_fcntl() and bp_open() used to be single varargs wrappers that silently dropped the
+ * third argument (the TODO in baseproc-sys.h). Consequence: F_SETFD never set FD_CLOEXEC,
+ * so the control socket and the notification pipe were inherited by every service the
+ * daemon started, and an O_CREAT open() would have been given a garbage mode. These
+ * checks fail against that version. */
+static void case_baseproc_wrappers(void)
+{
+    current_case = "baseproc_wrappers";
+
+    {
+        int p[2];
+        CHECK(pipe2(p, O_CLOEXEC) == 0);
+        int flags = bp_fcntl(p[0], F_GETFD);
+        CHECK(flags >= 0);
+        /* clear it through the two-argument form, then check both directions */
+        CHECK(bp_fcntl_arg(p[0], F_SETFD, flags & ~FD_CLOEXEC) == 0);
+        CHECK((bp_fcntl(p[0], F_GETFD) & FD_CLOEXEC) == 0);
+        CHECK(bp_fcntl_arg(p[0], F_SETFD, flags | FD_CLOEXEC) == 0);
+        CHECK((bp_fcntl(p[0], F_GETFD) & FD_CLOEXEC) != 0);
+        bp_close(p[0]);
+        bp_close(p[1]);
+    }
+
+    {
+        char path[128];
+        snprintf(path, sizeof path, "/tmp/dinit-wrappers-%d", (int) getpid());
+        (void) unlink(path);
+
+        int fd = bp_open_mode(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        CHECK(fd >= 0);
+        struct stat st;
+        CHECK(fd >= 0 && fstat(fd, &st) == 0);
+        CHECK((st.st_mode & 0777) == 0600);
+        CHECK((bp_fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+        if (fd >= 0) bp_close(fd);
+
+        /* the same through openat, with a different mode to catch a hard-coded one */
+        int dfd = bp_open("/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        CHECK(dfd >= 0);
+        char base[64];
+        snprintf(base, sizeof base, "dinit-wrappers-at-%d", (int) getpid());
+        (void) unlinkat(dfd, base, 0);
+        int fd2 = bp_openat_mode(dfd, base, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0640);
+        CHECK(fd2 >= 0);
+        struct stat st2;
+        CHECK(fd2 >= 0 && fstat(fd2, &st2) == 0);
+        CHECK((st2.st_mode & 0777) == 0640);
+        if (fd2 >= 0) bp_close(fd2);
+        (void) unlinkat(dfd, base, 0);
+        if (dfd >= 0) bp_close(dfd);
+
+        /* the plain two-argument form still opens what the mode form created */
+        fd = bp_open(path, O_RDONLY | O_CLOEXEC);
+        CHECK(fd >= 0);
+        if (fd >= 0) bp_close(fd);
+        (void) unlink(path);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    case_baseproc_wrappers();
+
     if (argc > 1 && strcmp(argv[1], "--oom") == 0) {
         if (argc > 3 && strcmp(argv[2], "--arm") == 0) oom_single_arm = atol(argv[3]);
         return oom_main();

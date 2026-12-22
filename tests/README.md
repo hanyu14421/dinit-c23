@@ -37,11 +37,26 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 ./meson-glibc/state-tests                # 直接跑，退出码 0 表示全通过
 ```
 
+### `cloexec-check.sh`（手工，端到端）
+
+```bash
+./tests/cloexec-check.sh /path/to/build   # 用该 build 目录里的 dinit / dinitctl
+# dinit pid=...
+# socket fds with CLOEXEC=2 without=0     ← rc=0 才算过
+```
+
+起一个真实 dinit，加载一个 `options = pass-cs-fd` 的 process 服务（control socket 只在声明了
+该选项时才创建），然后逐个读 `/proc/<dinit-pid>/fdinfo/*` 的 `flags` 字段，要求**每个**
+`socket:[...]` fd 都带 `O_CLOEXEC`。变异回"`bp_fcntl_arg` 丢掉 arg"会看到
+`socket fds with CLOEXEC=1 without=1` 并 rc=1 —— 那正是修复前 daemon 把自己的控制 socket
+交给每个被启动服务的状态。未注册进 meson（要起真 daemon、要 `pkill -x dinit`），与
+`fd-leak-loop.sh` 同级。
+
 ## 进程服务器单元测试（上游 proctests 移植）
 
 ```bash
 meson compile -C meson-glibc proctests && ./meson-glibc/proctests
-# 1136 checks, 0 failures
+# 1151 checks, 0 failures
 ```
 
 按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted
@@ -50,6 +65,12 @@ meson compile -C meson-glibc proctests && ./meson-glibc/proctests
 `proc_restart_limit` 是新增用例：`restart-limit-count = 2` + `restart-limit-interval = 10s`，
 前两次意外退出各重启一次，**第三次直接停在 STOPPED**（不给第四次机会）。这一条把"计数在真正重启
 时加、在检查时不加"钉死——把比较改成 `>` 差一位，整套 proctests 会红 19 条。
+
+`case_baseproc_wrappers()`（第 29 轮新增，15 条断言）测的不是状态机，而是 `baseproc-sys.h` 里那几个
+inline 系统调用包装**是否真的把参数转发了**：`F_SETFD` 必须让 `F_GETFD` 读回 `FD_CLOEXEC`；
+`O_CREAT` 必须以 `0600` / `0640` 落盘（两个不同权限值，防止写死）；两参 `bp_open()` 仍然能打开
+前者创建的文件。修前这三个包装是单个 `...` 函数、只转发前两个参数，`FD_CLOEXEC` 从未设上、
+`mode` 从未到达 `open()`，这些断言会直接红。端到端由下面的 `cloexec-check.sh` 再校一次。
 
 `proc_restart_limit_while_stopping` 补的是另一条更容易漏的路径：服务在**重启过程中**
 （`SS_STOPPING` + `waiting_for_deps`，目标仍是 `SS_STARTED`）进程自己先退出。修复前这里直接

@@ -2066,6 +2066,103 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     `env-oom-tests` 224/375；`bstrict` 15/15。这一轮没有新增失败分支，只改了三处"能编过但
     不可移植/不干净"的代码。
 
+174. **`bp_fcntl()` 丢掉第三个参数（FD_CLOEXEC 从未生效）、timer 注册失败静默、`-Dstatic_link` 缺静态
+    libcap 探测、四个未使用的 `mb_append_*`**。第 29 轮。
+    - **`bp_fcntl` / `bp_open` / `bp_openat` 三个 wrapper 声明成 `...` 却只转发前两个参数。**
+      `baseproc-sys.h` 里原本是：
+
+      ```c
+      static inline int bp_fcntl(int fd, int cmd, ...)
+      {
+          /* TODO: varargs forwarding for fcntl commands requiring an argument. */
+          return bp_sys.fcntl(fd, cmd);
+      }
+      ```
+
+      后果不是"少一个功能"，而是**安全语义没生效**：
+      `bp_fcntl(control_socket[0], F_SETFD, fdflags | FD_CLOEXEC)` 的第三个参数被丢掉，
+      `F_SETFD` 只是把原来的 flags 又写回去，`FD_CLOEXEC` 从未设上 —— daemon 侧的控制
+      socket（以及 notification pipe）会被它启动的每个服务继承。
+      修法：**不**在单个 varargs 函数里按 `cmd` 做 `switch`（C 无法可移植地把 `va_list`
+      转发给变参函数指针 `bp_sys.fcntl`，而 `va_arg` 读取调用者没传的参数是 UB），
+      而是拆成成对的 wrapper：
+
+      ```c
+      static inline int bp_fcntl(int fd, int cmd)              { return bp_sys.fcntl(fd, cmd); }
+      static inline int bp_fcntl_arg(int fd, int cmd, int arg) { return bp_sys.fcntl(fd, cmd, arg); }
+      static inline int bp_open(const char *p, int flags)      { return bp_sys.open(p, flags); }
+      static inline int bp_open_mode(const char *p, int flags, mode_t mode) { ... }
+      static inline int bp_openat(int dirfd, const char *p, int flags) { ... }
+      static inline int bp_openat_mode(int dirfd, const char *p, int flags, mode_t mode) { ... }
+      ```
+
+      4 个 `bp_fcntl` 调用点按语义落位：`F_GETFD` 两处（无参）留在 `bp_fcntl`，
+      `F_SETFD` 两处（有参）改调 `bp_fcntl_arg`。`bp_open_mode` / `bp_openat_mode` 目前没有
+      调用点（12 个 `bp_open`、3 个 `bp_openat` 都无 `O_CREAT`，两处真正 `O_CREAT` 用的是
+      真实 `open()`），保留是为了让"要走 mode 的调用"有唯一正确入口。
+      验证三层：
+      1. `proctests` 新增 `case_baseproc_wrappers()`（15 条断言）：`F_GETFD` 双向
+         （先清 `FD_CLOEXEC` 断言 0，再置位断言非 0）、`O_CREAT|0600` 创建后 `st_mode & 0777 == 0600`、
+         `bp_openat_mode` 的 `0640`（用不同权限值防止写死）、两参 `bp_open` 仍能打开前者创建的文件。
+      2. 变异：`bp_fcntl_arg` 丢掉 `arg` → 红 1 条；`bp_open_mode` 丢掉 `mode` → 红 2 条。
+      3. 端到端 `tests/cloexec-check.sh`（新增手工脚本）：起真实 dinit，加载一个
+         `options = pass-cs-fd` 的 process 服务，再逐个读 `/proc/<dinit-pid>/fdinfo/*` 的
+         `flags` 字段，检查所有 `socket:[...]` fd 是否带 `O_CLOEXEC(02000000)`。
+         变异版（丢参）→ `socket fds with CLOEXEC=1 without=1`，脚本 rc=1；修复版 →
+         `with CLOEXEC=2 without=0`，rc=0。
+      顺带修了测试替身 `test_open()` 同样丢 `mode` 的问题 —— 否则它会把
+      `bp_open_mode` 的权限断言悄悄掩盖掉。
+    - **timer 注册失败静默**（`dinit_event_loop_add_timer` 失败返回 `DINIT_WATCHER_INVALID`）。
+      没有只修评审点到的那两处，而是把全仓 5 个调用点逐个核对：
+
+      | 调用点 | 修前 | 处理后 |
+      | --- | --- | --- |
+      | `proc-service.c` `proc_timer_arm_rel()` | 已返回 bool 并由调用者处理 | 不动 |
+      | `dinit.c` `flush_log()` | 已判 INVALID → 立即置 `log_flush_timer_expired` | 不动 |
+      | `dinit.c` `shutdown_watch_cb()`（重武装） | 不检查 | 打一条 WARN 后停手（句柄保持 INVALID，不再重试） |
+      | `dinit.c` `dinit_main()`（首次武装） | 不检查 | 打一条 WARN 后继续启动 |
+      | `shutdown.c` 关机超时定时器 | 不检查（**评审没提，同类缺陷**） | INVALID → 不等超时，立即 `kill(-1, SIGKILL)` 并说明 |
+
+      `shutdown.c` 那处最危险：定时器没注册上，`while (!timeout_reached)` 就是在等一个永远
+      不会来的回调，OOM 时关机直接卡死。宁可少等 1 秒直接 KILL，也不能挂住。
+      `dinit.c` 两处打 WARN 后调用 `flush_log()`，与该函数启动阶段其它告警的写法一致。
+      **测试空白（如实记录）**：daemon / shutdown 的主流程不在单测目标里，要注入得精确 arm 到
+      启动序里的那一次分配，收益低于噪声，因此这两处只有编译 + 审查 + 现有 23 项集成测试覆盖。
+    - **`-Dstatic_link=true` + capabilities：`ld: cannot find -lcap`。** 根因不是"发行版没装
+      `libcap.a`"这一层，而是探测语义：`cc.find_library('cap')` 只按文件名找，找到的是
+      `libcap.so`；`-static` 进了链接参数后 ld 只接受 `libcap.a`，于是编译完 268 个目标才在
+      每个可执行文件上各报一次。
+      修法：`static_link` 打开时改用 `cc.find_library('cap', static: true)`（`static:` 关键字
+      需要 Meson ≥ 0.63，更老的 Meson 退回普通查找，`meson_version` 门槛仍是 0.60），并分档处理：
+      - `capabilities=enabled` 且没有 `libcap.a` → **配置期报错**，文案明确给出两条出路
+        （装静态 libcap，或 `-Dcapabilities=disabled`）；
+      - `capabilities=auto` → 回退 disabled，打印
+        "`-Dstatic_link=true` needs libcap.a, only a shared libcap is present"；
+      - `static_link` 下不再追加 `-Wl,-rpath`（静态链接时无意义，ld 会告警）。
+      验证（假 sysroot 三场景）：`fakecap`（有 `.a`）+ `static` + `enabled` → `capabilities: enabled`，
+      `build.ninja` 里 `-static` 在、`rpath` 出现 0 次、`-L<fakecap>/usr/lib/x86_64-linux-gnu` 在；
+      `fakecap-so`（只有 `.so`）+ `static` + `enabled` → 配置期 ERROR；同组合 + `auto` →
+      "building without"，配置成功。
+      glibc 静态链接时 `getgrnam` / `getpwuid` / `getpwnam` / `initgroups` 的警告来自 glibc 自身
+      （静态二进制运行期要求同版本共享库），与本移植无关，不动。
+      **这一条修的是"构建系统必须早失败且给出可操作的错误"，不等于"Arch 上静态链接一定可行"**：
+      发行版是否提供 `libcap.a` 属环境事实。
+    - **`dinitctl.c` 四个未使用的 `static inline`**（clang C2y `-Wunused-function`）：
+      `mb_append_u32` / `mb_append_int` / `mb_append_size` / `mb_append_trigger`。`membuf_t`
+      包装里仍在用的是 `mb_append_data` / `mb_append_char` / `mb_append_u16` / `mb_append_handle`
+      （`mb_append_data` 全文件 8 处引用），四个丢掉类型包装的直接删。
+      另对全仓 `static inline` 做了引用计数扫描：还有 **50 个**（全部在头文件里）只有定义没有调用点；
+      clang 只对 `.c` 文件内的 unused static inline 报警，头文件里的不报，而它们大多对应上游同名
+      inline 函数（`fd_holder_*`、`securebits_*`、`file_pos_*`、`dsv_*` 等），属"保留的 API 面"，
+      本轮不动，记在这里备查。
+    - **评审建议的 GCC `-fanalyzer` 双扫描**：本机只有 gcc 11.4（无 clang）。按
+      `b1/compile_commands.json` 把 **23 个 `src/**.c`** 全部以 `-fanalyzer -fsyntax-only` 重跑一遍，
+      先验证 analyzer 确实工作（一个 `malloc` 泄漏样本能被报 `-Wanalyzer-malloc-leak`）。
+      结果：**0 条诊断**。clang static analyzer 在本环境无法执行，需要在有 clang 的机器上补跑。
+    数字：`proctests` 1136 → **1151**（新增 `case_baseproc_wrappers()` 的 15 条），
+    `cptests` 1221、`load-tests` 353、`state-tests` 670、`oom-tests` 763 + `error-class` 176 +
+    `absorb` 103、`env-oom-tests` 224/375、`b1` 23 项 22 过 1 skip、`bstrict` 15/15 均不变。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2180,9 +2277,9 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 27 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 29 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
-> `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
+> `state-tests` 670、`proctests` **1151**、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /
 > `case_record_config_oom()` / `case_reload_type_change()` 不在主扫描内）、
 > `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` **224 个注入点 / 375 checks**。
@@ -2194,6 +2291,12 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 > `-Wdeprecated-octal-literals`）已在源码层修掉，见第 172 条；同一台 aarch64 机器随后暴露的
 > `environ@@GLIBC_2.17` 链接失败（`bp_sys` 里 `&environ` 的静态绝对重定位）与另外两处 clang
 > 警告见第 173 条。
+> 第 29 轮（第 174 条）修了 `bp_fcntl`/`bp_open` 丢第三个参数（`FD_CLOEXEC` 实际从未生效）、
+> `shutdown.c` 与 `dinit.c` 的 timer 注册失败处理、`-Dstatic_link` 下的静态 libcap 探测、
+> 以及 `dinitctl.c` 四个未使用的 `static inline`；`proctests` 因此从 1136 增到 1151，
+> 新增手工端到端脚本 `tests/cloexec-check.sh`（daemon 侧 socket fd 的 `FD_CLOEXEC` 实测：
+> 修复前 1 个无 CLOEXEC，修复后 0 个）。另按 `compile_commands.json` 对 23 个 `src/**.c`
+> 跑了 GCC `-fanalyzer`，0 条诊断；clang static analyzer 需在有 clang 的机器上补跑。
 > 第 25 轮 `env-oom-tests` 的注入点从 232 降到 224：删掉了"undefine 事后删除 + 每次删除重建索引"
 > 那段代码，可失败的分配点本身就少了；断言从"304 checks"增到"375 checks"（新增 undefine 泄漏
 > 断言与 `probe_build_direct()`）。

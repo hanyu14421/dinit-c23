@@ -69,7 +69,17 @@ if cap_opt.allowed()
 
   have_cap_header = cc.has_header('sys/capability.h',
     args : cap_inc_dirs.length() > 0 ? ['-I' + cap_inc_dirs[0]] : [])
-  cap_lib = cc.find_library('cap', dirs : cap_lib_dirs, required : false)
+
+  # With -Dstatic_link the linker only accepts archives, and find_library would happily
+  # return the shared object; the first sign of trouble was then a per-target
+  # "ld: cannot find -lcap" after ~270 objects had been compiled. Ask for a static
+  # library up front when the build is static (find_library grew `static:` in 0.63).
+  static_link_opt = get_option('static_link')
+  if static_link_opt and meson.version().version_compare('>=0.63')
+    cap_lib = cc.find_library('cap', dirs : cap_lib_dirs, static : true, required : false)
+  else
+    cap_lib = cc.find_library('cap', dirs : cap_lib_dirs, required : false)
+  endif
 
   if have_cap_header and cap_lib.found()
     cap_dep = cap_lib
@@ -78,16 +88,26 @@ if cap_opt.allowed()
     endforeach
     foreach d : cap_lib_dirs
       cap_args += '-L' + d
-      # Keep the build tree runnable without LD_LIBRARY_PATH.
-      cap_args += '-Wl,-rpath,' + d
+      # Keep the build tree runnable without LD_LIBRARY_PATH. Meaningless when linking
+      # statically, and ld warns about it.
+      if not static_link_opt
+        cap_args += '-Wl,-rpath,' + d
+      endif
     endforeach
     feat_args += '-DSUPPORT_CAPABILITIES=1'
     message('capabilities: enabled')
   elif cap_opt.enabled()
+    if static_link_opt
+      error('capabilities explicitly requested together with -Dstatic_link=true, but no static libcap (libcap.a) was found; install the static libcap package or configure with -Dcapabilities=disabled')
+    endif
     error('capabilities explicitly requested but <sys/capability.h> / -lcap were not found')
   else
     feat_args += '-DSUPPORT_CAPABILITIES=0'
-    message('capabilities: not available, building without')
+    if static_link_opt and have_cap_header
+      message('capabilities: -Dstatic_link=true needs libcap.a, only a shared libcap is present; building without')
+    else
+      message('capabilities: not available, building without')
+    endif
   endif
 else
   feat_args += '-DSUPPORT_CAPABILITIES=0'

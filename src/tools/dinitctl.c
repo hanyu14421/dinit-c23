@@ -84,11 +84,7 @@ static inline bool mb_append_data(membuf_t *m, const void *src, size_t n)
 }
 static inline bool mb_append_char(membuf_t *m, char c) { return mb_append_data(m, &c, 1); }
 static inline bool mb_append_u16(membuf_t *m, uint16_t v) { return mb_append_data(m, &v, sizeof(v)); }
-static inline bool mb_append_u32(membuf_t *m, uint32_t v) { return mb_append_data(m, &v, sizeof(v)); }
 static inline bool mb_append_handle(membuf_t *m, handle_t v) { return mb_append_data(m, &v, sizeof(v)); }
-static inline bool mb_append_int(membuf_t *m, int v) { return mb_append_data(m, &v, sizeof(v)); }
-static inline bool mb_append_size(membuf_t *m, size_t v) { return mb_append_data(m, &v, sizeof(v)); }
-static inline bool mb_append_trigger(membuf_t *m, trigger_val_t v) { return mb_append_data(m, &v, sizeof(v)); }
 
 
 /* The status buffer sizes are protocol constants shared with the daemon; they are defined once

@@ -671,11 +671,19 @@ void do_system_shutdown(shutdown_type_t shutdown_type)
 
     dinit_timer_watcher_t timer = dinit_event_loop_add_timer(loop, &deadline,
             timeout_timer_cb, &timeout_reached);
+    if (timer == DINIT_WATCHER_INVALID) {
+        /* No timer means no callback: waiting for one would never end. Without memory for a
+         * timer, go straight to SIGKILL -- a shutdown that hangs is the worse failure. */
+        subproc_buffer_append(&sub_buf, "Unable to arm the shutdown timeout; "
+                "sending KILL without waiting.\n");
+    }
 
-    while (!timeout_reached) {
+    while (!timeout_reached && timer != DINIT_WATCHER_INVALID) {
         dinit_event_loop_run(loop);
     }
-    dinit_event_loop_remove_timer(loop, timer);
+    if (timer != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_timer(loop, timer);
+    }
 
     kill(-1, SIGKILL);
 

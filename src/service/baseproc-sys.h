@@ -68,22 +68,40 @@ static inline pid_t bp_fork(void)
     return bp_sys.fork();
 }
 
-static inline int bp_fcntl(int fd, int cmd, ...)
+/* Two wrappers instead of one varargs function: a varargs list cannot be forwarded to a
+ * varargs function pointer portably, and reading an argument the caller did not pass is
+ * undefined. The old single-wrapper version silently dropped the third argument, which is
+ * how `F_SETFD` ended up not setting FD_CLOEXEC on the control socket and the notification
+ * pipe -- those descriptors were inherited across exec. */
+static inline int bp_fcntl(int fd, int cmd)
 {
-    /* TODO: varargs forwarding for fcntl commands requiring an argument. */
     return bp_sys.fcntl(fd, cmd);
 }
 
-static inline int bp_open(const char *pathname, int flags, ...)
+static inline int bp_fcntl_arg(int fd, int cmd, int arg)
 {
-    /* TODO: mode argument forwarding when O_CREAT is set. */
+    return bp_sys.fcntl(fd, cmd, arg);
+}
+
+static inline int bp_open(const char *pathname, int flags)
+{
     return bp_sys.open(pathname, flags);
 }
 
-static inline int bp_openat(int dirfd, const char *pathname, int flags, ...)
+/* Only for O_CREAT (or O_TMPFILE): the mode must reach the real open(). */
+static inline int bp_open_mode(const char *pathname, int flags, mode_t mode)
 {
-    /* TODO: mode argument forwarding when O_CREAT is set. */
+    return bp_sys.open(pathname, flags, mode);
+}
+
+static inline int bp_openat(int dirfd, const char *pathname, int flags)
+{
     return bp_sys.openat(dirfd, pathname, flags);
+}
+
+static inline int bp_openat_mode(int dirfd, const char *pathname, int flags, mode_t mode)
+{
+    return bp_sys.openat(dirfd, pathname, flags, mode);
 }
 
 static inline int bp_close(int fd)

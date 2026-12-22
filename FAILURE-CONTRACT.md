@@ -66,6 +66,20 @@
 | `proc_timer_arm_rel()` | `timerfd_create` / 定时器注册 | 返回 false；stop 超时场景下**直接 SIGKILL** | 不留"等一个永远不来的定时器" | `proctests`、`system-timer-tests` |
 | `dinit_grow_capacity()` / `_to()` / `dinit_checked_add()` | 扩容或加法溢出 | 返回 false，**不写输出参数** | 容器与容量原样 | `oom-tests`（32 处统一后） |
 | `dvec_resize()` | 上述 helper | 返回 false | 向量长度不变 | `event-loop-tests`、`oom-tests` |
+| `dinit_event_loop_add_timer()` 的**每一个**调用点 | 返回 `DINIT_WATCHER_INVALID`（分配失败 / id 耗尽 / 参数为空） | 见下 | 见下 | 除 daemon/shutdown 两处外均有覆盖 |
+
+**定时器注册失败的统一规则**（第 29 轮收口，5 个调用点逐个核对）：
+
+| 调用点 | 失败后必须做的事 |
+|---|---|
+| `proc-service.c` `proc_timer_arm_rel()` | 返回 `false`；调用者据此**自己推进状态机**（stop 超时直接 SIGKILL），不得等回调 |
+| `dinit.c` `flush_log()` | 立即置 `log_flush_timer_expired`，不等 5 秒刷写定时器 |
+| `dinit.c` `shutdown_watch_cb()` / `dinit_main()` | 打一条 WARN 后放弃；句柄保持 `INVALID`，**不重试**（回调入口先置 INVALID 保证幂等） |
+| `shutdown.c` 关机超时 | 跳过等待，立即 `kill(-1, SIGKILL)`：等一个来不了的定时器等于卡死关机 |
+
+"打日志后继续"和"直接走更激进的路径"的分界是**等待会不会自己结束**：只是少一条诊断报告
+（`dinit.c` 两处）就继续；等待本身无法结束（`shutdown.c`、`proc_timer_arm_rel` 的 stop 超时）
+就必须自己推进。
 
 ### 5. 控制协议与工具（`src/control/control.c`、`src/tools/`）
 
@@ -150,3 +164,11 @@
 - 控制协议的在线 reload 没有注入器（逐字节协议测试，没有分配失败注入）。
 - ASan 下测试侧既有泄漏（`proctests` / `load-tests` / `cptests` / `iostream`）未清理，
   它们会掩盖同量级的产品侧小泄漏。
+- `dinit.c` 的两处 timer 注册失败、`shutdown.c` 的一处，**没有注入覆盖**：daemon / shutdown
+  主流程不在单测目标内，注入需要精确 arm 到启动序里的那一次分配，收益低于噪声。目前只有
+  编译 + 审查 + 集成测试覆盖（第 174 条已如实记录）。
+- `bp_open_mode()` / `bp_openat_mode()` 目前没有调用点（全部 `bp_open`/`bp_openat` 调用都不带
+  `O_CREAT`），只有 `proctests` 的 `case_baseproc_wrappers()` 在用；真正要走 mode 的调用必须
+  改用它，不能退回两参版本。
+- clang static analyzer 未执行（本机无 clang）；GCC `-fanalyzer` 已对 23 个 `src/**.c` 跑过，
+  0 条诊断（第 174 条）。

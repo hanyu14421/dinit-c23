@@ -1426,6 +1426,16 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     于是第二次删仍能删掉一条——那是合法的，测试不该判红。改成数链接条数：`add_dep` 恰好加一条、
     `rm_dep` 恰好减一条，并顺带检查 `depends_on` 与 `dependents` 两侧条数一致。
 
+142. **同一类"存了不看"还剩九个设置**：`working-dir`、`pid-file`、`env-file`、`socket-listen`、
+    `ready-notification`（两个分支）、`run-in-cgroup`、`inittab-id`、`inittab-line` 都是
+    `strdup` 完就往下走。它们不像 `depends-on` 那样立刻在对象图上现形，而是让服务在**别的目录**里
+    跑、把 pid 写进别处、或者根本不做就绪通知——静默的行为改变，比崩溃更难查。九处统一加检查并走
+    `report_oom_in_description()`。
+    为了让这些检查点真的被注入到，`oom-tests` 的 `a` / `b` 描述里加了 `working-dir = /` 和
+    `ready-notification = pipevar:READY`：注入点从 503 变成 **611**，仍然 0 崩溃、0 不一致。
+    剩下没查的分配点（全树粗筛还有约 40 处，多在 daemon 启动、`dinit-check` 的输出结构、cgroup 状态
+    这类"失败即整体退出"的路径上）记在 §5。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1447,11 +1457,13 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
   本机只有 gcc，所以用固定种子的确定性输入集代替，并跑在 ASan/UBSan 构建下。
 - **ASan 下的测试侧泄漏未清理**：proctests 13,264 B、load-tests 503,937 B、cptests 13,259 B、
   iostream 65,632 B，均为测试未销毁对象，无内存错误、无非法访问。
-- **OOM 注入：503 个分配点全部通过，已知不一致为 0**（第 129~141 条）。上一轮记为"消费者链接
+- **OOM 注入：611 个分配点全部通过，已知不一致为 0**（第 129~142 条）。上一轮记为"消费者链接
   单向残留"的 29 个点，实际是描述解析/读取链路上四处静默吞掉分配失败的地方，已全部修掉；
   `KNOWN_INCONSISTENT_MAX` 归零，任何新出现的不一致都会立刻让 `oom-tests` 变红。
-  仍未覆盖的是测试场景之外的对象图（本场景只有 5 个服务、无进程真的启动）：`proctests` 里真起进程的
+  仍未覆盖的是测试场景之外的对象图（本场景只有 3 个服务、无进程真的启动）：`proctests` 里真起进程的
   路径、控制协议的在线 reload、以及连续多次 unload/reload 的 FD 所有权，注入扫不到。
+  全树还有约 40 处 `strdup`/`malloc` 结果未检查（粗筛），集中在 daemon 启动参数、`dinit-check`
+  的输出结构与 cgroup 状态——这些地方失败即整体退出，风险低于描述解析，但没逐个过。
 - ~~`enable/disable` 不跟 `@include`、不展开变量~~ **已实现加载器级解析**（第 109 条）：描述文件由
   真加载器读，`@include`、`$VAR`（在线时按守护进程环境展开）、`@meta enable-via` 都生效。
 - ~~在线 enable/disable 按本地 `-d` 找描述文件~~ **已改为问守护进程**（第 125 条）：

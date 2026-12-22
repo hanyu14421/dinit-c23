@@ -120,7 +120,7 @@ LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279 --
 `tests/unit/failalloc.c` 编成 `libfailalloc.so`，用 `LD_PRELOAD` 只作用于测试进程，导出
 `failalloc_arm(n)`：从此刻起第 n 次分配返回 NULL，**且只返回一次**。只失败一次是刻意的——失败之后
 分配器恢复正常，同一个场景里既能看"操作失败得干净"，也能看"失败之后对象图还能用"。
-`oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 503），再对每个分配点各起一个子进程
+`oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 611），再对每个分配点各起一个子进程
 逐一注入，场景是加载 → 重载被消费的服务 → 卸载生产者（生成 placeholder）→ 重新加载 → 动态增删依赖；
 每个子进程结束时检查：记录非 NULL、记录有名字、每个依赖的 `from`/`to` 与持有者一致、
 **消费者链接双向一致**（`b` 消费 `a` 当且仅当 `a` 的 `log_consumer` 是 `b`）。

@@ -158,8 +158,14 @@ static bool loader_init(void)
 
     /* 'a' is consumed, 'b' consumes it, 'chain' depends on both. Reloading 'b' and
      * unloading 'a' are the two operations with the most interesting rollback paths. */
-    write_service("a", "type = process\ncommand = /bin/true\nlog-type = pipe\n");
-    write_service("b", "type = process\ncommand = /bin/cat\nconsumer-of = a\nlog-type = pipe\n");
+    /* 'a' and 'b' carry settings that are stored with a plain copy (working-dir,
+     * ready-notification var, ...): those copies are injection points too, and the
+     * failure of one must fail the load rather than quietly change how the service
+     * would run. */
+    write_service("a", "type = process\ncommand = /bin/true\nlog-type = pipe\n"
+            "working-dir = /\nready-notification = pipevar:READY\n");
+    write_service("b", "type = process\ncommand = /bin/cat\nconsumer-of = a\nlog-type = pipe\n"
+            "working-dir = /\n");
     write_service("chain", "type = internal\ndepends-on = a\nwaits-for = b\n");
 
     service_dir_opt_init(&dir_opts);

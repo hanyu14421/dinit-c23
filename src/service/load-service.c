@@ -2168,10 +2168,18 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     case SETTING_WORKING_DIR: {
         free(s->working_dir);
         s->working_dir = strdup(ha_string_cstr(&val));
+        if (s->working_dir == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_PID_FILE: {
         free(s->pid_file);
         s->pid_file = strdup(ha_string_cstr(&val));
+        if (s->pid_file == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_LOAD_OPTIONS: {
         for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
@@ -2216,6 +2224,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         }
         free(s->env_file);
         s->env_file = strdup(ha_string_cstr(&val));
+        if (s->env_file == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
         /* Variables from the env file take part in substitution of settings that
          * follow it, layered over the daemon environment. */
         if (read_env_file(ha_string_cstr(&val), s->env_file_dir_fd, true, &s->settings_env,
@@ -2236,6 +2248,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     case SETTING_SOCKET_LISTEN: {
         free(s->socket_path);
         s->socket_path = strdup(ha_string_cstr(&val));
+        if (s->socket_path == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_SOCKET_PERMISSIONS: {
         s->socket_perms = parse_perms(position, ha_string_cstr(&val), service_name,
@@ -2512,6 +2528,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             else {
                 free(s->readiness_var);
                 s->readiness_var = strdup(v + 8);
+                if (s->readiness_var == nullptr) {
+                    report_oom_in_description(position, service_name);
+                    goto cleanup;
+                }
             }
         }
         else {
@@ -2525,11 +2545,19 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     case SETTING_READY_NOTIFICATION_VAR: {
         free(s->readiness_var);
         s->readiness_var = strdup(ha_string_cstr(&val));
+        if (s->readiness_var == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
 #if SUPPORT_CGROUPS
     case SETTING_RUN_IN_CGROUP: {
         free(s->run_in_cgroup);
         s->run_in_cgroup = strdup(ha_string_cstr(&val));
+        if (s->run_in_cgroup == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
 #endif
 #if SUPPORT_CAPABILITIES
@@ -2625,6 +2653,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else {
             free(s->inittab_id);
             s->inittab_id = strdup(v);
+            if (s->inittab_id == nullptr) {
+                report_oom_in_description(position, service_name);
+                goto cleanup;
+            }
         }
 #endif
     } break;
@@ -2637,6 +2669,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else {
             free(s->inittab_line);
             s->inittab_line = strdup(v);
+            if (s->inittab_line == nullptr) {
+                report_oom_in_description(position, service_name);
+                goto cleanup;
+            }
         }
 #endif
     } break;

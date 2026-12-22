@@ -243,7 +243,6 @@ static int issue_load_service(int socknum, const char *service_name, bool find_o
 static int check_load_reply(dinit_conn_t *, handle_t *handle_p, service_state_t *state_p,
         bool write_error);
 static const char *strip_service_arg(const char *service_name);
-static char * get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
 
 
 // Entry point.
@@ -1499,7 +1498,18 @@ static int check_load_reply(dinit_conn_t *dinit_conn, handle_t *handle_p,
         }
         return 1;
     }
+    else if (reply_pkt_h == CP_RPLY_BADREQ) {
+        /* The daemon rejected the request outright (it thinks the name is malformed). Never stay
+         * silent about this: upstream throws dinit_protocol_error here, which its main() prints as
+         * "protocol error". A BADREQ used to produce rc=1 with no output at all, which is how the
+         * missing '@' support in control_validate_service_name hid for so long. */
+        CERR_CSTR(DINITCTL_APPNAME ": daemon rejected the request (bad request)\n");
+
+        return 1;
+    }
     else {
+        CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+
         return 1;
     }
 }
@@ -2437,6 +2447,27 @@ static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char 
     return false;
 }
 
+/* Where does a loaded service's description file live? Online the daemon is authoritative:
+ * dinit may have been started with a different -d than dinitctl was told, and a relative -d is
+ * relative to the daemon's working directory, not dinitctl's. QUERYSERVICEDSCDIR reports the
+ * directory the record was actually loaded from, so the enable/disable edit lands in the tree
+ * that the next reload will read. (Upstream dinitctl asks the daemon the same question.) */
+static bool locate_service_desc_online(dinit_conn_t *dinit_conn, handle_t handle, const char *name,
+        char *out_path, size_t out_size)
+{
+    char *dir = get_service_description_dir(dinit_conn->fd, &dinit_conn->buffer, handle);
+    if (dir == NULL) return false;
+
+    /* The argument part of "name@arg" is not part of the file name. */
+    const char *at = strchr(name, '@');
+    size_t nlen = (at != NULL) ? (size_t)(at - name) : strlen(name);
+    size_t dlen = strlen(dir);
+    bool have_slash = (dlen != 0 && dir[dlen - 1] == '/');
+    int n = snprintf(out_path, out_size, "%s%s%.*s", dir, have_slash ? "" : "/", (int)nlen, name);
+    free(dir);
+    return n > 0 && (size_t)n < out_size;
+}
+
 /* Tell the running daemon to add (or remove) a waits-for dependency between two already
  * loaded services. Protocol v7 answers with the target service's status in the same reply
  * (CP_RPLY_SERVICESTATUS: one byte "dependency existed/removed", then a v6 status buffer), so
@@ -2556,8 +2587,26 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     }
     env_map_t ctl_envmap = environment_build(&ctl_env);
 
+    /* Online the daemon decides which record is meant and where its description file came
+     * from; offline the local service directories are all there is. Loading first also means a
+     * service that the daemon cannot resolve is reported by the daemon (with its own error)
+     * instead of being "found" in a directory the daemon never reads. */
+    int socknum = (dinit_conn != NULL) ? dinit_conn->fd : -1;
+    handle_t from_handle = 0;
+    handle_t to_handle = 0;
+    service_state_t from_state = SS_STARTED;
+
+    if (socknum >= 0 && !load_service(dinit_conn, to, &to_handle, NULL, true)) {
+        env_map_free(&ctl_envmap);
+        environment_free(&ctl_env);
+        return EXIT_FAILURE;
+    }
+
     char to_path[PATH_MAX];
-    if (!locate_service_desc(service_dir_opts, to, to_path, sizeof(to_path))) {
+    bool to_located = (socknum >= 0)
+            ? locate_service_desc_online(dinit_conn, to_handle, to, to_path, sizeof(to_path))
+            : locate_service_desc(service_dir_opts, to, to_path, sizeof(to_path));
+    if (!to_located) {
         CERR_CSTR(DINITCTL_APPNAME ": could not locate service file for target service '");
         CERR(to);
         CERR_CSTR("'\n");
@@ -2595,8 +2644,22 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         from = from_alloc;
     }
 
+    if (socknum >= 0 && !load_service(dinit_conn, from, &from_handle, &from_state, true)) {
+        free(from_alloc);
+        env_map_free(&ctl_envmap);
+        environment_free(&ctl_env);
+        return EXIT_FAILURE;
+    }
+    if (socknum >= 0 && enable && from_state != SS_STARTED) {
+        CERR_CSTR(DINITCTL_APPNAME ": warning: enabling dependency for non-started service\n");
+    }
+
     char from_path[PATH_MAX];
-    if (!locate_service_desc(service_dir_opts, from, from_path, sizeof(from_path))) {
+    bool from_located = (socknum >= 0)
+            ? locate_service_desc_online(dinit_conn, from_handle, from, from_path,
+                    sizeof(from_path))
+            : locate_service_desc(service_dir_opts, from, from_path, sizeof(from_path));
+    if (!from_located) {
         CERR_CSTR(DINITCTL_APPNAME ": could not locate service file for service '");
         CERR(from);
         CERR_CSTR("'\n");
@@ -2689,27 +2752,11 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     int result = EXIT_SUCCESS;
 
     /* Online mode: the on-disk link alone only takes effect after a reload, so also update the
-     * running daemon's dependency graph (upstream sends ENABLESERVICE / REM_DEP here). */
-    int socknum = (dinit_conn != NULL) ? dinit_conn->fd : -1;
-    handle_t from_handle = 0;
-    handle_t to_handle = 0;
-    /* Status of the target service as of the moment the dependency was changed (protocol v7
-     * returns it in the same reply; see the fallback below for older daemons). */
+     * running daemon's dependency graph (upstream sends ENABLESERVICE / REM_DEP here). Both
+     * services were loaded above, before their description files were located. */
     bool have_status = false;
     service_state_t to_current = SS_STOPPED;
     service_state_t to_target = SS_STOPPED;
-    if (socknum >= 0) {
-        service_state_t from_state = SS_STARTED;
-        if (!load_service(dinit_conn, from, &from_handle, &from_state, true)
-                || !load_service(dinit_conn, to, &to_handle, NULL, true)) {
-            free(waits_for_d);
-            free(from_alloc);
-            return EXIT_FAILURE;
-        }
-        if (enable && from_state != SS_STARTED) {
-            CERR_CSTR(DINITCTL_APPNAME ": warning: enabling dependency for non-started service\n");
-        }
-    }
 
     /* The link target is not important to dinit (the directory entry name is the dependency
      * name); keep it relative for readability. Link to the description file itself (the

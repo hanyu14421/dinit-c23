@@ -258,6 +258,30 @@ case_loader_parse() {
         *) bad meta-malformed "the error does not mention enable-via: $out"; return ;;
     esac
 
+    # '@meta enable-via' must name a plain service. 'holder@inst' is refused: the entry would
+    # have to go into the waits-for.d of the template's description, which every instance
+    # shares, so the argument could not be honoured. Upstream refuses the value too (its
+    # reader stops at '@' and reports the directive as malformed); accepting it would silently
+    # drop the argument.
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/hold.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    printf 'type = internal\nwaits-for.d = hold.d\n' > "$d/svc/hold"
+    printf 'type = process\ncommand = /bin/sleep 30\n@meta enable-via hold@inst\n' > "$d/svc/foo"
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
+    if [ $rc -eq 0 ]; then bad meta-arg "enable-via with a service argument was accepted: $out"; return; fi
+    case $out in
+        *"enable-via"*) ;;
+        *) bad meta-arg "the error does not mention enable-via: $out"; return ;;
+    esac
+    if [ -n "$(ls -A "$d/svc/hold.d")" ] || [ -n "$(ls -A "$d/svc/wf.d")" ]; then
+        bad meta-arg "a dependency entry was written for a refused directive"; return
+    fi
+
+    # The same directive with '=' in it ('@meta enable-via = hold') is malformed as well.
+    printf 'type = process\ncommand = /bin/sleep 30\n@meta enable-via = hold\n' > "$d/svc/foo"
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
+    if [ $rc -eq 0 ]; then bad meta-equals "'@meta enable-via = hold' was accepted: $out"; return; fi
+
     # Two waits-for.d values: upstream refuses to guess which one to use.
     rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/wf2.d"
     printf 'type = internal\nwaits-for.d = wf.d\nwaits-for.d = wf2.d\n' > "$d/svc/boot"
@@ -460,6 +484,96 @@ case_enable_fs_failure() {
     ok enable-fs-failure
 }
 
+# ---------------------------------------------------------------------------
+# 12. online, the daemon's service directory wins over dinitctl's -d
+# ---------------------------------------------------------------------------
+case_online_uses_daemon_dir() {
+    local d="$ROOT/online-dir"
+    make_dirs "$d"
+    # A decoy tree holding the same descriptions: an implementation that trusts its own -d
+    # writes the entry there, where the daemon will never read it.
+    mkdir -p "$d/elsewhere/wf.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/elsewhere/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/elsewhere/foo"
+
+    start_daemon "$d" "$NEW" || { bad online-dir "daemon did not come up"; return; }
+    "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
+
+    local out rc
+    out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/elsewhere" enable foo 2>&1); rc=$?
+    if [ $rc -ne 0 ]; then
+        bad online-dir "enable exited $rc: $out"; stop_daemon "$d" "$NEW"; return
+    fi
+    if [ -n "$(ls -A "$d/elsewhere/wf.d")" ]; then
+        bad online-dir "the entry went into dinitctl's -d, not the daemon's service directory"
+        stop_daemon "$d" "$NEW"; return
+    fi
+    if [ ! -L "$d/svc/wf.d/foo" ]; then
+        bad online-dir "no entry in the daemon's waits-for.d"; stop_daemon "$d" "$NEW"; return
+    fi
+
+    # boot is already started, so only the control protocol can make the daemon start foo.
+    local st=1
+    for _ in $(seq 1 40); do
+        "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1 && { st=0; break; }
+        sleep 0.05
+    done
+    stop_daemon "$d" "$NEW"
+    if [ $st -ne 0 ]; then bad online-dir "the daemon never started the enabled dependency"; return; fi
+    ok online-dir
+}
+
+# ---------------------------------------------------------------------------
+# 8. instance names ("svc@arg") over the control protocol
+# ---------------------------------------------------------------------------
+# The daemon-side name check used to accept only [A-Za-z0-9._-], so every request for an
+# instance name was answered with BADREQ and the socket dropped; dinitctl had no BADREQ branch
+# and exited 1 silently. `dinitctl start svc@arg` is the documented way to start an instance, so
+# this case drives the whole path: start, status, is-started, and an argument that the started
+# process actually receives.
+case_online_instance_name() {
+    local d="$ROOT/inst-name"
+    make_dirs "$d"
+    # The description writes its argument into a file, so a silent "argument lost" cannot pass.
+    printf 'type = process\ncommand = /bin/sh -c "echo $1 > %s/seen.txt; exec /bin/sleep 30"\n' \
+        "$d" > "$d/svc/arg"
+
+    start_daemon "$d" "$NEW" || { bad inst-name "daemon did not come up"; return; }
+
+    local out rc
+    out=$("$NEW/dinitctl" -p "$d/sock" start arg@hello 2>&1); rc=$?
+    if [ $rc -ne 0 ]; then
+        bad inst-name "start arg@hello exited $rc: $out"; stop_daemon "$d" "$NEW"; return
+    fi
+
+    out=$("$NEW/dinitctl" -p "$d/sock" is-started arg@hello 2>&1); rc=$?
+    if [ $rc -ne 0 ] || [ "$out" != "STARTED" ]; then
+        bad inst-name "is-started arg@hello = '$out' (rc=$rc)"; stop_daemon "$d" "$NEW"; return
+    fi
+    out=$("$NEW/dinitctl" -p "$d/sock" status arg@hello 2>&1)
+    case $out in
+        *"Service: arg@hello"*) ;;
+        *) bad inst-name "status arg@hello: $out"; stop_daemon "$d" "$NEW"; return ;;
+    esac
+    # A different argument is a different instance, not the same record.
+    out=$("$NEW/dinitctl" -p "$d/sock" status arg@other 2>&1); rc=$?
+    if [ $rc -eq 0 ]; then
+        bad inst-name "arg@other was found without being loaded"; stop_daemon "$d" "$NEW"; return
+    fi
+
+    # $1 must have been substituted from the instance name, not left empty or literal.
+    local seen=""
+    for _ in $(seq 1 40); do
+        [ -s "$d/seen.txt" ] && { seen=$(cat "$d/seen.txt"); break; }
+        sleep 0.05
+    done
+    stop_daemon "$d" "$NEW"
+    if [ "$seen" != "hello" ]; then
+        bad inst-name "argument substitution: seen.txt = '$seen' (expected 'hello')"; return
+    fi
+    ok inst-name
+}
+
 case_ref_parity() {
     [ -n "$REF" ] || return 0
     local d="$ROOT/parity"
@@ -497,6 +611,8 @@ case_disable_stop_semantics 6   # pre-v7 path: legacy command + separate status 
 case_disable_reports_not_stopping
 case_disable_fs_failure
 case_enable_fs_failure
+case_online_uses_daemon_dir
+case_online_instance_name
 case_ref_parity
 
 echo "----"

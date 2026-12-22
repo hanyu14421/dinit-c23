@@ -1870,7 +1870,10 @@ static void handle_service_type(daemon_settings_t *s, const char *val, file_pos_
  * implementation used strstr over the whole value, so `options = xstarts-on-console` set
  * the console flag and `starts-log` was silently impossible to spell (only "log-ready"
  * matched). Words map to the same flags, including upstream's side effects: naming any
- * console mode clears the other two. */
+ * console mode clears the other two. The three console modes are exclusive in both
+ * directions - `runs-on-console` clears `shares-console` as well (upstream
+ * load-service.h:2398-2401), because `shares_console` decides whether the child is started
+ * in the foreground while `runs_on_console` decides whether the console is retained. */
 static bool apply_onstart_flag(service_flags_t *flags, const char *word)
 {
     if (strcmp(word, "starts-rwfs") == 0) {
@@ -1882,6 +1885,7 @@ static bool apply_onstart_flag(service_flags_t *flags, const char *word)
     else if (strcmp(word, "runs-on-console") == 0) {
         flags->runs_on_console = true;
         flags->starts_on_console = true;
+        flags->shares_console = false;
     }
     else if (strcmp(word, "starts-on-console") == 0) {
         flags->starts_on_console = true;
@@ -1925,8 +1929,14 @@ static bool apply_onstart_flag(service_flags_t *flags, const char *word)
 static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_op_t op,
         const char *service_name, file_pos_ref_t position)
 {
-    service_flags_t flags;
-    service_flags_init(&flags);
+    /* Upstream writes each word straight into the record's flags, so 'options' accumulates
+     * across lines for both '=' and '+=' and the console exclusivity is decided by the order
+     * of the words, not by the operator. Testing the words on a copy reproduces that
+     * (including "options = shares-console" followed by "options += runs-on-console", where
+     * '|=' of a separately parsed word mask would have left shares_console set), and keeps
+     * the record untouched when a word turns out to be a typo. */
+    (void)op;
+    service_flags_t flags = s->onstart_flags;
 
     const char *p = val;
     while (*p != '\0') {
@@ -1949,24 +1959,7 @@ static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_
         }
     }
 
-    if (op == SO_PLUSASSIGN) {
-        s->onstart_flags.rw_ready |= flags.rw_ready;
-        s->onstart_flags.log_ready |= flags.log_ready;
-        s->onstart_flags.runs_on_console |= flags.runs_on_console;
-        s->onstart_flags.starts_on_console |= flags.starts_on_console;
-        s->onstart_flags.shares_console |= flags.shares_console;
-        s->onstart_flags.unmask_intr |= flags.unmask_intr;
-        s->onstart_flags.pass_cs_fd |= flags.pass_cs_fd;
-        s->onstart_flags.start_interruptible |= flags.start_interruptible;
-        s->onstart_flags.skippable |= flags.skippable;
-        s->onstart_flags.signal_process_only |= flags.signal_process_only;
-        s->onstart_flags.always_chain |= flags.always_chain;
-        s->onstart_flags.kill_all_on_stop |= flags.kill_all_on_stop;
-        s->onstart_flags.no_new_privs |= flags.no_new_privs;
-    }
-    else {
-        s->onstart_flags = flags;
-    }
+    s->onstart_flags = flags;
 }
 
 static void process_service_line(void *ctx, const char *line, file_pos_ref_t position,
@@ -4204,6 +4197,29 @@ static void enable_line_cb(void *ctx, const char *line, file_pos_ref_t position,
     process_service_line(c->settings, line, position, setting, op, i, end);
 }
 
+/* '@meta enable-via' names the service that the dependency entry is created under. Upstream
+ * reads that value with a plain config-name reader, which stops at the first character outside
+ * [A-Za-z0-9._-] and then rejects any leftover as malformed - so "name@arg", "= name" and
+ * "two words" are all refused there. Accepting "name@arg" would silently drop the argument:
+ * the entry lands in the waits-for.d of the description file, which every instance of that
+ * template shares, so it cannot be per-instance. */
+static bool enable_via_name_is_valid(const char *s)
+{
+    if (s[0] == '\0' || s[0] == '-' || s[0] == '.' || (s[0] >= '0' && s[0] <= '9')) {
+        return false;
+    }
+    for (const char *p = s; *p != '\0'; p++) {
+        char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '.' || c == '_' || c == '-') {
+            continue;
+        }
+        if ((unsigned char)c >= 128) continue;
+        return false;
+    }
+    return true;
+}
+
 /* '@meta enable-via <service>' - only meaningful in the description of the service being
  * enabled (it says which service this one is enabled under by default). */
 static void enable_meta_cb(void *ctx, char *begin, char *end)
@@ -4232,6 +4248,12 @@ static void enable_meta_cb(void *ctx, char *begin, char *end)
     }
 
     char *svc = strndup(val, (size_t)(q - val));
+    if (!enable_via_name_is_valid(svc)) {
+        free(svc);
+        free(c->out->meta_error);
+        c->out->meta_error = strdup("invalid '@meta enable-via' setting: malformed service name");
+        return;
+    }
     if (c->out->enable_via != nullptr && strcmp(c->out->enable_via, svc) != 0) {
         free(svc);
         free(c->out->meta_error);

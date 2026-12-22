@@ -1249,6 +1249,74 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `dinit-check`/加载器都输出 `service cannot be its own consumer`（`load-service.c:2241`），
        并且 `tests/consumer-of-tests.sh` 的第 1 个用例就是它，参考实现同一句话。这条是误判。
 
+123. **`runs-on-console` 与 `shares-console` 同时为真：`options` 三模式的互斥关系漏了一行**（第 15 轮评审唯一
+     成立的"真缺陷"）。上游 `load-service.h:2397-2411` 把三个控制台选项当成一组互斥模式：置
+     `runs-on-console` 时**会**把 `shares_console` 清掉，置 `shares-console` 时清掉 `runs_on_console`，
+     `starts-on-console` 两者都清。移植侧 `apply_onstart_flag()` 的 `runs-on-console` 分支只置了
+     `runs_on_console = true`，没清 `shares_console`，于是 `options = shares-console runs-on-console`
+     会让 `in_foreground`（`proc-service.c:1377` 按 `shares_console` 决定）与"保留控制台"同时成立——
+     结果是外前台服务被错误地当成需要终端控制权的进程。已按上游补上那一行，注释里引用了上游行号。
+     同时发现第二层问题：旧实现把 `options` 解析进一个临时 mask 再 `|=` 回记录，**无法表达"后写的模式
+     清掉先写的模式"**；`=` 分支更是整体覆盖，会丢掉前面行累积的非控制台标志（上游是把每个词直写记录、
+     永不清零）。现在 `handle_onstart_flags()` 改成"从 `s->onstart_flags` 拷贝 → 逐词应用 → 全部合法才
+     写回"：`=` 与 `+=` 都累积，顺序决定互斥结果，一个未知词让整条描述失败（与上游"整行失败"一致）。
+     `+=` 对 `options` 两实现都不支持（上游表 `supp_plus_assign=false`），已实测双方都报
+     "cannot use '+=' with setting 'options'"。新用例 `case_console_options()`（cons1～cons6）：
+     正反两种顺序、`+=` 必须失败、`shares-console starts-on-console`、两行 `=` 累积 `starts-log` +
+     `shares-console`、未知词致整条失败。
+124. **`@meta enable-via` 不接受参数化 holder——评审说反了，但移植侧原本真的有问题**（第 15 轮评审第 1 条
+     主张"上游接受 `holder@inst`，移植侧漏了"）。实测：上游 `get_enable_via()` 用 `read_config_name` 读值，
+     遇 `@` 截断后残留字符 → 报 `'@meta enable-via' argument missing or malformed`；显式
+     `dinitctl --from holder@inst` 上游同样拒绝，文案与移植侧逐字一致
+     （`cannot enable/disable from a service with argument`）。反而是**移植侧原本会接受**
+     `enable-via holder@inst` 并把链建到 base 描述的 `waits-for.d` 上——等于静默丢掉参数，
+     而且语义上也无法按实例区分。`@meta enable-via = holder` 还会报出误导性的
+     `could not locate service file for service '= holder'`。已加 `enable_via_name_is_valid()`
+     （裸服务名，`[A-Za-z0-9._-]`，首字符非数字/`-`/`.`），失败文案
+     `invalid '@meta enable-via' setting: malformed service name`；两侧对 `hold@inst` 与 `= hold`
+     现在都拒绝。`case_loader_parse` 里新增两段断言（并且必须确认 `hold.d` / `wf.d` 都没留下半成品条目）。
+125. **在线 `enable`/`disable` 没有走 `QUERYSERVICEDSCDIR`，会改错目录树**（第 15 轮评审，成立）。协议命令与
+     `get_service_description_dir()` 早就有了，但 enable/disable 只在本地 `service_dir_opts` 里找描述文件：
+     dinit 用另一个 `-d`（或相对 `-d`、相对守护进程 cwd）启动时，`dinitctl` 会按自己的目录去改，
+     守护进程读到的却是另一棵。已重构 `enable_disable_service()`：在线时先 `load_service(to)` →
+     `locate_service_desc_online()`（新 helper：`QUERYSERVICEDSCDIR` 拿目录再拼 base 名）→ 解析
+     `@meta enable-via` → `load_service(from)` + 非 STARTED 警告 → 用同样方式定位 `from` 的描述文件；
+     离线仍走本地目录。顺序也与上游一致（先 `to`、后 `from`）。新用例 `case_online_uses_daemon_dir()`：
+     守护进程用 `$d/svc`，`dinitctl` 故意给 `-d $d/elsewhere`，断言链落在 `$d/svc/wf.d/foo`、
+     `elsewhere/wf.d` 为空、且 boot 已启动后 foo 真被拉起（只有协议侧生效才会发生）。
+126. **`service@arg` 跨依赖 / 跨 `@include` 的参数语义：机制没缺，评审的判断（"组合测试不足"）成立**。
+     逐项实测：`tpl@bar` 里 `depends-on = dep-$1` 只做名字替换 → 依赖是普通服务 `dep-bar`，
+     **不继承参数**（`load_reload_inner()` 里依赖一律以 `service_arg=nullptr` 加载）；`dep-bar` 内部再用
+     `$1` 会失败，报 `missing value in argument substitution`，与参考 `dinit-check` 逐字一致；
+     要按实例的依赖必须显式写 `depends-on = dep@$1` → 得到 `dep@bar`（两侧一致）；`@include inc-$1`
+     的 include 内 `$1` 由父描述的参数解析（两侧一致）。已固化为 `case_service_arg_deps()`
+     （`argtpl@bar`、`argtpl2@bar`、`argtpl3@bar` 必须装载失败、`argtpl4@bar` 经 `@include`）。
+127. **`cptests` 不能注入"半包"**（第 15 轮评审建议，成立）。新增 `cptest_split_packets()`：用真实
+     socketpair 把一条 `FINDSERVICE` **逐字节**喂进去并 `pump`，断言"包未完整时绝无任何回包、最后一个
+     字节到达才出现唯一回包"；再测"两条命令同一流、切点在第二条的长度字段中间"。变异验证：
+     `control.c` 的 `rbuf.length >= chklen` 改成 `>= 1` → 该用例直接挂死（读到半包就解析）。
+128. **`dinitctl` 命令/选项全表对照，并由此揪出一个一直存在的真实客户端缺陷**。用
+     `grep -o 'strcmp(argv\[i\], "..."'` 分别抽取上游 `dinitctl.cc` 与移植 `dinitctl.c` 后 `diff`：
+     **50 项完全一致**（21 条命令 + 全局/命令选项 + 依赖类型别名），协议命令枚举 `CP_CMD_*`
+     与上游 `cp_cmd` 也是 0..30 一一对应。但按实例名实测时发现：`dinitctl start tpl@one` /
+     `status tpl@one` / `is-started tpl@one` 全部 **rc=1 且零输出**，守护进程日志里连一条记录都没有，
+     而参考实现同一目录下成功。根因有两处，都在移植侧：
+     - 守护进程 `control_validate_service_name()` 只接受 `[A-Za-z0-9._-]`，遇到 `@` 直接回
+       `CP_RPLY_BADREQ` 并标记断连——**所有实例名请求在协议层就被拒了**（`dinitctl start svc@arg`
+       这种文档里主推的用法根本用不了）。上游 `validate_service_name`（`load-service.h:437`）只拒绝
+       空串、首字符 `.`、首字符 `@`。
+     - 客户端 `check_load_reply()` 对 `BADREQ` 落进 `else { return 1; }`，一句话都不打印；上游是
+       `throw dinit_protocol_error`，由 `main` 打印 `protocol error`。
+     已把名称校验改成上游文档化的规则（`@` 前限 `[A-Za-z0-9._-]`，`@` 后任意；首字符不得为 `.`/`@`；
+     容忍尾部 `@` 空参数，与上游行为一致），并给客户端补了 `BADREQ` 分支
+     （`daemon rejected the request (bad request)`）与兜底 `protocol error`。
+     这条同时解释了此前 `CONVERSION-REPORT` 里"`enable svc@arg` 链接目标"那个差异为什么存在：
+     实例名从来没有在协议层真正打通。新用例 `cptest_instance_names()`（`no-such@inst` → NOSERVICE 而不是
+     BADREQ、`no-such@` 同理、`t/e`/`..`/`.hidden`/`@inst`/`with space` → BADREQ 且断连）与
+     `case_online_instance_name()`（`start arg@hello` → `is-started` → `status` → 另一个参数是另一个实例
+     → `$1` 真的被代入进程命令、`seen.txt` 内容为 `hello`）。变异验证：把名称校验改回旧版 →
+     cptests 10 处失败、`enable/inst-name` 失败且客户端这时才打印出 `daemon rejected the request`。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1275,9 +1343,14 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
   `malloc`/`strdup`，没有包装函数），这属于测试基建改动，尚未做。
 - ~~`enable/disable` 不跟 `@include`、不展开变量~~ **已实现加载器级解析**（第 109 条）：描述文件由
   真加载器读，`@include`、`$VAR`（在线时按守护进程环境展开）、`@meta enable-via` 都生效。
-  与上游仍存一处差异：在线 enable/disable 仍按本地 `service_dir_opts` 找描述文件，没有向守护进程
-  发 `QUERYSERVICEDSCDIR` 问目录（上游在线路径是问守护进程要）；两边目录通常一致，不一致时
-  会报 "could not locate service file" 而不是猜。
+- ~~在线 enable/disable 按本地 `-d` 找描述文件~~ **已改为问守护进程**（第 125 条）：
+  `QUERYSERVICEDSCDIR` 拿目录再拼 base 名，`dinitctl -d` 与守护进程 `-d` 不一致时不再改错树。
+- **`service_record_stopped()` 里的生命周期副作用还没拆开**（第 15 轮评审的总体建议）：一个函数里同时
+  做"停止完成 → 自动重启决策（`will_restart`）→ `prepared-by` 重启 → `chain-to` 处理 →
+  `call_becoming_inactive` → `service_record_notify_listeners`"，上下文协议（是否在 `waiting_for_deps`、
+  是否 `SS_STOPPING`）靠调用点保证。第 13 轮已补上漏掉的一处 `process_service_check_restart()`，
+  但这几块的边界仍只能靠读代码确认，没有"每块一个入口 + 直接单测"的结构。拆解属于行为不变的重构，
+  需要一个能覆盖现有 1033 个 proctests 检查点的不变量清单，尚未开始。
 - ~~两个互不依赖的服务在 shutdown 时的停止顺序~~ **已确认无差异**：此前记录的 `p1` → `boot`
   是在 `p1` 依赖 `boot` 的场景下观察到的（依赖决定顺序），把它推广到"平级服务"是误判。
   平级场景下两侧都是按记录顺序停（`boot` → `p1`），三轮重复一致；该场景现已固定在

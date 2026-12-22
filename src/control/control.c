@@ -798,15 +798,34 @@ static bool is_valid_control_dep_type(int t)
     return t == DT_MILESTONE || t == DT_REGULAR || t == DT_WAITS_FOR;
 }
 
+/* Validate a service name as received over the control protocol. The name may carry an instance
+ * argument ("svc@arg"), which the loader splits off itself (load_reload_inner), so '@' has to be
+ * accepted here or every instance-name request is refused with CP_RPLY_BADREQ.
+ *
+ * Upstream (load-service.h:437, validate_service_name) documents the rule as "non-empty, not
+ * starting with '.' or '@', and before '@' only [A-Za-z0-9._-] (high bytes allowed)". In upstream
+ * the loop implementing the charset check is dead code (the function already did `return true`),
+ * so in practice anything goes as long as the first three conditions hold.
+ *
+ * We implement the documented rule rather than the accidental behaviour: the base part is
+ * restricted to the documented charset (which also keeps '/' and control bytes out of a string
+ * that later gets concatenated into a description-file path), everything after the first '@' is
+ * free-form, as documented. This is deliberately stricter than upstream for names that could never
+ * be valid service description files anyway. */
 static bool control_validate_service_name(const char *name)
 {
-    if (name[0] == '\0') {
+    if (name[0] == '\0' || name[0] == '.' || name[0] == '@') {
         return false;
     }
     for (size_t i = 0; name[i] != '\0'; i++) {
-        char c = name[i];
+        unsigned char c = (unsigned char)name[i];
+        if (c == '@') {
+            /* anything may follow '@' (the instance argument); upstream even accepts a trailing '@'
+             * with an empty argument, and the loader decides whether that is usable */
+            return true;
+        }
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-                || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+                || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c >= 128) {
             continue;
         }
         return false;

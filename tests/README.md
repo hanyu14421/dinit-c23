@@ -78,7 +78,7 @@ meson compile -C meson-glibc proctests && ./meson-glibc/proctests
 ```bash
 meson test -C meson-glibc envtests            # 19 checks（上游 envtests.cc，2 用例）
 meson test -C meson-glibc iostreamtests       # 67 checks（上游 iostreamtests.cc，7 用例）
-meson test -C meson-glibc load-tests          # 234 checks（上游 loadtests.cc，15 用例）
+meson test -C meson-glibc load-tests          # 262 checks（上游 loadtests.cc，15 用例 + 本地补充）
 ```
 
 `envtests.cc` / `iostreamtests.cc` 上游依赖 `bp_sys` 的假 fd（`allocfd` / `supply_read_data` /
@@ -89,7 +89,7 @@ meson test -C meson-glibc load-tests          # 234 checks（上游 loadtests.cc
 
 ```bash
 meson compile -C meson-glibc cptests && ./meson-glibc/cptests
-# 463 checks, 0 failures（24 个用例）
+# 508 checks, 0 failures（25 个用例）
 ```
 
 按上游 `src/tests/cptests/cptests.cc` 逐用例搬运。上游用 `bp_sys::allocfd()` 伪造 fd 并手工注入
@@ -97,6 +97,14 @@ meson compile -C meson-glibc cptests && ./meson-glibc/cptests
 读写，事件投递调用 `control_conn_data_ready()`，然后循环 `control_conn_send_data()` 把 `outbuf` 排空
 （等价于上游的 `extract_written_data`）。覆盖协议协商、服务列举/查找/加载/卸载、启停/重启/温和停止、
 依赖增删、`WAKE`、发信号、状态查询（v5 与原格式）、非法命令、`ENVEVENT` 推送等。
+
+25 个用例里有两个是本移植特有的，针对"包边界"和"名字校验"这两类只有协议层才能测的东西：
+
+- `cptest_split_packets`：把一条 `FINDSERVICE` **逐字节**写进 socketpair，每写一个字节就 `pump` 一次，
+  断言"包未完整时绝无任何回包、最后一个字节到达才出现唯一回包"；再测两条命令同一流、切点落在
+  第二条的长度字段中间。变异验证：`control.c` 里 `rbuf.length >= chklen` 改成 `>= 1`，这个用例直接挂死。
+- `cptest_instance_names`：`svc@arg` 必须走到加载器（未知服务回 `NOSERVICE`，不是 `BADREQ`），
+  尾部 `@`（空参数）同样放行；而 `t/e`、`..`、`.hidden`、`@inst`、`with space` 必须回 `BADREQ` 并断连。
 
 注意：`control_conn_cb()` 在需要关闭连接时会 `control_conn_free(conn)`，测试若把 conn 当作稳定的
 句柄继续使用就会 UAF；所以本套测试不用 `control_conn_cb()` 驱动，直接调 `control_conn_data_ready()`。
@@ -117,7 +125,7 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
 
 `dinitctl-enable-tests.sh` 覆盖 `enable`/`disable` 这两条**既动文件系统又必须跟守护进程说话**的
 路径：`waits-for.d` 里的链接决定下一次启动读什么，活着的 `service_record` 决定现在有没有这条依赖，
-少任何一半都会出现"命令成功、行为没变"。12 个用例：
+少任何一半都会出现"命令成功、行为没变"。15 个用例：
 
 - `online-propagates`：`boot` 已启动时在线 enable `foo`，再 `start boot`，`foo` 必须真的起来
   （把在线分支禁用后此例失败，其余通过）。
@@ -128,6 +136,8 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
 - `loader-parse`：描述必须由**真加载器**读，六个子场景：`@include` 里的 `waits-for.d` 生效且
   链接落在被包含文件指定的目录；include 里的 `type = nonsense` 让命令失败且**不写**条目；
   `@meta enable-via bar` 改变默认持有者；`@meta enable-via` 缺参数报错而不是退回 `boot`；
+  `@meta enable-via hold@inst` 与 `@meta enable-via = hold` 必须被拒（上游同样拒绝：读值用
+  `read_config_name`，遇 `@` 截断后残留即报 malformed），且 `hold.d` / `wf.d` 都不许留下条目；
   两个 `waits-for.d` 报 "multiple waits-for.d"；纯文本描述照旧成功。
 - `online-env-expand`：在线模式下 `waits-for.d = $WFD` 要用**守护进程**的环境展开（测试里给
   守护进程 `setenv WFD=...`，dinitctl 自己的环境里不设），链接要落在展开后的目录。
@@ -146,6 +156,12 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
   服务照样被停掉，这条就会红——正是评审要求的"运行时图与磁盘不一致"场景。
 - `enable-fs-failure`：同样 `chmod 555`，`symlink` 必失败。要求：命令非 0 退出、没有留下条目、
   之后 `start boot` 也不能把这个服务拉起来（守护进程没被告知）。
+- `online-dir`：守护进程用 `$d/svc`，`dinitctl` 故意给 `-d $d/elsewhere`。链接必须落在
+  **守护进程的** `waits-for.d` 里（`elsewhere/wf.d` 必须为空），而且 boot 早已启动的情况下
+  `foo` 还真被拉起来——只有 `QUERYSERVICEDSCDIR` 这条协议侧路径生效才会同时满足。
+- `inst-name`：`start arg@hello` / `is-started` / `status` 全程走通，`status arg@other` 必须是
+  "另一个服务"（找不到），并且被启动的进程真的收到了 `$1`（描述文件把参数写进 `seen.txt`，
+  要求内容恰为 `hello`，所以"参数被静默丢掉"过不了关）。
 - `parity`：与上游比 `enable`/`disable`/`@arg` 的退出码（需要 `DINIT_REF`）。
 
 ```bash

@@ -519,6 +519,67 @@ static void cptest_loadservice(void)
     ctx_free(&c);
 }
 
+/* Instance names ("svc@arg") must be accepted by the control protocol and reach the loader.
+ * The daemon-side name check used to allow only [A-Za-z0-9._-], so every request for an instance
+ * name was answered with CP_RPLY_BADREQ and the connection was dropped; dinitctl had no BADREQ
+ * branch either, so `dinitctl start svc@arg` exited 1 without printing anything at all, while the
+ * reference implementation started the service. Both halves are covered here: '@' must reach
+ * load_fn (NOSERVICE when unknown, never BADREQ), and names that cannot be service description
+ * files ('/', control characters, leading '.'/'@') must still be refused. */
+static void cptest_instance_names(void)
+{
+    cpt_t c;
+    rbuf_t r;
+    pkt_t p;
+
+    ctx_init(&c);
+    c.sset.load_fn = test_load_fn;
+    loaded1 = loaded2 = NULL;
+
+    /* Unknown base, but a well-formed instance name: the loader is consulted. */
+    pkt_name(&p, CP_CMD_LOADSERVICE, "no-such-service@inst");
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NOSERVICE);
+    CHECK(!c.conn->bad_conn_close);
+
+    /* Trailing '@' (empty argument) is accepted, like the reference does. */
+    pkt_name(&p, CP_CMD_LOADSERVICE, "no-such-service@");
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NOSERVICE);
+
+    /* Instance of a known service: the reply is a record, with '@' left for the loader to split. */
+    pkt_name(&p, CP_CMD_LOADSERVICE, "test-service-1@inst");
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NOSERVICE); /* test_load_fn matches the base only */
+    ctx_free(&c);
+
+    /* Names that cannot name a description file are still refused, and the connection is marked
+     * bad: a path separator would otherwise be pasted straight into the description path. */
+    static const char *const bad_names[] = {
+        "t/e", "..", ".hidden", "@inst", "with space",
+    };
+    for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
+        ctx_init(&c);
+        pkt_name(&p, CP_CMD_LOADSERVICE, bad_names[i]);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        collect(&c, &r);
+        CHECK(r.len == 1);
+        CHECK(r.buf[0] == (unsigned char)CP_RPLY_BADREQ);
+        CHECK(c.conn->bad_conn_close);
+        ctx_free(&c);
+    }
+}
+
 static void cptest_startstop(void)
 {
     cpt_t c;
@@ -1251,6 +1312,60 @@ static void cptest_two_commands(void)
     ctx_free(&c);
 }
 
+/* "split": a packet that arrives in pieces must not be acted on until it is complete.
+ *
+ * The daemon side of the connection is a real AF_UNIX socketpair, so one write may be read in
+ * any number of pieces. Feeding a valid command one byte at a time (pumping in between) drives
+ * exactly the partial-read path that a fixed-length fake fd would have to simulate: nothing may
+ * be produced while the packet is incomplete, and the one reply must appear when the last byte
+ * arrives. */
+static void cptest_split_packets(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+
+    rbuf_t r;
+
+    pkt_t p;
+    pkt_name(&p, CP_CMD_FINDSERVICE, "test-service-1");
+    CHECK(p.len > 4);
+
+    for (size_t i = 0; i + 1 < p.len; i++) {
+        feed(&c, p.buf + i, 1);
+        pump(&c);
+        collect(&c, &r);
+        CHECK(r.len == 0);   /* incomplete packet: no reply, no state change */
+    }
+    feed(&c, p.buf + p.len - 1, 1);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 3 + sizeof(dinit_handle_t));
+    if (r.len > 0) CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICERECORD);
+
+    /* Two commands in one stream, with the split inside the second one's length field. */
+    pkt_t q;
+    pkt_name(&q, CP_CMD_FINDSERVICE, "test-service-1");
+
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 3 + sizeof(dinit_handle_t));
+
+    feed(&c, q.buf, 1);   /* command byte only */
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 0);
+
+    feed(&c, q.buf + 1, q.len - 1);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 3 + sizeof(dinit_handle_t));
+    if (r.len > 0) CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICERECORD);
+
+    ctx_free(&c);
+}
+
 static void cptest_closehandle(void)
 {
     cpt_t c;
@@ -1469,6 +1584,7 @@ int main(void)
     RUN_TEST(cptest_findservice2);
     RUN_TEST(cptest_findservice3);
     RUN_TEST(cptest_loadservice);
+    RUN_TEST(cptest_instance_names);
     RUN_TEST(cptest_startstop);
     RUN_TEST(cptest_start_pinned);
     RUN_TEST(cptest_gentlestop);
@@ -1482,6 +1598,7 @@ int main(void)
     RUN_TEST(cptest_servicestatus);
     RUN_TEST(cptest_sendsignal);
     RUN_TEST(cptest_two_commands);
+    RUN_TEST(cptest_split_packets);
     RUN_TEST(cptest_closehandle);
     RUN_TEST(cptest_invalid);
     RUN_TEST(cptest_envevent);

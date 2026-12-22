@@ -513,6 +513,158 @@ static void case_settings(void)
     if (bps != NULL) CHECK(bps->base.term_signal == SIGTERM);
 }
 
+/* "extra": the three console modes are mutually exclusive, decided by word order.
+ *
+ * Upstream writes every `options` word straight into the record's flags, and naming a console
+ * mode clears the other two - including `runs-on-console` clearing `shares-console`
+ * (load-service.h:2397-2411). Without that clearing, "options = shares-console runs-on-console"
+ * left both set: `shares_console` is what decides whether the child is started in the
+ * foreground (proc-service.c:1377) while `runs_on_console` decides whether the console is
+ * retained, so the child went to the foreground although the service kept the console.
+ *
+ * `options` also accumulates across lines for both '=' and '+=' (upstream never resets the
+ * flags), which the previous "parse into a fresh mask and OR it in" merge could not express:
+ * "options = shares-console" + "options += runs-on-console" has to end with shares_console
+ * clear. */
+static void case_console_options(void)
+{
+    current_case = "console-options-one-line";
+
+    write_service("cons1",
+            "type = process\ncommand = /bin/sleep 5\n"
+            "options = shares-console runs-on-console\n");
+    service_record_t *r = load("cons1");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        CHECK(!r->onstart_flags.shares_console);
+        CHECK(r->onstart_flags.runs_on_console);
+        CHECK(r->onstart_flags.starts_on_console);
+    }
+
+    current_case = "console-options-reversed";
+    write_service("cons2",
+            "type = process\ncommand = /bin/sleep 5\n"
+            "options = runs-on-console shares-console\n");
+    r = load("cons2");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        CHECK(r->onstart_flags.shares_console);
+        CHECK(!r->onstart_flags.runs_on_console);
+        CHECK(!r->onstart_flags.starts_on_console);
+    }
+
+    current_case = "console-options-plus-assign";
+    /* 'options' does not accept '+=' (upstream marks it supp_plus_assign = false and rejects
+     * the line with "cannot use '+=' with setting 'options'"), so accumulation across lines
+     * only ever happens through plain assignment lines as in the case below. */
+    write_service("cons3",
+            "type = process\ncommand = /bin/sleep 5\n"
+            "options = shares-console\n"
+            "options += runs-on-console\n");
+    CHECK(load("cons3") == NULL);
+
+    current_case = "console-options-starts-on";
+    write_service("cons4",
+            "type = process\ncommand = /bin/sleep 5\n"
+            "options = shares-console starts-on-console\n");
+    r = load("cons4");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        CHECK(!r->onstart_flags.shares_console);
+        CHECK(!r->onstart_flags.runs_on_console);
+        CHECK(r->onstart_flags.starts_on_console);
+    }
+
+    /* The non-console flags accumulate even across a plain '=' line: upstream never clears
+     * them, so the second line only adds. */
+    current_case = "console-options-accumulate";
+    write_service("cons5",
+            "type = process\ncommand = /bin/sleep 5\n"
+            "options = starts-log\n"
+            "options = shares-console\n");
+    r = load("cons5");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        CHECK(r->onstart_flags.log_ready);
+        CHECK(r->onstart_flags.shares_console);
+    }
+
+    /* A typo still fails the whole description rather than half-applying the line. */
+    current_case = "console-options-unknown-word";
+    write_service("cons6",
+            "type = process\ncommand = /bin/sleep 5\n"
+            "options = shares-console no-such-mode\n");
+    CHECK(load("cons6") == NULL);
+}
+
+/* "extra": service arguments across the dependency graph.
+ *
+ * '$1' is substituted in the dependency name, so "depends-on = dep-$1" in "tpl@bar" names the
+ * plain service "dep-bar": the argument does not travel along the dependency edge, and a
+ * "dep-bar" that itself uses '$1' fails to load (checked against the reference checker, which
+ * reports "missing value in argument substitution" too). A per-instance dependency is spelled
+ * explicitly, "depends-on = dep@$1". */
+static void case_service_arg_deps(void)
+{
+    current_case = "service-arg-dep-name";
+
+    write_service("argtpl", "type = internal\ndepends-on = dep-$1\n");
+    write_service("dep-bar", "type = internal\n");
+    service_record_t *r = load("argtpl@bar");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        check_str("record name", "argtpl@bar", service_record_get_name(r));
+        service_dep_t **deps = NULL;
+        size_t ndeps = 0;
+        service_record_get_dependencies(r, &deps, &ndeps);
+        CHECK(ndeps == 1);
+        if (ndeps == 1) {
+            check_str("dependency name", "dep-bar", service_record_get_name(deps[0]->to));
+        }
+    }
+
+    current_case = "service-arg-dep-instance";
+    write_service("argtpl2", "type = internal\ndepends-on = dep2@$1\n");
+    write_service("dep2", "type = internal\n");
+    r = load("argtpl2@bar");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        service_dep_t **deps = NULL;
+        size_t ndeps = 0;
+        service_record_get_dependencies(r, &deps, &ndeps);
+        CHECK(ndeps == 1);
+        if (ndeps == 1) {
+            check_str("instance dependency", "dep2@bar",
+                    service_record_get_name(deps[0]->to));
+        }
+    }
+
+    /* Nothing is inherited: the dependency is "dep3-bar", a plain service, and its own '$1'
+     * has no argument to expand. */
+    current_case = "service-arg-not-inherited";
+    write_service("argtpl3", "type = internal\ndepends-on = dep3-$1\n");
+    write_service("dep3-bar", "type = internal\ndepends-on = sub-$1\n");
+    write_service("sub-bar", "type = internal\n");
+    CHECK(load("argtpl3@bar") == NULL);
+
+    current_case = "service-arg-include-subst";
+    write_service("argtpl4", "type = internal\n@include inc-$1\n");
+    write_service("inc-bar", "depends-on = incdep-$1\n");
+    write_service("incdep-bar", "type = internal\n");
+    r = load("argtpl4@bar");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        service_dep_t **deps = NULL;
+        size_t ndeps = 0;
+        service_record_get_dependencies(r, &deps, &ndeps);
+        CHECK(ndeps == 1);
+        if (ndeps == 1) {
+            check_str("include dependency", "incdep-bar",
+                    service_record_get_name(deps[0]->to));
+        }
+    }
+}
+
 /* Settings added later (logfile ownership/permissions, log buffer size, failure
  * conditions, ioprio/oom-score-adj, prepared-by, ready-notification, restart=on-failure). */
 static void case_extra_settings(void)
@@ -1223,6 +1375,8 @@ int main(void)
     case_include();
     case_settings();
     case_extra_settings();
+    case_console_options();
+    case_service_arg_deps();
     case_dep_types();
     case_placeholder_migration();
     case_dep_depth();

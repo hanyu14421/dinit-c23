@@ -215,6 +215,31 @@ disagreed with), and the remaining known differences.
   (`CP_CMD_ENABLE_SERVICE_V7` / `CP_CMD_REM_DEP_V7`); talking to an older daemon
   falls back to a separate status query, which is racy - that race is the reason
   v7 exists. `DINITCTL_CP_VERSION_MAX` (test-only) forces the older path.
+- **`options` is applied word by word, never cleared.** The three console
+  options are one mutually exclusive group, and later words win: `runs-on-console`
+  clears `shares-console`, `shares-console` clears `runs-on-console`,
+  `starts-on-console` clears both. Upstream writes each word into the record as
+  it is parsed, so `options =` also *adds* to what earlier lines set (a second
+  `options =` line does not reset the group). This port used to parse `options`
+  into a temporary mask and OR it in, which cannot express "the later mode wins",
+  and its `=` branch replaced the whole flag word, losing earlier lines. Both are
+  now done the upstream way, and a word the parser does not know fails the whole
+  description. `options +=` is refused by both implementations (upstream marks the
+  setting `supp_plus_assign=false`).
+- **Control-protocol service names keep the documented character set.** Upstream
+  `validate_service_name` documents "not empty, not starting with `.` or `@`, and
+  before `@` only `[A-Za-z0-9._-]`", but its loop is dead code (`return true`
+  above it), so in practice any non-empty name passes. Here the documented rule is
+  enforced, which keeps `/` and control bytes out of a string that is later pasted
+  into a description-file path; everything after `@` is free-form, including a
+  trailing `@` with an empty argument, exactly as upstream behaves. Names that
+  could never be description files are refused with `BADREQ` instead of producing
+  a confusing "file not found".
+- **`dinitctl enable/disable` asks the daemon where its descriptions are.** Online,
+  the directory comes from `QUERYSERVICEDSCDIR`, so `dinitctl -d elsewhere enable
+  svc` edits the tree the *daemon* reads. Upstream does the same; an earlier
+  version of this port trusted its own `-d` and quietly wrote the link into a tree
+  the daemon never looks at.
 
 ## Scope
 

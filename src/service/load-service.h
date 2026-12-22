@@ -424,6 +424,7 @@ typedef struct check_service_info {
 #define CHECK_LOAD_OK 0
 #define CHECK_LOAD_NOT_FOUND 1
 #define CHECK_LOAD_READ_ERROR 2
+#define CHECK_LOAD_OUT_OF_MEMORY 3
 
 /* Parse a service description for checking purposes. Problems inside the description are
  * delivered to the report hook; a non-OK return value means the description as a whole could

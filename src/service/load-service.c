@@ -1115,6 +1115,9 @@ static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *e
     value_var_subst("include", &rval, &offsets, resolve_var, resolve_var_ctx, argval);
 
     char *result = strdup(ha_string_cstr(&rval));
+    if (result == nullptr) {
+        report_parse_error(input_pos, nullptr, "out of memory");
+    }
     part_positions_clear(&offsets);
     ha_string_free(&rval);
     part_positions_clear(&parts);
@@ -2947,6 +2950,23 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         rval = svc;
     }
 
+    /* A setting that is stored with a plain copy can fail to be copied (the setters cannot
+     * report it). Failing the load here is what keeps the service from running with the
+     * setting silently missing -- the same rule the description reader applies to every
+     * other allocation (see report_oom_in_description). */
+    if (rval != nullptr
+            && rval->record_type != ST_INTERNAL
+            && rval->record_type != ST_TRIGGERED
+            && rval->record_type != ST_PLACEHOLDER
+            && ((base_process_service_t *)rval)->setup_incomplete) {
+        service_record_destroy_record(rval);
+        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", settings->name);
+        if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+        load_description_errors++;
+        load_error_was_dep = false;
+        return nullptr;
+    }
+
     /* No record may leave this block without a name: it is the key for every lookup, and
      * every diagnostic prints it. Bail out here instead of carrying a nameless record into
      * dependency resolution (found by oom-tests, injection points 279-495). */
@@ -4578,6 +4598,13 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     else if (service_arg != nullptr) {
         argval = strdup(service_arg);
     }
+    if (argsep != nullptr || service_arg != nullptr) {
+        if (argval == nullptr) {
+            /* Without it '$1' would silently expand to nothing: the description would be
+             * parsed as a different service. */
+            return CHECK_LOAD_OUT_OF_MEMORY;
+        }
+    }
 
     char full_path[PATH_MAX];
     bool found = false;
@@ -4715,13 +4742,20 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     size_t ndeps = settings.depends.count + settings.waits_for.count;
     out->deps = ndeps ? calloc(ndeps, sizeof(check_dep_info_t)) : nullptr;
     size_t k = 0;
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = 0; ndeps != 0 && out->deps != nullptr && pass < 2; pass++) {
         dinit_vector_t *vec = pass == 0 ? &settings.depends : &settings.waits_for;
         for (size_t i = 0; i < vec->count; i++) {
             prelim_dep_t *pd = (prelim_dep_t *)dvec_get(vec, i);
             const char *dep_name = (const char *)pd->to;
             if (dep_name == nullptr) continue;
             out->deps[k].name = strdup(dep_name);
+            if (out->deps[k].name == nullptr) {
+                /* Leave the entry unnamed and stop: the caller frees what is there and the
+                 * load is reported as out of memory rather than as a good description. */
+                out->deps[k].dep_type = pd->dep_type;
+                out->deps_count = k + 1;
+                goto export_failed;
+            }
             out->deps[k].dep_type = pd->dep_type;
             k++;
         }
@@ -4736,5 +4770,14 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
 
 
     free(argval);
+    if (out->name == nullptr || (ndeps != 0 && out->deps == nullptr)) {
+        /* Nothing usable was produced: report the allocation failure instead of handing the
+         * caller a record with no name (which every name lookup would then walk into). */
+        return CHECK_LOAD_OUT_OF_MEMORY;
+    }
     return CHECK_LOAD_OK;
+
+export_failed:
+    free(argval);
+    return CHECK_LOAD_OUT_OF_MEMORY;
 }

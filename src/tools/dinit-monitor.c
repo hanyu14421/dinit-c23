@@ -175,8 +175,14 @@ static void handle_map_insert(handle_map_t *map, dinit_handle_t handle, const ch
 {
     for (size_t i = 0; i < map->count; i++) {
         if (map->entries[i].handle == handle) {
+            char *copy = strdup(name);
+            if (copy == nullptr) {
+                /* Keep the old name rather than losing both: the map is only used to print
+                 * event lines. */
+                return;
+            }
             free(map->entries[i].name);
-            map->entries[i].name = strdup(name);
+            map->entries[i].name = copy;
             return;
         }
     }
@@ -194,6 +200,10 @@ static void handle_map_insert(handle_map_t *map, dinit_handle_t handle, const ch
 
     map->entries[map->count].handle = handle;
     map->entries[map->count].name = strdup(name);
+    if (map->entries[map->count].name == nullptr) {
+        fprintf(stderr, "dinit-monitor: out of memory\n");
+        exit(1);
+    }
     map->count++;
 }
 
@@ -271,6 +281,10 @@ static void sis_list_add(service_init_state_list_t *list, const char *name, serv
     }
 
     list->entries[list->count].name = strdup(name);
+    if (list->entries[list->count].name == nullptr) {
+        fprintf(stderr, "dinit-monitor: out of memory\n");
+        exit(1);
+    }
     list->entries[list->count].state = state;
     list->entries[list->count].issued = false;
     list->count++;

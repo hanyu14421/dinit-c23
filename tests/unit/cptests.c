@@ -27,6 +27,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 
 #include "service/service.h"
 #include "control/control.h"
@@ -738,6 +739,116 @@ static void cptest_queryname(void)
     CHECK(memcmp(r.buf + 2 + sizeof(uint16_t), name, strlen(name)) == 0);
 
     ctx_free(&c);
+}
+
+
+/* --------------------------------------------------------------------------
+ * File-descriptor ownership
+ *
+ * Every control connection owns a socket, and the load/unload/reload commands are the ones
+ * that can end up holding descriptors across records: a connection that outlives its
+ * service, or a service that survives its connection, would leak one per cycle and only
+ * after long uptime. Count what is actually open instead of trusting the frees.
+ * -------------------------------------------------------------------------- */
+
+static int count_open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    if (d == NULL) return -1;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        n++;
+    }
+    closedir(d);
+    return n - 1;   /* the directory's own descriptor is in the listing */
+}
+
+static int reload_calls;
+
+static service_record_t *test_reload_fn(service_set_t *sset, service_record_t *service)
+{
+    (void)sset;
+    reload_calls++;
+    return service;
+}
+
+static void cptest_fd_census(void)
+{
+    current_case = "fd_census";
+
+    int baseline = count_open_fds();
+    CHECK(baseline > 0);
+
+    /* (1) Connection churn: each connection owns the daemon side of a socketpair and must
+     * give it back, along with any watcher it registered on it. */
+    for (int i = 0; i < 40; i++) {
+        cpt_t c;
+        ctx_init(&c);
+        int fd = c.fd;
+        ctx_free(&c);
+        CHECK(fcntl(fd, F_GETFD) == -1);    /* really closed, not just dropped */
+        CHECK(count_open_fds() == baseline);
+    }
+
+    /* (2) One long-lived connection doing load/reload/unload cycles. */
+    cpt_t c;
+    ctx_init(&c);
+    c.sset.load_fn = test_load_fn;
+    c.sset.reload_fn = test_reload_fn;
+    reload_calls = 0;
+
+    /* The connection itself holds two descriptors (one side each); measure from there. */
+    int conn_baseline = count_open_fds();
+    CHECK(conn_baseline == baseline + 2);
+
+    pkt_t p;
+    rbuf_t r;
+    for (int i = 0; i < 40; i++) {
+        loaded1 = NULL;
+
+        pkt_name(&p, CP_CMD_LOADSERVICE, "test-service-1");
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        collect(&c, &r);
+        CHECK(r.len == 3 + sizeof(dinit_handle_t));
+        if (r.len != 3 + sizeof(dinit_handle_t)) break;
+        dinit_handle_t h = 0;
+        memcpy(&h, r.buf + 2, sizeof(h));
+        CHECK(loaded1 != NULL);
+
+        /* A reload drops the client's handle (as the reference implementation does: the
+         * client has to look the service up again), so the unload below uses a fresh one. */
+        pkt_start(&p, CP_CMD_RELOADSERVICE);
+        pkt_handle(&p, h);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        collect(&c, &r);
+        CHECK(r.len == 1);
+        CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+        CHECK(reload_calls == i + 1);
+        CHECK(c.conn->key_services_count == 0);
+
+        h = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+        CHECK(h != 0);
+
+        pkt_start(&p, CP_CMD_UNLOADSERVICE);
+        pkt_handle(&p, h);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        collect(&c, &r);
+        CHECK(r.len == 1);
+        CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+        CHECK(service_set_find_service(&c.sset, "test-service-1", false) == NULL);
+
+        /* Unloading drops the key-services entry too; neither may grow per cycle. */
+        CHECK(c.conn->key_services_count == 0);
+        CHECK(count_open_fds() == conn_baseline);
+    }
+
+    ctx_free(&c);
+    CHECK(count_open_fds() == baseline);
 }
 
 static void cptest_unload(void)
@@ -1589,6 +1700,7 @@ int main(void)
     RUN_TEST(cptest_start_pinned);
     RUN_TEST(cptest_gentlestop);
     RUN_TEST(cptest_queryname);
+    RUN_TEST(cptest_fd_census);
     RUN_TEST(cptest_unload);
     RUN_TEST(cptest_addrmdeps);
     RUN_TEST(cptest_dep_depth_limit);

@@ -1498,9 +1498,17 @@ first_line_only:
         free(cgroup_line);
         return;
     }
+    /* Copy first: freeing the old path before a strdup that can fail would leave the daemon
+     * with neither the old path nor a new one. */
+    char *new_state_path = strdup(ha_string_cstr(&cgroups_path_str));
+    if (new_state_path == nullptr) {
+        dinit_log(DLOG_WARN, "Out-of-memory reading cgroup root path");
+        free(cgroup_line);
+        return;
+    }
     have_cgroups_path = true;
     free(cgroups_state_path);
-    cgroups_state_path = strdup(ha_string_cstr(&cgroups_path_str));
+    cgroups_state_path = new_state_path;
     free(cgroup_line);
 }
 

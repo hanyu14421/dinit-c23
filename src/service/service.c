@@ -1523,95 +1523,158 @@ static void service_record_check_invariants(const service_record_t *svc)
 #define service_record_check_invariants(svc) ((void)0)
 #endif
 
-void service_record_stopped(service_record_t *svc)
+/* --------------------------------------------------------------------------
+ * Reaching the stopped state
+ *
+ * Five things happen when a record settles into "stopped", and the order between them
+ * is a contract, not a detail. This used to be one eighty-line body where the order was
+ * implicit; each step now has a name so that a change to one cannot silently reorder
+ * the others.
+ *
+ *   1. release_console_on_stop() -- return the terminal to the daemon's process group
+ *   2. wake_soft_dependents()    -- only when the service is NOT going to restart:
+ *                                   a service that comes right back must not release
+ *                                   the soft dependents that depend on it staying up
+ *   3. notify_dependencies_stopped() -- always, before the state changes, because a
+ *                                   dependent-stopped notification reads the dependency's
+ *                                   state
+ *   4. restart_after_stop() / settle_stopped() -- exactly one of the two
+ *   5. chain_to_after_stop()     -- after the record is fully stopped
+ * -------------------------------------------------------------------------- */
+
+/* Step 1. */
+static void release_console_on_stop(service_record_t *svc)
 {
     if (svc->have_console) {
         bp_tcsetpgrp(0, bp_getpgrp());
         service_record_release_console(svc);
     }
+}
 
-    svc->force_stop = false;
-
-    bool will_restart = svc->desired_state == SS_STARTED && !svc->pinned_stopped;
-
-    if (!will_restart) {
-        for (size_t i = 0; i < svc->dependents_count; i++) {
-            service_dep_t *dept = svc->dependents[i];
-            if (!service_dep_is_hard(dept)) {
-                if (dept->waiting_on) {
-                    dept->waiting_on = false;
-                    service_record_dependency_started(dept->from);
-                }
-                if (dept->holding_acq) {
-                    dept->holding_acq = false;
-                    service_record_release(svc, false);
-                }
+/* Step 2. A soft dependency (waits-for, or a milestone) does not keep the service up,
+ * so when it stops without coming back the dependents that were waiting on it may
+ * proceed and the acquisition they held must be dropped. Doing this on the restart path
+ * would tell them "it stopped" and then immediately start it again. */
+static void wake_soft_dependents(service_record_t *svc)
+{
+    for (size_t i = 0; i < svc->dependents_count; i++) {
+        service_dep_t *dept = svc->dependents[i];
+        if (!service_dep_is_hard(dept)) {
+            if (dept->waiting_on) {
+                dept->waiting_on = false;
+                service_record_dependency_started(dept->from);
+            }
+            if (dept->holding_acq) {
+                dept->holding_acq = false;
+                service_record_release(svc, false);
             }
         }
     }
+}
 
+/* Step 3. */
+static void notify_dependencies_stopped(service_record_t *svc)
+{
     for (size_t i = 0; i < svc->depends_on_count; i++) {
         service_record_dependent_stopped(svc->depends_on[i]->to);
     }
+}
+
+/* Step 4a. The service is going to be started again: its own start sequence is re-run
+ * from the stopped state, and the prepared-by dependencies are restarted first. */
+static void restart_after_stop(service_record_t *svc)
+{
+    /* Load-bearing: prepared_by dependencies are restarted below and their
+     * prepare step re-checks this record's state, so the record has to
+     * look stopped while that happens (see the prepared_by_restart unit
+     * test). Keep the window minimal and assert the surrounding states so
+     * a future reordering fails loudly instead of silently skipping the
+     * re-prepare. */
+    assert(svc->service_state == SS_STOPPING);
+    service_set_state(svc, SS_STOPPED);
+
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        service_dep_t *dependency = svc->depends_on[i];
+        if (dependency->dep_type == DT_PREPARED_BY) {
+            service_record_restart(dependency->to);
+        }
+    }
+
+    service_set_state(svc, SS_STOPPING);
+    service_record_initiate_start(svc);
+}
+
+/* Step 4b. The service is really stopping: drop the transitional flags, decide whether
+ * the record becomes inactive, and let go of the acquisition its own start held. */
+static void settle_stopped(service_record_t *svc)
+{
+    service_set_state(svc, SS_STOPPED);
+    /* Transitional flags must not survive into the stopped state; a stale
+     * waiting_for_deps would be read by the next start before it is
+     * recomputed. */
+    svc->waiting_for_deps = false;
+    svc->waiting_for_console = false;
+    call_becoming_inactive(svc);
+
+    if (svc->start_explicit) {
+        svc->start_explicit = false;
+        service_record_release(svc, false);
+    }
+    else if (svc->required_by == 0) {
+        service_set_service_inactive(svc->services, svc);
+    }
+}
+
+/* Step 5. Log the stop and, if the description asks for it, chain to another service.
+ * A start that failed is not a stop worth logging and never chains. */
+static void chain_to_after_stop(service_record_t *svc, bool will_restart)
+{
+    if (svc->start_failed) return;
+
+    log_service_stopped(svc->service_name);
+
+    if (!svc->chain_to_issued && (svc->onstart_flags.always_chain
+                    || (did_finish(svc->stop_reason) && !will_restart
+                            && svc->vtable->did_exit_clean != nullptr
+                            && svc->vtable->did_exit_clean(svc)))
+            && svc->start_on_completion != nullptr && svc->start_on_completion[0] != '\0'
+            && !service_set_is_shutting_down(svc->services)) {
+        service_record_t *chain_to = service_set_load_service(svc->services,
+                svc->start_on_completion);
+        if (chain_to != nullptr) {
+            service_record_start(chain_to);
+        }
+        else {
+            log_parts(DLOG_ERROR, "Couldn't chain to service ", svc->start_on_completion,
+                    ": couldn't load", nullptr);
+        }
+    }
+}
+
+void service_record_stopped(service_record_t *svc)
+{
+    release_console_on_stop(svc);
+
+    svc->force_stop = false;
+
+    /* Whether the service comes back decides which of the two halves below runs, and
+     * both of them need the answer before they touch the record. */
+    const bool will_restart = svc->desired_state == SS_STARTED && !svc->pinned_stopped;
+
+    if (!will_restart) {
+        wake_soft_dependents(svc);
+    }
+
+    notify_dependencies_stopped(svc);
 
     if (will_restart) {
-        /* Load-bearing: prepared_by dependencies are restarted below and their
-         * prepare step re-checks this record's state, so the record has to
-         * look stopped while that happens (see the prepared_by_restart unit
-         * test). Keep the window minimal and assert the surrounding states so
-         * a future reordering fails loudly instead of silently skipping the
-         * re-prepare. */
-        assert(svc->service_state == SS_STOPPING);
-        service_set_state(svc, SS_STOPPED);
-
-        for (size_t i = 0; i < svc->depends_on_count; i++) {
-            service_dep_t *dependency = svc->depends_on[i];
-            if (dependency->dep_type == DT_PREPARED_BY) {
-                service_record_restart(dependency->to);
-            }
-        }
-
-        service_set_state(svc, SS_STOPPING);
-        service_record_initiate_start(svc);
+        restart_after_stop(svc);
     }
     else {
-        service_set_state(svc, SS_STOPPED);
-        /* Transitional flags must not survive into the stopped state; a stale
-         * waiting_for_deps would be read by the next start before it is
-         * recomputed. */
-        svc->waiting_for_deps = false;
-        svc->waiting_for_console = false;
-        call_becoming_inactive(svc);
-
-        if (svc->start_explicit) {
-            svc->start_explicit = false;
-            service_record_release(svc, false);
-        }
-        else if (svc->required_by == 0) {
-            service_set_service_inactive(svc->services, svc);
-        }
+        settle_stopped(svc);
     }
 
-    if (!svc->start_failed) {
-        log_service_stopped(svc->service_name);
-
-        if (!svc->chain_to_issued && (svc->onstart_flags.always_chain
-                        || (did_finish(svc->stop_reason) && !will_restart
-                                && svc->vtable->did_exit_clean != nullptr
-                                && svc->vtable->did_exit_clean(svc)))
-                && svc->start_on_completion != nullptr && svc->start_on_completion[0] != '\0'
-                && !service_set_is_shutting_down(svc->services)) {
-            service_record_t *chain_to = service_set_load_service(svc->services,
-                    svc->start_on_completion);
-            if (chain_to != nullptr) {
-                service_record_start(chain_to);
-            }
-            else {
-                log_parts(DLOG_ERROR, "Couldn't chain to service ", svc->start_on_completion,
-                        ": couldn't load", nullptr);
-            }
-        }
-    }
+    chain_to_after_stop(svc, will_restart);
 
     service_record_check_invariants(svc);
     service_record_notify_listeners(svc, SEVT_STOPPED);

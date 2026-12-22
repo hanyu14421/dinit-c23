@@ -120,7 +120,7 @@ LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279 --
 `tests/unit/failalloc.c` 编成 `libfailalloc.so`，用 `LD_PRELOAD` 只作用于测试进程，导出
 `failalloc_arm(n)`：从此刻起第 n 次分配返回 NULL，**且只返回一次**。只失败一次是刻意的——失败之后
 分配器恢复正常，同一个场景里既能看"操作失败得干净"，也能看"失败之后对象图还能用"。
-`oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 611），再对每个分配点各起一个子进程
+`oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 809），再对每个分配点各起一个子进程
 逐一注入，场景是加载 → 重载被消费的服务 → 卸载生产者（生成 placeholder）→ 重新加载 → 动态增删依赖；
 每个子进程结束时检查：记录非 NULL、记录有名字、每个依赖的 `from`/`to` 与持有者一致、
 **消费者链接双向一致**（`b` 消费 `a` 当且仅当 `a` 的 `log_consumer` 是 `b`）。
@@ -132,6 +132,28 @@ LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279 --
 
 `known-inconsistent` 是允许存在的已知不一致点数量，现在是 **0**，只能下调不能上调：新增的不一致会
 立刻让测试变红，而不是悄悄进一份"已知问题"名单。
+
+不变式里有一条容易被忽略但很关键：**"加载报告成功 ⇒ 描述里写的设置必须都落实"**（`a` 的 `env-file`、
+`working-dir` 非空，`setup_incomplete` 为假）。只加产品侧检查而不加这条不变式，变异验证是抓不到的——
+把加载期检查关掉，扫描仍然全绿。
+
+### 进程状态机的 OOM 扫描（`oom-proctests`）
+
+```bash
+LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/proctests --oom
+LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/proctests --oom --arm 1
+OOM_TRACE=1 LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/proctests --oom --arm 1
+```
+
+同一个注入器，扫的是 `proctests` 里"真的走进程状态机"的两段：`start-stop`
+（start → exec 成功 → stop → 回收 → 再 start → exec 失败）和 `argv`（`separate_args()` +
+`set_command()` + start/stop）。基线分配数分别是 **0** 和 **1**——记录建好之后 `start-stop` 一次分配
+都不做，这本身就是结论；将来若有人往这条路上加了分配，扫描会自动把它纳进来。
+
+三条实现约束（踩过才知道）：
+- 注入窗口只在被测操作内：先建记录再 `ARM`，否则打的是测试脚手架（`make_offsets` 的 `malloc`）。
+- `supply_read_data()` 用静态池，不用 `malloc`：否则"子进程写了错误"这一步会让脚手架自己崩。
+- `oom_main()` 里先 `setvbuf(stdout, 静态缓冲)`：stdio 的首个 write 会分配，否则崩溃点是 `printf`。
 
 ## 控制台输出对比
 

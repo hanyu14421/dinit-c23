@@ -112,11 +112,21 @@ typedef struct test_service {
     bool bring_down_reqd;
     bool start_interruptible;
     bool auto_stop;      /* call stopped() immediately from bring_down() */
+    /* Sampling hook for ordering tests: when bring_up() runs, record the state of
+     * another record. This is how "the prepared-by restart must see us stopped" is
+     * checked from the outside, without reading the implementation. */
+    service_record_t *observe;
+    service_state_t observed;          /* sampled when bring_up() runs */
+    service_state_t observed_bring_down; /* sampled when bring_down() runs */
+    bool exit_dirty;                   /* did_exit_clean() answers false */
 } test_service_t;
 
 static bool ts_bring_up(service_record_t *svc)
 {
     test_service_t *ts = (test_service_t *)svc;
+    if (ts->observe != NULL) {
+        ts->observed = ts->observe->service_state;
+    }
     ts->bring_up_count++;
     ts->bring_up_reqd = true;
     return true;
@@ -125,11 +135,19 @@ static bool ts_bring_up(service_record_t *svc)
 static void ts_bring_down(service_record_t *svc)
 {
     test_service_t *ts = (test_service_t *)svc;
+    if (ts->observe != NULL) {
+        ts->observed_bring_down = ts->observe->service_state;
+    }
     ts->bring_down_reqd = true;
     if (ts->auto_stop) {
         service_record_stopped(svc);
         ts->bring_down_reqd = false;
     }
+}
+
+static bool ts_did_exit_clean(service_record_t *svc)
+{
+    return !((test_service_t *)svc)->exit_dirty;
 }
 
 static bool ts_can_interrupt_start(service_record_t *svc)
@@ -155,6 +173,7 @@ static void ts_destroy(service_record_t *svc)
 }
 
 static const service_record_vtable_t test_service_vtable = {
+    .did_exit_clean = ts_did_exit_clean,
     .bring_up = ts_bring_up,
     .bring_down = ts_bring_down,
     .can_interrupt_start = ts_can_interrupt_start,
@@ -193,6 +212,12 @@ static void dep(service_record_t *from, service_record_t *to, dependency_type_t 
 {
     if (service_record_add_dep(from, to, type) == NULL) abort();
 }
+
+/* Assertions on whether bring_up()/bring_down() have run since the last check. */
+#define BU(svc) do { CHECK((svc)->bring_up_reqd); } while (0)
+#define NO_BU(svc) do { CHECK(!(svc)->bring_up_reqd); } while (0)
+#define BD(svc) do { CHECK((svc)->bring_down_reqd); } while (0)
+#define NO_BD(svc) do { CHECK(!(svc)->bring_down_reqd); } while (0)
 
 /* started()/stopped()/failed() equivalents of test_service */
 static void ts_started(test_service_t *ts)
@@ -942,6 +967,135 @@ static void test_pin10(void)
  * -------------------------------------------------------------------------- */
 
 /* Stopping a waits-for dependency does not stop the dependent. */
+/* --------------------------------------------------------------------------
+ * The five steps of reaching the stopped state
+ *
+ * service_record_stopped() is one call, but five things happen in it:
+ *   release the console, wake soft dependents (only when not restarting), notify
+ *   dependencies, restart-or-settle, then log and chain. The order is a contract; each
+ *   case below pins one edge of it.
+ * -------------------------------------------------------------------------- */
+
+/* chain-to runs after the record has settled: a clean exit with start-on-completion set
+ * starts the target. An unclean exit must not. */
+static void test_stopped_chain(void)
+{
+    current_case = "stopped-chain";
+    service_set_t sset; service_set_init(&sset);
+
+    test_service_t *s1 = ts_new(&sset, "test-service-1");
+    test_service_t *target = ts_new(&sset, "chain-target");
+    s1->auto_stop = false;
+
+    service_record_set_chain_to(&s1->base, "chain-target");
+
+    service_set_start_service(&sset, &s1->base);
+    BU(s1);
+    ts_started(s1);
+    service_set_process_queues(&sset);
+
+    service_record_stop(&s1->base, false);
+    service_set_process_queues(&sset);
+    /* The process exit path replaces the reason after the stop was requested. */
+    s1->base.stop_reason = SRD_TERMINATED;
+    ts_stopped(s1);
+    service_set_process_queues(&sset);
+
+    STATE(&s1->base, SS_STOPPED);
+    BU(target);
+
+    /* The same shape, but the service failed instead of exiting cleanly: no chain. */
+    current_case = "stopped-chain-dirty";
+    service_set_t sset2; service_set_init(&sset2);
+    test_service_t *s2 = ts_new(&sset2, "test-service-2");
+    test_service_t *target2 = ts_new(&sset2, "chain-target-2");
+    s2->auto_stop = false;
+    service_record_set_chain_to(&s2->base, "chain-target-2");
+
+    service_set_start_service(&sset2, &s2->base);
+    BU(s2);
+    ts_started(s2);
+    service_set_process_queues(&sset2);
+
+    service_record_stop(&s2->base, false);
+    service_set_process_queues(&sset2);
+    s2->base.stop_reason = SRD_TERMINATED;
+    s2->exit_dirty = true;                 /* exited, but not cleanly */
+    ts_stopped(s2);
+
+    STATE(&s2->base, SS_STOPPED);
+    NO_BU(target2);
+}
+
+/* A record whose start failed does not chain: the tail of service_record_stopped()
+ * returns before looking at start-on-completion. */
+static void test_stopped_no_chain_on_failed_start(void)
+{
+    current_case = "stopped-failed-no-chain";
+    service_set_t sset; service_set_init(&sset);
+
+    test_service_t *s1 = ts_new(&sset, "test-service-1");
+    test_service_t *target = ts_new(&sset, "chain-target");
+    s1->auto_stop = false;
+    service_record_set_chain_to(&s1->base, "chain-target");
+
+    service_set_start_service(&sset, &s1->base);
+    BU(s1);
+    ts_started(s1);
+    service_set_process_queues(&sset);
+
+    s1->base.stop_reason = SRD_FAILED;
+    service_record_failed_to_start(&s1->base, false, true);
+    service_set_process_queues(&sset);
+
+    STATE(&s1->base, SS_STOPPED);
+    NO_BU(target);
+}
+
+/* Stopping a record that is restarting also restarts its prepared-by dependencies, so
+ * the prepare step runs again before the service comes back. The window in which the
+ * record looks stopped while that happens is enforced by an assert inside the code (the
+ * restart is queued, so it cannot be sampled from outside); what is checked here is that
+ * the dependency really goes round again, which is what the assert protects. */
+static void test_stopped_prepared_by_restart(void)
+{
+    current_case = "stopped-prepared-by-restart";
+    service_set_t sset; service_set_init(&sset);
+
+    test_service_t *svc = ts_new(&sset, "test-service");
+    test_service_t *prep = ts_new(&sset, "prepared-by-service");
+    dep(&svc->base, &prep->base, DT_PREPARED_BY);
+
+    prep->auto_stop = true;    /* its own restart completes synchronously in the queues */
+    svc->auto_stop = false;
+
+    service_set_start_service(&sset, &svc->base);
+    BU(prep);
+    ts_started(prep);
+    service_set_process_queues(&sset);
+    BU(svc);
+    ts_started(svc);
+    STATE(&svc->base, SS_STARTED);
+    CHECK(prep->bring_up_count == 1);
+
+    /* A restart keeps desired_state at "started", so stopping runs the restart branch. */
+    CHECK(service_record_restart(&svc->base));
+    service_set_process_queues(&sset);
+    STATE(&svc->base, SS_STOPPING);
+
+    svc->base.stop_reason = SRD_DEPRESTART;
+    ts_stopped(svc);
+    service_set_process_queues(&sset);
+
+    /* The prepared-by dependency was restarted, not merely left running. */
+    CHECK(prep->bring_up_count == 2);
+    /* ... and the record itself was put back into its start sequence. */
+    STATE(&svc->base, SS_STARTING);
+    BU(svc);
+    ts_started(svc);
+    STATE(&svc->base, SS_STARTED);
+}
+
 static void test_softdep1(void)
 {
     current_case = "softdep1";
@@ -1508,11 +1662,6 @@ static void test_log2(void)
 /* --------------------------------------------------------------------------
  * order1..4
  * -------------------------------------------------------------------------- */
-
-#define BU(svc) do { CHECK((svc)->bring_up_reqd); } while (0)
-#define NO_BU(svc) do { CHECK(!(svc)->bring_up_reqd); } while (0)
-#define BD(svc) do { CHECK((svc)->bring_down_reqd); } while (0)
-#define NO_BD(svc) do { CHECK(!(svc)->bring_down_reqd); } while (0)
 
 /* "before" ordering is honoured among services that would start anyway. */
 static void test_order1(void)
@@ -2155,6 +2304,9 @@ int main(void)
     test_pin9();
     test_pin10();
 
+    test_stopped_chain();
+    test_stopped_no_chain_on_failed_start();
+    test_stopped_prepared_by_restart();
     test_softdep1();
     test_softdep2();
     test_softdep3();

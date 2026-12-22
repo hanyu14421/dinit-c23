@@ -680,6 +680,7 @@ void base_process_service_init(base_process_service_t *bps, service_set_t *sset,
     bps->stop_arg_parts = nullptr;
     bps->working_dir = nullptr;
     bps->env_file = nullptr;
+    bps->setup_incomplete = false;
 
     bps->log_type = LT_NONE;
     bps->logfile = nullptr;
@@ -924,6 +925,13 @@ void base_process_service_set_env_file(base_process_service_t *bps, const char *
 {
     free(bps->env_file);
     bps->env_file = strdup(env_file_p);
+    if (bps->env_file == nullptr) {
+        /* Running without the environment file would give the service a different
+         * environment from the one it was configured with. Refuse the start instead. */
+        bps->setup_incomplete = true;
+        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                ": can't copy environment file name (out of memory)", nullptr);
+    }
 }
 
 #if SUPPORT_CGROUPS
@@ -1217,6 +1225,21 @@ bool base_process_service_get_input_fd(base_process_service_t *bps, int *input_f
 bool base_process_service_start_ps_process(base_process_service_t *bps, const char *const *args,
         bool on_console)
 {
+    /* A null argument vector is not "run it with no arguments": it means the argv could not
+     * be built (separate_args ran out of memory), and exec'ing with a null argv would run
+     * the program with argc == 0 -- looking like success, with the configured arguments
+     * silently gone. Refuse the start instead; the caller turns this into a failed start. */
+    if (args == nullptr) {
+        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                ": can't build argument vector (out of memory)", nullptr);
+        return false;
+    }
+    if (bps->setup_incomplete) {
+        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                ": service description could not be fully applied (out of memory)", nullptr);
+        return false;
+    }
+
     event_loop_get_time_monotonic(&bps->last_start_time);
 
     int pipefd[2];
@@ -2672,12 +2695,20 @@ void process_service_set_utmp_id(process_service_t *ps, const char *id)
 {
     free(ps->inittab_id);
     ps->inittab_id = strdup(id);
+    if (ps->inittab_id == nullptr) {
+        /* The utmp record is written from this at shutdown; a NULL there is passed on to
+         * pututxline's ut_id. Mark the setup incomplete so the start is refused. */
+        ps->base.setup_incomplete = true;
+    }
 }
 
 void process_service_set_utmp_line(process_service_t *ps, const char *line)
 {
     free(ps->inittab_line);
     ps->inittab_line = strdup(line);
+    if (ps->inittab_line == nullptr) {
+        ps->base.setup_incomplete = true;
+    }
 }
 
 const char *process_service_get_utmp_id(const process_service_t *ps)

@@ -340,6 +340,11 @@ struct base_process_service {
     char *working_dir;
     char *env_file;
 
+    /* Set when a setting that must be copied could not be (out of memory) in a way that
+     * would change what the service runs with -- an unreadable env file, for instance. The
+     * start is refused rather than run with the setting silently missing. */
+    bool setup_incomplete;
+
     log_type_id_t log_type;
     char *logfile;
     int logfile_perms;

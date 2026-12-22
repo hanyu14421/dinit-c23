@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1245,6 +1246,54 @@ static int count_after_deps(service_record_t *svc, service_record_t *to)
     return c;
 }
 
+
+/* A reload re-reads the description from disk, so it is the loader operation most likely to
+ * hold a descriptor open: the description file, any @include fragment, the env file. Nothing
+ * else in the suite looks at descriptors, and a leak of one per reload only shows up after
+ * long uptime. */
+static int count_open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    if (d == NULL) return -1;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        n++;
+    }
+    closedir(d);
+    return n - 1;
+}
+
+static void case_reload_fd_census(void)
+{
+    current_case = "reload-fd-census";
+
+    write_service("fdc-env", "FD_VAR=value\n");
+    write_service("fdc-frag", "env-file = fdc-env\n");
+    write_service("fdc-svc", "type = process\ncommand = /bin/sleep 100\n"
+            "@include fdc-frag\nlogfile = /dev/null\n");
+
+    service_record_t *r = load("fdc-svc");
+    CHECK(r != NULL);
+    if (r == NULL) return;
+
+    int baseline = count_open_fds();
+    CHECK(baseline > 0);
+
+    for (int i = 0; i < 40; i++) {
+        /* Change the file each round so the reload cannot be short-circuited by caching. */
+        write_service("fdc-svc", "type = process\ncommand = /bin/sleep %d\n"
+                "@include fdc-frag\nlogfile = /dev/null\n", 100 + i % 2);
+        r = dirload_service_set_reload_service(sset, r);
+        CHECK(r != NULL);
+        CHECK(count_open_fds() == baseline);
+        if (r == NULL) return;
+    }
+
+    CHECK(base_process_service_get_exec_arg_parts((base_process_service_t *)r) != NULL);
+}
+
 /* A reload that changes 'before'/'after' must replace the link, not add a second one. The
  * ordering graph is not visible from dinitctl, so it is asserted directly here. */
 static void case_ordering_reload(void)
@@ -1390,6 +1439,7 @@ int main(void)
     case_subst_error();
     case_path_env_subst();
     case_dir_env_subst();
+    case_reload_fd_census();
     case_ordering_reload();
 
     /* Release the loaded service set so that an ASan run reports leaks in the loader rather than

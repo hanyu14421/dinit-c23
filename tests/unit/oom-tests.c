@@ -162,8 +162,19 @@ static bool loader_init(void)
      * ready-notification var, ...): those copies are injection points too, and the
      * failure of one must fail the load rather than quietly change how the service
      * would run. */
-    write_service("a", "type = process\ncommand = /bin/true\nlog-type = pipe\n"
-            "working-dir = /\nready-notification = pipevar:READY\n");
+    /* 'env-file' is read through the loader and its name is stored with a plain copy, so an
+     * allocation failure there used to leave the service without its environment. */
+    char env_path[600];
+    snprintf(env_path, sizeof(env_path), "%s/oom-env", svc_dir);
+    FILE *ef = fopen(env_path, "w");
+    if (ef == NULL) return false;
+    fputs("OOM_TEST_VAR=1\n", ef);
+    fclose(ef);
+
+    char a_desc[900];
+    snprintf(a_desc, sizeof(a_desc), "type = process\ncommand = /bin/true\nlog-type = pipe\n"
+            "working-dir = /\nready-notification = pipevar:READY\nenv-file = %s\n", env_path);
+    write_service("a", "%s", a_desc);
     write_service("b", "type = process\ncommand = /bin/cat\nconsumer-of = a\nlog-type = pipe\n"
             "working-dir = /\n");
     write_service("chain", "type = internal\ndepends-on = a\nwaits-for = b\n");
@@ -315,6 +326,24 @@ static int run_sequence(void)
         check_graph("load chain retry");
     }
     steps++;
+
+    /* A load that reports success must have applied every setting it read: the names that
+     * are stored with a plain copy are the ones an allocation failure can drop, and a record
+     * that lost one would run differently from the description on disk. */
+    if (chain != NULL) {
+        service_record_t *sa = service_set_find_service(&sset->base, "a", false);
+        service_record_t *sb = service_set_find_service(&sset->base, "b", false);
+        if (sa != NULL) {
+            base_process_service_t *ba = (base_process_service_t *)sa;
+            if (ba->env_file == NULL) problem("'a' loaded without its env-file");
+            if (ba->setup_incomplete) problem("'a' marked incomplete after a successful load");
+            if (ba->working_dir == NULL) problem("'a' loaded without its working-dir");
+        }
+        if (sb != NULL) {
+            base_process_service_t *bb = (base_process_service_t *)sb;
+            if (bb->working_dir == NULL) problem("'b' loaded without its working-dir");
+        }
+    }
 
     service_record_t *b = service_set_find_service(&sset->base, "b", false);
     service_record_t *a = service_set_find_service(&sset->base, "a", false);

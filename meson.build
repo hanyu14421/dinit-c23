@@ -268,10 +268,15 @@ if get_option('tests')
                  files('tests/unit/cptests.c', 'tests/unit/test-loop.c', 'src/control/control.c')],
   }
 
+  test_programs = {}
   foreach name, parts : test_exes
     exe = executable(name, parts, include_directories : inc,
-      dependencies : cap_dep, install : false)
+      dependencies : cap_dep, install : false,
+      # Non-PIE so that the arm-point addresses printed by the allocation-failure
+      # shim can be fed straight to addr2line.
+      link_args : ['-no-pie'])
     test(name, exe, timeout : 300)
+    test_programs += {name : exe}
   endforeach
 
   # Allocation-failure injection: a preload shim fails the Nth allocation from an
@@ -283,6 +288,10 @@ if get_option('tests')
     include_directories : inc, dependencies : cap_dep, install : false,
     link_args : ['-no-pie'])
   test('oom-tests', oom_exe, timeout : 300,
+    env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
+  # The same shim over a sequence that really walks the process state machine (start,
+  # exec, stop, reap), which oom-tests does not reach.
+  test('oom-proctests', test_programs['proctests'], args : ['--oom'], timeout : 300,
     env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
 
   # Console status lines, compared byte for byte against a reference build.

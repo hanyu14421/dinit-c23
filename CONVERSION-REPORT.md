@@ -1436,6 +1436,75 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     剩下没查的分配点（全树粗筛还有约 40 处，多在 daemon 启动、`dinit-check` 的输出结构、cgroup 状态
     这类"失败即整体退出"的路径上）记在 §5。
 
+
+143. **`service_record_stopped()` 从 80 行拆成五步，行为不变但顺序成了契约**。原来的停止收尾把
+    控制台释放、软依赖唤醒、依赖通知、重启判断、`chain-to` 五个副作用写在一个函数体里，读代码
+    的人无法确认"唤醒软依赖"是否真的只在"不重启"时才发生。现在拆成
+    `release_console_on_stop()` → `wake_soft_dependents()`（仅 `!will_restart`）→
+    `notify_dependencies_stopped()` → `restart_after_stop()` / `settle_stopped()` →
+    `chain_to_after_stop(svc, will_restart)`，末尾仍是 `service_record_check_invariants()` +
+    `service_record_notify_listeners(SEVT_STOPPED)`；`will_restart` 改为 `const bool`。
+    `state-tests` 补了三个契约用例（`test_stopped_chain` / `test_stopped_no_chain_on_failed_start`
+    / `test_stopped_prepared_by_restart`），checks 从 636 到 **670**。
+144. **`did_exit_clean` 不在 vtable 里，`chain-on-clean-exit` 就永远不触发**（拆解时发现的既有缺陷）。
+    `chain_to_after_stop()` 的条件里有一条 `svc->vtable->did_exit_clean != nullptr`，而测试桩
+    `test_service_vtable` 没有这个成员，于是"干净退出后链到 target"这条路径在 `state-tests` 里
+    从来没有被执行过——拆解前它被埋在大函数里，谁也没注意到。桩补上
+    `ts_did_exit_clean()`（按 `exit_dirty` 采样）后，三个新用例才真正覆盖到链式与不链式两侧。
+    这是"拆函数"带来的直接收益：副作用分块后，每块的入口条件都能被单独断言。
+145. **一个分配失败就能让服务"以别的身份"启动：argv 为空**。`separate_args()` 分配参数数组失败时
+    返回 `nullptr`，而 `base_process_service_start_ps_process()` 拿到的 `args` 直接传给子进程
+    `execve`——**`argv == NULL` 的 execve 在 Linux 上是成功的**，程序以 `argc == 0` 起动，
+    配置里的参数全部消失，看起来还是一次成功启动。现在 `args == nullptr` 在 fork 之前被拒绝并记
+    `DLOG_ERROR`，启动按失败处理（`stop_reason = SRD_FAILED`）；`proctests` 新增
+    `case_null_exec_args` 断言"没有 fork、状态 STOPPED、原因为 FAILED"。
+146. **OOM 注入扩到真正走进程状态机的路径**：`proctests --oom`（`oom-proctests`）。`proctests` 用的是
+    假 fork，但 start/stop/exec/restart 状态机是真的，`oom-tests` 完全走不到。两段扫描：
+    - `start-stop`：start → `exec_succeeded` → stop → `handle_exit` → 再 start → `exec_failed`。
+      **基线分配数是 0**——记录建好之后，这条状态机一次分配都不做（参数数组、env、日志缓冲都是
+      预先分配好的）。这本身就是结论：这条路不存在 OOM 缺陷的空间，而且将来若有人往里加了分配，
+      扫描会自动覆盖到。
+    - `argv`：`separate_args()` + `set_command()` + start/stop，基线 1 个分配点，就是 145 条那个。
+    实现上踩了三个坑，都记在测试里：注入窗口必须**只在被测操作内**（先建记录再 arm，否则打的是
+    测试脚手架）；`supply_read_data()` 原来是 `malloc` + `memcpy`，一次注入就让"子进程写了错误"
+    变成脚手架自己崩，改成静态池；stdout 的首个 write 会分配缓冲区，`oom_main()` 里先
+    `setvbuf` 成静态缓冲，否则崩溃点是 `printf` 而不是 daemon。变异验证：把 145 条的守卫关掉，
+    `argv` 段立刻报 `arm=1` 不一致。
+147. **控制协议连接与在线 reload 的 FD 所有权普查**（`cptests` 新增 `cptest_fd_census`）。数
+    `/proc/self/fd`，不看 free 的调用点：40 次"连上来—断开"之后 fd 数必须回到基线且连接侧 fd
+    真的被关闭；同一条连接上 40 轮 load → reload → 重新查找 → unload，每轮 fd 数与
+    `key_services_count` 都必须回到 0。这里确认了 reload 的**协议契约**：reload 成功即丢弃客户端
+    句柄（与上游一致，`control.cc` 里 `key_service_map.erase` + `remove_listener`），客户端必须
+    重新 `FINDSERVICE`——上一版测试假设句柄还能用，被这条普查纠出来了。checks 从 508 到 **1191**。
+148. **真实描述文件的 reload 也要数 fd**（`load-tests` 新增 `case_reload_fd_census`）。加载器每次
+    reload 都要重开描述文件、`@include` 片段、env 文件，这是全树最容易每轮漏一个 fd 的地方。
+    40 轮改写+reload 后 fd 数必须持平。变异验证：在 reload 入口插一个 `dup(0)`，40 轮全红。
+149. **全树未检查的分配结果，逐个分类并修掉"可修"的那部分**。粗筛 132 处分配到 52 处未检查，
+    分类后：
+    - **真会出错的（已修）**：`base_process_service_start_ps_process()` 的 argv（145 条）；
+      `env-file` / `inittab-id` / `inittab-line` 的 `strdup` 失败会让服务在**别的环境**里跑、
+      或在写 utmp 时拿到 NULL `ut_id`——现在落一个 `setup_incomplete` 标记，**加载期就失败**
+      （`create_service_from_settings()` 检查并销毁记录、报 "out of memory"），启动前再兜一次。
+      `load_service_for_check_res()` 的 `argval`（`$1` 参数丢了会让描述被解析成另一个服务）、
+      `out->name`、`out->deps`、每个依赖名——新增 `CHECK_LOAD_OUT_OF_MEMORY` 返回码，
+      `dinit-check` 打印 "out of memory loading service"；`@include` 文件名 `strdup` 失败原来报成
+      "读不到文件"，现在报 out of memory。
+    - **工具侧（已修，选择"报错退出"）**：`dinit-check` 的六处记录/calloc、`dinit-monitor` 的三处
+      名字、`dinitctl` 的 `strdup("boot")`。这些是"输出干净报告"的程序，半份报告比没有报告更糟，
+      统一 `check_alloc()` / 打印 + `exit(1)`。
+    - **只丢诊断信息（不改）**：`load_first_error = strdup(...)` 共 12 处——加载本来就已经失败，
+      丢的只是那句错误文本。
+    - **本来就检查了（粗筛误报）**：`event-loop.c` 的四处 `realloc`、`service_record_init()` 的
+      `strdup(name)`（函数末尾 `return svc->service_name != nullptr`）。
+    `oom-tests` 的描述里加了 `env-file`（真实文件），注入点 **611 → 809**，仍 0 崩溃 0 不一致；
+    并把"加载成功 ⇒ 描述里的设置必须都落实"做成不变式（`env_file`、`working_dir` 非空、
+    `setup_incomplete` 为假）。变异验证：关掉 149 条的加载期检查，`arm=312/313` 两点立刻不一致
+    ——第一版只加检查不加不变式时这个变异是**抓不到**的，这点也记在这里，免得高估覆盖。
+150. **一个新增字段差点变成随机失败**：`setup_incomplete` 加进 `base_process_service_t` 后，
+    `base_process_service_init()` 里没有初始化它，而测试桩的记录大量在栈上——`proctests` 的
+    `proc_term_restart6` 和 `cptests` 的 `cptest_sendsignal` 开始随机"启动被拒绝"。教训是这类
+    "位字段式"新增必须在 init 里显式清零，`-Werror` 不会替你发现。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1457,23 +1526,26 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
   本机只有 gcc，所以用固定种子的确定性输入集代替，并跑在 ASan/UBSan 构建下。
 - **ASan 下的测试侧泄漏未清理**：proctests 13,264 B、load-tests 503,937 B、cptests 13,259 B、
   iostream 65,632 B，均为测试未销毁对象，无内存错误、无非法访问。
-- **OOM 注入：611 个分配点全部通过，已知不一致为 0**（第 129~142 条）。上一轮记为"消费者链接
+- **OOM 注入：809 个分配点全部通过，已知不一致为 0**（第 129~142 条）。上一轮记为"消费者链接
   单向残留"的 29 个点，实际是描述解析/读取链路上四处静默吞掉分配失败的地方，已全部修掉；
   `KNOWN_INCONSISTENT_MAX` 归零，任何新出现的不一致都会立刻让 `oom-tests` 变红。
-  仍未覆盖的是测试场景之外的对象图（本场景只有 3 个服务、无进程真的启动）：`proctests` 里真起进程的
-  路径、控制协议的在线 reload、以及连续多次 unload/reload 的 FD 所有权，注入扫不到。
-  全树还有约 40 处 `strdup`/`malloc` 结果未检查（粗筛），集中在 daemon 启动参数、`dinit-check`
-  的输出结构与 cgroup 状态——这些地方失败即整体退出，风险低于描述解析，但没逐个过。
+  覆盖范围本轮再扩两处：`proctests --oom`（第 146 条）扫"记录建好之后的 start/stop/exec/restart"
+  与 `separate_args()` 的 argv 构造；描述里加了 `env-file`（第 149 条），注入点 611 → 809。
+  仍未覆盖：控制协议的在线 reload（`cptests` 的 load/reload/unload 是逐字节协议测试，没有注入器）、
+  真实 `fork`+`exec` 的子进程侧（假 fork 之下 `base_process_service_start_ps_process` 的子进程分支
+  一行都不执行）、以及多层 `prepared-by` + 硬依赖 + secondary restart 的组合。
+- ~~`service_record_stopped()` 里的生命周期副作用还没拆开~~ **已拆为五步 + 三个契约用例**
+  （第 143、144 条）。
 - ~~`enable/disable` 不跟 `@include`、不展开变量~~ **已实现加载器级解析**（第 109 条）：描述文件由
   真加载器读，`@include`、`$VAR`（在线时按守护进程环境展开）、`@meta enable-via` 都生效。
 - ~~在线 enable/disable 按本地 `-d` 找描述文件~~ **已改为问守护进程**（第 125 条）：
   `QUERYSERVICEDSCDIR` 拿目录再拼 base 名，`dinitctl -d` 与守护进程 `-d` 不一致时不再改错树。
-- **`service_record_stopped()` 里的生命周期副作用还没拆开**（第 15 轮评审的总体建议）：一个函数里同时
-  做"停止完成 → 自动重启决策（`will_restart`）→ `prepared-by` 重启 → `chain-to` 处理 →
-  `call_becoming_inactive` → `service_record_notify_listeners`"，上下文协议（是否在 `waiting_for_deps`、
-  是否 `SS_STOPPING`）靠调用点保证。第 13 轮已补上漏掉的一处 `process_service_check_restart()`，
-  但这几块的边界仍只能靠读代码确认，没有"每块一个入口 + 直接单测"的结构。拆解属于行为不变的重构，
-  需要一个能覆盖现有 1033 个 proctests 检查点的不变量清单，尚未开始。
+- **`service_record_stopped()` 的 `stop` 窗口内状态只能靠代码内断言**：`restart_after_stop()` 的
+  重启是排队的，外部采样永远看到 `SS_STOPPED`，`test_stopped_prepared_by_restart` 只能断言
+  "prepared-by 依赖被重启了两次"，无法断言"重启前那一瞬的状态"。真事件循环下的时序仍需 `proctests`。
+- **未检查分配结果的剩余部分**：12 处 `load_first_error = strdup(...)` 只丢诊断文本（加载本来就失败），
+  不改；工具侧已改为报错退出（第 149 条）。若将来 `dinit-check` 需要"尽量出报告"，这些就要改成
+  "带 OOM 标记的可用报告"。
 - ~~两个互不依赖的服务在 shutdown 时的停止顺序~~ **已确认无差异**：此前记录的 `p1` → `boot`
   是在 `p1` 依赖 `boot` 的场景下观察到的（依赖决定顺序），把它推广到"平级服务"是误判。
   平级场景下两侧都是按记录顺序停（`boot` → `p1`），三轮重复一致；该场景现已固定在
@@ -1523,6 +1595,14 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 串口 transcript 刷到 800 KB 以上。
 
 ## 6. 复跑验证
+
+> 第 18 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **22 项，
+> 21 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 345、
+> `state-tests` 670、`proctests` 1037、`cptests` 1191、`oom-tests` 809 个注入点、
+> `oom-proctests` 两段扫描（0 / 1 个分配点）。`bstrict`（`-Dwerror=true`）14 项全过。
+> 注意：`console-` / `monitor-` / `env-file-` / `dinitctl-enable-` 四个脚本测试共用
+> `tests/*-out` 目录，**必须 `-j 4` 或更低**跑；默认并发下它们会互相踩到 300 s 超时
+> （不是产品问题，单独跑都是秒级）。
 
 ```bash
 # 1) 上游参考（只需一次；capabilities 对照版另建一份）

@@ -86,11 +86,23 @@ static check_svc_t *find_svc(const char *name)
     return nullptr;
 }
 
+/* The checker's own bookkeeping is not something it can continue without: a half-built
+ * report would be worse than no report, and every caller downstream of these structures
+ * walks them by name. Say so and stop. */
+static void *check_alloc(void *p)
+{
+    if (p == nullptr) {
+        fprintf(stderr, CHECK_APPNAME ": out of memory\n");
+        exit(EXIT_FAILURE);
+    }
+    return p;
+}
+
 static check_svc_t *add_svc(const char *name)
 {
     check_svc_t *svc = calloc(1, sizeof(check_svc_t));
     if (svc == nullptr) return nullptr;
-    svc->name = strdup(name);
+    svc->name = check_alloc(strdup(name));
 
     if (services_count == services_cap) {
         size_t ncap = services_cap ? services_cap * 2 : 16;
@@ -116,7 +128,7 @@ static bool svc_add_dep(check_svc_t *svc, const char *name, dependency_type_t ty
         svc->deps = ne;
         svc->deps_cap = ncap;
     }
-    svc->deps[svc->deps_count].name = strdup(name);
+    svc->deps[svc->deps_count].name = check_alloc(strdup(name));
     svc->deps[svc->deps_count].dep_type = type;
     svc->deps_count++;
     return true;
@@ -157,7 +169,7 @@ static void add_service_to_check(const char *name, unsigned dep_depth)
         pending = np;
         pending_cap = ncap;
     }
-    pending[pending_count].name = strdup(name);
+    pending[pending_count].name = check_alloc(strdup(name));
     pending[pending_count].dep_depth = dep_depth;
     pending_count++;
 }
@@ -362,6 +374,9 @@ static check_svc_t *load_service(const char *name)
         if (r == CHECK_LOAD_READ_ERROR) {
             fprintf(stderr, "Unable to load service '%s': error reading service description\n", name);
         }
+        else if (r == CHECK_LOAD_OUT_OF_MEMORY) {
+            fprintf(stderr, CHECK_APPNAME ": out of memory loading service '%s'\n", name);
+        }
         else {
             fprintf(stderr, "Unable to load service '%s': service description not found.\n", name);
         }
@@ -389,16 +404,16 @@ static check_svc_t *load_service(const char *name)
 
     svc->before_count = info.before_count;
     if (info.before_count > 0) {
-        svc->before_svcs = calloc(info.before_count, sizeof(char *));
+        svc->before_svcs = check_alloc(calloc(info.before_count, sizeof(char *)));
         for (size_t i = 0; i < info.before_count; i++) {
-            svc->before_svcs[i] = strdup(info.before_svcs[i]);
+            svc->before_svcs[i] = check_alloc(strdup(info.before_svcs[i]));
         }
     }
     svc->after_count = info.after_count;
     if (info.after_count > 0) {
-        svc->after_svcs = calloc(info.after_count, sizeof(char *));
+        svc->after_svcs = check_alloc(calloc(info.after_count, sizeof(char *)));
         for (size_t i = 0; i < info.after_count; i++) {
-            svc->after_svcs[i] = strdup(info.after_svcs[i]);
+            svc->after_svcs[i] = check_alloc(strdup(info.after_svcs[i]));
         }
     }
 
@@ -814,8 +829,8 @@ int main(int argc, char **argv)
 
     unsigned current_depth = 0;
 
-    check_svc_t **current = calloc(services_count + 1, sizeof(check_svc_t *));
-    check_svc_t **next = calloc(services_count + 1, sizeof(check_svc_t *));
+    check_svc_t **current = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
+    check_svc_t **next = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
     size_t current_count = 0;
 
     for (size_t i = 0; i < services_count; i++) {
@@ -856,8 +871,8 @@ int main(int argc, char **argv)
     }
 
     /* Cycle detection: depth-first traversal of the dependency graph. */
-    check_svc_t **chain = calloc(services_count + 1, sizeof(check_svc_t *));
-    size_t *chain_index = calloc(services_count + 1, sizeof(size_t));
+    check_svc_t **chain = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
+    size_t *chain_index = check_alloc(calloc(services_count + 1, sizeof(size_t)));
     size_t chain_len = 0;
 
     for (size_t i = 0; i < num_services_to_check && i < pending_count; i++) {

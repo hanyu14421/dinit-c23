@@ -2640,6 +2640,14 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         enable_lookup_info_free(&to_scan);
         if (from_alloc == NULL) {
             from_alloc = strdup("boot");
+            if (from_alloc == NULL) {
+                /* Without a from-service there is nothing to enable the target via. */
+                fprintf(stderr, "dinitctl: out of memory\n");
+                free(from_alloc);
+                env_map_free(&ctl_envmap);
+                environment_free(&ctl_env);
+                return EXIT_FAILURE;
+            }
         }
         from = from_alloc;
     }

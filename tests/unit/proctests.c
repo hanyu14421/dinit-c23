@@ -17,6 +17,7 @@
 #endif
 
 #include <stdbool.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,8 +150,14 @@ typedef struct supply_ent {
 } supply_ent_t;
 
 #define MAX_SUPPLY 16
+#define SUPPLY_MAX_LEN 512
 static supply_ent_t supplies[MAX_SUPPLY];
 static size_t supply_count;
+
+/* Static backing for the supplied bytes: the allocation-failure runs arm the shim across
+ * whole start/stop sequences, and a harness allocation failing in the middle of "the child
+ * wrote an error to the status pipe" would test the harness, not the daemon. */
+static unsigned char supply_pool[MAX_SUPPLY][SUPPLY_MAX_LEN];
 
 static ssize_t (*real_read_fn)(int, void *, size_t);
 static int (*real_close_fn)(int);
@@ -163,11 +170,13 @@ static char supply_file_path[512];
 static unsigned char *supply_file_data;
 static size_t supply_file_data_len;
 
+static unsigned char supply_file_pool[4096];
+
 static void supply_file_content(const char *path, const char *content, size_t len)
 {
     snprintf(supply_file_path, sizeof(supply_file_path), "%s", path);
-    free(supply_file_data);
-    supply_file_data = malloc(len ? len : 1);
+    if (len > sizeof(supply_file_pool)) abort();
+    supply_file_data = supply_file_pool;
     memcpy(supply_file_data, content, len);
     supply_file_data_len = len;
 }
@@ -186,10 +195,9 @@ static int test_open(const char *pathname, int flags, ...)
 
 static void supply_read_data(int fd, const void *data, size_t len)
 {
+    if (len > SUPPLY_MAX_LEN) abort();
     for (size_t i = 0; i < supply_count; i++) {
         if (supplies[i].fd == fd) {
-            free(supplies[i].data);
-            supplies[i].data = malloc(len ? len : 1);
             memcpy(supplies[i].data, data, len);
             supplies[i].len = len;
             supplies[i].pos = 0;
@@ -197,12 +205,13 @@ static void supply_read_data(int fd, const void *data, size_t len)
         }
     }
     if (supply_count >= MAX_SUPPLY) abort();
-    supply_ent_t *e = &supplies[supply_count++];
+    supply_ent_t *e = &supplies[supply_count];
     e->fd = fd;
-    e->data = malloc(len ? len : 1);
+    e->data = supply_pool[supply_count];
     memcpy(e->data, data, len);
     e->len = len;
     e->pos = 0;
+    supply_count++;
 }
 
 static ssize_t test_read(int fd, void *buf, size_t count)
@@ -224,7 +233,6 @@ static int test_close(int fd)
 {
     for (size_t i = 0; i < supply_count; i++) {
         if (supplies[i].fd == fd) {
-            free(supplies[i].data);
             supplies[i] = supplies[--supply_count];
             break;
         }
@@ -287,6 +295,12 @@ static ha_string_t make_command(const char *cmd)
 static setting_part_position_t *make_offsets(size_t len)
 {
     setting_part_position_t *p = malloc(sizeof(setting_part_position_t));
+    if (p == NULL) {
+        /* Only reachable when the allocation-failure shim is armed over the harness
+         * itself; the harness must not crash, it must report. */
+        CHECK(p != NULL);
+        return NULL;
+    }
     p->start = 0;
     p->end = (unsigned)len;
     p->next = nullptr;
@@ -3647,9 +3661,287 @@ static void case_scripted_auto_restart(void)
     teardown_loop();
 }
 
-int main(void)
+
+
+/* An argument vector that could not be built (separate_args out of memory) must not be
+ * mistaken for "run with no arguments": the start has to be refused before any fork. */
+static void case_null_exec_args(void)
 {
+    current_case = "null_exec_args";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command --an-option");
+
+    /* Simulate separate_args() having failed: same record, no argv. */
+    ha_string_t cmd = make_command("test-command --an-option");
+    base_process_service_set_command(&p.base, &cmd, nullptr);
+    CHECK(base_process_service_get_exec_arg_parts(&p.base) == nullptr);
+
+    pid_t pre_start_pid = last_forked_pid;
+    start(&sset, &p);
+    CHECK(last_forked_pid == pre_start_pid);       /* refused before forking */
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(p.base.base.stop_reason == SRD_FAILED);
+
+    teardown_loop();
+}
+
+/* --------------------------------------------------------------------------
+ * Allocation-failure run over the process start/stop sequence
+ *
+ * Everything above tests the process state machine with a working allocator. The
+ * sequences that matter when one cannot be had -- start failing half way, stop before the
+ * child is reaped, restart decisions taken on a partially built state -- are only ever
+ * *read* in that mode. With libfailalloc.so preloaded (the same shim oom-tests uses) this
+ * mode fails the Nth allocation from an arm point and requires that the sequence still
+ * ends somewhere coherent instead of crashing or leaving an impossible state.
+ * -------------------------------------------------------------------------- */
+
+typedef void (*oom_arm_fn)(long);
+typedef void (*oom_disarm_fn)(void);
+typedef long (*oom_count_fn)(void);
+
+typedef void (*oom_trace_fn)(int);
+
+static oom_arm_fn oom_arm;
+static oom_trace_fn oom_trace;
+static long oom_single_arm = -1;
+static oom_disarm_fn oom_disarm;
+static oom_count_fn oom_count;
+
+/* One pass of "start it, let it run, stop it". Returns how many steps completed, so a
+ * child that stopped early is not mistaken for a child that crashed. */
+static long oom_arm_at;
+
+static int oom_sequence(void)
+{
+    int steps = 0;
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+
+    /* Arm only now: the point of the run is the start/stop machinery, not the scaffolding
+     * that builds the record (which allocates too, and whose own failures would say
+     * nothing about the daemon). */
+    if (oom_arm != NULL) oom_arm(oom_arm_at);
+
+    start(&sset, &p);
+    steps++;
+    STATE(&p.base.base, SS_STARTING);
+
+    exec_succeeded(&p);
+    steps++;
+
+    /* The service may have gone straight back to STOPPED if a failed allocation made the
+     * start collapse; what must never happen is a state outside the enum or a record with
+     * no name. */
+    CHECK(p.base.base.service_state >= SS_STOPPED
+            && p.base.base.service_state <= SS_STOPPING);
+    CHECK(service_record_get_name(&p.base.base) != NULL);
+
+    if (p.base.base.service_state == SS_STARTED) {
+        stop(&sset, &p);
+        steps++;
+        handle_exit(&p, 0);
+        steps++;
+        STATE(&p.base.base, SS_STOPPED);
+
+        /* Run it again and fail the start this time: the exec-failure bookkeeping and the
+         * restart decision are the other half of the state machine. */
+        service_record_start(&p.base.base);
+        pq(&sset);
+        steps++;
+        if (p.base.base.service_state == SS_STARTING) {
+            exec_failed(&p, 0);
+            pq(&sset);
+            steps++;
+        }
+    }
+
+    teardown_loop();
+    return steps;
+}
+
+
+/* The argument vector of a command lives on the real start path: separate_args()
+ * allocates it, and that allocation is the one place the process service can run out of
+ * memory while starting. The window below covers it plus the start/stop that follows, so
+ * an arm point that lands inside separate_args exercises the refused-start path. */
+static int oom_argv_sequence(void)
+{
+    int steps = 0;
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    /* Built before arming: the shim should hit the daemon, not the scaffolding. */
+    ha_string_t command = make_command("test-command --an-option --other");
+    setting_part_position_t *offsets = make_offsets(strlen("test-command --an-option --other"));
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command --an-option --other");
+
+    pid_t pre_start_pid = last_forked_pid;
+
+    if (oom_arm != NULL) oom_arm(oom_arm_at);
+
+    const char **parts = separate_args(&command, offsets);
+    base_process_service_set_command(&p.base, &command, parts);
+    steps++;
+
+    start(&sset, &p);
+    steps++;
+
+    CHECK(p.base.base.service_state >= SS_STOPPED
+            && p.base.base.service_state <= SS_STOPPING);
+    CHECK(service_record_get_name(&p.base.base) != NULL);
+
+    if (parts == NULL) {
+        /* No argv: the start must have been refused outright, not run argless. */
+        CHECK(last_forked_pid == pre_start_pid);
+        CHECK(p.base.base.service_state == SS_STOPPED);
+        CHECK(p.base.base.stop_reason == SRD_FAILED);
+    }
+    else {
+        if (p.base.base.service_state == SS_STARTING) {
+            exec_succeeded(&p);
+            steps++;
+        }
+        if (p.base.base.service_state == SS_STARTED) {
+            stop(&sset, &p);
+            steps++;
+            handle_exit(&p, 0);
+            steps++;
+            STATE(&p.base.base, SS_STOPPED);
+        }
+    }
+
+    if (oom_disarm != NULL) oom_disarm();
+    teardown_loop();
+    return steps;
+}
+
+static int (*oom_active_sequence)(void);
+
+static int oom_run_one(long arm_at)
+{
+    checks_run = 0;
+    checks_failed = 0;
+
+    oom_arm_at = arm_at;
+    int steps = oom_active_sequence();
+    if (oom_disarm != NULL) oom_disarm();
+
+    if (arm_at == 0 && oom_count != NULL) {
+        printf("oom-proc baseline: %d steps, %ld allocations\n", steps, oom_count());
+    }
+    if (arm_at == 0 && steps < 2) {
+        printf("FAIL [oom-baseline] sequence stopped early (%d steps)\n", steps);
+        checks_failed++;
+    }
+    return checks_failed == 0 ? 0 : 1;
+}
+
+/* Sweep every arm point of one sequence, each in its own child so that a crash is
+ * attributable to a single point. */
+static int oom_sweep(const char *label, int (*seq)(void))
+{
+    oom_active_sequence = seq;
+
+    if (oom_run_one(0) != 0) return 1;
+    long total = oom_count != NULL ? oom_count() : 0;
+    if (total < 0 || total > 4000) {
+        printf("FATAL [%s]: implausible allocation count (%ld)\n", label, total);
+        return 2;
+    }
+
+    int crashed = 0;
+    int inconsistent = 0;
+    for (long k = 1; k <= total; k++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            _exit(oom_run_one(k));
+        }
+        if (pid < 0) {
+            printf("FATAL [%s]: fork: %s\n", label, strerror(errno));
+            return 2;
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) {
+            printf("FATAL [%s]: waitpid: %s\n", label, strerror(errno));
+            return 2;
+        }
+        if (WIFSIGNALED(status)) {
+            printf("FAIL [%s]: arm=%ld died from signal %d\n", label, k, WTERMSIG(status));
+            crashed++;
+        }
+        else if (WEXITSTATUS(status) != 0) {
+            printf("known-inconsistent [%s]: arm=%ld\n", label, k);
+            inconsistent++;
+        }
+    }
+
+    if (crashed != 0) {
+        printf("oom-proc [%s]: %d of %ld arm points crashed\n", label, crashed, total);
+        return 1;
+    }
+    /* No known-inconsistent budget: every point must survive its sequence. */
+    if (inconsistent != 0) {
+        printf("oom-proc [%s]: %d of %ld arm points left an inconsistent state\n", label,
+                inconsistent, total);
+        return 1;
+    }
+    printf("oom-proc [%s]: %ld arm points OK\n", label, total);
+    return 0;
+}
+
+static int oom_main(void)
+{
+    /* Give stdout a static buffer before any arming: the first write to a stdio stream
+     * allocates its buffer, and an arm point landing there would make the *test* crash
+     * while printing, which says nothing about the daemon. */
+    static char oom_stdout_buffer[8192];
+    setvbuf(stdout, oom_stdout_buffer, _IOFBF, sizeof oom_stdout_buffer);
+
+    oom_arm = (oom_arm_fn)dlsym(RTLD_DEFAULT, "failalloc_arm");
+    oom_disarm = (oom_disarm_fn)dlsym(RTLD_DEFAULT, "failalloc_disarm");
+    oom_count = (oom_count_fn)dlsym(RTLD_DEFAULT, "failalloc_count");
+    oom_trace = (oom_trace_fn)dlsym(RTLD_DEFAULT, "failalloc_trace");
+    if (oom_arm == NULL) {
+        printf("SKIP: libfailalloc.so is not preloaded (LD_PRELOAD)\n");
+        return 77;
+    }
+
+    if (oom_trace != NULL && getenv("OOM_TRACE") != NULL) oom_trace(1);
+
+    if (oom_single_arm >= 0) {
+        oom_active_sequence = oom_sequence;
+        return oom_run_one(oom_single_arm);
+    }
+
+    int rc = oom_sweep("start-stop", oom_sequence);
+    if (rc != 0) return rc;
+    return oom_sweep("argv", oom_argv_sequence);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--oom") == 0) {
+        if (argc > 3 && strcmp(argv[2], "--arm") == 0) oom_single_arm = atol(argv[3]);
+        return oom_main();
+    }
+
     case_proc_service_start();
+    case_null_exec_args();
     case_proc_notify_start();
     case_proc_unexpected_term();
     case_proc_term_start();

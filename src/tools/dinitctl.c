@@ -250,7 +250,7 @@ int dinitctl_main(int argc, char **argv)
     bool show_help = argc < 2; // show help if no arguments
     ha_string_t control_socket_str;
     ha_string_init(&control_socket_str);
-    const char *control_socket_path = NULL;
+    char *control_socket_path = NULL;
     bool verbose = true;
     bool user_dinit = (getuid() != 0);  // communicate with user daemon
     service_dir_opt_t service_dir_opts; service_dir_opt_init(&service_dir_opts);
@@ -290,6 +290,7 @@ int dinitctl_main(int argc, char **argv)
                 COUT_CSTR(DINIT_VERSION);
                 COUT_CSTR(".\n");
 
+                ha_string_free(&control_socket_str);
                 return 0;
             }
             else if (strcmp(argv[i], "--no-wait") == 0) {
@@ -738,6 +739,10 @@ int dinitctl_main(int argc, char **argv)
                  * running in order to control it, so elaborate a little. */
                 CERR_CSTR(DINITCTL_APPNAME ": perhaps no user instance is running?\n");
             }
+            if (!user_specified_cs_path) {
+                free(control_socket_path);
+            }
+            ha_string_free(&control_socket_str);
             return 1;
         }
     }
@@ -924,7 +929,12 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
         remaining -= to_use;
     }
 
-    return ha_string_cstr(&name);
+    /* ha_string_cstr() hands back the literal "" when the string is empty, and every caller
+     * frees what we return -- freeing a string literal aborts. Copy out unconditionally so
+     * the result is always ours (or NULL on OOM), and release the local buffer. */
+    char *result = strdup(ha_string_cstr(&name));
+    ha_string_free(&name);
+    return result;
 }
 
 static void print_termination_details_status(int exit_status)
@@ -1221,6 +1231,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
                 CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
+                ha_string_free(&sd_dir);
                 return 1;
             }
             cpbuffer_consume(rbuffer, 1);
@@ -1347,6 +1358,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             }
             CERR_CSTR("\n");
 
+            dvec_free(&handles);
             return 1;
         }
         if (reply_pkt_h == CP_RPLY_NAK && command == CTL_CMD_RESTART_SERVICE) {
@@ -1747,6 +1759,7 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
                 || !ha_string_append_parts(&name, cpbuffer_get_buf_base(rbuffer),
                         name_len - clength)) {
             fprintf(stderr, "dinitctl: out of memory\n");
+            ha_string_free(&name);
             return EXIT_FAILURE;
         }
 
@@ -1944,6 +1957,7 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
             CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
+            ha_string_free(&sdf_path);
             return 1;
         }
         cpbuffer_consume(rbuffer, 1);

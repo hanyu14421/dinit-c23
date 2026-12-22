@@ -980,5 +980,12 @@ int main(int argc, char **argv)
     }
     fflush(stdout);
 
+    /* The traversal buffers are per-run; the tool may be short-lived, but leaving four
+     * arrays behind on every invocation is not something to ship. */
+    free(current);
+    free(next);
+    free(chain);
+    free(chain_index);
+
     return errors_found ? EXIT_FAILURE : EXIT_SUCCESS;
 }

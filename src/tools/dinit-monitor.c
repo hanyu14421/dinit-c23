@@ -732,6 +732,7 @@ int main(int argc, char **argv)
     const char *command_str = nullptr;
     const char **services = nullptr;
     size_t services_count = 0;
+    int rc = 0;
 
     services = calloc((size_t)(argc > 1 ? argc : 2), sizeof(char *));
     if (services == nullptr) {
@@ -843,6 +844,7 @@ int main(int argc, char **argv)
     size_t command_part_count = split_command(command_str, &command_parts);
     if (command_part_count == 0) {
         fprintf(stderr, "dinit-monitor: specified command is empty\n");
+        free(command_parts);
         free(services);
         return 1;
     }
@@ -923,6 +925,9 @@ int main(int argc, char **argv)
     sis_list_init(&init_states);
     dinit_hashset_t environ_set;
     dinit_hashset_init(&environ_set);
+    /* Declared up here so every early exit below can go through `finished`, which frees it. */
+    ha_string_t enval;
+    ha_string_init(&enval);
 
     /* Load services (or collect environment variable names). */
     for (size_t si = 0; si < services_count; si++) {
@@ -932,7 +937,8 @@ int main(int argc, char **argv)
             char *dup = strdup(service_name);
             if (dup == nullptr) {
                 fprintf(stderr, "dinit-monitor: out of memory\n");
-                return 1;
+                rc = 1;
+                goto finished;
             }
             if (!dinit_hashset_insert(&environ_set, dup)) {
                 free(dup);
@@ -944,14 +950,12 @@ int main(int argc, char **argv)
         service_state_t state;
         if (!load_service(socknum, &rbuffer, service_name, &handle, &state)) {
             fprintf(stderr, "dinit-monitor: cannot load service: %s\n", service_name);
-            return 1;
+            rc = 1;
+            goto finished;
         }
         handle_map_insert(&service_map, handle, service_name);
         sis_list_add(&init_states, service_name, state);
     }
-
-    ha_string_t enval;
-    ha_string_init(&enval);
 
     if (use_environ) {
         request_environ(socknum, &rbuffer, proto_version);
@@ -1048,7 +1052,8 @@ int main(int argc, char **argv)
         } else {
             fprintf(stderr, "dinit-monitor: connection closed by server\n");
         }
-        return 1;
+        rc = 1;
+        goto finished;
     }
 
 finished:
@@ -1061,5 +1066,5 @@ finished:
     free(socket_path_alloc);
     free(command_parts);
     free(services);
-    return 0;
+    return rc;
 }

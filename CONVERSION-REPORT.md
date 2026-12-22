@@ -2494,6 +2494,55 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     - 数字：`proctests` 1217、`cptests` 1224 不变；`b1` 22 过 1 skip；`oom-tests` **764** + 176
       + 103；`env-oom-tests` 224/375；`bstrict` 15/15 零 warning；`banalyzer` 增量零新增。
 
+180. **`scan-build` 全量（294 个目标、全新 build 目录）把工具链也扫了：24 份报告、16 类唯一，其中
+    一条是能直接 abort 的 `free()` 字面量**。第 35 轮。
+    - **为什么之前没看到**：前几轮的 `scan-build` 都是增量跑，只重编改过的 TU，`dinitctl.c` /
+      `dinit-monitor.c` / `dinit-check.c` 一次都没进过报告。配全新 build 目录后一次冒出 8 类。
+      结论：**`scan-build` 必须配全新建目录，增量跑的"零诊断"是假的。**
+    - **`Bad free`（`dinitctl.c:1346`，唯一一条内存安全级缺陷）**。根因不在调用点：
+
+      ```c
+      static char *get_service_name(dinit_conn_t *conn, handle_t handle) {
+          ha_string_t name; ha_string_init(&name);
+          ...
+          return ha_string_cstr(&name);   /* 空串时返回字面量 "" */
+      }
+      ```
+
+      `ha_string_cstr()` 对空串返回 `(char *)""` —— 一个只读的字符串字面量（这是 23 轮为了
+      修"空值 NULL 导致 strcmp 崩"特意加的）。调用点按堆指针处理：
+
+      ```c
+      char *__sn = get_service_name(conn, handle); if (__sn) { CERR(__sn); free(__sn); }
+      ```
+
+      服务名为空时 `free()` 一个字面量 → glibc 直接 `free(): invalid pointer` 中止。
+      **修复不能只改调用点**（调用点无从知道返回值归谁），要在函数边界上把契约钉死：
+      `return strdup(ha_string_cstr(&name))` 并 `ha_string_free(&name)` —— 返回的永远是自己的
+      堆拷贝或 NULL，并把局部缓冲释放掉（原来成功路径上也漏了这一条）。
+    - **8 处真泄漏，全在工具的早退路径上**（`unix.Malloc`）：`dinitctl.c` 的 `289`（`--version`
+      之前已经解析过 `-p`）、`733`（连接失败，`get_default_socket_path()` 的结果没人释放）、
+      `1210` / `1749` / `1945`（协议错误、OOM、`sdf_path`）、`1348`（`handles` 向量）；
+      `dinit-monitor.c` 的 `845`（`command_parts`）、`946`（`load_service` 失败）、`1046`（读错误）。
+      工具是一次性进程，退出即回收，但"每个失败分支漏一块"是会在 `--exit` 循环模式里累积的写法，
+      且 clang 门禁会一直红。
+    - **`dinit-monitor` 的清理路径统一**：原来 `finished:` 标签已经完整释放 6 个容器，但中间
+      9 个 `return 1;` 直接绕过它。改成 `rc = 1; goto finished;` + `return rc;`，并把
+      `ha_string_t enval` 的声明提前到所有 goto 之前（否则跳过去再 free 会是 free 未初始化指针）。
+      `command_parts` 单点补 `free()`。
+    - **上一轮的两处"结构性"修正在这一轮也被验证**：`dinit.c:663`（事件循环创建失败时没
+      `str_list_free(&opts.services_to_start)`，main 末尾才 free）、`dinit.c:1508`（`pfd = -1;`
+      在唯一 close 之后无人读）、`dinit-check.c` 的四个遍历缓冲（`current` / `next` / `chain` /
+      `chain_index`）从来没人释放。
+    - **`service.c:2086` 的真正修法**：上一轮把 `new_deps` 本身改成恒非空，但 clang 报的是**元素**
+      `new_deps[i]` —— `n_before == 0` 时那唯一一个槽位是 `calloc` 的 NULL，依赖循环仍会读到它。
+      改成 `alloc_n = n_before + 1`（多一个恒零的哨兵槽，计数万一不一致时也不越界）+ 取用后
+      `if (new_dep == nullptr) break;`。
+    - **只剩 1 条基线**：`env/dinit-env.c:144`（`env_map_init` 重复调用），理由见第 178 条。
+    - 数字：`proctests` 1217、`cptests` 1224；`b1` 22 过 1 skip；`oom-tests` 764 + 176 + 103；
+      `bstrict` 15/15 零 warning；`banalyzer` 增量只剩 `dinit-monitor.c:473`（`exit()` 前的
+      `strdup`，第 33 轮已裁定的已知项）。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2608,7 +2657,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 34 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 35 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /

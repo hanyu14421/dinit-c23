@@ -2009,12 +2009,12 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
                     placeholder->base.depends_on_count + n_before);
         }
         if (ok) {
-            /* Always allocate something, even when n_before == 0: new_deps is then read by
-             * the DT_BEFORE loop below, and `calloc(0, ...)` may return NULL, which would
-             * turn "no DT_BEFORE dependencies" into a null-pointer path that is only
-             * provable from the counts. One spare slot costs 8 bytes and removes the
-             * distinction entirely. */
-            size_t alloc_n = (n_before > 0) ? n_before : 1;
+            /* One spare slot on purpose. new_deps is read by the DT_BEFORE loop below even
+             * when n_before == 0 (where `calloc(0, ...)` may return NULL), and if the counts
+             * ever disagree the loop may index one past the last filled slot. The spare slot
+             * is always zero (calloc), so the loop's null check catches both cases without
+             * reading out of bounds. Eight bytes buys an in-bounds guard. */
+            size_t alloc_n = n_before + 1;
             new_deps = (service_dep_t **)calloc(alloc_n, sizeof(service_dep_t *));
             if (new_deps == nullptr) {
                 ok = false;
@@ -2083,6 +2083,11 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
             /* Copy the dependency into the placeholder and repoint the target's
              * dependents entry to the new dependency object. */
             service_dep_t *new_dep = new_deps[next_new_dep++];
+            if (new_dep == nullptr) {
+                /* Unreachable: n_before counts exactly the DT_BEFORE dependencies. Stopping
+                 * is better than copying through a null or past-the-end slot. */
+                break;
+            }
             *new_dep = *dep;
             new_dep->from = &placeholder->base;
             placeholder->base.depends_on[placeholder->base.depends_on_count++] = new_dep;

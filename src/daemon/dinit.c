@@ -661,6 +661,7 @@ int dinit_main(int argc, char **argv)
     dinit_event_loop = dinit_event_loop_new();
     if (dinit_event_loop == nullptr) {
         fprintf(stderr, "dinit: failed to create event loop\n");
+        str_list_free(&opts.services_to_start);
         return EXIT_FAILURE;
     }
     log_set_write_hooks(log_console_watch, log_console_unwatch);
@@ -1505,7 +1506,6 @@ static void find_cgroup_path(void)
 
 first_line_only:
     close(pfd);
-    pfd = -1;
 
     /* Now extract the path
      * The group line should look something like:

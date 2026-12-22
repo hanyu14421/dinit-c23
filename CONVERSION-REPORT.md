@@ -1838,6 +1838,54 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       `env-oom-tests` 红两条：`arm=2: overwrite failed but the variable is "(absent)"`；
       恢复后 304 全绿。
 
+169. **"先分配后提交"修好了修改，没修好构建：被 undefine 的变量在 OOM 时又回来了**。
+    第 168 条让五个 env 修改函数变成原子，评审接着往下看一步：**读路径**。
+    `environment_build_from_parent()` 的做法是"先把父环境整份拷进 `env_list` 与索引，最后再遍历
+    `undefine` 集合逐条删除"。两步都依赖索引：
+    - 第二步的删除走 `env_map_table_lookup()`；索引分配失败（`env_map_ensure_table()` 返回 false，
+      没人检查）时 lookup 恒返回 -1，于是"这个变量不存在，不用删" —— **描述文件明确要求从子进程
+      环境里删除的变量，在内存耗尽时重新出现在子进程环境里**。这不是"少了个索引"，是环境隔离语义
+      整体失效：`SECRET_TEST=value` 只要在 `@meta`/env 文件里被 undefine 过，OOM 时就会交给服务。
+    - 反过来，拷贝阶段每次 append + insert 各自 `malloc`，任何一处失败都只 `return map`，
+      调用方无从知道"这是一份不完整的环境"，照样 exec。
+    修法（评审给的方向就是"不要让构建静默降级"）：
+    - **过滤与索引解耦**：拷贝父条目时直接 `dinit_hashset_contains_sv(&env->undefine, &name)`，
+      命中就跳过。这是一次纯查找、不分配、不看索引 —— 索引在不在都不影响"哪些变量该出现"。
+      顺带删掉整段"事后删除"逻辑（原来每删一个变量还要重建整张索引表，白花 O(n²)）。
+    - **构建失败必须可见**：`env_map_t` 新增 `bool failed`，新增 `env_map_failed()`；
+      `env_map_fail()` 负责 free + 重置 + 置位。`environment_build_from_parent()` /
+      `environment_build_excluding()` 的任何失败路径都走 `env_map_fail()`，返回的 map
+      **列表为空且 `failed == true`** —— 不交半成品。父 map 构建失败同样向上传播。
+    - 八个调用方全部检查：`control.c`（QUERYENV 失败 → `control_conn_do_oom_close`）、
+      `load-service.c` 四处（`daemon_settings_init` / env-file 分支 / pre-pass 后的重建 /
+      check 两遍解析）、`proc-service.c`（→ `failure_out`，stage `ES_READ_ENV_FILE`）、
+      `dinit-check.c`（→ 退出码 1）、`dinitctl.c`（→ `EXIT_FAILURE`）。
+    - **一个自己找出来的同源缺陷**：`environment_build_excluding()` 里 `if (env->keep_parent_env) { }`
+      是个**空块** —— 上游在这个分支里查 `undefine.contains(name)`，移植时漏了。也就是说
+      `environment_build()`（settings 环境、父 map 都走它）从来没有过滤过 undefine，
+      与索引无关、**不需要 OOM 就能复现**。已补上同样的检查。
+    测试：
+    - `run_scenario()` 新增断言：**被成功 undefine 的变量不得出现在构建结果里**（按名字扫
+      `env_list`，不经索引）；`failed` 的构建必须 `env_list_count == 0`。
+    - 新增 `probe_build_direct(arm)`：直接打 `environment_build()`（excluding 那条路），
+      父环境有 `PDIRECT`、对象里 undefine 它，扫 arm = 1..8，断言"要么整体失败且空，要么不含
+      `PDIRECT` 且列表与索引一致"。
+    - `env-oom-tests` 232 注入点 / 304 checks → **224 注入点 / 375 checks**：注入点减少是因为
+      删掉了"事后删除 + 每次重建索引"，可失败的分配点本身就少了；断言的语义反而更严格。
+    - 两条变异都红：① 删掉拷贝阶段的 undefine 过滤 → 28 条红；② 把 `environment_build_excluding()`
+      的检查删回空块 → 5 条红（`arm=5..8: undefined variable "PDIRECT=from-parent" reached the
+      built environment`）。
+
+170. **失败语义契约（第四层产物）**。评审给的方法论里，前三层是语法、机制、失败语义，第四层是
+    "系统性验证与收敛"，它最重要的产物不是更多代码，而是一份**可维护的失败语义契约**：每个可能
+    失败的操作都要写清 ①失败条件 ②错误传播路径 ③资源归属 ④失败后的状态 ⑤对应测试与变异。
+    本轮把它落成 `FAILURE-CONTRACT.md`（仓库根，与本文并列）：按模块列出"可失败的分配点 / 谁能
+    看见这个失败 / 失败后的不变量 / 覆盖它的测试"，覆盖 env 构建与修改、服务加载、进程启动、
+    控制协议、工具侧五块，并把"故意偏离上游"的三处（`proc_timer_arm_rel` 失败即 SIGKILL、
+    env 构建失败即拒绝加载、`dio_istream_get_line` 失败不当 EOF）单独标出。
+    这份文档的用途是**评审可核对**：以后任何一次改动若破坏了其中一条，要么测试红，要么必须同时
+    改文档说明为什么允许例外。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1879,11 +1927,12 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
 - **未检查分配结果的剩余部分**：12 处 `load_first_error = strdup(...)` 只丢诊断文本（加载本来就失败），
   不改；工具侧已改为报错退出（第 149 条）。若将来 `dinit-check` 需要"尽量出报告"，这些就要改成
   "带 OOM 标记的可用报告"。
-- **索引分配失败时环境仍会"降级"而不是报错**：`env_map_init()` 无法报告失败，所以
-  `environment_build_from_parent()` 在拿不到索引时给出的是"完整列表 + 无按名索引"的环境。按名查找
-  会返回"未定义"，重复的变量名因此可能同时出现在列表里。这与上游（抛 `service_load_exc` 终止加载）
-  不同，是**故意**的：`env_list` 才是子进程看到的环境，为这一条打通错误通道要改
-  `environment_build_excluding()` 的六个调用者。只在内存已经耗尽时出现，且不会崩溃（第 162 条）。
+- ~~索引分配失败时环境仍会"降级"而不是报错~~ **已改为"构建失败"（第 169 条，设计变更）**：
+  第 21~24 轮的口径是"索引没了但列表还在，子进程照样能起"，理由是打通错误通道要改六个调用方。
+  第 25 轮证明这个降级**本身就是语义缺陷**：undefine 的删除步骤依赖索引，索引缺失时"查不到 =
+  不用删"，明确要求剔除的变量反而被交给子进程。所以现在 `env_map_t` 带 `failed` 标志，
+  任何构建失败都**整个环境构造失败**、列表清空，八个调用方全部显式处理。
+  代价是"内存耗尽时服务加载直接失败"（上游抛 `service_load_exc` 也是失败，方向一致）。
 - **`log_msg_part()` 仍不防 `NULL`**：本轮只给 `log_msg_end()` 加了 `NULL` 容忍（它有四个调用点
   真的传 `nullptr`）。`log_msg_part()` 同样直接 `strlen(msg)`，但当前没有任何调用点传 `NULL`，
   保持最小改动面；将来若新增 `log_msg_part(NULL)` 用法，需要同样处理。
@@ -1951,12 +2000,15 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 23 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 25 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` 不在扫描内）、
-> `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` 232 个注入点 / **304 checks**。
+> `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` **224 个注入点 / 375 checks**。
 > `bstrict`（`-Dwerror=true`）15 项全过。
+> 第 25 轮 `env-oom-tests` 的注入点从 232 降到 224：删掉了"undefine 事后删除 + 每次删除重建索引"
+> 那段代码，可失败的分配点本身就少了；断言从"304 checks"增到"375 checks"（新增 undefine 泄漏
+> 断言与 `probe_build_direct()`）。
 > 注入点数从第 20 轮的 809 降到 763，不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次
 > `strdup()`（第 161 条），每个服务描述少一个可失败的分配点。
 > 注意：`console-` / `monitor-` / `env-file-` / `dinitctl-enable-` 四个脚本测试共用

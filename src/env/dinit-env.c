@@ -143,6 +143,7 @@ void env_map_init(env_map_t *map)
     map->env_list = nullptr;
     map->env_list_count = 0;
     map->env_list_capacity = 0;
+    map->failed = false;
     env_map_table_t *t = malloc(sizeof(env_map_table_t));
     if (t != nullptr) {
         t->buckets = nullptr;
@@ -152,18 +153,30 @@ void env_map_init(env_map_t *map)
     map->var_map_opaque = t;
 }
 
+/* Mark the map as failed and leave it empty. Every caller treats a failed map as an error, so
+ * "could not build" can never be mistaken for "environment happens to be empty". */
+static void env_map_fail(env_map_t *map)
+{
+    env_map_free(map);
+    env_map_init(map);
+    map->failed = true;
+}
+
+bool env_map_failed(const env_map_t *map)
+{
+    return map->failed;
+}
+
 /* env_map_init() allocates the lookup table and cannot report failure: when that allocation
  * fails the map is left with a null table, which env_map_free() and env_map_lookup() already
  * tolerate but env_map_table_insert() does not. Retry once before using the map, so that a
  * transient failure does not turn every subsequent insert into a null dereference.
  *
- * The table is an index, not the variable storage: env_list keeps holding every NAME=value.
- * With no table the map still yields a complete environment, but name lookup and the
- * reuse-an-existing-slot path stop working, so a repeated name can appear twice and
- * env_map_lookup() returns nothing. Upstream lets the allocation failure abort the load
- * instead; making that happen here would mean an error channel out of
- * environment_build_excluding() and its six callers, which is not worth the churn for a
- * case that only arises when memory is already exhausted. */
+ * The table is an index, not the variable storage, but the index decides which entry a name
+ * resolves to. With no table a repeated name can appear twice in the list and lookups return
+ * nothing, which is a different environment from the one that was described -- so a build that
+ * cannot index itself fails instead of degrading (the earlier "degrade quietly" choice is
+ * revoked: it is exactly what let an explicitly undefined variable reappear). */
 static bool env_map_ensure_table(env_map_t *map)
 {
     if (map->var_map_opaque != nullptr) {
@@ -378,15 +391,13 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
         }
 
         if (!env_map_append(&map, var)) {
-            env_map_free(&map);
-            env_map_init(&map);
+            env_map_fail(&map);
             return map;
         }
 
         char *name_z = malloc(name.len + 1);
         if (name_z == nullptr) {
-            env_map_free(&map);
-            env_map_init(&map);
+            env_map_fail(&map);
             return map;
         }
         memcpy(name_z, name.s, name.len);
@@ -395,8 +406,7 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
                 || !env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
                         map.env_list_count - 1)) {
             free(name_z);
-            env_map_free(&map);
-            env_map_init(&map);
+            env_map_fail(&map);
             return map;
         }
     }
@@ -409,14 +419,17 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
         dinit_string_view_t name = env_find_var_name(var);
         char *name_z = malloc(name.len + 1);
         if (name_z == nullptr) {
-            env_map_free(&map);
-            env_map_init(&map);
+            env_map_fail(&map);
             return map;
         }
         memcpy(name_z, name.s, name.len);
         name_z[name.len] = '\0';
-        ssize_t idx = env_map_ensure_table(&map)
-                ? env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name_z) : -1;
+        if (!env_map_ensure_table(&map)) {
+            free(name_z);
+            env_map_fail(&map);
+            return map;
+        }
+        ssize_t idx = env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name_z);
         if (idx >= 0) {
             map.env_list[idx] = var;
             free(name_z);
@@ -424,16 +437,14 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
         else {
             if (!env_map_append(&map, var)) {
                 free(name_z);
-                env_map_free(&map);
-                env_map_init(&map);
+                env_map_fail(&map);
                 return map;
             }
             if (!env_map_ensure_table(&map)
                     || !env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
                             map.env_list_count - 1)) {
                 free(name_z);
-                env_map_free(&map);
-                env_map_init(&map);
+                env_map_fail(&map);
                 return map;
             }
         }
@@ -448,78 +459,48 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
     env_map_init(&map);
 
     env_map_t parent_map = environment_build(parent_env);
+    if (env_map_failed(&parent_map)) {
+        /* Without the parent's entries this is not "the parent environment plus overrides", it
+         * is a different environment. */
+        env_map_free(&parent_map);
+        env_map_fail(&map);
+        return map;
+    }
 
-    /* Start with parent map entries. */
+    /* Start with parent map entries, skipping the names this environment explicitly undefined.
+     * The skip is a name lookup in a set (no allocation) done while copying, not a removal
+     * afterwards: a removal needs the index, and a missing index used to make every excluded
+     * variable look "not present", so a variable the description explicitly removed from the
+     * child environment came back. A variable marked "do not pass" must never appear in the
+     * result, whatever allocation failed. */
     for (size_t i = 0; i < parent_map.env_list_count; i++) {
-        if (!env_map_append(&map, parent_map.env_list[i])) {
-            env_map_free(&parent_map);
-            env_map_free(&map);
-            env_map_init(&map);
-            return map;
-        }
         const char *var = parent_map.env_list[i];
         dinit_string_view_t name = env_find_var_name(var);
+        if (dinit_hashset_contains_sv(&env->undefine, &name)) continue;
+
+        if (!env_map_append(&map, var)) {
+            env_map_free(&parent_map);
+            env_map_fail(&map);
+            return map;
+        }
         char *name_z = malloc(name.len + 1);
         if (name_z == nullptr) {
             env_map_free(&parent_map);
-            env_map_free(&map);
-            env_map_init(&map);
+            env_map_fail(&map);
             return map;
         }
         memcpy(name_z, name.s, name.len);
         name_z[name.len] = '\0';
-        if (!env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
-                map.env_list_count - 1)) {
+        if (!env_map_ensure_table(&map)
+                || !env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
+                        map.env_list_count - 1)) {
             free(name_z);
             env_map_free(&parent_map);
-            env_map_free(&map);
-            env_map_init(&map);
+            env_map_fail(&map);
             return map;
         }
     }
     env_map_free(&parent_map);
-
-    /* Apply undefine entries. */
-    /* The index may be missing if env_map_init() could not allocate it and the parent
-     * contributed nothing; retry once, and if it still fails the lookups below degrade to "not
-     * indexed" instead of dereferencing a null table (issue #2). */
-    env_map_ensure_table(&map);
-    dinit_hashset_t *undef = (dinit_hashset_t *)&env->undefine;
-    for (size_t i = 0; i < undef->bucket_count; i++) {
-        if (!undef->buckets[i].occupied) continue;
-        const char *name = undef->buckets[i].key;
-        ssize_t idx = env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name);
-        if (idx >= 0) {
-            /* Remove by swapping with last. */
-            size_t uidx = (size_t)idx;
-            map.env_list[uidx] = map.env_list[--map.env_list_count];
-            map.env_list[map.env_list_count] = nullptr;
-            /* Rebuild table is easiest. */
-            env_map_table_free((env_map_table_t *)map.var_map_opaque);
-            env_map_table_t *t = (env_map_table_t *)map.var_map_opaque;
-            t->buckets = nullptr;
-            t->bucket_count = 0;
-            t->size = 0;
-            for (size_t j = 0; j < map.env_list_count; j++) {
-                const char *var = map.env_list[j];
-                dinit_string_view_t n = env_find_var_name(var);
-                char *nz = malloc(n.len + 1);
-                if (nz == nullptr) {
-                    env_map_free(&map);
-                    env_map_init(&map);
-                    return map;
-                }
-                memcpy(nz, n.s, n.len);
-                nz[n.len] = '\0';
-                if (!env_map_table_insert(t, nz, j)) {
-                    free(nz);
-                    env_map_free(&map);
-                    env_map_init(&map);
-                    return map;
-                }
-            }
-        }
-    }
 
     /* Apply set_vars overrides. */
     dinit_hashset_t *set = (dinit_hashset_t *)&env->set_vars;
@@ -529,12 +510,16 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
         dinit_string_view_t name = env_find_var_name(var);
         char *name_z = malloc(name.len + 1);
         if (name_z == nullptr) {
-            env_map_free(&map);
-            env_map_init(&map);
+            env_map_fail(&map);
             return map;
         }
         memcpy(name_z, name.s, name.len);
         name_z[name.len] = '\0';
+        if (!env_map_ensure_table(&map)) {
+            free(name_z);
+            env_map_fail(&map);
+            return map;
+        }
         ssize_t idx = env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name_z);
         if (idx >= 0) {
             map.env_list[idx] = var;
@@ -543,15 +528,13 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
         else {
             if (!env_map_append(&map, var)) {
                 free(name_z);
-                env_map_free(&map);
-                env_map_init(&map);
+                env_map_fail(&map);
                 return map;
             }
             if (!env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
                     map.env_list_count - 1)) {
                 free(name_z);
-                env_map_free(&map);
-                env_map_init(&map);
+                env_map_fail(&map);
                 return map;
             }
         }

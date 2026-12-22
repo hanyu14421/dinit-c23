@@ -53,6 +53,14 @@ static long (*shim_count)(void);
 static void (*shim_trace)(int);
 static void (*shim_arm2)(long, long);
 
+/* Name-only comparison ("PUNDEF" matches "PUNDEF=x"). */
+static bool env_name_is(const char *var, const char *name)
+{
+    dinit_string_view_t n = env_find_var_name(var);
+    size_t len = strlen(name);
+    return n.len == len && memcmp(n.s, name, len) == 0;
+}
+
 /* One scenario: an environment whose parent contributes nothing, with entries in `undefine`
  * and/or `set_vars`. `parent_has_vars` adds one inherited variable so the parent copy loop does
  * run (that path already checked insertion and bailed out).
@@ -76,9 +84,13 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
          * through the parent object's own set_vars. */
         setenv("PINHERIT", "from-parent", 1);
     }
+    /* An undefine that fails keeps the variable (that is the documented behaviour), so only
+     * the ones that reported success can be expected to stay out of the result. */
+    bool undef_pundef_ok = true;
+    bool undef_pinherit_ok = true;
     if (with_undefine) {
-        environment_undefine_var(&env, "PUNDEF", false);
-        environment_undefine_var(&env, "PINHERIT", false);
+        undef_pundef_ok = environment_undefine_var(&env, "PUNDEF", false);
+        undef_pinherit_ok = environment_undefine_var(&env, "PINHERIT", false);
     }
     if (with_set_vars) {
         environment_set_var(&env, "PSET=from-set", false);
@@ -87,6 +99,16 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
 
     env_map_t map = environment_build_from_parent(&env, &parent);
     if (build_allocs != NULL) *build_allocs = shim_count != NULL ? shim_count() : 0;
+    /* A build that reports failure must not hand back a partial environment: callers exec with
+     * whatever is in the list. */
+    if (env_map_failed(&map)) {
+        CHECK(map.env_list_count == 0, "a failed build left %zu entries behind",
+                map.env_list_count);
+        env_map_free(&map);
+        environment_free(&env);
+        environment_free(&parent);
+        return 0;   /* "could not build" is an acceptable outcome; a wrong build is not */
+    }
     /* Stop injecting before looking at the result: env_map_lookup() allocates a name buffer, and
      * an armed shim that has not fired yet (because a disabled branch skipped its allocation)
      * would fail that allocation and make the map look inconsistent when it is not. */
@@ -96,6 +118,30 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
      * that env_list holds must be findable, otherwise a later set/remove would append a second
      * copy of the same name and lookups would disagree with the list. */
     int bad = 0;
+
+    /* A variable the description explicitly marked "undefined" must never reach the child
+     * environment, whatever allocation failed on the way. Checking the list (not the index)
+     * keeps this independent of the index being available at all. */
+    {
+        for (size_t i = 0; i < map.env_list_count; i++) {
+            if ((undef_pundef_ok && env_name_is(map.env_list[i], "PUNDEF"))
+                    || (undef_pinherit_ok && env_name_is(map.env_list[i], "PINHERIT"))) {
+                bad = 1;
+                if (verbose) {
+                    printf("  leaked: undefined variable \"%s\" is in the built environment\n",
+                            map.env_list[i]);
+                }
+                break;
+            }
+        }
+    }
+    if (bad) {
+        env_map_free(&map);
+        environment_free(&env);
+        environment_free(&parent);
+        return -1;
+    }
+
     for (size_t i = 0; i < map.env_list_count; i++) {
         const char *var = map.env_list[i];
         dinit_string_view_t name = env_find_var_name(var);
@@ -241,6 +287,43 @@ static void probe_atomic(long arm)
     }
 }
 
+/* environment_build() -- the path behind the settings environment and behind the parent map --
+ * has its own copy of the inheritance rules. A variable the description explicitly undefined must
+ * not be inherited there either, and no allocation failure may resurrect it. */
+static void probe_build_direct(long arm)
+{
+    clearenv();
+    setenv("PDIRECT", "from-parent", 1);
+
+    environment_t env;
+    environment_init(&env);
+    env.keep_parent_env = true;
+    CHECK(environment_undefine_var(&env, "PDIRECT", false),
+            "arm=%ld: recording an undefine must succeed before the build", arm);
+
+    shim_arm(arm);
+    env_map_t map = environment_build(&env);
+    shim_disarm();
+
+    if (env_map_failed(&map)) {
+        CHECK(map.env_list_count == 0, "arm=%ld: a failed build left %zu entries behind", arm,
+                map.env_list_count);
+    }
+    else {
+        for (size_t i = 0; i < map.env_list_count; i++) {
+            CHECK(!env_name_is(map.env_list[i], "PDIRECT"),
+                    "arm=%ld: undefined variable \"%s\" reached the built environment", arm,
+                    map.env_list[i]);
+            dinit_string_view_t n = env_find_var_name(map.env_list[i]);
+            CHECK(env_map_lookup(&map, &n) != nullptr,
+                    "arm=%ld: entry \"%s\" is listed but not indexed", arm, map.env_list[i]);
+        }
+    }
+    env_map_free(&map);
+    environment_free(&env);
+    unsetenv("PDIRECT");
+}
+
 struct scenario {
     const char *name;
     bool undefine;
@@ -290,6 +373,7 @@ int main(int argc, char **argv)
     for (long arm = 1; arm <= 8; arm++) {
         probe_set_var(arm);
         probe_atomic(arm);
+        probe_build_direct(arm);
     }
 
     long total = 0;

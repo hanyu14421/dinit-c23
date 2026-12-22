@@ -721,6 +721,10 @@ int main(int argc, char **argv)
 
     /* Resolve $VAR references the same way the daemon would: against its environment. */
     check_envmap = environment_build(&main_env);
+    if (env_map_failed(&check_envmap)) {
+        fprintf(stderr, "dinit-check: out of memory building the environment\n");
+        return 1;
+    }
 
     load_set_report_hook(report_parser_problem, nullptr);
 

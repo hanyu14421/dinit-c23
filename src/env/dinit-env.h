@@ -39,6 +39,10 @@ typedef struct env_map {
     const char **env_list;        /* nullptr-terminated */
     size_t env_list_count;        /* excluding final nullptr */
     size_t env_list_capacity;
+    /* Set when the map could not be built completely. A failed map is empty, and callers must
+     * treat it as an error: handing a service a partial environment silently changes what it
+     * runs with, and an excluded variable could reappear. */
+    bool failed;
     /* name -> index mapping is intentionally omitted from the header; the implementation keeps an
      * internal hash table. */
     void *var_map_opaque;
@@ -117,6 +121,9 @@ static inline void environment_notify_listeners(environment_t *env, const char *
  *
  * Assumes the real environment is the parent (see keep_parent_env / import_from_parent). */
 bool environment_get(const environment_t *env, const char *name, char **out);
+
+/* Did the build fail (as opposed to producing a legitimately empty environment)? */
+bool env_map_failed(const env_map_t *map);
 
 env_map_t environment_build_excluding(const environment_t *env, const dinit_hashset_t *exclude);
 

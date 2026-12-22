@@ -1,0 +1,108 @@
+# 失败语义契约（Failure Contract）
+
+这份文档是 C++ → C 移植第四层（"系统性验证与收敛"）的产物。它不描述功能，只描述**失败**：
+每个可能失败的操作，在哪一步可以失败、失败怎么传播出去、谁负责释放、失败之后系统处于什么状态、
+以及哪条测试在守它。
+
+用途是**可核对**：评审和后续维护者不必读代码就能判断"这个改动有没有破坏契约"。任何一条被改动，
+要么对应的测试变红，要么必须同时修改本文并写清为什么允许例外。
+
+## 一、全局规则
+
+- **R1 先分配、后提交**。可能失败的分配全部发生在状态修改之前；提交阶段（哈希插入、列表追加）
+  依赖前面已完成的 reserve，因此"提交失败"不得成为修改了一半的理由。
+- **R2 失败必须可见**。返回 `bool` 或带 `failed` 标志的结构；不允许"失败但返回成功"，
+  也不允许"失败但静默降级"。调用方必须检查 —— 这条比返回值类型更重要：
+  第 24 轮之前 `environment_set_var()` 已经是 `bool`，但没人检查返回值。
+- **R3 不交半成品**。构建类函数失败时结果为空，而不是"能用的部分"。判断标准是：**调用方能否
+  不读源码就知道这份结果不完整**。做不到就必须整体失败。
+- **R4 失败 ⇒ 旧状态不变**。修改类操作失败后，变量/集合/记录保持调用前的样子，不出现
+  "既不是新值也没有旧值"。
+- **R5 资源归属单一**。每个指针只有一个所有者；移交所有权必须写在函数注释里
+  （`env_list` 归 `env_map_t`、`dinit_string` 归调用方、FD 归 `base_process_service`）。
+- **R6 OOM 不是特例**。所有分配都假设会失败；测试用 `libfailalloc.so` 逐个分配点注入，
+  而不是只测"内存充足"的路径。
+
+## 二、逐操作契约
+
+### 1. 环境构建（`src/env/dinit-env.c`）
+
+| 操作 | 失败条件 | 传播 | 资源 | 失败后状态 | 覆盖 |
+|---|---|---|---|---|---|
+| `environment_build()` / `_excluding()` / `_from_parent()` | 列表追加、名字 `malloc`、索引 `env_map_ensure_table()`、索引插入、父 map 构建 | 置 `env_map_t.failed`（`env_map_fail()` 清空并置位），返回空 map | map 自持 `env_list` + 索引表，`failed` 时不保留任何条目 | 空环境 + `failed`；调用方必须丢弃 | `env-oom-tests` 224 注入点 / 375 checks；`probe_build_direct()` |
+| `env_map_ensure_table()` | 表结构或 buckets `malloc` | 返回值 false | 表归 map | 表不变（可能仍为 NULL） | 同上（含相邻双点注入） |
+| `env_map_lookup()` | 查名缓冲 `malloc` | 返回 NULL（与"未定义"同形，但调用方都在构建成功之后使用） | 缓冲即用即释 | 无副作用 | 同上 |
+| `dinit_hashset_reserve()` | 扩容分配 | 返回值 false，**不扩容、不写输出** | 集合旧 buckets 保留 | 集合原样 | `probe_atomic()`、`case_add_service_oom()` |
+
+关键不变量：**"哪些变量该出现"只由集合成员关系决定，与索引是否可用无关**。被 undefine 的名字
+在拷贝父条目时按名跳过（纯查找，不分配）；不再有"先整份拷贝、再靠索引逐条删"的第二步。
+
+### 2. 环境修改（同文件）
+
+| 操作 | 失败条件 | 传播 | 失败后状态 | 覆盖 |
+|---|---|---|---|---|
+| `environment_set_var()` / `set_var_join()` | reserve、`malloc(name)`、`strdup(copy)` | 返回 false | 旧值、旧标记全部原样（提交阶段不可能失败） | `probe_set_var()`、`probe_atomic()` |
+| `environment_import_parent_var()` | reserve + `strdup` | 返回 false | 仍是原来的自己值 | `probe_atomic()` 第 3 段 |
+| `environment_undefine_var()` | reserve + `strdup`（仅 `keep_parent_env` 时） | 返回 false | 变量仍在（**不会**变成"继承"） | `probe_atomic()` 第 2 段 |
+| `environment_merge_from()` | 逐条 `set_var` | 返回 false | 已合并的条目保留（**整体非原子**，见第五节） | 无专门注入 |
+
+### 3. 服务加载（`src/service/load-service.c`）
+
+| 操作 | 失败条件 | 传播 | 失败后状态 | 覆盖 |
+|---|---|---|---|---|
+| `daemon_settings_init()` | `environment_build()` 失败 | 返回 false → 三个调用点各自 `report_service_error` + 拒绝加载 | settings 内部 map 已释放 | `load-tests`、`oom-tests` |
+| env-file 分支重建 | `environment_build_from_parent()` 失败 | `report_service_error` + `goto cleanup` | 服务记录销毁，不加载 | `env-file-tests`、`env-oom-tests` |
+| pre-pass 后的重建 | 同上 | `report_service_error`（计入 `load_description_errors` → 加载失败） | 描述被视为有错 | 同上 |
+| `dinit-check` 两遍解析 | 同上 | 返回 `CHECK_LOAD_READ_ERROR`（退出码 1） | settings 释放、`argval` 释放 | `check-tests` |
+| `service_set_add_service()` | 集合扩容/插入 | 返回 false → 销毁记录并 `return nullptr` | 不注册半个服务 | `oom-tests` `case_add_service_oom()` |
+| 描述解析（`read_setting_value()` 等） | 字符串追加 | 记 `oom:` 解析错误 → 服务不加载 | 描述文件不产生半套设置 | `load-tests`、`oom-tests` |
+| `dio_istream_get_line()` | 行缓冲追加 | 置 `is->string_failed` → 上层识别为**错误**（不是 EOF） | 输入栈失败，不返回截断内容 | `oom-tests`（第 24 轮由注入点位移暴露） |
+
+### 4. 进程与事件（`src/service/proc-service.c`、`src/core/`）
+
+| 操作 | 失败条件 | 传播 | 失败后状态 | 覆盖 |
+|---|---|---|---|---|
+| 启动阶段读环境 | `environment_build_from_parent()` 失败 | `goto failure_out`，stage 记为 `ES_READ_ENV_FILE` | 服务进入失败流程，不 exec | `proctests --oom` |
+| `proc_timer_arm_rel()` | `timerfd_create` / 定时器注册 | 返回 false；stop 超时场景下**直接 SIGKILL** | 不留"等一个永远不来的定时器" | `proctests`、`system-timer-tests` |
+| `dinit_grow_capacity()` / `_to()` / `dinit_checked_add()` | 扩容或加法溢出 | 返回 false，**不写输出参数** | 容器与容量原样 | `oom-tests`（32 处统一后） |
+| `dvec_resize()` | 上述 helper | 返回 false | 向量长度不变 | `event-loop-tests`、`oom-tests` |
+
+### 5. 控制协议与工具（`src/control/control.c`、`src/tools/`）
+
+| 操作 | 失败条件 | 传播 | 失败后状态 | 覆盖 |
+|---|---|---|---|---|
+| QUERYENV 构建环境 | `environment_build()` 失败 | `control_conn_do_oom_close()` + `return false` | 连接关闭，不发残缺环境 | `cptests`（协议层）、`env-oom-tests` |
+| SETENV 修改全局环境 | 五个 env 函数之一失败 | 回 `CERR_OOM` 之类的失败包，**不改** `main_env` | 守护进程环境原样 | `cptests`、`probe_atomic()` |
+| `dinitctl` 协议读取 | 字符串追加失败 | `CERR_CSTR` + `EXIT_FAILURE` | 进程退出，不打印半行结果 | `dinitctl-enable-tests`、`oom-tests` |
+| `dinit-check` 环境构建 | 同上 | 打印错误、返回 1 | 不产出"看似完整"的报告 | `check-tests` |
+
+## 三、故意偏离上游的三处
+
+这三处**不是**移植遗漏，是刻意选择，改回去之前请先读理由：
+
+1. **`proc_timer_arm_rel()` 失败 = 立即 SIGKILL**。上游在定时器立不起来时继续等（等于无限等待）。
+   我们选择"确定地杀掉"，因为"等一个永远不会触发的超时"会让停止流程永久挂住。
+   见第 168 条与 §4 相关条目。
+2. **环境构建失败 = 拒绝加载服务**。上游抛 `service_load_exc` 终止加载；我们早期版本选择
+   "索引降级、列表照用"，第 25 轮证明那会让 undefine 的变量泄漏，因此改为显式失败。
+3. **`dio_istream_get_line()` 分配失败不当作 EOF**。上游用异常，移植时若把它当 EOF，
+   "描述文件截断一半"会变成"加载成功但少了一半设置" —— 静默的错误语义。
+
+## 四、变更流程
+
+1. 改任何可能失败的路径 → 先确认它在本文哪一行。
+2. 加了新的失败分支 → 必须有测试能变红（`oom-tests` / `env-oom-tests` / `proctests --oom`
+   / 脚本测试之一），并在本文补一行。
+3. 做了变异验证（把修复改回去）→ 记录"哪几条断言红"，写进 `CONVERSION-REPORT.md`。
+4. 如果这条例外必须保留 → 写进第三节，并给出为什么"正确性 > 与上游一致"。
+
+## 五、尚未纳入契约的部分（诚实清单）
+
+- `environment_merge_from()` 整体非原子：逐条 `set_var`，中途失败会保留已合并的条目。
+  三个调用方失败后都会销毁整条服务记录，对外无可观察影响，所以暂不引入整体回滚。
+- `read_string_from_buffer()`（`dinitctl.c`）仍把 `ha_string_cstr()` 的内部指针交出去，
+  string 本体泄漏（第 24 轮只补了失败分支）。属于所有权模型问题，不影响正确性。
+- 真实 `fork` + `exec` 的子进程侧没有注入覆盖（假 fork 下子进程分支不执行）。
+- 控制协议的在线 reload 没有注入器（逐字节协议测试，没有分配失败注入）。
+- ASan 下测试侧既有泄漏（`proctests` / `load-tests` / `cptests` / `iostream`）未清理，
+  它们会掩盖同量级的产品侧小泄漏。

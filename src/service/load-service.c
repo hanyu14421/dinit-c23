@@ -1888,6 +1888,9 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     dvec_init(&s->rlimits, sizeof(service_rlimits_t));
     environment_init(&s->settings_env);
     s->settings_envmap = environment_build(&main_env);
+    /* The settings environment is the base every substitution is resolved against; a failed
+     * build would silently resolve against nothing. */
+    if (env_map_failed(&s->settings_envmap)) return false;
     return true;
 }
 
@@ -2346,6 +2349,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             if (!s->env_only_pass) {
                 env_map_free(&s->settings_envmap);
                 s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);
+                if (env_map_failed(&s->settings_envmap)) {
+                    report_service_error(service_name, "out of memory building the environment");
+                    goto cleanup;
+                }
             }
         }
         else {
@@ -4120,6 +4127,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     /* ... then rebuild the mapping and parse the file for real. */
     env_map_free(&settings.settings_envmap);
     settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
+    if (env_map_failed(&settings.settings_envmap)) {
+        report_service_error(name, "out of memory building the environment");
+    }
 
     dio_istream_t stream2;
     dio_istream_init(&stream2);
@@ -4848,6 +4858,12 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
 
     env_map_free(&settings.settings_envmap);
     settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
+    if (env_map_failed(&settings.settings_envmap)) {
+        report_service_error(fullname, "out of memory building the environment");
+        daemon_settings_free(&settings);
+        free(argval);
+        return CHECK_LOAD_READ_ERROR;
+    }
 
     /* Second pass: the real parse, reporting every problem as it is found. */
     dio_istream_t stream2;

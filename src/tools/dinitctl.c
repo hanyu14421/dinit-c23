@@ -2591,6 +2591,10 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         }
     }
     env_map_t ctl_envmap = environment_build(&ctl_env);
+    if (env_map_failed(&ctl_envmap)) {
+        CERR_CSTR("dinitctl: out of memory building the environment\n");
+        return EXIT_FAILURE;
+    }
 
     /* Online the daemon decides which record is meant and where its description file came
      * from; offline the local service directories are all there is. Loading first also means a

@@ -2187,6 +2187,11 @@ static bool process_getallenv(control_conn_t *conn)
     cpbuffer_consume(&conn->rbuf, pkt_size);
 
     env_map_t env = environment_build(&main_env);
+    if (env_map_failed(&env)) {
+        env_map_free(&env);
+        control_conn_do_oom_close(conn);
+        return false;
+    }
     size_t data_size = 0;
     for (const char **p = env.env_list; p != nullptr && *p != nullptr; p++) {
         data_size += strlen(*p) + 1;

@@ -1916,6 +1916,9 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
     err.stage = ES_READ_ENV_FILE;
     proc_env_map = environment_build_from_parent(&bps->base.service_env, &main_env);
+    /* A failed build is not an empty environment: exec'ing with it would drop the service's
+     * whole configured environment (or, worse, keep a variable it excluded). */
+    if (env_map_failed(&proc_env_map)) goto failure_out;
 
     if (working_dir != nullptr && working_dir[0] != '\0') {
         err.stage = ES_CHDIR;

@@ -324,14 +324,19 @@ meson test -C build event-loop-tests
 LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/env-oom-tests [-v] [--trace] [--arm N]
 ```
 
-`environment_build_from_parent()` 的两条缺陷都只在分配失败时出现：`env_map_init()` 分配索引且无法
-报告失败，所以一个 map 可以带着 `var_map_opaque == NULL` 存在（父环境没有条目时拷贝循环一次
-insert 都不会调用，于是也不会提前返回）；而 `set_vars` 的插入曾经忽略返回值，可能留下"列表里有、
-索引里没有"的条目。
+构建路径的失败语义：**要么给出完整环境，要么明确失败**，绝不交半成品。`env_map_t` 带 `failed`
+标志（`env_map_failed()`），任何一步失败都会清空列表并置位，调用方必须检查。
 
 四个场景（只 undefine / 只 set_vars / 两者 / 两者且父环境有条目），每个都扫全部单点注入和
-相邻双点注入，共 **232 个注入点**（**304 checks**）。每个注入点断言两件事：构建返回（不崩），以及 `env_list` 里的
-每个条目都能按名查到（列表与索引不脱节）。
+相邻双点注入，共 **224 个注入点**（**375 checks**）。每个注入点断言三件事：构建返回（不崩）；
+要么 `failed` 且列表为空、要么 `env_list` 里每个条目都能按名查到（列表与索引不脱节）；被成功
+undefine 的变量**不得出现在结果里** —— 这条按名字扫列表，不经过索引，所以"索引没了就假装变量
+不存在、于是没删"这种缺陷一定会被抓住（删掉拷贝阶段的 undefine 过滤 → 28 条红）。
+
+`probe_build_direct(arm)`（arm = 1..8）单独打 `environment_build()`（即 `build_excluding()` 那条
+路，settings 环境与父 map 都走它）：父环境有 `PDIRECT`、对象里 undefine 它，断言"要么整体失败
+且空、要么不含 `PDIRECT`"。这条路原来有个空块漏掉了 undefine 检查，不需要 OOM 就能泄漏；
+把检查删回空块 → 5 条红。
 
 另有一组 arm = 1..8 的 `probe_atomic()`，断言的是**原子性**：对一个已经存在的变量做
 "覆盖 / undefine / import from parent"，注入后要么是新状态、要么旧值原样，两者都不允许出现

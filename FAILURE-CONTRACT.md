@@ -76,6 +76,34 @@
 | `dinitctl` 协议读取 | 字符串追加失败 | `CERR_CSTR` + `EXIT_FAILURE` | 进程退出，不打印半行结果 | `dinitctl-enable-tests`、`oom-tests` |
 | `dinit-check` 环境构建 | 同上 | 打印错误、返回 1 | 不产出"看似完整"的报告 | `check-tests` |
 
+### 6. 服务记录配置提交（`src/service/service.c`、`load-service.c`）
+
+服务记录上的字符串字段是"服务被配置成什么样"的唯一记录，丢掉一个就等于换了一个服务。
+三个 setter 原来是 `void` + 先 `free` 再 `strdup`，失败既不报告也把旧值弄没了。
+
+| 操作 | 失败条件 | 传播 | 资源 | 失败后状态 | 覆盖 |
+|---|---|---|---|---|---|
+| `service_record_set_socket_details()` | 路径 `strdup` | 返回 false → `create_service_from_settings()` 记 `load_description_errors`、销毁记录、`return nullptr` | 旧路径由 setter 释放，新路径归记录 | 旧的路径与权限/属主全部保留 | `case_record_config_oom()`、`oom-tests` 763 点 |
+| `service_record_set_chain_to()` | `strdup` | 同上（**先**复制，成功才释放 `settings->chain_to_name`） | 同上 | 旧的 chain-to 目标保留 | 同上 |
+| `service_record_set_service_dsc_dir()` | `strdup`；调用方 `path_copy` 分配失败 | 返回 false / 记录加载失败 | `path_copy` 本地释放，记录持有副本 | 旧目录保留 | 同上 |
+| `service_record_init_loading()` | `service_record_init()` 失败（名字分配） | 返回 false，**不置** `is_loading` | 记录由调用方销毁 | 记录仍是"未初始化"，不会被当成加载中 | `case_record_config_oom()` 第 4 段 |
+
+两条顺序约束（本轮由 `oom-tests` 的注入点位移暴露）：
+
+1. **销毁前必须断链**。`load_reload_inner()` 里失败时记录已经进入依赖图（甚至吸收了占位记录），
+   直接 `service_record_destroy()` 会让依赖方持有悬垂 `service_dep_t`。
+   失败路径统一为 `service_record_prepare_for_unload()` → `service_set_remove_service()` →
+   `service_record_destroy_record()`（用 `destroy_record`，否则记录本身泄漏）。
+2. **会失败的配置提交要放在建链接之前**。记录目录（`service-dsc-dir`）的复制现在发生在
+   consumer-of 链接与占位记录吸收之前，所以失败时记录还是"干净的"，销毁不需要还原任何关系。
+
+已核实无需改动（否则会重复做同一件事）：`base_process_service_set_env_file()` 与
+`process_service_set_utmp_id()/set_utmp_line()` 已经用 `setup_incomplete` 拒绝启动；
+`process_service_line()` 里所有 settings 字段的 `strdup` 都走 `report_oom_in_description()`；
+`control_conn_environ_event()` 分配失败直接 `control_conn_do_oom_close()`；
+`service_record_get_dependents()` / `service_set_list_services()` 失败返回空快照（查询接口，
+"没有依赖/没有服务"是可观察的空结果，不是半成品）。
+
 ## 三、故意偏离上游的三处
 
 这三处**不是**移植遗漏，是刻意选择，改回去之前请先读理由：

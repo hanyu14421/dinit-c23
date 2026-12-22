@@ -463,7 +463,7 @@ void base_process_service_run_child_proc(base_process_service_t *svc, const run_
  * Most complex methods are declared here and implemented in service.c. */
 bool service_record_init(service_record_t *svc, service_set_t *set, const char *name);
 void service_set_state(service_record_t *svc, service_state_t new_state);
-void service_record_init_loading(service_record_t *svc, service_set_t *set, const char *name);
+bool service_record_init_loading(service_record_t *svc, service_set_t *set, const char *name);
 /* Initialise a record and add its preliminary dependencies. Returns false if the record could
  * not be set up (allocation failure) -- in that case any dependencies already added have been
  * removed again and the caller must destroy/free the record. It used to return void, which meant
@@ -482,16 +482,16 @@ void service_record_acquired_console(service_record_t *svc);
 service_state_t service_record_get_target_state(const service_record_t *svc);
 pid_t service_record_get_pid(service_record_t *svc);
 bool service_record_is_marked_active(service_record_t *svc);
-void service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_dir);
+bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_dir);
 const char *service_record_get_service_dsc_dir(service_record_t *svc);
 void service_record_set_environment(service_record_t *svc, const environment_t *env);
 void service_record_set_auto_restart(service_record_t *svc, auto_restart_mode_t auto_restart);
 void service_record_set_smooth_recovery(service_record_t *svc, bool smooth_recovery);
 void service_record_set_flags(service_record_t *svc, const service_flags_t *flags);
 service_flags_t service_record_get_flags(service_record_t *svc);
-void service_record_set_socket_details(service_record_t *svc, const char *socket_path,
+bool service_record_set_socket_details(service_record_t *svc, const char *socket_path,
         int socket_perms, uid_t socket_uid, gid_t socket_gid);
-void service_record_set_chain_to(service_record_t *svc, const char *chain_to);
+bool service_record_set_chain_to(service_record_t *svc, const char *chain_to);
 void service_record_set_log_consumer(service_record_t *svc, process_service_t *consumer);
 process_service_t *service_record_get_log_consumer(service_record_t *svc);
 void service_record_set_failure_conditions(service_record_t *svc, failure_conditions_t conditions);

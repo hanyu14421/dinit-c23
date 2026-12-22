@@ -1886,6 +1886,47 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     这份文档的用途是**评审可核对**：以后任何一次改动若破坏了其中一条，要么测试红，要么必须同时
     改文档说明为什么允许例外。
 
+171. **服务记录的字符串配置仍是"先释放、再分配、失败不报"**。第 169 条把环境构建的失败通道打通了，
+    评审接着指出同一类问题的另一块**没有覆盖到**：`service_record` 上的配置字段。
+    - `service_record_set_socket_details()`：`free(svc->socket_path)` 之后才 `strdup`，返回值是
+      void。OOM 时服务**配置了 `socket-listen` 却没有 socket 路径**，记录照样加载、照样启动 ——
+      它会在别处（或根本不）创建 socket。权限、属主也在同一次调用里被改掉了，没有事务性。
+    - `service_record_set_chain_to()`：同样的顺序，失败后 `start_on_completion` 变成 NULL。
+      调用方 `create_service_from_settings()` 紧接着还 `free(settings->chain_to_name)`，
+      原始配置串也丢了 —— `chain-to` 要求的"随另一个服务启动"直接消失，加载不失败。
+    - `service_record_set_service_dsc_dir()`：同样模式；`load_reload_inner()` 里连 `path_copy`
+      的 `malloc` 失败也只是"跳过设置"，记录看起来像没有描述文件。
+    - `service_record_init_loading()`：调用 `service_record_init()`（第 21 轮已改 bool）却不看
+      返回值，名字分配失败也会把记录标成 `is_loading`（该标志会抑制 reload 并改变控制协议报告）。
+      这个接口当前没有调用点，属于潜在缺陷（评审也这样定性）。
+    修法（把第 24 轮的"先分配、后提交"推广到记录层）：
+    - 三个 setter 改 `bool`：先 `strdup` 副本，成功后才 `free` 旧值并提交；失败时旧路径、旧权限、
+      旧属主、旧 chain-to、旧目录**全部原样**。
+    - 调用方检查：`create_service_from_settings()` 的 socket / chain-to 两处失败 →
+      `load_description_errors++` + `load_error_was_dep = true` + 销毁记录 + `return nullptr`
+      （上游是 `std::string` 赋值抛异常，加载失败，方向一致）；`load_reload_inner()` 的
+      描述目录两处失败（`path_copy` 分配失败 / 复制失败）→ 记录加载失败。
+    - `service_record_init_loading()` 改 `bool`，init 失败即返回 false 且**不置位** `is_loading`。
+    改这段时被自己的注入测试抓出两个顺序问题（都是真实的悬垂风险，不是测试较真）：
+    - **失败销毁前必须断链**：`load_reload_inner()` 失败时记录已经进图（甚至吸收了占位记录），
+      直接 `service_record_destroy()` 让依赖方保留悬垂 `service_dep_t`，`oom-tests` 在
+      `dep_depth_updater_add_potential_update()` 里段错误（arm=424）。改为
+      `service_record_prepare_for_unload()` → `service_set_remove_service()` →
+      `service_record_destroy_record()`（用后者，否则记录本身泄漏）。
+    - **会失败的配置提交要放在建链接之前**：描述目录的复制移到 consumer-of 链接与占位记录吸收
+      之前，失败时记录还是干净的，销毁无需还原关系（否则 `log_consumer` 一端悬垂，arm=760/761
+      在测试的 `check_graph()` 里崩）。
+    测试：
+    - 新增 `case_record_config_oom()`（`oom-tests`，`main` 里随 `case_add_service_oom()` 一起跑）：
+      对三个 setter 各"先设旧值 → 注入一次分配失败 → 断言要么新值完整提交、要么旧值原样，
+      且注入撤销后重试必须成功"；第四段断言 `init_loading()` 在名字分配失败时返回 false 且
+      `is_loading` 保持 false。
+    - `oom-tests` 763 个注入点全部通过（0 不一致、0 崩溃）。注入点数不变是正常的：这轮修的是
+      "分配失败后怎么处理"，不改变分配次数；变化是那 763 个点里原本被吞掉的失败现在会让加载失败，
+      任何一步留下悬垂链接都会在 `check_graph()` / 依赖深度更新里暴露。
+    - 变异：把 `set_chain_to()` 改回"先 free 再 strdup 且永远返回 true" → 两条红
+      （`a committed chain-to is "(null)"`）；恢复后全绿。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2005,6 +2046,8 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 > `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` 不在扫描内）、
 > `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` **224 个注入点 / 375 checks**。
+> 第 26 轮另加 `oom-tests` 的 `case_record_config_oom()`（服务记录三个 setter + `init_loading`
+> 的失败契约，不占扫描点）。
 > `bstrict`（`-Dwerror=true`）15 项全过。
 > 第 25 轮 `env-oom-tests` 的注入点从 232 降到 224：删掉了"undefine 事后删除 + 每次删除重建索引"
 > 那段代码，可失败的分配点本身就少了；断言从"304 checks"增到"375 checks"（新增 undefine 泄漏

@@ -3188,12 +3188,29 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
     rval->failure_conditions = settings->failure_conditions;
 
     if (settings->socket_path != nullptr) {
-        service_record_set_socket_details(rval, settings->socket_path, settings->socket_perms,
-                settings->socket_uid, settings->socket_gid);
+        if (!service_record_set_socket_details(rval, settings->socket_path,
+                settings->socket_perms, settings->socket_uid, settings->socket_gid)) {
+            /* Loading without the socket path would start a service whose 'socket-listen' was
+             * silently dropped. Upstream throws out of the loader here. */
+            log_fmt_unknown(DLOG_ERROR,
+                    "%s: error loading: out of memory copying the socket path", settings->name);
+            load_description_errors++;
+            load_error_was_dep = true;
+            service_record_destroy(rval);
+            return nullptr;
+        }
     }
 
     if (settings->chain_to_name != nullptr) {
-        service_record_set_chain_to(rval, settings->chain_to_name);
+        if (!service_record_set_chain_to(rval, settings->chain_to_name)) {
+            log_fmt_unknown(DLOG_ERROR,
+                    "%s: error loading: out of memory copying the chain-to service name",
+                    settings->name);
+            load_description_errors++;
+            load_error_was_dep = true;
+            service_record_destroy(rval);
+            return nullptr;
+        }
         free(settings->chain_to_name);
         settings->chain_to_name = nullptr;
     }
@@ -4280,6 +4297,68 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 free(argval);
                 return nullptr;
             }
+            /* Record the directory from which the service description was loaded. The path is
+             * stored in absolute form, as upstream does (dinitctl relies on this). Done before
+             * the record is linked into the graph (consumer-of, absorbed placeholder) so that a
+             * failed copy can destroy it without leaving a dangling reference behind. */
+            char *path_copy = nullptr;
+            if (full_path[0] == '/') {
+                path_copy = strdup(full_path);
+            }
+            else {
+                char *cwd = getcwd(nullptr, 0);
+                if (cwd != nullptr) {
+                    size_t need = strlen(cwd) + 1 + strlen(full_path) + 1;
+                    path_copy = malloc(need);
+                    if (path_copy != nullptr) {
+                        snprintf(path_copy, need, "%s/%s", cwd, full_path);
+                    }
+                    free(cwd);
+                }
+            }
+            if (path_copy == nullptr) {
+                path_copy = strdup(full_path);
+            }
+            if (path_copy == nullptr) {
+                /* The directory is what 'dinitctl' shows and what an enable/disable acts on;
+                 * loading without it leaves the record looking like it has no description. */
+                log_fmt_unknown(DLOG_ERROR,
+                        "%s: error loading: out of memory recording the description directory",
+                        name);
+                /* Dependency links were established before this point: destroying the record
+                 * without unlinking it leaves every dependent holding a dangling pointer. */
+                service_record_prepare_for_unload(rval);
+                service_set_remove_service(&sset->base, rval);
+                service_record_destroy_record(rval);
+                load_description_errors++;
+                load_error_was_dep = true;
+                if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                daemon_settings_free(&settings);
+                free(argval);
+                return nullptr;
+            }
+            {
+                char *dir = dirname(path_copy);
+                bool dsc_ok = service_record_set_service_dsc_dir(rval, dir);
+                free(path_copy);
+                if (!dsc_ok) {
+                    log_fmt_unknown(DLOG_ERROR,
+                            "%s: error loading: out of memory copying the description directory",
+                            name);
+                    service_record_prepare_for_unload(rval);
+                    service_set_remove_service(&sset->base, rval);
+                    service_record_destroy_record(rval);
+                    load_description_errors++;
+                    load_error_was_dep = true;
+                    if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                    daemon_settings_free(&settings);
+                    free(argval);
+                    return nullptr;
+                }
+            }
+            /* Remember the description file modification time, so that clients can
+             * tell whether the on-disk description differs from the loaded one. */
+            service_record_set_file_mod_time(rval, get_file_mod_time(full_path));
             /* Connect the "consumer-of" relationship (a process service reads its stdin from
              * the output pipe of the service it consumes). This is not a dependency: the
              * consumed service can be started and stopped independently. */
@@ -4343,34 +4422,6 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 service_record_destroy(absorb_ph);
                 absorb_ph = nullptr;
             }
-            /* Record the directory from which the service description was loaded. The path is
-             * stored in absolute form, as upstream does (dinitctl relies on this). */
-            char *path_copy = nullptr;
-            if (full_path[0] == '/') {
-                path_copy = strdup(full_path);
-            }
-            else {
-                char *cwd = getcwd(nullptr, 0);
-                if (cwd != nullptr) {
-                    size_t need = strlen(cwd) + 1 + strlen(full_path) + 1;
-                    path_copy = malloc(need);
-                    if (path_copy != nullptr) {
-                        snprintf(path_copy, need, "%s/%s", cwd, full_path);
-                    }
-                    free(cwd);
-                }
-            }
-            if (path_copy == nullptr) {
-                path_copy = strdup(full_path);
-            }
-            if (path_copy != nullptr) {
-                char *dir = dirname(path_copy);
-                service_record_set_service_dsc_dir(rval, dir);
-                free(path_copy);
-            }
-            /* Remember the description file modification time, so that clients can
-             * tell whether the on-disk description differs from the loaded one. */
-            service_record_set_file_mod_time(rval, get_file_mod_time(full_path));
         }
         else {
             char *err = take_load_first_error();

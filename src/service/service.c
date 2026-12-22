@@ -403,10 +403,13 @@ void service_set_state(service_record_t *svc, service_state_t new_state)
     svc->service_state = new_state;
 }
 
-void service_record_init_loading(service_record_t *svc, service_set_t *set, const char *name)
+bool service_record_init_loading(service_record_t *svc, service_set_t *set, const char *name)
 {
-    service_record_init(svc, set, name);
+    /* Marking a record that failed to initialise as "loading" is not a cosmetic problem: the
+     * flag suppresses reloads and changes what the control protocol reports. */
+    if (!service_record_init(svc, set, name)) return false;
     svc->is_loading = true;
+    return true;
 }
 
 bool service_record_init_with_deps(service_record_t *svc, service_set_t *set, const char *name,
@@ -497,10 +500,16 @@ bool service_record_is_marked_active(service_record_t *svc)
     return svc->start_explicit;
 }
 
-void service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_dir)
+bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_dir)
 {
+    /* Copy first, commit afterwards: a failed copy must leave the old directory in place,
+     * and the caller has to be able to refuse the load (upstream's std::string assignment
+     * throws, which aborts the load). */
+    char *copy = dsc_dir != nullptr ? strdup(dsc_dir) : nullptr;
+    if (dsc_dir != nullptr && copy == nullptr) return false;
     free((void *)svc->service_dsc_dir);
-    svc->service_dsc_dir = dsc_dir != nullptr ? strdup(dsc_dir) : nullptr;
+    svc->service_dsc_dir = copy;
+    return true;
 }
 
 const char *service_record_get_service_dsc_dir(service_record_t *svc)
@@ -537,20 +546,31 @@ service_flags_t service_record_get_flags(service_record_t *svc)
     return svc->onstart_flags;
 }
 
-void service_record_set_socket_details(service_record_t *svc, const char *socket_path,
+bool service_record_set_socket_details(service_record_t *svc, const char *socket_path,
         int socket_perms, uid_t socket_uid, gid_t socket_gid)
 {
+    /* A service configured with 'socket-listen' but loaded without it would create its socket
+     * somewhere else (or not at all), so the copy failure has to reach the loader. Copy first:
+     * the old path and permissions stay untouched if this fails. */
+    char *copy = socket_path != nullptr ? strdup(socket_path) : nullptr;
+    if (socket_path != nullptr && copy == nullptr) return false;
     free(svc->socket_path);
-    svc->socket_path = socket_path != nullptr ? strdup(socket_path) : nullptr;
+    svc->socket_path = copy;
     svc->socket_perms = socket_perms;
     svc->socket_uid = socket_uid;
     svc->socket_gid = socket_gid;
+    return true;
 }
 
-void service_record_set_chain_to(service_record_t *svc, const char *chain_to)
+bool service_record_set_chain_to(service_record_t *svc, const char *chain_to)
 {
+    /* Losing this string silently changes start behaviour: the "started" event of the chained
+     * service would no longer start this one. Copy first so a failure keeps the old value. */
+    char *copy = chain_to != nullptr ? strdup(chain_to) : nullptr;
+    if (chain_to != nullptr && copy == nullptr) return false;
     free(svc->start_on_completion);
-    svc->start_on_completion = chain_to != nullptr ? strdup(chain_to) : nullptr;
+    svc->start_on_completion = copy;
+    return true;
 }
 
 void service_record_set_log_consumer(service_record_t *svc, process_service_t *consumer)

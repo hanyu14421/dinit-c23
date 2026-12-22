@@ -553,6 +553,116 @@ static void usage(void)
             "oom-tests");
 }
 
+/* Record-level configuration setters. A copy that fails must be reported and must leave the
+ * previously configured value untouched: a service loaded without the 'socket-listen' it asked
+ * for would create its socket somewhere else, and a lost 'chain-to' silently changes when it
+ * starts. Upstream assigns through std::string, which throws out of the loader, so refusing the
+ * load is the faithful behaviour. */
+static void case_record_config_oom(void)
+{
+    service_record_t svc;
+    memset(&svc, 0, sizeof(svc));
+
+    /* socket-listen: the path and its permissions are committed together. */
+    if (!service_record_set_socket_details(&svc, "old.sock", 0600, (uid_t)11, (gid_t)12)) {
+        problem("socket details were refused before any injection");
+    }
+    if (shim_arm != NULL) shim_arm(1);
+    bool ok = service_record_set_socket_details(&svc, "new.sock", 0640, (uid_t)21, (gid_t)22);
+    if (shim_disarm != NULL) shim_disarm();
+    if (ok) {
+        if (svc.socket_path == NULL || strcmp(svc.socket_path, "new.sock") != 0) {
+            problem("a committed socket path is \"%s\"",
+                    svc.socket_path != NULL ? svc.socket_path : "(null)");
+        }
+    }
+    else {
+        if (svc.socket_path == NULL || strcmp(svc.socket_path, "old.sock") != 0) {
+            problem("a failed socket copy destroyed the old path (\"%s\")",
+                    svc.socket_path != NULL ? svc.socket_path : "(null)");
+        }
+        if (svc.socket_perms != 0600 || svc.socket_uid != (uid_t)11
+                || svc.socket_gid != (gid_t)12) {
+            problem("a failed socket copy changed permissions or ownership");
+        }
+        if (!service_record_set_socket_details(&svc, "retry.sock", 0644, 1, 2)) {
+            problem("socket details still failed after the injection was withdrawn");
+        }
+    }
+    free(svc.socket_path);
+    svc.socket_path = NULL;
+
+    /* chain-to */
+    if (!service_record_set_chain_to(&svc, "old-target")) {
+        problem("chain-to was refused before any injection");
+    }
+    if (shim_arm != NULL) shim_arm(1);
+    ok = service_record_set_chain_to(&svc, "new-target");
+    if (shim_disarm != NULL) shim_disarm();
+    if (ok) {
+        if (svc.start_on_completion == NULL || strcmp(svc.start_on_completion, "new-target") != 0) {
+            problem("a committed chain-to is \"%s\"",
+                    svc.start_on_completion != NULL ? svc.start_on_completion : "(null)");
+        }
+    }
+    else {
+        if (svc.start_on_completion == NULL
+                || strcmp(svc.start_on_completion, "old-target") != 0) {
+            problem("a failed chain-to copy lost the old target (\"%s\")",
+                    svc.start_on_completion != NULL ? svc.start_on_completion : "(null)");
+        }
+        if (!service_record_set_chain_to(&svc, "retry-target")) {
+            problem("chain-to still failed after the injection was withdrawn");
+        }
+    }
+    free(svc.start_on_completion);
+    svc.start_on_completion = NULL;
+
+    /* service description directory */
+    if (!service_record_set_service_dsc_dir(&svc, "/old/dir")) {
+        problem("description directory was refused before any injection");
+    }
+    if (shim_arm != NULL) shim_arm(1);
+    ok = service_record_set_service_dsc_dir(&svc, "/new/dir");
+    if (shim_disarm != NULL) shim_disarm();
+    if (ok) {
+        if (svc.service_dsc_dir == NULL || strcmp(svc.service_dsc_dir, "/new/dir") != 0) {
+            problem("a committed description directory is \"%s\"",
+                    svc.service_dsc_dir != NULL ? svc.service_dsc_dir : "(null)");
+        }
+    }
+    else {
+        if (svc.service_dsc_dir == NULL || strcmp(svc.service_dsc_dir, "/old/dir") != 0) {
+            problem("a failed description-directory copy lost the old value (\"%s\")",
+                    svc.service_dsc_dir != NULL ? svc.service_dsc_dir : "(null)");
+        }
+        if (!service_record_set_service_dsc_dir(&svc, "/retry/dir")) {
+            problem("description directory still failed after the injection was withdrawn");
+        }
+    }
+    free((void *)svc.service_dsc_dir);
+    svc.service_dsc_dir = NULL;
+
+    /* init_loading: a record whose name could not be allocated must not be marked as loading
+     * (the flag suppresses reloads and changes what the control protocol reports). */
+    {
+        service_set_t set;
+        memset(&set, 0, sizeof(set));
+        service_record_t fresh;
+        if (shim_arm != NULL) shim_arm(1);
+        bool init_ok = service_record_init_loading(&fresh, &set, "some-service");
+        if (shim_disarm != NULL) shim_disarm();
+        if (init_ok) {
+            problem("init_loading reported success when the name could not be allocated");
+        }
+        else if (fresh.is_loading) {
+            problem("a record whose name could not be allocated is marked as loading");
+        }
+        free(fresh.service_name);
+        environment_free(&fresh.service_env);
+    }
+}
+
 int main(int argc, char **argv)
 {
     long single_arm = -1;
@@ -579,6 +689,7 @@ int main(int argc, char **argv)
     if (trace_shim && shim_trace != NULL) shim_trace(1);
 
     case_add_service_oom();
+    case_record_config_oom();
 
     if (single_arm >= 0) {
         int rc = run_one(single_arm);

@@ -353,6 +353,26 @@ undefine 的变量**不得出现在结果里** —— 这条按名字扫列表�
 lookup。为此 `tests/unit/failalloc.c` 增加了 `failalloc_arm2(a, b)`（第 a 与第 b 个分配点各失败一次），
 `failalloc_arm()` 的行为不变。
 
+## 服务记录配置的失败契约（`oom-tests` 的 `case_record_config_oom`）
+
+```bash
+LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests
+```
+
+服务记录上的配置字段（`socket-listen`、`chain-to`、描述目录）原来是 `void` setter：
+先 `free` 旧值再 `strdup`，失败既不报告也把旧值弄没了。现在三个 setter 返回 `bool` 并且
+先复制后提交，`service_record_init_loading()` 也会在 `service_record_init()` 失败时不置
+`is_loading`。
+
+`case_record_config_oom()` 对每个 setter 做：设旧值 → 注入一次分配失败 → 断言"要么新值完整提交、
+要么旧值原样"（包括 socket 的权限与属主、chain-to 的目标），注入撤销后重试必须成功。
+变异：把 `set_chain_to()` 改回旧顺序 → 红两条。
+
+两条顺序约束也在这里守着：加载失败时记录必须**先断链再销毁**
+（`service_record_prepare_for_unload()` → `service_set_remove_service()` →
+`service_record_destroy_record()`），并且会失败的配置提交要发生在建立 consumer-of 链接与
+吸收占位记录**之前**。破坏任一条都会让 `oom-tests` 在依赖深度更新或 `check_graph()` 里崩。
+
 ## 安装路径一致性
 
 `install-path-tests.sh`（meson `install-path-tests`）检查**软重启路径**：`dinit` 里烧进去的两个

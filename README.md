@@ -146,6 +146,13 @@ disagreed with), and the remaining known differences.
   enforces it in one place instead of inside each case body. A setting added to
   the table cannot be silently unvalidated; `tests/unit/settings-tests.c`
   asserts the column's contents, and flipping one entry to `SV_NONE` fails it.
+- **A process that dies while its service is stopping for a restart counts
+  against `restart-limit-count`.** When a restart is under way and the service is
+  still waiting for a dependent to stop, an unexpected exit used to go straight
+  to `stopped()` and be restarted, so a service that had already exhausted its
+  restart limit got one extra run. The exit is now checked against the limit
+  first: at the limit the service stays stopped. Upstream restarts without
+  checking, so this is a deliberate deviation (a strict improvement).
 - **Dependency depth is the *longest* chain, counting only nesting edges.**
   `MAX_DEP_DEPTH` (32) bounds load recursion, so the deepest branch is what
   matters. Upstream's daemon takes the minimum instead (its own `dinit-check`

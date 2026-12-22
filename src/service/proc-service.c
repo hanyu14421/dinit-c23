@@ -2320,7 +2320,14 @@ void process_service_handle_exit_status(process_service_t *ps)
             }
             else if (service_record_get_target_state(&bps->base) == SS_STARTED
                     && !bps->base.pinned_stopped) {
+                /* We are going down for a restart, but the process died before we signalled
+                 * it: that is an unexpected termination, so it counts against the restart
+                 * limit like any other. check_restart() clears the target state when the limit
+                 * is reached, which makes the stopped() below finish the stop instead of
+                 * restarting. (Upstream restarts here without consulting the limit, so it goes
+                 * one restart beyond restart-limit-count on this path.) */
                 bps->base.stop_reason = SRD_TERMINATED;
+                process_service_check_restart(ps);
                 service_record_stopped(&bps->base);
             }
         }

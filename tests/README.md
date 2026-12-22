@@ -41,7 +41,7 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 
 ```bash
 meson compile -C meson-glibc proctests && ./meson-glibc/proctests
-# 866 checks, 0 failures
+# 887 checks, 0 failures
 ```
 
 按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted
@@ -50,6 +50,12 @@ meson compile -C meson-glibc proctests && ./meson-glibc/proctests
 `proc_restart_limit` 是新增用例：`restart-limit-count = 2` + `restart-limit-interval = 10s`，
 前两次意外退出各重启一次，**第三次直接停在 STOPPED**（不给第四次机会）。这一条把"计数在真正重启
 时加、在检查时不加"钉死——把比较改成 `>` 差一位，整套 proctests 会红 19 条。
+
+`proc_restart_limit_while_stopping` 补的是另一条更容易漏的路径：服务在**重启过程中**
+（`SS_STOPPING` + `waiting_for_deps`，目标仍是 `SS_STARTED`）进程自己先退出。修复前这里直接
+`stopped()` → 自动重启，`restart-limit-count` 被绕过一次；修复后同样先 `check_restart()`。用例
+用白盒把 `restart_interval_count` 顶到上限、`restart_interval_time` 设成"现在"，断言 A 停在
+`SS_STOPPED`、没有再次 fork、无残留 timer。
 
 `proc_notify_start` 额外把 readiness 通知**拆成三段喂进去**（`"ok"` → `" started"` → `"\n"`），
 每段之后都断言仍是 `SS_STARTING`，只有换行到达才转 `SS_STARTED`。上游原本一次喂整行

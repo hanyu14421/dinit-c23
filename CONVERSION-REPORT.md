@@ -1192,6 +1192,27 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      直接 STOPPED）。变异验证：把 `>=` 改成 `>`，整个 proctests 红 19 条（这条限制在重启、
      依赖失败、secondary 失败多条路径上都是承重的）。
 
+119. **"重启中、还在等 dependent 停稳时进程自己死了"这条路径不查 restart limit**（第 13 轮评审，成立；
+     上游同样如此，属于**故意偏离**）。场景：`service_record_restart()`（`force_stop`）让 A 进入
+     `SS_STOPPING`，A 有硬 dependent D 还在跑 → `waiting_for_deps = true`、目标仍是 `SS_STARTED`；
+     此时 A 的进程**在收到停止信号之前**就退出了 → `process_service_handle_exit_status()` 的
+     `SS_STOPPING` + `waiting_for_deps` 分支直接 `stop_reason = TERMINATED; stopped()`，
+     `bring_up()` 走 `start_kind == SVC_START_AUTO_RESTART` 重启。`check_restart()` 在上游只从
+     `handle_unexpected_termination()` 和两处 smooth-recovery 调用，**这条路径不查**，
+     于是已经到达 `restart-limit-count` 的服务会被多重启一次（老进程早已退出，但新进程照样 fork）。
+     评审说"继承了上游已修缺陷"不准确（`798e037` 修的正是这个分支，移植侧与之逐字一致），
+     但"这条路径不查限制"在效果上成立：一次不符合 limit 的重启确实会发生。
+     改法：该分支在 `stopped()` 之前调用 `process_service_check_restart(ps)`——到达上限时它把目标
+     状态清成 `SS_STOPPED`，`stopped()` 于是走"不重启"分支，停止流程正常结束。
+     新用例 `proc_restart_limit_while_stopping`（A = process + `ARM_ALWAYS`、restart-delay 0、
+     count=1/interval 10s；D = process + `DT_REGULAR` 依赖 A；白盒把 `restart_interval_time`
+     设成 `dinit_event_loop->now`、`restart_interval_count = 1`）：修复前 `A` 直接回到
+     `SS_STARTING`、且 fork 了新 pid；修复后 `A` 停在 `SS_STOPPED`、`last_forked_pid` 不变、
+     无残留 timer；被连带 force-stop 的 D 拿到的是 `SRD_DEPRESTART`（"硬依赖在重启"），
+     A 最终不重启并不会改写这个原因，D 按自己的目标状态重启并等 A。变异：删掉这一行 → 该用例
+     3 条断言红（proctests 866 → 887 checks）。
+     **这是对上游的一处刻意改进**，已写进 `README.md` 的 Known differences。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

@@ -1114,6 +1114,77 @@ static void case_proc_restart_limit(void)
     teardown_loop();
 }
 
+/* A service that is stopping and waiting for its dependents to stop, whose process then dies
+ * without having been signalled, is an unexpected termination - so the restart limit applies to
+ * it too. (Upstream only consults the limit from handle_unexpected_termination(); the
+ * waiting-for-dependents branch reaches stopped() directly and restarts one time beyond the
+ * limit. We check it here.) */
+static void case_proc_restart_limit_while_stopping(void)
+{
+    current_case = "proc_restart_limit_while_stopping";
+
+    for (int limited = 0; limited < 2; limited++) {
+        setup_loop();
+
+        service_set_t sset;
+        service_set_init(&sset);
+
+        process_service_t a;
+        make_process_service(&a, &sset, "testproc", "test-command");
+        service_record_set_auto_restart(&a.base.base, ARM_ALWAYS);
+        struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
+        base_process_service_set_restart_delay(&a.base, &zero);
+        struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
+        base_process_service_set_restart_interval(&a.base, &interval, 1);
+
+        process_service_t d;
+        make_process_service(&d, &sset, "testproc2", "test-command-2");
+        service_record_add_dep(&d.base.base, &a.base.base, DT_REGULAR);
+
+        start(&sset, &d);
+        exec_succeeded(&a);
+        exec_succeeded(&d);
+        STATE(&a.base.base, SS_STARTED);
+        STATE(&d.base.base, SS_STARTED);
+
+        /* Restart a: it has to wait for its dependent d to stop before it can go down. */
+        CHECK(service_record_restart(&a.base.base));
+        pq(&sset);
+        STATE(&a.base.base, SS_STOPPING);
+        STATE(&d.base.base, SS_STOPPING);
+
+        if (limited) {
+            /* Pretend one restart already happened in this interval (limit is 1). */
+            dinit_event_loop_get_time(dinit_event_loop, &a.base.restart_interval_time);
+            a.base.restart_interval_count = 1;
+        }
+
+        /* a's process dies while we are still waiting for d. */
+        pid_t before = last_forked_pid;
+        handle_exit(&a, 0);
+
+        if (limited) {
+            /* The limit is reached, so this unexpected termination must not restart a. */
+            STATE(&a.base.base, SS_STOPPED);
+            CHECK(before == last_forked_pid);          /* nothing was forked for a */
+            STATE(&d.base.base, SS_STOPPING);          /* d's own process is still going */
+            /* d was told "your hard dependency is restarting"; a refusing to restart does
+             * not rewrite that, and d still wants to run, so it restarts and waits for a. */
+            REASON(&d.base.base, SRD_DEPRESTART);
+
+            handle_exit(&d, 0);
+            /* d still wants to run: it restarts and waits for a, which stays down. */
+            STATE(&d.base.base, SS_STARTING);
+            CHECK(test_loop_active_timers() == 0);     /* no leftover timer */
+        }
+        else {
+            STATE(&a.base.base, SS_STARTING);   /* auto restart, as usual */
+        }
+
+        teardown_loop();
+    }
+}
+
 static void case_proc_restart_fail_2(void)
 {
     current_case = "proc_restart_fail_2";
@@ -3295,6 +3366,7 @@ int main(void)
     case_proc_term_restart7();
     case_proc_term_restart_fail();
     case_proc_restart_limit();
+    case_proc_restart_limit_while_stopping();
     case_proc_restart_fail_2();
     case_secondary_proc_fail();
     case_proc_term_via_stop1();

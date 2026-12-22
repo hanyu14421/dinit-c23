@@ -615,7 +615,12 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
     ha_string_clear(dest);
     /* Make sure the destination is a valid empty string even if no character is appended (an
      * empty line, or EOF): callers treat a NULL cstr() as an error. */
-    ha_string_append_parts(dest, "", 0);
+    if (!ha_string_append_parts(dest, "", 0)) {
+        /* Without this the caller sees a plain "no more lines" and accepts a description that
+         * was cut in half. */
+        is->string_failed = true;
+        return false;
+    }
 
     if (cpbuffer_get_length(is->buf) == 0) {
         int r = istream_load_into_buf(is, cpbuffer_get_size(is->buf));

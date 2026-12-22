@@ -1794,6 +1794,50 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     `env-oom-tests` 5 条断言红（`set_var returned true but the variable is absent`）。
     恢复后两条全绿。
 
+168. **返回值改成了 bool，但"失败"没有保证"状态不变"，也仍有失败被吞掉**。第 167 条把
+    `void` 改成 `bool`，评审接着指出下一层：**函数说自己失败了，可它已经改了一半**。
+    - `environment_set_var()` 的顺序是"删 import 标记 → 删 undefine 标记 → 删旧 set_vars 值 →
+      才 `strdup()`"。`strdup` 或哈希插入失败时返回 false，但**旧值已经被删掉**：控制协议
+      的 SETENV 打的是全局 `main_env`，一次失败的 `PATH=新值` 会把 `PATH=旧值` 变成
+      "未设置"，而客户端只收到"失败"。`environment_import_parent_var()` 与
+      `environment_undefine_var()` 同形（后者注释里甚至写着"失败后变量变成从父环境继承"）。
+    - `value_var_subst()` 里 `part_position_new()` 的返回值**没有检查**就解引用
+      （`new_node->next = cur->next;`）：变量替换走 word-splitting、替换值含空白、恰好
+      `malloc` 失败时是空指针写。同一函数里 `offsets_clone()` 失败只是 `return;`，替换被
+      **静默跳过** —— 命令行里就留着字面的 `$FOO`。
+    - 仍有多处 `ha_string_append*` 返回值被忽略：`load-service.c` 的续行合并、`value_var_subst()`
+      的七处、`dinit-monitor.c` 的 `%n`/`%v`/`%s` 与环境事件数据、`dinit-iostream.c` 的
+      "保证空串已分配"、`dinitctl.c` 的五个协议读取点、`daemon/dinit.c` 的 `--cgroup-path`。
+    本轮把"失败 ⇒ 状态不变"作为契约落地：
+    - 新增 `dinit_hashset_reserve(set, min_size)`（`dinit-util.h`）：按 `dinit_hashset_insert()`
+      同一个 3/4 负载阈值扩容，保证随后的插入**不会再分配**。于是"所有可能失败的步骤都在
+      修改之前"成为可实现的事。
+    - 三个 env 函数改为"先分配后提交"：`environment_set_var()` 先 `reserve` + `malloc(name)` +
+      `strdup(copy)`，三者都成功后才删标记、删旧值、插入；`environment_import_parent_var()`
+      与 `environment_undefine_var()` 同理（先 reserve 目标集合 + `strdup` 标记）。
+      提交阶段的 `insert` 因此不可能失败 —— 真失败了也只是"没插进去"，不会破坏别的状态。
+    - `value_var_subst()`：`part_position_new()` 返回 NULL 即 `goto subst_oom`（报
+      "out of memory" 并放弃这条描述），`offsets_clone()` 失败同样报错而不是跳过；七处
+      `ha_string_append_parts` 全部检查，新增 `subst_oom:` 标签统一报告。
+    - 其余 `ha_string_append*`：`load-service.c` 续行合并失败 → `report_parse_error` + `break`；
+      `dinit-monitor.c` 的 `%n`/`%v`/`%s` 与两处事件数据追加失败 → `goto expanded_oom` /
+      报错退出（一条缺参数的 notify 命令会去执行别的东西）；`dinitctl.c` 五处协议读取失败 →
+      释放并返回 NULL / `EXIT_FAILURE`；`daemon/dinit.c` 的 `--cgroup-path` 失败 → `return 1`。
+    - 顺带修一个**错误传播**缺陷：`dio_istream_get_line()` 里"保证空串已分配"的
+      `ha_string_append_parts(dest, "", 0)` 失败时只 `return false`，没有置
+      `is->string_failed`，于是 `file_input_stack_getline()` 把它当成 EOF——**描述文件被截断
+      一半却加载成功**。这是本轮 `oom-tests` 先暴露出来的：改完 env 原子性后注入点位移，
+      arm=45/188/364 变成"chain 没有依赖却加载成功"。置 `string_failed` 后三处全绿。
+    测试：
+    - 删掉上一轮那条恒真的 `CHECK(undef_ok || true, ...)`（评审第 4 条，确实是我写错）。
+    - 新增 `probe_atomic(arm)`（arm = 1..8）：对"覆盖已有变量 / undefine 已有变量 /
+      import 已有变量"三种操作，注入后断言 **成功则新状态、失败则旧值原样**，并且用
+      `environment_build_from_parent()` 构建出的 map 来验证（子进程真正看到的东西），
+      不是查内部集合。`env-oom-tests` 264 → **304 checks**（注入点仍 232）。
+    - 变异验证：把 `environment_set_var()` 改回"先 erase 后 strdup"并去掉 reserve →
+      `env-oom-tests` 红两条：`arm=2: overwrite failed but the variable is "(absent)"`；
+      恢复后 304 全绿。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1911,7 +1955,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` 不在扫描内）、
-> `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` 232 个注入点 / **264 checks**。
+> `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` 232 个注入点 / **304 checks**。
 > `bstrict`（`-Dwerror=true`）15 项全过。
 > 注入点数从第 20 轮的 809 降到 763，不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次
 > `strdup()`（第 161 条），每个服务描述少一个可失败的分配点。

@@ -330,10 +330,16 @@ insert 都不会调用，于是也不会提前返回）；而 `set_vars` 的插�
 索引里没有"的条目。
 
 四个场景（只 undefine / 只 set_vars / 两者 / 两者且父环境有条目），每个都扫全部单点注入和
-相邻双点注入，共 **232 个注入点**（**264 checks**）。每个注入点断言两件事：构建返回（不崩），以及 `env_list` 里的
+相邻双点注入，共 **232 个注入点**（**304 checks**）。每个注入点断言两件事：构建返回（不崩），以及 `env_list` 里的
 每个条目都能按名查到（列表与索引不脱节）。
 
-另有一组 arm = 1..8 的 `probe_set_var()`，断言的是"说了就做到"：`environment_set_var()` /
+另有一组 arm = 1..8 的 `probe_atomic()`，断言的是**原子性**：对一个已经存在的变量做
+"覆盖 / undefine / import from parent"，注入后要么是新状态、要么旧值原样，两者都不允许出现
+"既不是新值也没有旧值"。验证用的是 `environment_build_from_parent()` 构建出的 map（子进程
+真正看到的），不是内部集合。这一组是评审点名的：`environment_set_var()` 原来先删旧值再
+`strdup`，`strdup` 失败时旧值已经没了，函数却只返回 false。
+
+同组还有 `probe_set_var()`，断言的是"说了就做到"：`environment_set_var()` /
 `environment_set_var_join()` / `environment_undefine_var()` 返回 true 时，构建出的 map 里必须
 查得到该变量且值正确；返回 false 时不得留下半条记录。它扫前几个分配点而不是某一条代码路径，
 所以"失败仍然返回 true"这种改法一定会被抓住（实测把 `strdup` 失败那条改成 `return true`，5 条断言红）。

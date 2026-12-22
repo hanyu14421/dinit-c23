@@ -136,7 +136,6 @@ static void probe_set_var(long arm)
     shim_arm(arm);
     bool set_ok = environment_set_var(&env, "PNEW=value", false);
     bool join_ok = environment_set_var_join(&env, "PJOINED", "value");
-    bool undef_ok = environment_undefine_var(&env, "PGONE", false);
     shim_disarm();
 
     env_map_t map = environment_build_from_parent(&env, &parent);
@@ -154,13 +153,92 @@ static void probe_set_var(long arm)
     CHECK(join_ok == (v != NULL), "arm=%ld: set_var_join returned %s but the variable is %s",
             arm, join_ok ? "true" : "false", v != NULL ? "present" : "absent");
 
-    /* The undefine marker only affects inheritance, so success never shows up as an entry.
-     * What matters is that a reported failure is not silently ignored by the map builder. */
-    CHECK(undef_ok || true, "arm=%ld", arm);
-
     env_map_free(&map);
     environment_free(&env);
     environment_free(&parent);
+}
+
+/* A modification that reports failure must leave the previous state exactly as it was. This is
+ * the invariant the reviewers asked for, and it is checked against the built map (what a child
+ * process would actually see), not against internal sets: an overwrite that fails must leave the
+ * old value usable, and an undefine that fails must leave the variable set. */
+static void probe_atomic(long arm)
+{
+    dinit_string_view_t n = dsv_from_parts("POLD", 4);
+
+    /* (1) Failed overwrite of an existing variable. */
+    {
+        clearenv();
+        environment_t parent;
+        environment_t env;
+        environment_init(&parent);
+        environment_init(&env);
+        env.keep_parent_env = true;
+        CHECK(environment_set_var(&env, "POLD=old", false), "seeding POLD must work");
+
+        shim_arm(arm);
+        bool ok = environment_set_var(&env, "POLD=new", false);
+        shim_disarm();
+
+        env_map_t map = environment_build_from_parent(&env, &parent);
+        const char *v = env_map_lookup(&map, &n);
+        CHECK(ok ? (v != nullptr && strcmp(v, "new") == 0)
+                 : (v != nullptr && strcmp(v, "old") == 0),
+                "arm=%ld: overwrite %s but the variable is \"%s\"", arm,
+                ok ? "succeeded" : "failed", v != nullptr ? v : "(absent)");
+        env_map_free(&map);
+        environment_free(&env);
+        environment_free(&parent);
+    }
+
+    /* (2) Failed undefine of an existing variable: it must still be there, not "inherited". */
+    {
+        clearenv();
+        environment_t parent;
+        environment_t env;
+        environment_init(&parent);
+        environment_init(&env);
+        env.keep_parent_env = true;
+        CHECK(environment_set_var(&env, "POLD=old", false), "seeding POLD must work");
+
+        shim_arm(arm);
+        bool ok = environment_undefine_var(&env, "POLD", false);
+        shim_disarm();
+
+        env_map_t map = environment_build_from_parent(&env, &parent);
+        const char *v = env_map_lookup(&map, &n);
+        CHECK(ok ? (v == nullptr) : (v != nullptr && strcmp(v, "old") == 0),
+                "arm=%ld: undefine %s but the variable is \"%s\"", arm,
+                ok ? "succeeded" : "failed", v != nullptr ? v : "(absent)");
+        env_map_free(&map);
+        environment_free(&env);
+        environment_free(&parent);
+    }
+
+    /* (3) Failed "import from parent": the old own value must survive. */
+    {
+        clearenv();
+        environment_t parent;
+        environment_t env;
+        environment_init(&parent);
+        environment_init(&env);
+        env.keep_parent_env = false;   /* makes the import mark allocate */
+        CHECK(environment_set_var(&env, "POLD=old", false), "seeding POLD must work");
+
+        shim_arm(arm);
+        bool ok = environment_import_parent_var(&env, "POLD");
+        shim_disarm();
+
+        env_map_t map = environment_build_from_parent(&env, &parent);
+        const char *v = env_map_lookup(&map, &n);
+        /* Success means the variable now comes from the (empty) parent, so it is gone. */
+        CHECK(ok ? (v == nullptr) : (v != nullptr && strcmp(v, "old") == 0),
+                "arm=%ld: import %s but the variable is \"%s\"", arm,
+                ok ? "succeeded" : "failed", v != nullptr ? v : "(absent)");
+        env_map_free(&map);
+        environment_free(&env);
+        environment_free(&parent);
+    }
 }
 
 struct scenario {
@@ -209,7 +287,10 @@ int main(int argc, char **argv)
 
     if (want_trace && shim_trace != NULL) shim_trace(1);
 
-    for (long arm = 1; arm <= 8; arm++) probe_set_var(arm);
+    for (long arm = 1; arm <= 8; arm++) {
+        probe_set_var(arm);
+        probe_atomic(arm);
+    }
 
     long total = 0;
 

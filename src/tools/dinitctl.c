@@ -910,7 +910,6 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
 
     ha_string_t name;
     ha_string_init(&name);
-    ha_string_init(&name);
 
     size_t remaining = namesize;
     while (remaining > 0) {
@@ -921,7 +920,10 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
             }
         }
         size_t to_use = cpbuffer_get_length(rbuffer) < remaining ? cpbuffer_get_length(rbuffer) : remaining;
-        ha_string_append_parts(&name, cpbuffer_get_ptr(rbuffer, 0), to_use);
+        if (!ha_string_append_parts(&name, cpbuffer_get_ptr(rbuffer, 0), to_use)) {
+            ha_string_free(&name);
+            return NULL;
+        }
         cpbuffer_consume(rbuffer, to_use);
         remaining -= to_use;
     }
@@ -1745,8 +1747,12 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
 
         ha_string_t name;
         ha_string_init(&name);
-        ha_string_assign_parts(&name, name_ptr, clength);
-        ha_string_append_parts(&name, cpbuffer_get_buf_base(rbuffer), name_len - clength);
+        if (!ha_string_assign_parts(&name, name_ptr, clength)
+                || !ha_string_append_parts(&name, cpbuffer_get_buf_base(rbuffer),
+                        name_len - clength)) {
+            fprintf(stderr, "dinitctl: out of memory\n");
+            return EXIT_FAILURE;
+        }
 
         COUT_CSTR("[");
 
@@ -3328,11 +3334,17 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
     ha_string_init(&r);
     size_t rb_len = cpbuffer_get_length(rbuffer);
     if (rb_len >= length) {
-        ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), length);
+        if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), length)) {
+            ha_string_free(&r);
+            return NULL;
+        }
         cpbuffer_consume(rbuffer, length);
         return ha_string_cstr(&r);
     }
-    ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), rb_len);
+    if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), rb_len)) {
+        ha_string_free(&r);
+        return NULL;
+    }
     uint32_t rlen = length - (uint32_t)rb_len;
     uint32_t clen = 0;
     while (rlen > 0) {
@@ -3341,7 +3353,10 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
         char *bptr = cpbuffer_get_ptr(rbuffer, 0);
         clen = (uint32_t)cpbuffer_get_length(rbuffer);
         if (clen > rlen) clen = rlen;
-        ha_string_append_parts(&r, bptr, clen);
+        if (!ha_string_append_parts(&r, bptr, clen)) {
+            ha_string_free(&r);
+            return NULL;
+        }
         rlen -= clen;
     }
     cpbuffer_consume(rbuffer, clen);
@@ -3395,7 +3410,6 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
     cpbuffer_consume(rbuffer, sizeof(uint32_t));
     ha_string_t result;
     ha_string_init(&result);
-    ha_string_init(&result);
     size_t needed = sdir_len;
     while (needed > 0) {
         size_t available = cpbuffer_get_length(rbuffer);
@@ -3404,7 +3418,10 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
             available = cpbuffer_get_length(rbuffer);
         }
         size_t to_use = available < needed ? available : needed;
-        ha_string_append_parts(&result, cpbuffer_get_ptr(rbuffer, 0), to_use);
+        if (!ha_string_append_parts(&result, cpbuffer_get_ptr(rbuffer, 0), to_use)) {
+            ha_string_free(&result);
+            return NULL;
+        }
         cpbuffer_consume(rbuffer, to_use);
         needed -= to_use;
     }
@@ -3449,7 +3466,10 @@ static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
         bool found_nul = false;
         for (size_t i = 0; i < check_len; i++) {
             if (cpbuffer_get_char(rbuffer, i) == '\0') {
-                ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), i);
+                if (!ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), i)) {
+                    ha_string_free(&env_var);
+                    return false;
+                }
                 cpbuffer_consume(rbuffer, i + 1);
                 data_size -= (i + 1);
                 bool stored = environment_set_var(menv, ha_string_cstr(&env_var), true);
@@ -3460,7 +3480,10 @@ static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
             }
         }
         if (found_nul) { if (data_size == 0) break; continue; }
-        ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), check_len);
+        if (!ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), check_len)) {
+            ha_string_free(&env_var);
+            return false;
+        }
         cpbuffer_consume(rbuffer, check_len);
         data_size -= check_len;
         if (data_size == 0) break;

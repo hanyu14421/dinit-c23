@@ -425,7 +425,10 @@ static int process_commandline_arg(char **argv, int argc, int *i, struct options
 #if SUPPORT_CGROUPS
         else if (strcmp(argv[*i], "--cgroup-path") == 0 || strcmp(argv[*i], "-b") == 0) {
             if (++(*i) < argc && argv[*i][0] != '\0') {
-                ha_string_assign_cstr(&cgroups_path, argv[*i]);
+                if (!ha_string_assign_cstr(&cgroups_path, argv[*i])) {
+                    fprintf(stderr, "dinit: out of memory\n");
+                    return 1;
+                }
                 have_cgroups_path = true;
             }
             else {

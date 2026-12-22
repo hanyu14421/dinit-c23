@@ -423,6 +423,21 @@ static inline bool dinit_hashset_rehash(dinit_hashset_t *set)
     return true;
 }
 
+/* Make room for `min_size` keys, so that the following inserts cannot fail. Modifying a
+ * container has to be preceded by a step that can fail without changing anything: callers that
+ * promise "on failure the old state is intact" reserve first, then commit. */
+static inline bool dinit_hashset_reserve(dinit_hashset_t *set, size_t min_size)
+{
+    if (min_size == 0) return true;
+    if (min_size > SIZE_MAX / 4) return false;
+    /* dinit_hashset_insert() grows when size * 4 >= bucket_count * 3. After this loop the
+     * (min_size - 1) keys already present plus one more keep the load factor below 3/4. */
+    while (set->bucket_count == 0 || (min_size - 1) * 4 >= set->bucket_count * 3) {
+        if (!dinit_hashset_rehash(set)) return false;
+    }
+    return true;
+}
+
 static inline bool dinit_hashset_contains(const dinit_hashset_t *set, const char *key)
 {
     if (set->bucket_count == 0) return false;

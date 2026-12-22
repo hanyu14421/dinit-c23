@@ -400,11 +400,19 @@ static void issue_command(const char *name, const char *value, const char *event
                 }
                 char spec = part->data[j];
                 if (spec == 'n') {
-                    if (name != nullptr) ha_string_append_cstr(&expanded, name);
+                    /* These three carry the actual event data: a notification command missing
+                     * them would run with the wrong arguments, so a failure here is fatal. */
+                    if (name != nullptr && !ha_string_append_cstr(&expanded, name)) {
+                        goto expanded_oom;
+                    }
                 } else if (spec == 'v') {
-                    if (value != nullptr) ha_string_append_cstr(&expanded, value);
+                    if (value != nullptr && !ha_string_append_cstr(&expanded, value)) {
+                        goto expanded_oom;
+                    }
                 } else if (spec == 's') {
-                    if (event != nullptr) ha_string_append_cstr(&expanded, event);
+                    if (event != nullptr && !ha_string_append_cstr(&expanded, event)) {
+                        goto expanded_oom;
+                    }
                 } else {
                     /* unknown specifier: output as-is */
                     if (!ha_string_append_char(&expanded, '%')
@@ -622,13 +630,19 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
 
         for (size_t i = 0; i < chlen; i++) {
             if (base[i] != '\0') continue;
-            ha_string_append_parts(enval, base, i);
+            if (!ha_string_append_parts(enval, base, i)) {
+                fprintf(stderr, "dinit-monitor: out of memory\n");
+                exit(1);
+            }
             cpbuffer_consume(rbuffer, (int)(i + 1));
             *issued = issue_var(enval, varset, command_parts, command_part_count, str_set, str_unset);
             return dsz - i - 1;
         }
 
-        ha_string_append_parts(enval, base, chlen);
+        if (!ha_string_append_parts(enval, base, chlen)) {
+            fprintf(stderr, "dinit-monitor: out of memory\n");
+            exit(1);
+        }
         cpbuffer_consume(rbuffer, (int)chlen);
         dsz -= chlen;
 

@@ -585,13 +585,25 @@ bool environment_set_var(environment_t *env, const char *var_and_val, bool notif
     if (name_end == var_and_val) return false;
 
     size_t name_len = (size_t)(name_end - var_and_val);
+
+    /* Every step that can fail happens before anything is modified. A caller that reports
+     * "could not set PATH" must not have removed the old PATH: the control protocol keeps
+     * serving other clients, and a service being loaded keeps the environment it started with. */
+    if (!dinit_hashset_reserve(&env->set_vars, env->set_vars.size + 1)) return false;
+
     char *name = malloc(name_len + 1);
     if (name == nullptr) return false;
     memcpy(name, var_and_val, name_len);
     name[name_len] = '\0';
 
-    /* A variable that we had explicitly undefined (or asked to import) no longer needs either
-     * mark once we set it ourselves. */
+    char *copy = strdup(var_and_val);
+    if (copy == nullptr) {
+        free(name);
+        return false;
+    }
+
+    /* Commit. Nothing below allocates: the set was reserved for one more key and the insert
+     * cannot rehash (nor find a duplicate, since the old entry is erased first). */
     dinit_hashset_erase(&env->import_from_parent, name);
     bool was_undefined = dinit_hashset_erase(&env->undefine, name);
 
@@ -603,16 +615,11 @@ bool environment_set_var(environment_t *env, const char *var_and_val, bool notif
         in_sysenv = getenv(name) != nullptr;
     }
 
-    /* The set is keyed on the variable name, so an existing definition of the same variable has
-     * to be removed before the new value can be inserted. */
+    /* The set is keyed on the variable name: the old definition has to go before the new one
+     * can be inserted. */
     bool existed = dinit_hashset_erase(&env->set_vars, name);
-
-    char *copy = strdup(var_and_val);
-    if (copy == nullptr) {
-        free(name);
-        return false;
-    }
     if (!dinit_hashset_insert(&env->set_vars, copy)) {
+        /* Unreachable: reserved for one more key, and the old entry is gone. */
         free(copy);
         free(name);
         return false;
@@ -644,23 +651,41 @@ bool environment_merge_from(environment_t *dst, const environment_t *src)
 bool environment_import_parent_var(environment_t *env, const char *var_name)
 {
     /* Importing from the parent overrides whatever this object had set for the variable
-     * (upstream erases from 'undefine' and from 'set_vars' unconditionally). */
-    dinit_hashset_erase(&env->undefine, var_name);
-    dinit_hashset_erase(&env->set_vars, var_name);
-
+     * (upstream erases from 'undefine' and from 'set_vars' unconditionally). Both erases and
+     * the marker insert happen only after the allocation succeeds, so a failure leaves the
+     * previous definition in place. */
+    char *copy = nullptr;
     if (!env->keep_parent_env) {
-        char *copy = strdup(var_name);
-        if (copy == nullptr) return false;
-        if (!dinit_hashset_insert(&env->import_from_parent, copy)) {
-            free(copy);
+        if (!dinit_hashset_reserve(&env->import_from_parent, env->import_from_parent.size + 1)) {
             return false;
         }
+        copy = strdup(var_name);
+        if (copy == nullptr) return false;
+    }
+
+    dinit_hashset_erase(&env->undefine, var_name);
+    dinit_hashset_erase(&env->set_vars, var_name);
+    if (copy != nullptr && !dinit_hashset_insert(&env->import_from_parent, copy)) {
+        /* Unreachable: reserved above. */
+        free(copy);
+        return false;
     }
     return true;
 }
 
 bool environment_undefine_var(environment_t *env, const char *var_name, bool notify)
 {
+    /* The undefine marker is what keeps the variable out of the child environment, so failing
+     * to record it is a real failure, not a cosmetic one. Allocate it first: a failure must
+     * leave the variable set (or imported) exactly as it was, not turn it into "inherited". */
+    char *copy = nullptr;
+    if (env->keep_parent_env) {
+        if (!dinit_hashset_reserve(&env->undefine, env->undefine.size + 1)) return false;
+        copy = strdup(var_name);
+        if (copy == nullptr) return false;
+    }
+
+    /* Commit. */
     dinit_hashset_erase(&env->undefine, var_name);
     dinit_hashset_erase(&env->import_from_parent, var_name);
 
@@ -671,16 +696,10 @@ bool environment_undefine_var(environment_t *env, const char *var_name, bool not
         was_set = getenv(var_name) != nullptr;
     }
 
-    /* The undefine marker is what keeps the variable out of the child environment, so failing
-     * to record it is a real failure, not a cosmetic one. The erases above have already
-     * happened, so on failure the variable becomes "inherited from the parent". */
-    if (env->keep_parent_env) {
-        char *copy = strdup(var_name);
-        if (copy == nullptr) return false;
-        if (!dinit_hashset_insert(&env->undefine, copy)) {
-            free(copy);
-            return false;
-        }
+    if (copy != nullptr && !dinit_hashset_insert(&env->undefine, copy)) {
+        /* Unreachable: reserved above. */
+        free(copy);
+        return false;
     }
 
     if (notify) {

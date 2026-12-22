@@ -1222,7 +1222,16 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 ha_string_free(&nextline);
                 break;
             }
-            ha_string_append_cstr(&line, ha_string_cstr(&nextline));
+            if (!ha_string_append_cstr(&line, ha_string_cstr(&nextline))) {
+                /* A half-merged continuation line would be parsed as a shorter setting with the
+                 * same name -- silently a different command. */
+                file_pos_ref_t fpr;
+                file_pos_ref_init(&fpr, file_input_stack_current_file_name(service_input),
+                        file_input_stack_current_line(service_input));
+                report_parse_error(fpr, name, "out of memory");
+                ha_string_free(&nextline);
+                break;
+            }
             ha_string_free(&nextline);
             c_line = ha_string_cstr(&line);
             linelen = strlen(c_line);
@@ -1465,8 +1474,13 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
         return;
     }
 
+    /* Skipping the substitution would leave "$FOO" literally in the command line, which the
+     * service would then run as an argument. Report it instead: the description fails to parse. */
     setting_part_position_t *offs = offsets_clone(*offsets);
-    if (offs == nullptr) return;
+    if (offs == nullptr) {
+        report_parse_error(current_value_pos, nullptr, "%s: out of memory", setting_name);
+        return;
+    }
 
     ha_string_t r_line;
     ha_string_init(&r_line);
@@ -1475,7 +1489,9 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
     setting_part_position_t *cur = offs;
     while (cur != nullptr) {
         if (cur->start > src_pos) {
-            ha_string_append_parts(&r_line, orig + src_pos, cur->start - src_pos);
+            if (!ha_string_append_parts(&r_line, orig + src_pos, cur->start - src_pos)) {
+                goto subst_oom;
+            }
             src_pos = cur->start;
         }
 
@@ -1487,12 +1503,16 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
         while (src_pos < tok_orig_end) {
             size_t dindx = find_dollar(orig, src_pos, tok_orig_end);
             if (dindx == (size_t)-1) {
-                ha_string_append_parts(&r_line, orig + src_pos, tok_orig_end - src_pos);
+                if (!ha_string_append_parts(&r_line, orig + src_pos, tok_orig_end - src_pos)) {
+                    goto subst_oom;
+                }
                 src_pos = tok_orig_end;
                 break;
             }
 
-            ha_string_append_parts(&r_line, orig + src_pos, dindx - src_pos);
+            if (!ha_string_append_parts(&r_line, orig + src_pos, dindx - src_pos)) {
+                goto subst_oom;
+            }
 
             size_t vpos = dindx + 1;
             if (vpos < tok_orig_end && orig[vpos] == '$') {
@@ -1587,7 +1607,10 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 inhibit_collapse = true;
                 do_collapse = false;
                 if (resolved_vw.len > 0) {
-                    ha_string_append_parts(&r_line, resolved_vw.s, resolved_vw.len);
+                    if (!ha_string_append_parts(&r_line, resolved_vw.s, resolved_vw.len)) {
+                        free(name);
+                        goto subst_oom;
+                    }
                 }
             }
             else {
@@ -1596,7 +1619,10 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 const char *wsp = find_ws_local(r_vw_beg, r_vw_end);
                 while (wsp != r_vw_end) {
                     if (wsp != r_vw_beg) {
-                        ha_string_append_parts(&r_line, r_vw_beg, (size_t)(wsp - r_vw_beg));
+                        if (!ha_string_append_parts(&r_line, r_vw_beg, (size_t)(wsp - r_vw_beg))) {
+                            free(name);
+                            goto subst_oom;
+                        }
                     }
 
                     size_t line_len_after = ha_string_length(&r_line);
@@ -1627,6 +1653,12 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
 
                     setting_part_position_t *new_node = part_position_new(
                             (unsigned)line_len_after, (unsigned)tok_orig_end);
+                    if (new_node == nullptr) {
+                        /* Without the new part position the offsets no longer describe the
+                         * string; fail the load rather than write through a null pointer. */
+                        free(name);
+                        goto subst_oom;
+                    }
                     new_node->next = cur->next;
                     cur->next = new_node;
                     cur = new_node;
@@ -1637,7 +1669,10 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 }
 
                 if (r_vw_beg != r_vw_end) {
-                    ha_string_append_parts(&r_line, r_vw_beg, (size_t)(r_vw_end - r_vw_beg));
+                    if (!ha_string_append_parts(&r_line, r_vw_beg, (size_t)(r_vw_end - r_vw_beg))) {
+                        free(name);
+                        goto subst_oom;
+                    }
                 }
                 do_collapse = !inhibit_collapse;
             }
@@ -1669,7 +1704,9 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
     }
 
     if (src_pos < orig_len) {
-        ha_string_append_parts(&r_line, orig + src_pos, orig_len - src_pos);
+        if (!ha_string_append_parts(&r_line, orig + src_pos, orig_len - src_pos)) {
+            goto subst_oom;
+        }
     }
 
     free(line->str_data);
@@ -1680,6 +1717,8 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
     *offsets = offs;
     return;
 
+subst_oom:
+    report_parse_error(current_value_pos, nullptr, "%s: out of memory", setting_name);
 subst_cleanup:
     ha_string_free(&r_line);
     part_positions_clear(&offs);

@@ -329,8 +329,18 @@ bool environment_get(const environment_t *env, const char *name, char **out)
 
 static bool env_map_append(env_map_t *map, const char *var)
 {
-    if (map->env_list_count + 1 >= map->env_list_capacity) {
-        size_t new_cap = map->env_list_capacity ? map->env_list_capacity * 2 : 16;
+    /* The "+1" is the NULL terminator slot: count + 1 must not wrap before it is compared with
+     * the capacity, and the new capacity must not wrap before it is multiplied out. */
+    size_t needed;
+    if (!dinit_checked_add(map->env_list_count, 1, &needed)) return false;
+    if (needed >= map->env_list_capacity) {
+        size_t new_cap;
+        if (!dinit_grow_capacity(map->env_list_capacity, 16, sizeof(const char *), &new_cap)) {
+            return false;
+        }
+        while (new_cap <= needed) {
+            if (!dinit_grow_capacity(new_cap, 16, sizeof(const char *), &new_cap)) return false;
+        }
         const char **new_list = realloc(map->env_list, new_cap * sizeof(const char *));
         if (new_list == nullptr) return false;
         map->env_list = new_list;
@@ -554,7 +564,12 @@ void environment_set_var_join(environment_t *env, const char *name, const char *
 {
     size_t name_len = strlen(name);
     size_t value_len = strlen(value);
-    char *var_and_val = malloc(name_len + 1 + value_len + 1);
+    size_t total;
+    if (!dinit_checked_add(name_len, 1, &total) || !dinit_checked_add(total, value_len, &total)
+            || !dinit_checked_add(total, 1, &total)) {
+        return;
+    }
+    char *var_and_val = malloc(total);
     if (var_and_val == nullptr) return;
     memcpy(var_and_val, name, name_len);
     var_and_val[name_len] = '=';
@@ -681,8 +696,14 @@ void log_bad_env_cmd(void *ctx, int line_num)
 
 static bool append_char(char **buf, size_t *len, size_t *cap, char c)
 {
-    if (*len + 1 >= *cap) {
-        size_t new_cap = *cap ? *cap * 2 : 256;
+    size_t needed;
+    if (!dinit_checked_add(*len, 1, &needed)) return false;
+    if (needed >= *cap) {
+        size_t new_cap;
+        if (!dinit_grow_capacity(*cap, 256, 1, &new_cap)) return false;
+        while (new_cap <= needed) {
+            if (!dinit_grow_capacity(new_cap, 256, 1, &new_cap)) return false;
+        }
         char *new_buf = realloc(*buf, new_cap);
         if (new_buf == nullptr) return false;
         *buf = new_buf;

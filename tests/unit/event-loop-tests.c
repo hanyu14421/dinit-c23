@@ -547,6 +547,61 @@ static void case_growth_overflow(void)
     /* elem_size 0 cannot overflow; the helper must not divide by it. */
     cap = sentinel;
     CHECK(dinit_grow_capacity(0, 16, 0, &cap) && cap == 16, "elem_size 0 skips the multiply check");
+
+    /* dinit_checked_add: the plain arithmetic must not be performed when it would wrap. */
+    size_t sum = sentinel;
+    CHECK(dinit_checked_add(1, 2, &sum) && sum == 3, "checked_add adds small values");
+    sum = sentinel;
+    CHECK(dinit_checked_add(0, 0, &sum) && sum == 0, "checked_add accepts an empty sum");
+    sum = sentinel;
+    CHECK(dinit_checked_add(SIZE_MAX - 1, 1, &sum) && sum == SIZE_MAX,
+            "checked_add accepts an exact-SIZE_MAX sum");
+    sum = sentinel;
+    CHECK(!dinit_checked_add(SIZE_MAX, 1, &sum), "checked_add refuses SIZE_MAX + 1");
+    CHECK(sum == sentinel, "a refused checked_add must not write the output sum");
+    sum = sentinel;
+    CHECK(!dinit_checked_add(1, SIZE_MAX, &sum), "checked_add refuses 1 + SIZE_MAX");
+    CHECK(sum == sentinel, "a refused checked_add must not write the output sum");
+
+    /* dinit_grow_capacity_to: doubling until it reaches `needed`, without wrapping. */
+    cap = sentinel;
+    CHECK(dinit_grow_capacity_to(0, 4, 8, 1, &cap) && cap == 4,
+            "grow_to starts at the initial capacity");
+    cap = sentinel;
+    CHECK(dinit_grow_capacity_to(4, 4, 8, 4, &cap) && cap == 4,
+            "grow_to needs no growth when capacity already suffices");
+    cap = sentinel;
+    CHECK(dinit_grow_capacity_to(4, 4, 8, 5, &cap) && cap == 8, "grow_to doubles once");
+    cap = sentinel;
+    CHECK(dinit_grow_capacity_to(4, 4, 8, 9, &cap) && cap == 16,
+            "grow_to keeps doubling until it covers `needed`");
+    cap = sentinel;
+    CHECK(dinit_grow_capacity_to(0, 16, 1, 1000, &cap) && cap >= 1000,
+            "grow_to covers a large request");
+    /* The loop must terminate (not spin) when `needed` cannot be reached. */
+    cap = sentinel;
+    CHECK(!dinit_grow_capacity_to(4, 4, 8, SIZE_MAX, &cap),
+            "grow_to refuses an unreachable `needed` instead of looping forever");
+    CHECK(cap == sentinel, "a refused grow_to must not write the output capacity");
+    cap = sentinel;
+    CHECK(!dinit_grow_capacity_to(SIZE_MAX / 2, 4, 1, SIZE_MAX, &cap),
+            "grow_to refuses when the next double would wrap");
+    CHECK(cap == sentinel, "a refused grow_to must not write the output capacity");
+
+    /* dvec_resize to SIZE_MAX would previously spin in `while (new_cap < new_count) new_cap *= 2`. */
+    dinit_vector_t v;
+    dvec_init(&v, 1);
+    CHECK(!dvec_resize(&v, SIZE_MAX), "dvec_resize(SIZE_MAX) fails instead of looping");
+    CHECK(v.count == 0 && v.capacity == 0, "a failed dvec_resize leaves the vector untouched");
+    dvec_free(&v);
+
+    /* Same for a resize that is only slightly too large to double into. */
+    dinit_vector_t v2;
+    dvec_init(&v2, 1);
+    CHECK(dvec_resize(&v2, 4), "small dvec_resize succeeds");
+    CHECK(!dvec_resize(&v2, SIZE_MAX / 2 + 1), "dvec_resize past the doubleable range fails");
+    CHECK(v2.count == 4, "the failed growth kept the previous count");
+    dvec_free(&v2);
 }
 
 static void case_log_null_tail(void)

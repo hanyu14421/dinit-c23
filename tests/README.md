@@ -266,7 +266,7 @@ DINIT_NEW=meson-glibc DINIT_REF=<上游 src> bash tests/prepared-by-check-tests.
 
 ## 事件循环单元测试
 
-`unit/event-loop-tests.c`（meson `event-loop-tests`，99 checks）压四类只会被"写得太自然"的代码
+`unit/event-loop-tests.c`（meson `event-loop-tests`，120 checks）压四类只会被"写得太自然"的代码
 弄坏的事：epoll 事件标签的位宽、watcher 在回调期间被增删时的遍历安全性、watcher ID
 分配器的溢出与回绕，以及 timerfd 坏掉之后的降级唤醒。
 
@@ -290,9 +290,17 @@ DINIT_NEW=meson-glibc DINIT_REF=<上游 src> bash tests/prepared-by-check-tests.
   （等价于 `timerfd_settime` 之后再也成功不了），单轮 `dinit_event_loop_run()` 必须仍按时触发、
   且总耗时 `< 400 ms`。未修版本靠"1 秒兜底"会在 1001 ms 才醒——对 100 ms 级的启动超时，那就是另一
   个程序的行为。
-- 扩容溢出：`dinit_grow_capacity()` 的边界值——初始容量、正常翻倍、`SIZE_MAX/2`（仍可翻倍）、
-  `SIZE_MAX/2+1` 与 `SIZE_MAX`（拒绝且不写输出参数，调用方保持原指针）、两个元素乘法溢出边界、
-  以及 `elem_size == 0`（不得除零）。事件循环的四处扩容与 `env_map_table_rehash()` 都走这一个 helper。
+- 扩容溢出：第 22 轮把所有容器的扩容收成三个 helper，测试也按 helper 分组。
+  `dinit_grow_capacity()`：初始容量、正常翻倍、`SIZE_MAX/2`（仍可翻倍）、`SIZE_MAX/2+1` 与
+  `SIZE_MAX`（拒绝且不写输出参数，调用方保持原指针）、两个元素乘法溢出边界、`elem_size == 0`（不得除零）。
+  `dinit_checked_add()`：小值、空和、恰好等于 `SIZE_MAX`（接受）、`SIZE_MAX + 1` 与 `1 + SIZE_MAX`
+  （拒绝且**不写**输出参数）。`dinit_grow_capacity_to()`：容量已够时幂等返回原值、一次翻倍、
+  连续翻倍到覆盖 `needed`、以及 `needed == SIZE_MAX` 必须**返回 false 而不是永远翻倍下去**。
+  最后是端到端的两条：`dvec_resize(&v, SIZE_MAX)` 与
+  `dvec_resize(&v, SIZE_MAX / 2 + 1)` 必须立刻失败、向量内容不变——旧实现是
+  `while (new_cap < new_count) new_cap *= 2;`，`new_cap` 回绕到 0 后这个循环**永不返回**
+  （实测 `timeout 10` 报 124）。
+  全仓 32 处 `realloc` 现已全部走这三个 helper，没有第二份翻倍/Add 算术。
 - `log_msg_end(NULL)`：事件循环的四处错误路径用 `log_msg_end(nullptr)` 结束"没有尾段"的消息，而
   `log_msg_end()` 原来直接 `strlen(msg)`——`timerfd_settime` 一失败就把 daemon 打死在报告错误这一步。
   用例直接 `log_msg_begin(DLOG_ERROR, ...)` + `log_msg_end(NULL)` 断言不崩；把保护改回去立刻 SIGSEGV。

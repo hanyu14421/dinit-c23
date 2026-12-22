@@ -105,7 +105,12 @@ static check_svc_t *add_svc(const char *name)
     svc->name = check_alloc(strdup(name));
 
     if (services_count == services_cap) {
-        size_t ncap = services_cap ? services_cap * 2 : 16;
+        size_t ncap;
+        if (!dinit_grow_capacity(services_cap, 16, sizeof(check_svc_t *), &ncap)) {
+            free(svc->name);
+            free(svc);
+            return nullptr;
+        }
         check_svc_t **na = realloc(services, ncap * sizeof(check_svc_t *));
         if (na == nullptr) {
             free(svc->name);
@@ -122,7 +127,8 @@ static check_svc_t *add_svc(const char *name)
 static bool svc_add_dep(check_svc_t *svc, const char *name, dependency_type_t type)
 {
     if (svc->deps_count == svc->deps_cap) {
-        size_t ncap = svc->deps_cap ? svc->deps_cap * 2 : 8;
+        size_t ncap;
+        if (!dinit_grow_capacity(svc->deps_cap, 8, sizeof(check_edge_t), &ncap)) return false;
         check_edge_t *ne = realloc(svc->deps, ncap * sizeof(check_edge_t));
         if (ne == nullptr) return false;
         svc->deps = ne;
@@ -163,7 +169,8 @@ static void add_service_to_check(const char *name, unsigned dep_depth)
         }
     }
     if (pending_count == pending_cap) {
-        size_t ncap = pending_cap ? pending_cap * 2 : 16;
+        size_t ncap;
+        if (!dinit_grow_capacity(pending_cap, 16, sizeof(pending_svc_t), &ncap)) return;
         pending_svc_t *np = realloc(pending, ncap * sizeof(pending_svc_t));
         if (np == nullptr) return;
         pending = np;

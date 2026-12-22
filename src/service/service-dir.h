@@ -11,6 +11,8 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#include "core/dinit-util.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -68,7 +70,8 @@ static inline bool service_dir_pathlist_add(service_dir_pathlist_t *list, const 
         bool dyn_allocd)
 {
     if (list->count == list->capacity) {
-        size_t new_cap = list->capacity ? list->capacity * 2 : 4;
+        size_t new_cap;
+        if (!dinit_grow_capacity(list->capacity, 4, sizeof(dir_entry_t), &new_cap)) return false;
         dir_entry_t *new_entries = realloc(list->entries, new_cap * sizeof(dir_entry_t));
         if (new_entries == nullptr) return false;
         list->entries = new_entries;

@@ -220,10 +220,10 @@ static bool ensure_dep_capacity(service_record_t *svc, size_t needed)
         return true;
     }
 
-    size_t old_cap = svc->depends_on_capacity;
-    size_t new_cap = old_cap ? old_cap * 2 : 4;
-    while (new_cap < needed) {
-        new_cap *= 2;
+    size_t new_cap;
+    if (!dinit_grow_capacity_to(svc->depends_on_capacity, 4, sizeof(service_dep_t *), needed,
+            &new_cap)) {
+        return false;
     }
 
     service_dep_t **new_deps = realloc(svc->depends_on, new_cap * sizeof(service_dep_t *));
@@ -241,9 +241,10 @@ static bool ensure_dependent_capacity(service_record_t *svc, size_t needed)
     if (svc->dependents_capacity >= needed) {
         return true;
     }
-    size_t new_cap = svc->dependents_capacity ? svc->dependents_capacity * 2 : 4;
-    while (new_cap < needed) {
-        new_cap *= 2;
+    size_t new_cap;
+    if (!dinit_grow_capacity_to(svc->dependents_capacity, 4, sizeof(service_dep_t *), needed,
+            &new_cap)) {
+        return false;
     }
     service_dep_t **new_deps = realloc(svc->dependents, new_cap * sizeof(service_dep_t *));
     if (new_deps == nullptr) {
@@ -259,9 +260,10 @@ static bool ensure_listener_capacity(service_record_t *svc, size_t needed)
     if (svc->listener_capacity >= needed) {
         return true;
     }
-    size_t new_cap = svc->listener_capacity ? svc->listener_capacity * 2 : 4;
-    while (new_cap < needed) {
-        new_cap *= 2;
+    size_t new_cap;
+    if (!dinit_grow_capacity_to(svc->listener_capacity, 4, sizeof(service_listener_t *), needed,
+            &new_cap)) {
+        return false;
     }
     service_listener_t **new_listeners = realloc(svc->listeners, new_cap * sizeof(service_listener_t *));
     if (new_listeners == nullptr) {
@@ -1881,7 +1883,12 @@ void service_set_start_service_by_name(service_set_t *sset, const char *name)
 void service_set_add_service(service_set_t *sset, service_record_t *svc)
 {
     if (sset->records_count == sset->records_capacity) {
-        size_t new_cap = sset->records_capacity ? sset->records_capacity * 2 : 4;
+        size_t new_cap;
+        if (!dinit_grow_capacity(sset->records_capacity, 4, sizeof(service_record_t *),
+                &new_cap)) {
+            log_simple(DLOG_ERROR, "Out of memory adding service to set");
+            return;
+        }
         service_record_t **new_records = realloc(sset->records,
                 new_cap * sizeof(service_record_t *));
         if (new_records == nullptr) {
@@ -2362,8 +2369,11 @@ bool dep_depth_updater_add_potential_update(dep_depth_updater_t *updater, servic
 {
     if (dep_depth_updater_contains(updater, svc)) return true;
     if (updater->count == updater->capacity) {
-        size_t new_capacity = updater->capacity == 0
-                ? DEP_DEPTH_UPDATER_INITIAL_CAPACITY : updater->capacity * 2;
+        size_t new_capacity;
+        if (!dinit_grow_capacity(updater->capacity, DEP_DEPTH_UPDATER_INITIAL_CAPACITY,
+                sizeof(svc_depth_update_t), &new_capacity)) {
+            return false;
+        }
         svc_depth_update_t *new_updates = realloc(updater->updates,
                 new_capacity * sizeof(*new_updates));
         if (new_updates == nullptr) return false;

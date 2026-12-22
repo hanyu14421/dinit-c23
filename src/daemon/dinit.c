@@ -241,7 +241,8 @@ static void str_list_init(str_list_t *list)
 static bool str_list_push(str_list_t *list, const char *item)
 {
     if (list->count == list->capacity) {
-        size_t new_cap = list->capacity ? list->capacity * 2 : 4;
+        size_t new_cap;
+        if (!dinit_grow_capacity(list->capacity, 4, sizeof(const char *), &new_cap)) return false;
         const char **new_items = realloc(list->items, new_cap * sizeof(const char *));
         if (new_items == nullptr) return false;
         list->items = new_items;
@@ -1452,7 +1453,12 @@ static void find_cgroup_path(void)
         }
 
         if (cur_read == cgroup_line_sz) {
-            size_t new_sz = cgroup_line_sz * 2;
+            size_t new_sz;
+            if (!dinit_grow_capacity(cgroup_line_sz, cgroup_line_sz, 1, &new_sz)) {
+                close(pfd);
+                free(cgroup_line);
+                return;
+            }
             char *new_line = (char *)realloc(cgroup_line, new_sz);
             if (new_line == nullptr) {
                 close(pfd);

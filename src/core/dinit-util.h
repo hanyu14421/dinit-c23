@@ -156,6 +156,42 @@ static inline bool dinit_grow_capacity(size_t cap, size_t initial_cap, size_t el
     return true;
 }
 
+/* Checked addition for sizes and lengths: a + b must fit in size_t.
+ *
+ * This is the other half of the growth rule. Capacity arithmetic is covered by
+ * dinit_grow_capacity(), but the same wrap can happen one level up, where a length is computed
+ * before a buffer is allocated or a string is appended ("len + n", "cap + 1", "size + header +
+ * payload"). A wrapped length produces an undersized allocation and then a memcpy past it, or --
+ * with the NUL terminator -- an allocation of zero bytes. */
+static inline bool dinit_checked_add(size_t a, size_t b, size_t *out)
+{
+    if (b > SIZE_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
+/* Capacity for "grow until at least `needed` entries fit", by repeated doubling.
+ *
+ * The doubling loop is where a wrap turns into an infinite loop rather than a failed
+ * allocation: once cap * 2 has wrapped to 0, "0 < needed" stays true forever. Each step goes
+ * through dinit_grow_capacity(), so the loop can only end in success or in a clean false. */
+static inline bool dinit_grow_capacity_to(size_t cap, size_t initial_cap, size_t elem_size,
+        size_t needed, size_t *new_cap)
+{
+    size_t next;
+    /* Already large enough: growth is idempotent, so callers may use this unconditionally. */
+    if (cap >= needed) {
+        *new_cap = cap;
+        return true;
+    }
+    if (!dinit_grow_capacity(cap, initial_cap, elem_size, &next)) return false;
+    while (next < needed) {
+        if (!dinit_grow_capacity(next, initial_cap, elem_size, &next)) return false;
+    }
+    *new_cap = next;
+    return true;
+}
+
 /* ==========================================================================
  * Dynamic array (dinit_vector)
  * ========================================================================== */
@@ -191,8 +227,13 @@ static inline bool dvec_reserve(dinit_vector_t *vec, size_t new_cap)
 static inline bool dvec_resize(dinit_vector_t *vec, size_t new_count)
 {
     if (new_count > vec->capacity) {
-        size_t new_cap = vec->capacity ? vec->capacity * 2 : 4;
-        while (new_cap < new_count) new_cap *= 2;
+        /* The doubling loop used to run on a bare "new_cap *= 2": once that wrapped to 0 the
+         * comparison stayed true and the call never returned. dinit_grow_capacity_to() stops at
+         * the first capacity that cannot be doubled and reports failure. */
+        size_t new_cap;
+        if (!dinit_grow_capacity_to(vec->capacity, 4, vec->elem_size, new_count, &new_cap)) {
+            return false;
+        }
         if (!dvec_reserve(vec, new_cap)) return false;
     }
     vec->count = new_count;
@@ -207,7 +248,8 @@ static inline void *dvec_get(const dinit_vector_t *vec, size_t index)
 static inline void *dvec_push_back(dinit_vector_t *vec)
 {
     if (vec->count == vec->capacity) {
-        size_t new_cap = vec->capacity ? vec->capacity * 2 : 4;
+        size_t new_cap;
+        if (!dinit_grow_capacity(vec->capacity, 4, vec->elem_size, &new_cap)) return nullptr;
         if (!dvec_reserve(vec, new_cap)) return nullptr;
     }
     void *slot = (char *)vec->data + vec->count * vec->elem_size;
@@ -363,7 +405,10 @@ static inline bool dinit_hashset_rehash(dinit_hashset_t *set)
 {
     size_t old_count = set->bucket_count;
     dinit_hashset_entry_t *old_buckets = set->buckets;
-    size_t new_count = old_count ? old_count * 2 : 16;
+    size_t new_count;
+    if (!dinit_grow_capacity(old_count, 16, sizeof(dinit_hashset_entry_t), &new_count)) {
+        return false;
+    }
     dinit_hashset_entry_t *new_buckets = calloc(new_count, sizeof(dinit_hashset_entry_t));
     if (new_buckets == nullptr) return false;
     set->buckets = new_buckets;
@@ -795,7 +840,11 @@ static inline size_t ha_string_length(const ha_string_t *str)
 static inline bool ha_string_reserve(ha_string_t *str, size_t cap)
 {
     if (cap <= str->str_len) return true;
-    char *new_data = realloc(str->str_data, cap + 1);
+    /* cap + 1 is the terminator slot; at SIZE_MAX it wraps to a zero-byte allocation and the
+     * first byte written is already out of bounds. */
+    size_t alloc_size;
+    if (!dinit_checked_add(cap, 1, &alloc_size)) return false;
+    char *new_data = realloc(str->str_data, alloc_size);
     if (new_data == nullptr) return false;
     str->str_data = new_data;
     return true;
@@ -810,7 +859,8 @@ static inline bool ha_string_append_parts(ha_string_t *str, const char *s, size_
         if (str->str_data == nullptr) return ha_string_assign_parts(str, "", 0);
         return true;
     }
-    size_t new_len = str->str_len + n;
+    size_t new_len;
+    if (!dinit_checked_add(str->str_len, n, &new_len)) return false;
     if (!ha_string_reserve(str, new_len)) return false;
     memcpy(str->str_data + str->str_len, s, n);
     str->str_data[new_len] = '\0';

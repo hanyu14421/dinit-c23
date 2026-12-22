@@ -10,6 +10,7 @@
 #include <pwd.h>
 #include <unistd.h>
 
+#include "core/dinit-util.h"
 #include "daemon/options-processing.h"
 
 static const char *user_home_path = nullptr;
@@ -48,7 +49,10 @@ void service_dir_opt_free(service_dir_opt_t *opt)
 bool service_dir_opt_add_specified_service_dir(service_dir_opt_t *opt, const char *specified_dir)
 {
     if (opt->service_dirs_count == opt->service_dirs_capacity) {
-        size_t new_cap = opt->service_dirs_capacity ? opt->service_dirs_capacity * 2 : 4;
+        size_t new_cap;
+        if (!dinit_grow_capacity(opt->service_dirs_capacity, 4, sizeof(const char *), &new_cap)) {
+            return false;
+        }
         const char **new_dirs = realloc(opt->service_dirs, new_cap * sizeof(const char *));
         if (new_dirs == nullptr) return false;
         opt->service_dirs = new_dirs;

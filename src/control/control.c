@@ -227,7 +227,14 @@ static dinit_handle_t allocate_service_handle(control_conn_t *conn, service_reco
     }
 
     if (conn->service_keys_count == conn->service_keys_capacity) {
-        size_t new_cap = conn->service_keys_capacity ? conn->service_keys_capacity * 2 : 4;
+        size_t new_cap;
+        if (!dinit_grow_capacity(conn->service_keys_capacity, 4, sizeof(service_key_entry_t),
+                &new_cap)) {
+            if (!have_service) {
+                service_record_remove_listener(record, &conn->service_listener);
+            }
+            return BAD_SERVICE_HANDLE;
+        }
         service_key_entry_t *new_arr = realloc(conn->service_keys, new_cap * sizeof(service_key_entry_t));
         if (new_arr == nullptr) {
             if (!have_service) {
@@ -240,7 +247,14 @@ static dinit_handle_t allocate_service_handle(control_conn_t *conn, service_reco
     }
 
     if (conn->key_services_count == conn->key_services_capacity) {
-        size_t new_cap = conn->key_services_capacity ? conn->key_services_capacity * 2 : 4;
+        size_t new_cap;
+        if (!dinit_grow_capacity(conn->key_services_capacity, 4, sizeof(key_service_entry_t),
+                &new_cap)) {
+            if (!have_service) {
+                service_record_remove_listener(record, &conn->service_listener);
+            }
+            return BAD_SERVICE_HANDLE;
+        }
         key_service_entry_t *new_arr = realloc(conn->key_services, new_cap * sizeof(key_service_entry_t));
         if (new_arr == nullptr) {
             if (!have_service) {
@@ -961,7 +975,8 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
 
 #define PUSH(s) do { \
     if (scount == scap) { \
-        size_t ncap = scap ? scap * 2 : 4; \
+        size_t ncap; \
+        if (!dinit_grow_capacity(scap, 4, sizeof(*stack), &ncap)) { cycle = true; goto done; } \
         service_record_t **na = realloc(stack, ncap * sizeof(*stack)); \
         if (na == nullptr) { cycle = true; goto done; } \
         stack = na; scap = ncap; \
@@ -986,7 +1001,11 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
         }
 
         if (vcount == vcap) {
-            size_t ncap = vcap ? vcap * 2 : 4;
+            size_t ncap;
+            if (!dinit_grow_capacity(vcap, 4, sizeof(*visited), &ncap)) {
+                cycle = true;
+                goto done;
+            }
             service_record_t **na = realloc(visited, ncap * sizeof(*visited));
             if (na == nullptr) {
                 cycle = true;
@@ -2383,7 +2402,17 @@ static bool query_load_mech(control_conn_t *conn)
         /* Daemon current working directory. */
         char *cwd = getcwd(nullptr, 0);
         uint32_t wd_len = cwd ? (uint32_t)strlen(cwd) : 0;
-        size_t new_size = size + sizeof(uint32_t) + wd_len;
+        /* Two additions on a size_t that later becomes a 32-bit protocol length: check both,
+         * and check the 32-bit narrowing below, since a truncated length would hand the client a
+         * packet whose header disagrees with its payload. */
+        size_t new_size;
+        if (!dinit_checked_add(size, sizeof(uint32_t), &new_size)
+                || !dinit_checked_add(new_size, wd_len, &new_size)
+                || new_size > UINT32_MAX) {
+            free(cwd);
+            free(pkt);
+            return false;
+        }
         char *npkt = realloc(pkt, new_size);
         if (npkt == nullptr) {
             free(cwd);
@@ -2401,7 +2430,12 @@ static bool query_load_mech(control_conn_t *conn)
         for (uint32_t i = 0; i < sdirs; i++) {
             const char *sdir = dirload_service_set_get_service_dir(dss, (int)i);
             uint32_t dlen = (uint32_t)strlen(sdir);
-            new_size = size + sizeof(uint32_t) + dlen;
+            if (!dinit_checked_add(size, sizeof(uint32_t), &new_size)
+                    || !dinit_checked_add(new_size, dlen, &new_size)
+                    || new_size > UINT32_MAX) {
+                free(pkt);
+                return false;
+            }
             npkt = realloc(pkt, new_size);
             if (npkt == nullptr) {
                 free(pkt);

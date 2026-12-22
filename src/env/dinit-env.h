@@ -162,7 +162,10 @@ static inline void environment_clear_no_inherit(environment_t *env)
 static inline bool environment_add_listener(environment_t *env, env_listener_t *listener)
 {
     if (env->listener_count == env->listener_capacity) {
-        size_t new_cap = env->listener_capacity ? env->listener_capacity * 2 : 4;
+        size_t new_cap;
+        if (!dinit_grow_capacity(env->listener_capacity, 4, sizeof(env_listener_t *), &new_cap)) {
+            return false;
+        }
         env_listener_t **new_list = realloc(env->listeners, new_cap * sizeof(env_listener_t *));
         if (new_list == nullptr) return false;
         env->listeners = new_list;

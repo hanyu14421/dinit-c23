@@ -1682,6 +1682,45 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     同时断言条目数与两个变量值（确认所有权移交没有破坏存进去的名字）。变异验证：把 insert 改回
     内部 `strdup()`，ASan 报 **5910 字节 / 622 个分配**泄漏；恢复后为 0。
 
+166. **扩容与长度计算的防护只覆盖了事件循环和三个 dvec，其余容器仍是原样的裸算术**。第 21 轮
+    （第 163 条）只把 `event-loop.c` 四处、`dvec_reserve()`、`env_map_table_rehash()` 改到
+    `dinit_grow_capacity()`，评审随即指出：`dvec_resize()` 的
+    `while (new_cap < new_count) new_cap *= 2;` 在同一轮里被漏掉，一旦 `new_cap` 回绕到 0，
+    这个循环**永不返回**（不是分配失败，是挂死）；此外 12 个模块里还有 20 处同形的
+    `capacity ? capacity * 2 : N`，以及若干处"两个独立长度相加"的长度计算。逐个复制检查既
+    容易漏，也会让同一规则散成 20 份。本轮把规则收成三个 helper，全部调用点只调 helper：
+    - `dinit_grow_capacity(cap, initial_cap, elem_size, &new_cap)`（第 163 条已加）：翻倍型扩容；
+    - `dinit_checked_add(a, b, &out)`（新增）：`b > SIZE_MAX - a` 即拒绝，**失败不写输出参数**；
+    - `dinit_grow_capacity_to(cap, initial_cap, elem_size, needed, &new_cap)`（新增）：
+      "翻倍直到够用"型；每步都走 `dinit_grow_capacity()`，所以循环只可能以成功或 `false` 结束。
+      容量已够时**直接返回原容量**（幂等），调用方可以无条件调用。
+    改写点（按文件）：`dinit-util.h`（`dvec_resize` 改用 `_to` 消掉死循环、`dvec_push_back`、
+    `dinit_hashset_rehash`、`ha_string_reserve` 的 `cap + 1`、`ha_string_append_parts` 的 `len + n`）、
+    `dinit-util.c`（`combine_paths_cstr` 的三次加法、`readlink_at_str` 的 `buf_size` 翻倍与
+    `link_len + 1`）、`control.c`（`service_keys`/`key_services`/`would_create_cycle` 的
+    visited 栈、`query_load_mech` 的两处包长）、`dinit.c`（`str_list_push`、cgroup 读行的
+    `cgroup_line_sz` 翻倍）、`options-processing.c`（`service_dirs`）、`dinit-env.c`
+    （`env_map_append` 的 `count + 1`、`append_char` 的 `len + 1`、`environment_set_var_join`
+    的 `name_len + 1 + value_len + 1`）、`dinit-env.h`（`environment_add_listener`）、
+    `service-dir.h`、`service.c`（`ensure_dep_capacity`/`ensure_dependent_capacity`/
+    `ensure_listener_capacity` 三处"翻倍到够"、`service_set_add_service`、
+    `dep_depth_updater_add_potential_update`）、`dinit-check.c`（3 处）、`dinit-monitor.c`
+    （3 处，其中 `split_command` 的 `cap *= 2` 起始 8）。
+    顺带修掉两处**类型宽度**问题：`base_process_service_ensure_log_buffer_backing()` 原先把
+    扩容写成 `unsigned new_capacity = (unsigned)capacity * 2`，容量超过 `UINT_MAX/2` 时会
+    回绕成一个极小的值（随后被 `dvec_reserve()` 当"够用"），现在在 `size_t` 里算，
+    翻倍失败就退回请求的 `new_size`；`query_load_mech()` 的包长在写进 32 位协议字段前
+    现在检查 `new_size > UINT32_MAX`，否则头里的长度与实际负载会不一致。
+    测试：`event-loop-tests` 的 `case_growth_overflow` 从 13 项扩到 30 项（总 99 → **120**
+    checks），新增 `dinit_checked_add` 的 4 个边界（含"拒绝时不写输出"）、`_to` 的 6 个边界
+    （含 `needed = SIZE_MAX` 时必须**返回 false 而不是继续翻倍**）、`dvec_resize(SIZE_MAX)`
+    必须立刻失败且不改动向量。变异验证三条：
+    ①把 `dvec_resize` 换回裸 `while (new_cap < new_count) new_cap *= 2;` →
+    测试**挂死**（`timeout 10` 报 124），改回后 120 项秒过；
+    ②把 `dinit_checked_add` 的溢出判断删掉 → 4 条断言红（`1 + SIZE_MAX` 被当成有效和）；
+    ③把 `dinit_grow_capacity()` 的 `cap > SIZE_MAX / 2` 判断删掉 → 同样挂死（124），
+    因为 `_to` 的循环拿到回绕后的 0 后永远 `0 < needed`。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1795,9 +1834,9 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 21 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 22 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
-> `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` 99、`envtests` 22、
+> `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点、`oom-proctests` 两段扫描（0 / 1 个分配点）、
 > `env-oom-tests` 232 个注入点。`bstrict`（`-Dwerror=true`）15 项全过。
 > 注入点数从第 20 轮的 809 降到 763，不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次

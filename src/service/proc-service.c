@@ -1054,8 +1054,15 @@ bool base_process_service_ensure_log_buffer_backing(base_process_service_t *bps,
 {
     if (bps->log_buffer.count < new_size) {
         if (bps->log_buffer.capacity < new_size) {
-            unsigned new_capacity = (unsigned)bps->log_buffer.capacity * 2;
-            if (new_capacity < new_size) new_capacity = new_size;
+            /* Doubling was done in `unsigned`, so a capacity above UINT_MAX/2 wrapped to a tiny
+             * value; do it in size_t with the shared checked helper and fall back to the
+             * requested size if it cannot be doubled. */
+            size_t new_capacity = new_size;
+            size_t doubled;
+            if (dinit_grow_capacity(bps->log_buffer.capacity, 1, 1, &doubled)
+                    && doubled > new_capacity) {
+                new_capacity = doubled;
+            }
             if (new_capacity > bps->log_buf_max) new_capacity = bps->log_buf_max;
             if (!dvec_reserve(&bps->log_buffer, new_capacity)) {
                 log_parts(DLOG_WARN, service_record_get_name(&bps->base),

@@ -50,7 +50,13 @@ char *combine_paths_cstr(const char *p1, const char *p2)
     size_t p1_len = strlen(p1);
     bool need_slash = (p1_len > 0 && p1[p1_len - 1] != '/');
     size_t p2_len = strlen(p2);
-    size_t total = p1_len + (need_slash ? 1 : 0) + p2_len + 1;
+    size_t total;
+    if (!dinit_checked_add(p1_len, need_slash ? 1 : 0, &total)
+            || !dinit_checked_add(total, p2_len, &total)
+            || !dinit_checked_add(total, 1, &total)) {
+        errno = ENAMETOOLONG;
+        return nullptr;
+    }
     char *r = (char *)malloc(total);
     if (r == nullptr) {
         errno = ENOMEM;
@@ -101,7 +107,15 @@ bool readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_le
             return false;
         }
         if ((size_t)r >= buf_size) {
-            buf_size *= 2;
+            size_t new_size;
+            /* Doubling a size_t buffer size: at the top of the range this wraps to 0 and the
+             * next readlinkat() call would be handed a zero-length buffer. */
+            if (!dinit_grow_capacity(buf_size, buf_size, 1, &new_size)) {
+                free(buf);
+                errno = ENAMETOOLONG;
+                return false;
+            }
+            buf_size = new_size;
             char *new_buf = (char *)realloc(buf, buf_size);
             if (new_buf == nullptr) {
                 free(buf);
@@ -180,8 +194,16 @@ begin:
                 return result;
             }
 
-            if (link_len + 1 > path_buf_size) {
-                path_buf_size = link_len + 1;
+            size_t needed;
+            if (!dinit_checked_add(link_len, 1, &needed)) {
+                free(link_path);
+                if (close_parent_dir_fd) bp_close(parent_dir_fd);
+                result.file_fd = -ENAMETOOLONG;
+                free(path_buf);
+                return result;
+            }
+            if (needed > path_buf_size) {
+                path_buf_size = needed;
                 char *new_path_buf = (char *)realloc(path_buf, path_buf_size);
                 if (new_path_buf == nullptr) {
                     free(link_path);

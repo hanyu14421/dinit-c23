@@ -188,7 +188,11 @@ static void handle_map_insert(handle_map_t *map, dinit_handle_t handle, const ch
     }
 
     if (map->count == map->capacity) {
-        size_t new_cap = map->capacity ? map->capacity * 2 : 16;
+        size_t new_cap;
+        if (!dinit_grow_capacity(map->capacity, 16, sizeof(handle_map_entry_t), &new_cap)) {
+            fprintf(stderr, "dinit-monitor: out of memory\n");
+            exit(1);
+        }
         handle_map_entry_t *new_entries = realloc(map->entries, new_cap * sizeof(*new_entries));
         if (new_entries == nullptr) {
             fprintf(stderr, "dinit-monitor: out of memory\n");
@@ -270,7 +274,11 @@ static void sis_list_add(service_init_state_list_t *list, const char *name, serv
     }
 
     if (list->count == list->capacity) {
-        size_t new_cap = list->capacity ? list->capacity * 2 : 16;
+        size_t new_cap;
+        if (!dinit_grow_capacity(list->capacity, 16, sizeof(service_init_state_t), &new_cap)) {
+            fprintf(stderr, "dinit-monitor: out of memory\n");
+            exit(1);
+        }
         service_init_state_t *new_entries = realloc(list->entries, new_cap * sizeof(*new_entries));
         if (new_entries == nullptr) {
             fprintf(stderr, "dinit-monitor: out of memory\n");
@@ -319,7 +327,12 @@ static size_t split_command(const char *command, stringview_t **parts_out)
         }
 
         if (count == cap) {
-            cap *= 2;
+            size_t new_cap;
+            if (!dinit_grow_capacity(cap, 8, sizeof(*parts), &new_cap)) {
+                free(parts);
+                return 0;
+            }
+            cap = new_cap;
             stringview_t *new_parts = realloc(parts, cap * sizeof(*parts));
             if (new_parts == nullptr) {
                 free(parts);

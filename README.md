@@ -140,10 +140,30 @@ disagreed with), and the remaining known differences.
   and `0` means "wait forever", so a line truncated by an editor turns into a
   stop that never completes without anything in the log to explain it. Every
   other malformed value is rejected by both implementations with the same text.
-- A few rarely used service settings (`smooth-recovery`, `oom-score-adj`,
-  `nice`/`ionice`, `logfile-permissions`, `inittab-*`, `chain-to`) are
-  implemented by direct comparison with upstream source but have no dedicated
-  behavioural case.
+- **Value validation is table-driven.** Which settings hold a service name, and
+  which kind of name, is a column in `all_settings[]`
+  (`SV_NONE`/`SV_SERVICE_NAME`/`SV_CHAIN_TO_NAME`/`SV_DEP_NAME`), and the parser
+  enforces it in one place instead of inside each case body. A setting added to
+  the table cannot be silently unvalidated; `tests/unit/settings-tests.c`
+  asserts the column's contents, and flipping one entry to `SV_NONE` fails it.
+- **`known-divergences.txt` is the only list of intentional differences.**
+  `tests/diff/settings-matrix.py` (meson test `settings-matrix`) runs every
+  setting in the table against 15 edge-case values on both binaries and compares
+  exit status and text. Exit status must match everywhere; text may differ only
+  where an entry says so, so an allow-listed message difference cannot hide a
+  change in what is accepted. 885 pairs currently, no unexpected differences.
+- Settings that differ from upstream on purpose, beyond those above: an empty
+  `start-timeout` is refused for the same reason as `stop-timeout`; an empty
+  `X.d` setting means "no directory" (upstream concatenates the service's own
+  directory with nothing and then treats every neighbour as a dependency, which
+  usually reports a dependency cycle against the service itself); `chain-to` is
+  checked by `dinit-check` (upstream's checker drops it before looking, because
+  its record type never copies the value).
+- Two upstream message bugs are not reproduced: the reference prints just the
+  setting name for a malformed `socket-permissions`/`logfile-permissions` (its
+  message has no format specifier), and it reports an unreadable `X.d` directory
+  with a comma where every other description-level error uses a colon. Both are
+  message text only; the verdicts match.
 - The `shutdown` binary is compared as far as exec, arguments and exit path; the
   scripts it then runs belong to the host system and are out of scope.
 

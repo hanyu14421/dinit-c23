@@ -1,0 +1,55 @@
+# Known differences from the reference implementation, one per line:
+#
+#   <scope> <setting> <value> <reason>
+#
+# scope:
+#   text     verdicts match, only the message text differs (verdicts are still enforced)
+#   verdict  verdicts differ, message happens to match as well
+#   both     both differ
+#
+# <value> is the corpus value with spaces spelled <space>; <empty> is the empty value;
+# `*` covers every value for that setting. Anything not listed here fails the matrix,
+# which is the point: a difference has to be a decision, not an accident.
+
+# ---- settings this port adds (upstream reports them as unknown) ----------------------
+both  run-once                *  port-only setting: start once, never restart
+both  restart-interval        *  port-only setting: fixed interval instead of a limit window
+both  max-restarts            *  port-only setting: hard cap on restarts
+both  run-as-group            *  port-only setting: primary group for run-as
+both  ready-notification-fd   *  port-only setting: numeric spelling of pipefd:N
+both  ready-notification-var  *  port-only setting: named spelling of pipevar:V
+
+# ---- deliberate refusals -------------------------------------------------------------
+# A truncated line must not turn into "wait forever" (stop/start timeouts) -- see README.
+both  stop-timeout            <empty>  empty timeout refused; upstream reads it as 0 = forever
+both  start-timeout           <empty>  empty timeout refused; upstream reads it as 0 = forever
+# An empty directory setting means "no directory". Upstream combines the parent path with
+# "" and then loads every service next to the file as a dependency, which in the checker
+# usually surfaces as a dependency cycle against the service itself.
+both  depends-on.d            <empty>  empty directory setting is a no-op here
+both  depends-ms.d            <empty>  empty directory setting is a no-op here
+both  waits-for.d             <empty>  empty directory setting is a no-op here
+
+# Whitespace-only behaves exactly like empty in this implementation (the value is trimmed
+# before it is looked at), so the same reasoning applies.
+both  stop-timeout            <space>  whitespace-only timeout refused like empty
+both  start-timeout           <space>  whitespace-only timeout refused like empty
+both  depends-on.d            <space>  whitespace-only directory setting is a no-op here
+both  depends-ms.d            <space>  whitespace-only directory setting is a no-op here
+both  waits-for.d             <space>  whitespace-only directory setting is a no-op here
+
+# ---- difference in what gets checked, not in what is accepted ------------------------
+# Upstream's dinit-check never copies chain-to into its record (the constructor ignores
+# the argument), so the chain target is silently not checked. Here it is.
+both  chain-to                *  upstream's checker drops chain-to entirely
+
+# ---- message wording -----------------------------------------------------------------
+# Upstream passes a message without a format specifier, so the line prints the setting
+# name and nothing else; the value on the same line is what tells you the rest.
+text  socket-permissions      *  we append ": badly-formed or out-of-range numeric value"
+text  logfile-permissions     *  we append ": badly-formed or out-of-range numeric value"
+# Every description-level diagnostic here is `Service 'x': <msg>`; upstream uses a comma
+# for this one message ("Service 'x', error reading dependencies from directory ...").
+text  depends-on.d            *  comma vs colon in the description-level prefix
+text  depends-ms.d            *  comma vs colon in the description-level prefix
+text  waits-for.d             *  comma vs colon in the description-level prefix

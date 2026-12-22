@@ -785,6 +785,57 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     补上强制检查，会开始拒绝上游接受的 `depends-on = x`——这是"为了看起来一致而发明行为"，
     所以测试钉住的是"依赖类设置是 colon-only"这个形状，而不是一条不存在的规则。
 
+75. **名字类设置的名字校验散落在各分支里，五个设置在空值上完全不校验**：`after`/`before`/
+    `consumer-of`/`chain-to`/`prepared-by` 取空值时静默接受（上游报 `invalid service name ''`
+    或 `invalid dependency name ''`）。根因是"这个设置装的是不是名字"只存在于各个 `case` 分支的
+    局部知识里。改为 `all_settings[]` 的第六列 `name_kind`
+    （`SV_NONE`/`SV_SERVICE_NAME`/`SV_CHAIN_TO_NAME`/`SV_DEP_NAME`），由
+    `validate_name_setting()` 在替换之后、落值之前统一执行；三个依赖分支里的重复检查随之删除。
+    单测断言每一行的取值（改一行即失败），矩阵测试覆盖 59×15 个取值组合。
+76. **`options` 用 `strstr` 匹配整串**：`options = xstarts-on-console` 会置上控制台标志，
+    `starts-log`/`starts-rwfs` 永远匹配不上（代码里只有 `log-ready`/`rw-ready`），
+    `runs-on-console` 根本没有被置位，未知选项静默忽略。改为按空白切词、逐词精确匹配上游的
+    13 个选项（含"设置某个控制台模式时清掉另外两个"的副作用），未知词报 `unknown option: <w>`
+    并在第一个未知词处停下（上游是抛异常）。
+77. **`smooth-recovery` 用前缀判断**：`*v == 'y'` 让 `yellow`、`1abc` 都变成"是"。改为只认
+    `yes`/`true`/`no`/`false`，其余按上游文案报错。
+78. **`parse_perms()` 只收 `0…07777`，且不认符号位**：上游是 `std::stoi(s, &i, 8)`（八进制、
+    允许正负号、不限制到 07777）。于是 `socket-permissions = -1` 上游接受、这里拒绝。
+    改为同语义，并把 `socket-permissions` 从第二套 `strtol` 实现合并回 `parse_perms()`。
+79. **`parse_uid_param()`/`parse_gid_param()` 把空值当成"数字格式错误"**：上游 `stoull("")`
+    抛 `invalid_argument`，于是走用户库查询，报 `specified user "" does not exist in system
+    database.`；这里直接短路成 `invalid numeric`。同时"数字溢出"与"数字越界"两种文案在上游
+    不统一（溢出无设置名前缀、越界有），`parse_uint_internal()` 现在把这两种情况分开返回。
+80. **`inittab-id`/`inittab-line` 没有长度上限**：上游按 `utmpx` 字段尺寸（4 / 32 字节）截断前
+    先报 `inittab-id setting is too long`，这里用 `strdup` 无限制接受。
+81. **`consumer-of` 指向自己时给出的是另一条错误**：上游先判"不能消费自己"
+    （`service cannot be its own consumer`），这里一路走到"被消费方 log-type 不是 pipe"。
+82. **`nice` 强制 -20…19**：上游只按 `int` 范围校验（`nice = 077` 即 63 是合法输入，实际生效
+    由内核 `setpriority` 决定）。这里把合法值判成错误。
+83. **空值/空白的 `restart-delay`、`restart-interval` 被判成错误**：上游读作 0（= 默认），
+    没有等待语义可误解。只有 `stop-timeout`/`start-timeout` 的空值继续拒绝（见第 72 条）。
+84. **空 `env-file` 被当成路径去打开**：上游 `read_env_file_inline("")` 是 no-op。这里报
+    `could not load environment file: No such file or directory`。同时修了它的上报方式：
+    原来只置内部错误标记、不走上报钩子，所以 `dinit-check` 完全看不见（`env-file = bogus`
+    曾是"无问题"）。
+85. **`X.d` 目录只在守护进程路径里展开，检查器完全没读**：`depends-on.d`/`depends-ms.d`/
+    `waits-for.d` 指到不存在的目录时 `dinit-check` 报"无问题"（上游报
+    `error reading dependencies from directory <path>: ...`）。补 `check_expand_dep_dir()`；
+    目录打不开在检查模式是错误、在守护进程只是告警（上游亦然——不能因为一个可选 drop-in
+    目录消失就拒绝启动服务）。
+86. **替换失败的行仍然继续落值**：`env-file = $ ` 先报 `invalid/missing variable name after '$'`，
+    又把字面 `$` 当路径去打开，产生第二条无关错误（上游在这行就抛出去了）。改为"替换出过错
+    即放弃该行"，其余行继续收集——这样检查模式一次能看到整个文件的全部问题。
+87. **`dinit-check` 的 `logfile` 提示用指针判空**：`logfile = `（写了但为空）会多报一条
+    `option 'logfile' was specified, but selected log type is not 'file'`，上游判的是字符串。
+88. **工作目录不存在的服务在检查模式下"无问题"**：上游加载时 `open()` 一次工作目录，失败即
+    报错（`warning: could not open service working directory: ...`）。补同样的检查。
+89. **新增差分矩阵 `tests/diff/settings-matrix.py`（meson test `settings-matrix`）**：
+    表里每个设置 × 15 个边界取值，两侧 `dinit-check` 各跑一次，**退出码必须始终一致**，
+    文案差异必须在 `known-divergences.txt` 里写明理由（`text`/`verdict`/`both` 三档），
+    且白名单条目必须真的被命中（否则报"stale"）。当前 885 组，0 处未登记差异；
+    ASan+UBSan 构建跑同一矩阵，0 崩溃。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

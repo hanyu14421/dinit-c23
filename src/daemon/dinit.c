@@ -662,9 +662,17 @@ int dinit_main(int argc, char **argv)
             sockname = ".dinitctl";
         }
         if (rundir != nullptr) {
-            ha_string_assign_cstr(&control_socket_str, rundir);
-            ha_string_append_char(&control_socket_str, '/');
-            ha_string_append_cstr(&control_socket_str, sockname);
+            /* A truncated socket path would be advertised to every dinitctl client. */
+            if (!ha_string_assign_cstr(&control_socket_str, rundir)
+                    || !ha_string_append_char(&control_socket_str, '/')
+                    || !ha_string_append_cstr(&control_socket_str, sockname)) {
+                fprintf(stderr, "dinit: out of memory\n");
+                dinit_event_loop_free(dinit_event_loop);
+                dinit_event_loop = nullptr;
+                service_dir_opt_free(&opts.service_dir_opts);
+                str_list_free(&opts.services_to_start);
+                return EXIT_FAILURE;
+            }
             control_socket_path = ha_string_cstr_const(&control_socket_str);
         }
     }

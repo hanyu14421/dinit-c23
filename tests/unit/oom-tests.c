@@ -495,6 +495,58 @@ static int run_one(long arm_at)
     return problems == 0 ? 0 : 1;
 }
 
+/* The service set's record array is the one place a record can be created and then fail to
+ * enter the set. `service_set_add_service()` used to be void and swallow that failure, leaving a
+ * live record the set did not track (unfindable, unfreeable, still linked to dependencies).
+ * This drives the exact state -- `records_count == records_capacity` -- and lets only the
+ * growing realloc fail. */
+static void case_add_service_oom(void)
+{
+    service_set_t set;
+    memset(&set, 0, sizeof(set));
+
+    uintptr_t fake[8] = { 0 };
+    /* Fill to the first capacity boundary (4) so that the next add must grow the array. */
+    for (int i = 0; i < 4; i++) {
+        if (!service_set_add_service(&set, (service_record_t *)&fake[i])) {
+            problem("add_service refused a record before any injection");
+            free(set.records);
+            return;
+        }
+    }
+    if (set.records_count != set.records_capacity) {
+        problem("add_service did not fill the array to its capacity (%zu/%zu)",
+                set.records_count, set.records_capacity);
+    }
+
+    if (shim_arm != NULL) shim_arm(1);
+    bool added = service_set_add_service(&set, (service_record_t *)&fake[4]);
+    if (shim_disarm != NULL) shim_disarm();
+
+    if (added) {
+        problem("add_service reported success when the array could not grow");
+    }
+    if (set.records_count != 4) {
+        problem("a refused add changed the record count to %zu", set.records_count);
+    }
+    for (size_t i = 0; i < set.records_count && i < 4; i++) {
+        if (set.records[i] != (service_record_t *)&fake[i]) {
+            problem("a refused add disturbed the existing records");
+            break;
+        }
+    }
+
+    /* Same record, allocator working again: it must go in. */
+    if (!service_set_add_service(&set, (service_record_t *)&fake[4])) {
+        problem("add_service still fails after the injection was withdrawn");
+    }
+    else if (set.records_count != 5) {
+        problem("the retried add left %zu records", set.records_count);
+    }
+
+    free(set.records);
+}
+
 static void usage(void)
 {
     printf("usage: LD_PRELOAD=<build>/libfailalloc.so %s [-v] [--trace] [--arm N]\n",
@@ -525,6 +577,8 @@ int main(int argc, char **argv)
     }
 
     if (trace_shim && shim_trace != NULL) shim_trace(1);
+
+    case_add_service_oom();
 
     if (single_arm >= 0) {
         int rc = run_one(single_arm);

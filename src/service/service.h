@@ -661,7 +661,9 @@ service_record_t *service_set_load_service_with_arg(service_set_t *sset, const c
         const char *service_arg);
 service_record_t *service_set_reload_service(service_set_t *sset, service_record_t *service);
 void service_set_start_service_by_name(service_set_t *sset, const char *name);
-void service_set_add_service(service_set_t *sset, service_record_t *svc);
+/* Register a record in the set. Returns false (leaving the set unchanged) if the record
+ * array cannot grow; the caller still owns `svc` and must destroy it. */
+bool service_set_add_service(service_set_t *sset, service_record_t *svc);
 void service_set_remove_service(service_set_t *sset, service_record_t *svc);
 void service_set_replace_service(service_set_t *sset, service_record_t *orig,
         service_record_t *replacement);

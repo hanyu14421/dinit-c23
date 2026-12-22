@@ -180,7 +180,10 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
                 cpbuffer_consume(rbuffer, i + 1);
                 data_size -= i + 1;
 
-                environment_set_var(menv, ha_string_cstr(&env_var), false);
+                if (!environment_set_var(menv, ha_string_cstr(&env_var), false)) {
+                    ha_string_free(&env_var);
+                    return DINI_CLIENT_ERR_NOMEM;
+                }
                 ha_string_clear(&env_var);
                 found = true;
                 break;

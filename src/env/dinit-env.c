@@ -560,32 +560,33 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
     return map;
 }
 
-void environment_set_var_join(environment_t *env, const char *name, const char *value)
+bool environment_set_var_join(environment_t *env, const char *name, const char *value)
 {
     size_t name_len = strlen(name);
     size_t value_len = strlen(value);
     size_t total;
     if (!dinit_checked_add(name_len, 1, &total) || !dinit_checked_add(total, value_len, &total)
             || !dinit_checked_add(total, 1, &total)) {
-        return;
+        return false;
     }
     char *var_and_val = malloc(total);
-    if (var_and_val == nullptr) return;
+    if (var_and_val == nullptr) return false;
     memcpy(var_and_val, name, name_len);
     var_and_val[name_len] = '=';
     memcpy(var_and_val + name_len + 1, value, value_len + 1);
-    environment_set_var(env, var_and_val, false);
+    bool ok = environment_set_var(env, var_and_val, false);
     free(var_and_val);
+    return ok;
 }
 
-void environment_set_var(environment_t *env, const char *var_and_val, bool notify)
+bool environment_set_var(environment_t *env, const char *var_and_val, bool notify)
 {
     const char *name_end = find_var_name_end(var_and_val);
-    if (name_end == var_and_val) return;
+    if (name_end == var_and_val) return false;
 
     size_t name_len = (size_t)(name_end - var_and_val);
     char *name = malloc(name_len + 1);
-    if (name == nullptr) return;
+    if (name == nullptr) return false;
     memcpy(name, var_and_val, name_len);
     name[name_len] = '\0';
 
@@ -609,30 +610,38 @@ void environment_set_var(environment_t *env, const char *var_and_val, bool notif
     char *copy = strdup(var_and_val);
     if (copy == nullptr) {
         free(name);
-        return;
+        return false;
     }
     if (!dinit_hashset_insert(&env->set_vars, copy)) {
         free(copy);
         free(name);
-        return;
+        return false;
     }
 
     if (notify) {
         environment_notify_listeners(env, var_and_val, in_sysenv || existed);
     }
     free(name);
+    return true;
 }
 
-void environment_merge_from(environment_t *dst, const environment_t *src)
+bool environment_merge_from(environment_t *dst, const environment_t *src)
 {
+    bool ok = true;
     for (size_t i = 0; i < src->set_vars.bucket_count; i++) {
         if (src->set_vars.buckets[i].occupied) {
-            environment_set_var(dst, src->set_vars.buckets[i].key, false);
+            /* Keep going after a failure: the caller fails the whole operation anyway, but a
+             * half-copied environment is worse than a complete one when the caller decides to
+             * inspect it (and it keeps the failure a single decision, not a per-entry one). */
+            if (!environment_set_var(dst, src->set_vars.buckets[i].key, false)) {
+                ok = false;
+            }
         }
     }
+    return ok;
 }
 
-void environment_import_parent_var(environment_t *env, const char *var_name)
+bool environment_import_parent_var(environment_t *env, const char *var_name)
 {
     /* Importing from the parent overrides whatever this object had set for the variable
      * (upstream erases from 'undefine' and from 'set_vars' unconditionally). */
@@ -641,16 +650,18 @@ void environment_import_parent_var(environment_t *env, const char *var_name)
 
     if (!env->keep_parent_env) {
         char *copy = strdup(var_name);
-        if (copy != nullptr) {
-            if (!dinit_hashset_insert(&env->import_from_parent, copy)) {
-                free(copy);
-            }
+        if (copy == nullptr) return false;
+        if (!dinit_hashset_insert(&env->import_from_parent, copy)) {
+            free(copy);
+            return false;
         }
     }
+    return true;
 }
 
-void environment_undefine_var(environment_t *env, const char *var_name, bool notify)
+bool environment_undefine_var(environment_t *env, const char *var_name, bool notify)
 {
+    dinit_hashset_erase(&env->undefine, var_name);
     dinit_hashset_erase(&env->import_from_parent, var_name);
 
     /* "was_set" (reported as "overridden") means the variable existed until now, either as one
@@ -660,18 +671,22 @@ void environment_undefine_var(environment_t *env, const char *var_name, bool not
         was_set = getenv(var_name) != nullptr;
     }
 
+    /* The undefine marker is what keeps the variable out of the child environment, so failing
+     * to record it is a real failure, not a cosmetic one. The erases above have already
+     * happened, so on failure the variable becomes "inherited from the parent". */
     if (env->keep_parent_env) {
         char *copy = strdup(var_name);
-        if (copy != nullptr) {
-            if (!dinit_hashset_insert(&env->undefine, copy)) {
-                free(copy);
-            }
+        if (copy == nullptr) return false;
+        if (!dinit_hashset_insert(&env->undefine, copy)) {
+            free(copy);
+            return false;
         }
     }
 
     if (notify) {
         environment_notify_listeners(env, var_name, was_set);
     }
+    return true;
 }
 
 /* --------------------------------------------------------------------------
@@ -809,8 +824,11 @@ bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool 
                     }
                 }
                 else if (var != nullptr) {
-                    environment_set_var(env, var, true);
+                    /* A variable the file sets but we cannot record would leave the child
+                     * environment different from the file: fail the read instead. */
+                    if (!environment_set_var(env, var, true)) success = false;
                     free(var);
+                    if (!success) goto done;
                 }
                 buf_len = 0;
                 if (buf != nullptr) buf[0] = '\0';
@@ -837,7 +855,7 @@ bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool 
             }
         }
         else if (var != nullptr) {
-            environment_set_var(env, var, true);
+            if (!environment_set_var(env, var, true)) success = false;
             free(var);
         }
     }

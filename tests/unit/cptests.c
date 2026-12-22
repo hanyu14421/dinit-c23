@@ -196,7 +196,7 @@ static service_record_t *add_sr(service_set_t *sset, const char *name)
     if (svc == NULL) abort();
     service_record_init(svc, sset, name);
     svc->record_type = ST_INTERNAL;
-    service_set_add_service(sset, svc);
+    if (!service_set_add_service(sset, svc)) abort();
     return svc;
 }
 
@@ -261,7 +261,7 @@ static tsvc_t *add_tsvc(service_set_t *sset, const char *name)
     service_record_init(&ts->base, sset, name);
     ts->base.record_type = ST_INTERNAL;
     ts->base.vtable = &tsvc_vtable;
-    service_set_add_service(sset, &ts->base);
+    if (!service_set_add_service(sset, &ts->base)) abort();
     return ts;
 }
 
@@ -1464,7 +1464,7 @@ static void cptest_sendsignal(void)
 
     process_service_t p;
     make_process_service(&p, &c.sset, "test-service", "test-command");
-    service_set_add_service(&c.sset, &p.base.base);
+    if (!service_set_add_service(&c.sset, &p.base.base)) abort();
 
     service_set_start_service(&c.sset, &p.base.base);
     service_set_process_queues(&c.sset);

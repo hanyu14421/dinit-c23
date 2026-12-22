@@ -1471,7 +1471,13 @@ static bool process_unload_service(control_conn_t *conn)
         /* The unload left the dependency graph untouched. Restore the listener and
          * report the failure, rather than acknowledging an unload that did not
          * happen (the client would then hold handles to a service still in the set). */
-        service_record_add_listener(service, &conn->service_listener);
+        if (!service_record_add_listener(service, &conn->service_listener)) {
+            /* The record stays in the set but this connection can no longer watch it;
+             * dropping the connection is the only honest answer (the client would otherwise
+             * hold a handle whose events never arrive). */
+            control_conn_do_oom_close(conn);
+            return false;
+        }
 
         char nak[1] = { (char)CP_RPLY_NAK };
         if (!queue_packet_copy(conn, nak, 1)) {
@@ -2115,11 +2121,12 @@ static bool process_setenv(control_conn_t *conn)
     }
 
     char *eq = strchr(envVar, '=');
+    bool applied;
     if (eq == nullptr) {
-        environment_undefine_var(&main_env, envVar, true);
+        applied = environment_undefine_var(&main_env, envVar, true);
     }
     else if (eq != envVar) {
-        environment_set_var(&main_env, envVar, true);
+        applied = environment_set_var(&main_env, envVar, true);
     }
     else {
         free(envVar);
@@ -2127,6 +2134,13 @@ static bool process_setenv(control_conn_t *conn)
     }
 
     free(envVar);
+    if (!applied) {
+        /* Acknowledging a variable change that did not happen would leave the client
+         * believing the daemon's environment changed. Same handling as any other
+         * allocation failure in this connection. */
+        control_conn_do_oom_close(conn);
+        return false;
+    }
     char ok[1] = { (char)CP_RPLY_ACK };
     if (!queue_packet_copy(conn, ok, 1)) {
             control_conn_do_oom_close(conn);

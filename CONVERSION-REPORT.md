@@ -1721,6 +1721,79 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     ③把 `dinit_grow_capacity()` 的 `cap > SIZE_MAX / 2` 判断删掉 → 同样挂死（124），
     因为 `_to` 的循环拿到回绕后的 0 后永远 `0 < needed`。
 
+167. **返回 void 的资源修改函数把所有失败都当成成功**。第 165 条修完"分配失败会不会崩"之后，
+    评审把矛头转向下一层：这些函数**根本没法报告失败**。确诊两条（两条都能在注入下复现）：
+    - `service_set_add_service()` 返回 void。扩容失败时它只打一行日志就返回，服务记录却已经
+      用 `malloc` 建好、依赖也已经连上，调用方（`load-service.c` 主加载路径）完全不知道，
+      于是"记录存在但不在集合里"—— `dinitctl list` 看不到它、关机时也遍历不到它，而它
+      的依赖关系仍然生效。`create_placeholder()` 当时用"前后 `records_count` 有没有变"来
+      间接判断，属于同一个缺陷的另一半：调用方不得不反推函数是否成功。
+    - `environment_set_var()` / `environment_set_var_join()` 返回 void，OOM 时静默丢弃。
+      `fill_environment_userinfo()` 连发六个 join（USER/LOGNAME/HOME/SHELL/UID/GID），失败
+      一两个就得到一个"有 USER 没 HOME"的环境，服务跑起来和描述不一致，而加载仍然成功。
+    本轮按"失败的资源修改必须让调用方知道"整轮收口，所有会分配内存或被注入的修改函数一律
+    返回 `bool`，**失败不写状态**，并逐个处理调用方：
+    - `service_set_add_service()` → `bool`（`service.c`/`service.h`）。`create_placeholder()`
+      改为直接用返回值；`load-service.c` 主加载路径失败即
+      `log_fmt_unknown(... "error loading: out of memory")` + `service_record_destroy()` +
+      `daemon_settings_free()` + `free(argval)` + `return nullptr`，**不再继续**
+      `update_depenencies()`。`cptests` 三处构造改为 `if (!...) abort()`。
+    - env 五个修改函数 → `bool`：`environment_set_var`、`environment_set_var_join`、
+      `environment_merge_from`（循环内失败继续、汇总为 false）、
+      `environment_import_parent_var`、`environment_undefine_var`（undefine 标记写不进集合
+      就是失败，因为那个标记决定变量是否出现在子进程环境里）。`read_env_file_with_loggers()`
+      内部两处 `environment_set_var` 失败 → `success = false` + `goto done`，整个文件的读取
+      判失败（半个环境文件比没有更糟）。
+    - 生产调用点：`control.c` 的 SETENV/UNSETENV 失败 → `control_conn_do_oom_close()`；
+      `fill_environment_userinfo()` 改 `bool`（六个 join 全查，任一失败记
+      `load_description_errors++` / `load_error_was_dep`），调用点失败即销毁记录；
+      `export-service-name` 两处改用 `dinit_checked_add()` 算 `sizeof("DINIT_SERVICE=") + nlen`；
+      `proc-service.c` 四处（`notify_var`、`LISTEN_FDS`、`LISTEN_PID`、`DINIT_CS_FD`）失败即
+      `goto failure_out`（复用既有 stage 枚举，没有新增状态）；`dinitctl.c` 的 `get_remote_env()`
+      改 `bool`（失败打印 "cannot read the daemon environment" 并退出）；`dinit-client.c`
+      返回 `DINI_CLIENT_ERR_NOMEM`。
+    - `control.c` unload 失败后**恢复 listener** 的那一处也检查返回值：恢复不了就断开连接，
+      否则客户端拿着一个永远收不到事件的通知句柄干等。
+    - `proc_timer_arm_rel()` → `bool`（`return timer->id != DINIT_WATCHER_INVALID`）。五个
+      调用点：start 超时、restart 延迟两处失败即让启动/重启失败（不会卡在 STARTING）；
+      三处 stop 超时（`issue_start_interrupt`、`process_service_bring_down` 的 `arm_timer:`、
+      `scripted_service_bring_down`）失败时**立即执行"超时到期"的动作**（
+      `base_process_service_kill_pg(bps, SIGKILL)`），子进程退出仍由 child watcher 推进状态机，
+      不会重入。这是**故意偏离上游**：上游 C++ 在 `timerfd_settime()` 失败时抛异常终止进程，
+      这里选择把"等服务自然退出"降级为"立刻杀掉"，因为定时器立不起来时继续等就是无限等待。
+    - 解析器路径：`part_positions_append()` / `part_positions_append_shifted()` → `bool`；
+      `read_setting_value()` 里 5 处 `ha_string_append_char` 与 2 处 `part_positions_append`
+      失败统一 `goto oom;` → `report_parse_error(input_pos, nullptr, "out of memory")`；
+      `command +=` / `stop command +=` 的 `part_positions_append_shifted` 失败 →
+      `report_oom_in_description` + `goto cleanup`。
+    - 全仓其余 16 处被忽略的 `ha_string_append*` 返回值逐一处掉：`daemon/dinit.c` 的控制
+      socket 路径构造失败 → `EXIT_FAILURE`；`load-service.c` 续行追加 `\n` 失败 →
+      `report_parse_error` + `break`（`process_service_file()` 是 void 且没有 cleanup 标签，
+      这里不能 `goto`）；`value_var_subst()` 两处 → `goto subst_cleanup`；
+      `dinit-monitor.c` 四处（`%` 字面、未知 specifier、普通字符）→ 新增 `expanded_oom:`
+      标签，free 后报错退出 —— 一条拼到一半的通知命令会去执行**别的东西**。
+    - 顺带修 `dinitctl.c` 的 `get_service_description_dir()`：两处调用把可能为 NULL 的返回值
+      直接喂给 `ha_string_assign_cstr()`（`strlen(NULL)` 段错误）；函数尾部原本
+      `return ha_string_cstr(&result);` 交出内部指针并泄漏，改为 `strdup` + `ha_string_free()`
+      返回自有副本，两处调用点补 `free()`。
+    测试（新增/扩展）：
+    - `oom-tests` 新增 `case_add_service_oom()`：把 `service_set_t` 灌到
+      `records_count == records_capacity`（初始 4），`shim_arm(1)` 后下一次 add 必须返回
+      `false`、`records_count` 不变、已有四条记录顺序不变；`shim_disarm()` 后同一条记录
+      必须能加进去（`records_count == 5`）。注入点总数不变（该用例不在 arm 扫描里）：
+      **763**。
+    - `env-oom-tests` 新增 `probe_set_var(arm)`，对 arm = 1..8 **扫描不变量**而不是某一条
+      代码路径：`environment_set_var("PNEW=value")` / `environment_set_var_join("PJOINED", ...)`
+      返回 true 时，构建出的 map 里必须能查到该变量且值正确；返回 false 时不得半条存在。
+      232 → **264 checks**（注入点仍 232）。
+    变异验证两条（第三条结构性保证，未单独变异）：
+    ①`service_set_add_service()` 的 `realloc` 失败分支 `return false` 改回 `return true`
+    （即原 void 语义）→ `oom-tests` 立刻红：`FAIL: add_service reported success when the
+    array could not grow`，exit=1；
+    ②`environment_set_var()` 里 `strdup` 失败那条 `return false` 改成 `return true` →
+    `env-oom-tests` 5 条断言红（`set_var returned true but the variable is absent`）。
+    恢复后两条全绿。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1834,11 +1907,12 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 22 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 23 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
-> `system-timer-tests` 116、`oom-tests` **763** 个注入点、`oom-proctests` 两段扫描（0 / 1 个分配点）、
-> `env-oom-tests` 232 个注入点。`bstrict`（`-Dwerror=true`）15 项全过。
+> `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` 不在扫描内）、
+> `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` 232 个注入点 / **264 checks**。
+> `bstrict`（`-Dwerror=true`）15 项全过。
 > 注入点数从第 20 轮的 809 降到 763，不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次
 > `strdup()`（第 161 条），每个服务描述少一个可失败的分配点。
 > 注意：`console-` / `monitor-` / `env-file-` / `dinitctl-enable-` 四个脚本测试共用

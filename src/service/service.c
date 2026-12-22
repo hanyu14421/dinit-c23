@@ -1880,25 +1880,26 @@ void service_set_start_service_by_name(service_set_t *sset, const char *name)
     }
 }
 
-void service_set_add_service(service_set_t *sset, service_record_t *svc)
+bool service_set_add_service(service_set_t *sset, service_record_t *svc)
 {
     if (sset->records_count == sset->records_capacity) {
         size_t new_cap;
         if (!dinit_grow_capacity(sset->records_capacity, 4, sizeof(service_record_t *),
                 &new_cap)) {
             log_simple(DLOG_ERROR, "Out of memory adding service to set");
-            return;
+            return false;
         }
         service_record_t **new_records = realloc(sset->records,
                 new_cap * sizeof(service_record_t *));
         if (new_records == nullptr) {
             log_simple(DLOG_ERROR, "Out of memory adding service to set");
-            return;
+            return false;
         }
         sset->records = new_records;
         sset->records_capacity = new_cap;
     }
     sset->records[sset->records_count++] = svc;
+    return true;
 }
 
 void service_set_remove_service(service_set_t *sset, service_record_t *svc)
@@ -1939,12 +1940,9 @@ static placeholder_service_t *create_placeholder(service_set_t *sset, const char
         return nullptr;
     }
 
-    /* service_set_add_service() cannot fail loudly (it is void), so verify that the
-     * record really entered the set: a placeholder the set does not track would never
-     * be found again nor freed, and would keep pointing at migrated dependencies. */
-    size_t before = sset->records_count;
-    service_set_add_service(sset, &ph->base);
-    if (sset->records_count == before) {
+    /* A placeholder the set does not track would never be found again nor freed, and
+     * would keep pointing at migrated dependencies. */
+    if (!service_set_add_service(sset, &ph->base)) {
         log_simple(DLOG_ERROR, "Out of memory adding placeholder to service set");
         service_record_destroy_record(&ph->base);
         return nullptr;

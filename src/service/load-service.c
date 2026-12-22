@@ -359,17 +359,20 @@ char *read_config_name(char **i, const char *end, bool env_name, bool *num)
  * -------------------------------------------------------------------------- */
 
 /* Append a [start,end) part range to the tail of the list, preserving order. */
-static void part_positions_append(setting_part_position_t **head, unsigned start, unsigned end)
+/* A dropped part position silently drops an argument from the built command, so the failure
+ * has to reach the parser instead of being swallowed here. */
+static bool part_positions_append(setting_part_position_t **head, unsigned start, unsigned end)
 {
     setting_part_position_t *p = part_position_new(start, end);
-    if (p == nullptr) return;
+    if (p == nullptr) return false;
     if (*head == nullptr) {
         *head = p;
-        return;
+        return true;
     }
     setting_part_position_t *tail = *head;
     while (tail->next != nullptr) tail = tail->next;
     tail->next = p;
+    return true;
 }
 
 /* Append one line's part positions to an existing list, shifted by `offset`.
@@ -379,12 +382,13 @@ static void part_positions_append(setting_part_position_t **head, unsigned start
  * line's arguments point into the first line's text -- which is how `command += b` ended
  * up reporting "executable 'b' is not an absolute path" instead of appending to
  * `/bin/echo a`. */
-static void part_positions_append_shifted(setting_part_position_t **head,
+static bool part_positions_append_shifted(setting_part_position_t **head,
         const setting_part_position_t *src, unsigned offset)
 {
     for (const setting_part_position_t *p = src; p != nullptr; p = p->next) {
-        part_positions_append(head, p->start + offset, p->end + offset);
+        if (!part_positions_append(head, p->start + offset, p->end + offset)) return false;
     }
+    return true;
 }
 
 
@@ -407,8 +411,10 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
 
     if (operation == SO_PLUSASSIGN) {
         /* Keep appended values separated; for comma-separated settings it matters. */
-        if (ha_string_length(setting_val) != 0) {
-            ha_string_append_char(setting_val, delimiter);
+        if (ha_string_length(setting_val) != 0
+                && !ha_string_append_char(setting_val, delimiter)) {
+            report_parse_error(input_pos, nullptr, "out of memory");
+            return false;
         }
     }
     else {
@@ -430,7 +436,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
             }
             (*i)++;
             while (*i != end && **i != '\'') {
-                ha_string_append_char(setting_val, **i);
+                if (!ha_string_append_char(setting_val, **i)) goto oom;
                 (*i)++;
             }
             if (*i == end) {
@@ -453,7 +459,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
                     if (*i == end) break;
                     c = **i;
                 }
-                ha_string_append_char(setting_val, c);
+                if (!ha_string_append_char(setting_val, c)) goto oom;
                 (*i)++;
             }
             if (*i == end) {
@@ -469,17 +475,19 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
             }
             (*i)++;
             if (*i == end) break;
-            ha_string_append_char(setting_val, **i);
+            if (!ha_string_append_char(setting_val, **i)) goto oom;
         }
         else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
             if (!new_part && part_positions != nullptr) {
-                part_positions_append(part_positions, part_start,
-                        (unsigned)ha_string_length(setting_val));
+                if (!part_positions_append(part_positions, part_start,
+                            (unsigned)ha_string_length(setting_val))) {
+                    goto oom;
+                }
                 new_part = true;
             }
             *i = skip_comment(*i, end, &line_num);
             if (*i == end) break;
-            ha_string_append_char(setting_val, ' ');
+            if (!ha_string_append_char(setting_val, ' ')) goto oom;
             continue;
         }
         else if (c == '#') {
@@ -494,17 +502,24 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
                 part_start = (unsigned)ha_string_length(setting_val);
                 new_part = false;
             }
-            ha_string_append_char(setting_val, c);
+            if (!ha_string_append_char(setting_val, c)) goto oom;
         }
         (*i)++;
     }
 
     if (!new_part && part_positions != nullptr) {
-        part_positions_append(part_positions, part_start, (unsigned)ha_string_length(setting_val));
+        if (!part_positions_append(part_positions, part_start,
+                    (unsigned)ha_string_length(setting_val))) {
+            goto oom;
+        }
     }
 
     input_pos.line_num = line_num;
     return true;
+
+oom:
+    report_parse_error(input_pos, nullptr, "out of memory");
+    return false;
 }
 
 ha_string_t read_setting_value_direct(file_pos_ref_t input_pos, char **i, const char *end,
@@ -532,7 +547,7 @@ ha_string_t read_setting_value_direct(file_pos_ref_t input_pos, char **i, const 
  * fill_environment_userinfo
  * -------------------------------------------------------------------------- */
 
-void fill_environment_userinfo(uid_t uid, const char *service_name, environment_t *env)
+bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_t *env)
 {
     if (uid == (uid_t)-1) {
         uid = geteuid();
@@ -544,22 +559,33 @@ void fill_environment_userinfo(uid_t uid, const char *service_name, environment_
         log_fmt_unknown(DLOG_ERROR, "Service '%s': could not get password information for uid %u",
                 service_name, (unsigned)uid);
         load_description_errors++;
-        return;
+        return false;
     }
 
     /* 'name=value' is allocated to fit: a home directory or shell path has no length limit
      * worth hard-coding, and a truncated HOME would silently point the service at the wrong
-     * directory. */
-    environment_set_var_join(env, "USER", pw->pw_name);
-    environment_set_var_join(env, "LOGNAME", pw->pw_name);
-    environment_set_var_join(env, "HOME", pw->pw_dir);
-    environment_set_var_join(env, "SHELL", pw->pw_shell);
+     * directory. An allocation failure at any point is reported to the caller: a service that
+     * exports USER but not HOME (or the reverse) would run differently from its description,
+     * so the load fails instead of applying a partial set. */
+    bool ok = true;
+    if (!environment_set_var_join(env, "USER", pw->pw_name)) ok = false;
+    if (!environment_set_var_join(env, "LOGNAME", pw->pw_name)) ok = false;
+    if (!environment_set_var_join(env, "HOME", pw->pw_dir)) ok = false;
+    if (!environment_set_var_join(env, "SHELL", pw->pw_shell)) ok = false;
     /* UID/GID are non-standard but useful, and are exported by upstream. */
     char buf[48];
     snprintf(buf, sizeof(buf), "%lu", (unsigned long)pw->pw_uid);
-    environment_set_var_join(env, "UID", buf);
+    if (!environment_set_var_join(env, "UID", buf)) ok = false;
     snprintf(buf, sizeof(buf), "%lu", (unsigned long)pw->pw_gid);
-    environment_set_var_join(env, "GID", buf);
+    if (!environment_set_var_join(env, "GID", buf)) ok = false;
+
+    if (!ok) {
+        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory exporting passwd variables",
+                service_name);
+        load_description_errors++;
+        load_error_was_dep = true;
+    }
+    return ok;
 }
 
 /* --------------------------------------------------------------------------
@@ -1160,7 +1186,15 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
              * continued value from swallowing the rest of it, and the value parser treats it
              * as whitespace. */
             ha_string_erase(&line, linelen - 1, 1);
-            ha_string_append_char(&line, '\n');
+            if (!ha_string_append_char(&line, '\n')) {
+                /* The continuation line would be glued onto a truncated value; the rest of
+                 * the description would then be parsed from the wrong text. */
+                file_pos_ref_t oompos;
+                file_pos_ref_init(&oompos, file_input_stack_current_file_name(service_input),
+                        file_input_stack_current_line(service_input));
+                report_parse_error(oompos, name, "out of memory");
+                break;
+            }
             c_line = ha_string_cstr(&line);
             linelen = strlen(c_line);
 
@@ -1462,7 +1496,11 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
 
             size_t vpos = dindx + 1;
             if (vpos < tok_orig_end && orig[vpos] == '$') {
-                ha_string_append_char(&r_line, '$');
+                if (!ha_string_append_char(&r_line, '$')) {
+                    report_parse_error(current_value_pos, nullptr, "%s: out of memory",
+                            setting_name);
+                    goto subst_cleanup;
+                }
                 src_pos = vpos + 1;
                 continue;
             }
@@ -1573,7 +1611,12 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                      * its start must be re-based onto the new string as well. */
                     cur->start = (unsigned)new_start;
                     cur->end = (unsigned)line_len_after;
-                    ha_string_append_char(&r_line, ' ');
+                    if (!ha_string_append_char(&r_line, ' ')) {
+                        free(name);
+                        report_parse_error(current_value_pos, nullptr, "%s: out of memory",
+                                setting_name);
+                        goto subst_cleanup;
+                    }
                     line_len_after++;
                     if (line_len_after > INT_MAX) {
                         free(name);
@@ -2144,7 +2187,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 report_oom_in_description(position, service_name);
                 goto cleanup;
             }
-            part_positions_append_shifted(&s->command_offsets, parts, offset);
+            if (!part_positions_append_shifted(&s->command_offsets, parts, offset)) {
+                report_oom_in_description(position, service_name);
+                goto cleanup;
+            }
             part_positions_clear(&parts);
             break;
         }
@@ -2167,7 +2213,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 report_oom_in_description(position, service_name);
                 goto cleanup;
             }
-            part_positions_append_shifted(&s->stop_command_offsets, parts, offset);
+            if (!part_positions_append_shifted(&s->stop_command_offsets, parts, offset)) {
+                report_oom_in_description(position, service_name);
+                goto cleanup;
+            }
             part_positions_clear(&parts);
             break;
         }
@@ -2206,12 +2255,21 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 s->export_service_name = true;
                 /* Make the name visible to '$DINIT_SERVICE' substitution in this file. */
                 size_t nlen = strlen(service_name);
-                char *envname = (char *)malloc(sizeof("DINIT_SERVICE=") + nlen);
+                size_t envname_sz;
+                char *envname = nullptr;
+                if (dinit_checked_add(sizeof("DINIT_SERVICE="), nlen, &envname_sz)) {
+                    envname = (char *)malloc(envname_sz);
+                }
+                bool name_ok = false;
                 if (envname != nullptr) {
                     memcpy(envname, "DINIT_SERVICE=", sizeof("DINIT_SERVICE=") - 1);
                     memcpy(envname + sizeof("DINIT_SERVICE=") - 1, service_name, nlen + 1);
-                    environment_set_var(&s->settings_env, envname, false);
+                    name_ok = environment_set_var(&s->settings_env, envname, false);
                     free(envname);
+                }
+                if (!name_ok) {
+                    report_parse_error(position, service_name,
+                            "out of memory exporting the service name");
                 }
             }
             else if (len == 8 && strncmp(opt, "sub-vars", 8) == 0) {
@@ -3031,23 +3089,50 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
      * service environment. Upstream does this in load_service_record *before* reading the
      * env file, so a value given in the env file wins (e.g. a service may override SHELL). */
     if (settings->export_passwd_vars) {
-        fill_environment_userinfo(settings->run_as_uid, settings->name, &rval->service_env);
+        if (!fill_environment_userinfo(settings->run_as_uid, settings->name,
+                &rval->service_env)) {
+            service_record_destroy(rval);
+            return nullptr;
+        }
     }
     if (settings->export_service_name) {
         size_t nlen = strlen(settings->name);
-        char *envname = (char *)malloc(sizeof("DINIT_SERVICE=") + nlen);
+        size_t envname_sz;
+        char *envname = nullptr;
+        if (dinit_checked_add(sizeof("DINIT_SERVICE="), nlen, &envname_sz)) {
+            envname = (char *)malloc(envname_sz);
+        }
+        bool name_ok = false;
         if (envname != nullptr) {
             memcpy(envname, "DINIT_SERVICE=", sizeof("DINIT_SERVICE=") - 1);
             memcpy(envname + sizeof("DINIT_SERVICE=") - 1, settings->name, nlen + 1);
-            environment_set_var(&rval->service_env, envname, false);
+            name_ok = environment_set_var(&rval->service_env, envname, false);
             free(envname);
+        }
+        if (!name_ok) {
+            /* 'export-service-name' was asked for and cannot be honoured: refuse the load
+             * rather than start the service with a missing variable. */
+            log_fmt_unknown(DLOG_ERROR,
+                    "%s: error loading: out of memory exporting the service name",
+                    settings->name);
+            load_description_errors++;
+            load_error_was_dep = true;
+            service_record_destroy(rval);
+            return nullptr;
         }
     }
 
     /* The per-service environment (env-file, 'load-options') must reach the process that
      * dinit eventually execs, not only the load-time substitutions. It is applied last, after
      * the passwd-derived variables, so that the env file takes precedence. */
-    environment_merge_from(&rval->service_env, &settings->settings_env);
+    if (!environment_merge_from(&rval->service_env, &settings->settings_env)) {
+        log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory merging the environment",
+                settings->name);
+        load_description_errors++;
+        load_error_was_dep = true;
+        service_record_destroy(rval);
+        return nullptr;
+    }
 
     rval->auto_restart = settings->auto_restart;
     rval->smooth_recovery = settings->smooth_recovery;
@@ -4102,7 +4187,16 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     else {
         rval = create_service_from_settings(sset, &settings, argval);
         if (rval != nullptr) {
-            service_set_add_service(&sset->base, rval);
+            if (!service_set_add_service(&sset->base, rval)) {
+                /* The record never entered the set: nothing links to it yet, so it is
+                 * destroyed here and the load fails instead of returning a record the set
+                 * does not track (it would be unfindable, unfreeable and un-startable). */
+                log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory", name);
+                service_record_destroy(rval);
+                daemon_settings_free(&settings);
+                free(argval);
+                return nullptr;
+            }
             if (!update_depenencies(rval, &settings, nullptr)) {
                 service_set_remove_service(&sset->base, rval);
                 service_record_destroy(rval);

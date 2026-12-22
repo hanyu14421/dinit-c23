@@ -395,7 +395,7 @@ static void issue_command(const char *name, const char *value, const char *event
                 ++j;
                 if (j >= part->len) {
                     /* trailing '%': output literally */
-                    ha_string_append_char(&expanded, '%');
+                    if (!ha_string_append_char(&expanded, '%')) goto expanded_oom;
                     break;
                 }
                 char spec = part->data[j];
@@ -407,13 +407,15 @@ static void issue_command(const char *name, const char *value, const char *event
                     if (event != nullptr) ha_string_append_cstr(&expanded, event);
                 } else {
                     /* unknown specifier: output as-is */
-                    ha_string_append_char(&expanded, '%');
-                    ha_string_append_char(&expanded, spec);
+                    if (!ha_string_append_char(&expanded, '%')
+                            || !ha_string_append_char(&expanded, spec)) {
+                        goto expanded_oom;
+                    }
                 }
             } else if (ch == '"') {
                 /* quotes are consumed */
             } else {
-                ha_string_append_char(&expanded, ch);
+                if (!ha_string_append_char(&expanded, ch)) goto expanded_oom;
             }
         }
 
@@ -424,6 +426,12 @@ static void issue_command(const char *name, const char *value, const char *event
             fprintf(stderr, "dinit-monitor: out of memory\n");
             exit(1);
         }
+        continue;
+expanded_oom:
+        /* A notification command built from a truncated argument would run the wrong thing. */
+        ha_string_free(&expanded);
+        fprintf(stderr, "dinit-monitor: out of memory\n");
+        exit(1);
     }
     cargv[command_part_count] = nullptr;
 

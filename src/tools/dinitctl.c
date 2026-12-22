@@ -203,7 +203,7 @@ static char *get_default_socket_path(bool user_dinit);
 static int get_passed_cfd(void);
 static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer);
 static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
-__attribute__((unused)) static void get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
+__attribute__((unused)) static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
 
 struct int_pair { int first; int second; };
 
@@ -1196,12 +1196,17 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
 
         ha_string_t sd_dir;
         ha_string_init(&sd_dir);
-        ha_string_assign_cstr(&sd_dir, get_service_description_dir(socknum, rbuffer, handle));
+        char *desc_dir = get_service_description_dir(socknum, rbuffer, handle);
         const char *end_name_ptr = strip_service_arg(service_name);
-        ha_string_append_char(&sd_dir, '/');
-        ha_string_append_parts(&sd_dir, service_name, (size_t)((end_name_ptr) - (service_name)));
-
-        if (stat(ha_string_cstr(&sd_dir), &sdf_statbuf) == 0) {
+        /* The directory is optional information here (it only decides whether the description
+         * file's mtime is queried), but a NULL reply used to be handed to strlen(). */
+        bool have_desc = desc_dir != nullptr
+                && ha_string_assign_cstr(&sd_dir, desc_dir)
+                && ha_string_append_char(&sd_dir, '/')
+                && ha_string_append_parts(&sd_dir, service_name,
+                        (size_t)((end_name_ptr) - (service_name)));
+        free(desc_dir);
+        if (have_desc && stat(ha_string_cstr(&sd_dir), &sdf_statbuf) == 0) {
 
             // Get modification time via SERVICESTATUS6 request:
             char status_req_id = (char)CP_CMD_SERVICESTATUS6;
@@ -1903,9 +1908,21 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         // Determine the service description path
         ha_string_t sdf_path;
         ha_string_init(&sdf_path);
-        ha_string_assign_cstr(&sdf_path, get_service_description_dir(socknum, rbuffer, handle));
-        ha_string_append_char(&sdf_path, '/');
-        ha_string_append_parts(&sdf_path, service_name, (size_t)((strip_service_arg(service_name) - (service_name))));
+        char *desc_dir2 = get_service_description_dir(socknum, rbuffer, handle);
+        if (desc_dir2 == nullptr
+                || !ha_string_assign_cstr(&sdf_path, desc_dir2)
+                || !ha_string_append_char(&sdf_path, '/')
+                || !ha_string_append_parts(&sdf_path, service_name,
+                        (size_t)((strip_service_arg(service_name) - (service_name))))) {
+            /* (desc_dir2 is freed below on both paths.) */
+            /* Without the description path the file-change check cannot run; say so instead of
+             * stat()ing a truncated path. */
+            free(desc_dir2);
+            ha_string_free(&sdf_path);
+            CERR_CSTR(DINITCTL_APPNAME ": cannot determine the service description path\n");
+            return 1;
+        }
+        free(desc_dir2);
 
         // Issue STATUS request
         char status_req_id = proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
@@ -2549,7 +2566,11 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     environment_init(&ctl_env);
     if (dinit_conn != NULL) {
         environment_clear_no_inherit(&ctl_env);
-        get_remote_env(dinit_conn->fd, &dinit_conn->buffer, &ctl_env);
+        if (!get_remote_env(dinit_conn->fd, &dinit_conn->buffer, &ctl_env)) {
+            CERR_CSTR(DINITCTL_APPNAME ": cannot read the daemon environment\n");
+            environment_free(&ctl_env);
+            return EXIT_FAILURE;
+        }
     }
     else if (environment_file != NULL && environment_file[0] != '\0') {
         if (!read_env_file_with_loggers(environment_file, AT_FDCWD, true, &ctl_env, false,
@@ -3396,22 +3417,30 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
         ha_string_free(&result);
         return combined;
     }
-    return ha_string_cstr(&result);
+    /* Return an owned copy: the previous version handed out the string's internal pointer and
+     * leaked the string itself, and the callers never freed it (they cannot tell which of the
+     * two return forms they got). */
+    char *owned = strdup(ha_string_cstr(&result));
+    ha_string_free(&result);
+    return owned;
 }
 
-static void get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
+/* Reads the daemon's environment into `menv`. Returns false if the reply could not be read
+ * or a variable could not be stored: the caller resolves description variables against this
+ * environment, so a partial copy would substitute wrongly rather than not at all. */
+static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
 {
     char buf[2] = { (char)CP_CMD_GETALLENV, 0 };
-    if (!write_all_x(csfd, buf, 2)) return;
-    if (!wait_for_reply(rbuffer, csfd)) return;
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ALLENV) return;
+    if (!write_all_x(csfd, buf, 2)) return false;
+    if (!wait_for_reply(rbuffer, csfd)) return false;
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ALLENV) return false;
     const size_t allenv_hdr_size = 1 + sizeof(size_t);
-    if (!fill_buffer_to(rbuffer, csfd, allenv_hdr_size)) return;
+    if (!fill_buffer_to(rbuffer, csfd, allenv_hdr_size)) return false;
     size_t data_size;
     cpbuffer_extract(rbuffer, &data_size, 1, sizeof(data_size));
     cpbuffer_consume(rbuffer, allenv_hdr_size);
-    if (data_size == 0) return;
-    if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) return; }
+    if (data_size == 0) return true;
+    if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) return false; }
     ha_string_t env_var;
     ha_string_init(&env_var);
     while (data_size > 0) {
@@ -3423,8 +3452,9 @@ static void get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
                 ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), i);
                 cpbuffer_consume(rbuffer, i + 1);
                 data_size -= (i + 1);
-                environment_set_var(menv, ha_string_cstr(&env_var), true);
+                bool stored = environment_set_var(menv, ha_string_cstr(&env_var), true);
                 ha_string_clear(&env_var);
+                if (!stored) { ha_string_free(&env_var); return false; }
                 found_nul = true;
                 break;
             }
@@ -3437,5 +3467,6 @@ static void get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
         if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) break; }
     }
     ha_string_free(&env_var);
+    return true;
 }
 

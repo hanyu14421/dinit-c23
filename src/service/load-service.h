@@ -305,7 +305,9 @@ ha_string_t read_setting_value_direct(file_pos_ref_t input_pos, char **i, const 
         setting_part_position_t **part_positions, bool *ok);
 
 /* Fill environment block with user-specific variables. */
-void fill_environment_userinfo(uid_t uid, const char *service_name, environment_t *env);
+/* Export USER/LOGNAME/HOME/SHELL/UID/GID for `uid` into `env`. Returns false (and counts a
+ * load error) if the passwd entry is unavailable or the variables cannot all be recorded. */
+bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_t *env);
 
 /* Parse user, group, permissions, times and numeric parameters. */
 uid_t parse_uid_param(file_pos_ref_t input_pos, const char *param, const char *service_name,

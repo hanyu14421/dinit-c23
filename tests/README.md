@@ -134,11 +134,17 @@ LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279 --
 `tests/unit/failalloc.c` 编成 `libfailalloc.so`，用 `LD_PRELOAD` 只作用于测试进程，导出
 `failalloc_arm(n)`：从此刻起第 n 次分配返回 NULL，**且只返回一次**。只失败一次是刻意的——失败之后
 分配器恢复正常，同一个场景里既能看"操作失败得干净"，也能看"失败之后对象图还能用"。
-`oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 809），再对每个分配点各起一个子进程
+`oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 763），再对每个分配点各起一个子进程
 逐一注入，场景是加载 → 重载被消费的服务 → 卸载生产者（生成 placeholder）→ 重新加载 → 动态增删依赖；
 每个子进程结束时检查：记录非 NULL、记录有名字、每个依赖的 `from`/`to` 与持有者一致、
 **消费者链接双向一致**（`b` 消费 `a` 当且仅当 `a` 的 `log_consumer` 是 `b`）。
 崩溃由 `SIGSEGV` 处理器打栈后重抛，父进程报 `died from signal`。
+
+`case_add_service_oom()` 单独测一条不变量，不参与上面的 arm 扫描：把 `service_set_t` 灌到容量
+边界（`records_count == records_capacity`，初始 4），只让下一次扩容的 `realloc` 失败，要求
+`service_set_add_service()` 返回 `false`、`records_count` 不变、已有记录顺序不变；解除注入后
+同一条记录必须能加进去。它防的是"记录建好了但没进集合、依赖却已经连上"这一类静默失败——
+函数返回 void 时，这个状态从外部根本看不出来。
 
 `--trace` 让注入器在失败点打印调用栈。输出只用 `write(2)` 和手写的十六进制格式化——任何 stdio 调用
 都会分配内存，把"第 n 次分配"错位到别的调用点，那就等于换了个测试。`oom-tests` 用 `-no-pie` 链接，
@@ -324,8 +330,13 @@ insert 都不会调用，于是也不会提前返回）；而 `set_vars` 的插�
 索引里没有"的条目。
 
 四个场景（只 undefine / 只 set_vars / 两者 / 两者且父环境有条目），每个都扫全部单点注入和
-相邻双点注入，共 **232 个注入点**。每个注入点断言两件事：构建返回（不崩），以及 `env_list` 里的
+相邻双点注入，共 **232 个注入点**（**264 checks**）。每个注入点断言两件事：构建返回（不崩），以及 `env_list` 里的
 每个条目都能按名查到（列表与索引不脱节）。
+
+另有一组 arm = 1..8 的 `probe_set_var()`，断言的是"说了就做到"：`environment_set_var()` /
+`environment_set_var_join()` / `environment_undefine_var()` 返回 true 时，构建出的 map 里必须
+查得到该变量且值正确；返回 false 时不得留下半条记录。它扫前几个分配点而不是某一条代码路径，
+所以"失败仍然返回 true"这种改法一定会被抓住（实测把 `strdup` 失败那条改成 `return true`，5 条断言红）。
 
 "相邻双点"是必需的：单点注入之后重试一定拿到可用分配器，只有连续两次 OOM 才能让空索引真正走到
 lookup。为此 `tests/unit/failalloc.c` 增加了 `failalloc_arm2(a, b)`（第 a 与第 b 个分配点各失败一次），

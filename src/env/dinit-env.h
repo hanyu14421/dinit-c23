@@ -133,22 +133,27 @@ static inline env_map_t environment_build(const environment_t *env)
 }
 
 /* Set a variable (name=value string). The string is copied if necessary. */
-void environment_set_var(environment_t *env, const char *var_and_val, bool notify);
+/* Set `NAME=VALUE` (or clear it if the entry has no value part). Returns false if the
+ * variable could not be recorded (out of memory); the caller must treat the environment as
+ * not updated rather than assume the value is in effect. */
+bool environment_set_var(environment_t *env, const char *var_and_val, bool notify);
 
 /* Set 'name=value' where the value is of arbitrary length: the "name=value" string is
  * allocated to fit instead of being formatted into a fixed buffer. Used for values that come
  * from the user database (HOME, SHELL, ...), which have no length limit worth hard-coding. */
-void environment_set_var_join(environment_t *env, const char *name, const char *value);
+/* `environment_set_var()` with the value built from name and value, so that a value of any
+ * length is stored whole instead of being cut at a fixed buffer size. */
+bool environment_set_var_join(environment_t *env, const char *name, const char *value);
 
 /* Copy every variable set in 'src' into 'dst' (used to apply a service's env-file to its
  * process environment, as upstream does with its per-service environment object). */
-void environment_merge_from(environment_t *dst, const environment_t *src);
+bool environment_merge_from(environment_t *dst, const environment_t *src);
 
 /* Import a parent variable. */
-void environment_import_parent_var(environment_t *env, const char *var_name);
+bool environment_import_parent_var(environment_t *env, const char *var_name);
 
 /* Undefine a variable. */
-void environment_undefine_var(environment_t *env, const char *var_name, bool notify);
+bool environment_undefine_var(environment_t *env, const char *var_name, bool notify);
 
 /* Clear all inheritance settings and set variables. */
 static inline void environment_clear_no_inherit(environment_t *env)

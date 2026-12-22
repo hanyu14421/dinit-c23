@@ -180,7 +180,10 @@ static void proc_timer_add(proc_timer_t *timer)
     timer->id = DINIT_WATCHER_INVALID;
 }
 
-static void proc_timer_arm_rel(proc_timer_t *timer, const dinit_timeval_t *timeout)
+/* Arms `timer` to fire `timeout` from now. Returns false when the event loop could not
+ * register the timer (out of memory): the timeout will never fire, so the caller has to move
+ * the state machine on by itself instead of waiting for a callback that cannot come. */
+static bool proc_timer_arm_rel(proc_timer_t *timer, const dinit_timeval_t *timeout)
 {
     base_process_service_t *bps = (base_process_service_t *)timer->service;
     dinit_timeval_t deadline;
@@ -196,6 +199,7 @@ static void proc_timer_arm_rel(proc_timer_t *timer, const dinit_timeval_t *timeo
     }
     timer->id = dinit_event_loop_add_timer(dinit_event_loop, &deadline,
             process_timer_callback, bps);
+    return timer->id != DINIT_WATCHER_INVALID;
 }
 
 static void proc_timer_stop(proc_timer_t *timer)
@@ -1523,7 +1527,14 @@ bool base_process_service_launch_process(base_process_service_t *bps)
     }
 
     if (!dinit_timeval_is_zero(&bps->start_timeout)) {
-        proc_timer_arm_rel(&bps->process_timer, &bps->start_timeout);
+        if (!proc_timer_arm_rel(&bps->process_timer, &bps->start_timeout)) {
+            /* The child is running but its start timeout does not exist, so a service that
+             * never signals readiness would stay in STARTING forever. Report the launch as
+             * failed: the caller stops the process and records the failure. */
+            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                    ": cannot arm the start timeout; out-of-memory", nullptr);
+            return false;
+        }
         bps->waiting_stopstart_timer = true;
     }
 
@@ -1546,7 +1557,13 @@ bool base_process_service_restart_ps_process(base_process_service_t *bps)
     else {
         dinit_timeval_t timeout;
         dinit_timeval_sub(&bps->restart_delay, &tdiff, &timeout);
-        proc_timer_arm_rel(&bps->process_timer, &timeout);
+        if (!proc_timer_arm_rel(&bps->process_timer, &timeout)) {
+            /* Without the timer the restart never happens and the service would sit in
+             * STARTING. Refuse the restart: the caller treats it as a start failure. */
+            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                    ": cannot arm the restart delay; out-of-memory", nullptr);
+            return false;
+        }
         bps->waiting_restart_timer = true;
     }
     return true;
@@ -1633,8 +1650,17 @@ bool base_process_service_issue_start_interrupt(service_record_t *svc)
         base_process_service_kill_pg(bps, SIGINT);
 
         if (!dinit_timeval_is_zero(&bps->stop_timeout)) {
-            proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout);
-            bps->waiting_stopstart_timer = true;
+            if (!proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout)) {
+                /* No timer means the stop would never escalate. Do what the timeout would
+                 * have done, now: the child's exit still arrives through the child watcher,
+                 * so the state machine keeps moving. */
+                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                        ": cannot arm the stop timeout; out-of-memory", nullptr);
+                base_process_service_kill_pg(bps, SIGKILL);
+            }
+            else {
+                bps->waiting_stopstart_timer = true;
+            }
         }
         else if (bps->waiting_stopstart_timer) {
             proc_timer_stop(&bps->process_timer);
@@ -1858,19 +1884,26 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         bp = buf_print_char(bp, '=');
         bp = buf_print_int(bp, notify_fd);
         (void)bp;
-        environment_set_var(&bps->base.service_env, var_str, false);
+        /* The variable is how the child reports readiness; a service that starts without
+         * it would never be considered ready (or would use a stale fd number). */
+        bool var_ok = environment_set_var(&bps->base.service_env, var_str, false);
         free(var_str);
+        if (!var_ok) goto failure_out;
     }
 
     if (bps->socket_fd != -1) {
         err.stage = ES_SETUP_ACTIVATION_SOCKET;
         if (dup2(bps->socket_fd, 3) == -1) goto failure_out;
         if (bps->socket_fd != 3) close(bps->socket_fd);
-        environment_set_var(&bps->base.service_env, "LISTEN_FDS=1", false);
         char *np = buf_print_str(nbuf, "LISTEN_PID=");
         np = buf_print_int(np, getpid());
         (void)np;
-        environment_set_var(&bps->base.service_env, nbuf, false);
+        /* Without these the child either ignores fd 3 or trusts a socket it should not:
+         * fail the exec rather than start it with half an activation environment. */
+        if (!environment_set_var(&bps->base.service_env, "LISTEN_FDS=1", false)
+                || !environment_set_var(&bps->base.service_env, nbuf, false)) {
+            goto failure_out;
+        }
     }
 
     if (csfd != -1) {
@@ -1878,7 +1911,7 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         char *bp = buf_print_str(csenvbuf, "DINIT_CS_FD=");
         bp = buf_print_int(bp, csfd);
         (void)bp;
-        environment_set_var(&bps->base.service_env, csenvbuf, false);
+        if (!environment_set_var(&bps->base.service_env, csenvbuf, false)) goto failure_out;
     }
 
     err.stage = ES_READ_ENV_FILE;
@@ -2451,8 +2484,16 @@ arm_timer:
         ps->stop_issued = true;
 
         if (!dinit_timeval_is_zero(&bps->stop_timeout)) {
-            proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout);
-            bps->waiting_stopstart_timer = true;
+            if (!proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout)) {
+                /* Same reasoning as in the start-interrupt path: escalate immediately rather
+                 * than leave the service in STOPPING with nothing to wake it up. */
+                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                        ": cannot arm the stop timeout; out-of-memory", nullptr);
+                base_process_service_kill_pg(bps, SIGKILL);
+            }
+            else {
+                bps->waiting_stopstart_timer = true;
+            }
         }
     }
     else {
@@ -3172,8 +3213,14 @@ void scripted_service_bring_down(service_record_t *svc)
     }
     else {
         if (!dinit_timeval_is_zero(&bps->stop_timeout)) {
-            proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout);
-            bps->waiting_stopstart_timer = true;
+            if (!proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout)) {
+                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                        ": cannot arm the stop timeout; out-of-memory", nullptr);
+                base_process_service_kill_pg(bps, SIGKILL);
+            }
+            else {
+                bps->waiting_stopstart_timer = true;
+            }
         }
     }
 }

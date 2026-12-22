@@ -2,10 +2,16 @@
 #
 #   <scope> <setting> <value> <reason>
 #
-# scope:
-#   text     verdicts match, only the message text differs (verdicts are still enforced)
-#   verdict  verdicts differ, message happens to match as well
-#   both     both differ
+# scope declares which dimensions may differ:
+#   text     message content differs (implies order); exit status still must match
+#   order    same lines, different sequence
+#   verdict  exit status differs; message content still must match
+#   both     exit status and message content differ
+#
+# Two rules keep the list honest: a difference the entry does not declare is a failure,
+# and a dimension the entry declares but that never differs anywhere is also a failure.
+# "both" therefore has to have a real verdict difference behind it -- it cannot be used
+# as "either may differ".
 #
 # <value> is the corpus value with spaces spelled <space>; <empty> is the empty value;
 # `*` covers every value for that setting. Anything not listed here fails the matrix,

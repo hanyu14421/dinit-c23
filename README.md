@@ -148,10 +148,14 @@ disagreed with), and the remaining known differences.
   asserts the column's contents, and flipping one entry to `SV_NONE` fails it.
 - **`known-divergences.txt` is the only list of intentional differences.**
   `tests/diff/settings-matrix.py` (meson test `settings-matrix`) runs every
-  setting in the table against 15 edge-case values on both binaries and compares
-  exit status and text. Exit status must match everywhere; text may differ only
-  where an entry says so, so an allow-listed message difference cannot hide a
-  change in what is accepted. 885 pairs currently, no unexpected differences.
+  setting in the table against 19 edge-case values on both binaries and compares
+  three things separately: exit status, message content (as a multiset, so order
+  cannot mask it) and message order. A whitelist entry declares which of those
+  may differ; anything undeclared fails, and a declared dimension that never
+  differs fails as over-broad -- so `both` cannot be used as "either may differ",
+  and a `text` entry still asserts the exit status. 1121 pairs currently, no
+  unexpected differences. Both streams are captured merged, because capturing
+  them apart invents an ordering neither binary produced.
 - Settings that differ from upstream on purpose, beyond those above: an empty
   `start-timeout` is refused for the same reason as `stop-timeout`; an empty
   `X.d` setting means "no directory" (upstream concatenates the service's own

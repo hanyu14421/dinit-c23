@@ -12,10 +12,11 @@ compared. Anything that differs must be listed in known-divergences.txt with a r
 
 The comparison is two-tier on purpose:
 
-  * exit status must always agree, unless the whitelist entry says otherwise ("both");
-  * message text may differ where the whitelist says "text" -- for wording-only
-    divergences this keeps the verdict assertion, so a real regression in what is
-    accepted cannot hide behind an allow-listed message diff.
+  * exit status, message content (as a multiset) and message order are compared
+    separately. A whitelist entry declares which of those may differ; anything it did not
+    declare is a failure, and a dimension it declares but that never differs anywhere is
+    also a failure, so an over-broad entry cannot sit there hiding a future regression.
+    "text" still asserts the verdict; "both" must have a verdict difference somewhere.
 
 Usage:
     settings-matrix.py --reference /path/to/upstream/src/dinit-check \\
@@ -56,6 +57,12 @@ VALUES = [
     "1",
     "077",
     "a b",
+    # Sign handling and the exact edges of the numeric range: stoll accepts a leading
+    # "+", and both implementations are supposed to reject a value one past the limit.
+    "+1",
+    "+077",
+    "2147483648",
+    "-2147483649",
 ]
 
 
@@ -81,7 +88,9 @@ def setting_names():
 
 
 def load_whitelist(path):
-    """Entries: `<scope> <setting> <value> <reason>`; scope is text|verdict|both.
+    """Entries: `<scope> <setting> <value> <reason>`; scope is the kind of difference
+    that is expected: text (content only), verdict (exit status only), order (same lines,
+    different sequence) or both (exit status and content).
 
     `value` may be `*` to cover the whole corpus for that setting.
     """
@@ -97,7 +106,7 @@ def load_whitelist(path):
             if len(parts) < 4:
                 sys.exit("%s:%d: expected `<scope> <setting> <value> <reason>`" % (path, lineno))
             scope, setting, value, reason = parts
-            if scope not in ("text", "verdict", "both"):
+            if scope not in ("text", "verdict", "order", "both"):
                 sys.exit("%s:%d: unknown scope '%s'" % (path, lineno, scope))
             entries[(setting, value)] = (scope, reason)
     return entries
@@ -112,11 +121,48 @@ def allowed_any(entries, setting):
 
 
 def run(binary, service_dir):
+    # stderr is folded into stdout so that the captured sequence is the sequence the
+    # program actually produced; capturing them separately and concatenating invents an
+    # order that neither binary wrote.
     proc = subprocess.run([binary, "--services-dir", service_dir, "p1"],
-                          capture_output=True, text=True, timeout=60)
-    out = (proc.stdout + proc.stderr).replace(service_dir, "<DIR>")
-    lines = sorted(l.strip() for l in out.splitlines() if l.strip())
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=60)
+    out = proc.stdout.replace(service_dir, "<DIR>")
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
     return proc.returncode, lines
+
+
+# Dimensions a whitelist entry can allow to differ. "content" is the multiset of lines,
+# "order" their sequence -- content differences imply order differences, so declaring
+# content allows order too.
+DIMS = {"verdict", "content", "order"}
+
+
+def scope_dims(scope):
+    return {
+        "text": {"content", "order"},
+        "verdict": {"verdict"},
+        "order": {"order"},
+        "both": {"verdict", "content", "order"},
+    }[scope]
+
+
+def difference_dims(ref_rc, ref_lines, new_rc, new_lines):
+    """Which dimensions differ. Empty set means the two runs agree.
+
+    Content and order are checked separately on purpose: sorting alone would hide that a
+    file with several errors reports them in a different sequence (and would hide which
+    line came first).
+    """
+    dims = set()
+    if ref_rc != new_rc:
+        dims.add("verdict")
+    if sorted(ref_lines) != sorted(new_lines):
+        dims.add("content")
+        dims.add("order")
+    elif ref_lines != new_lines:
+        dims.add("order")
+    return dims
 
 
 def service_body(setting, value):
@@ -152,6 +198,7 @@ def main():
 
     failures = []
     used = set()
+    observed_dims = {}
     total = 0
 
     for setting in names:
@@ -162,30 +209,35 @@ def main():
             ref_rc, ref_out = run(args.reference, service_dir)
             new_rc, new_out = run(candidate, service_dir)
 
-            verdict_differs = ref_rc != new_rc
-            text_differs = ref_out != new_out
-            if not verdict_differs and not text_differs:
+            dims = difference_dims(ref_rc, ref_out, new_rc, new_out)
+            if not dims:
                 if args.verbose:
                     print("same   %-22s %r" % (setting, value))
                 continue
 
-            entry = allowed_specific(entries, setting, value) or allowed_any(entries, setting)
+            key = (setting, encode_value(value)) if (setting, encode_value(value)) in entries \
+                    else (setting, "*")
+            entry = entries.get(key)
             if entry is None:
                 failures.append((setting, value, ref_rc, new_rc, ref_out, new_out,
-                                 "not in known-divergences.txt"))
+                                 "%s difference not in known-divergences.txt"
+                                 % "+".join(sorted(dims))))
                 continue
 
             scope, reason = entry
-            used.add((setting, encode_value(value)) if (setting, encode_value(value)) in entries
-                     else (setting, "*"))
-            if verdict_differs and scope == "text":
+            used.add(key)
+            observed_dims.setdefault(key, set()).update(dims)
+            declared = scope_dims(scope)
+            unexpected = dims - declared
+            if unexpected:
+                # Declaring "text" must not excuse a change in what is accepted, and
+                # declaring "both" must not excuse a message-only difference.
                 failures.append((setting, value, ref_rc, new_rc, ref_out, new_out,
-                                 "verdict differs but entry is text-only: " + reason))
-            elif text_differs and scope == "verdict":
-                failures.append((setting, value, ref_rc, new_rc, ref_out, new_out,
-                                 "message differs but entry is verdict-only: " + reason))
+                                 "observed %s difference but entry allows only %s: %s"
+                                 % ("+".join(sorted(dims)), "+".join(sorted(declared)), reason)))
             elif args.verbose:
-                print("known  %-22s %r  (%s)" % (setting, value, reason))
+                print("known  %-22s %r  %s (%s)"
+                      % (setting, value, "+".join(sorted(dims)), reason))
 
     shutil.rmtree(workdir, ignore_errors=True)
 
@@ -201,6 +253,18 @@ def main():
     for setting, value in sorted(stale):
         print("\nFAIL whitelist entry '%s' %r matched nothing (fix or remove it)"
               % (setting, value))
+
+    # An entry that allows a dimension nothing ever exercised is not a fact about this
+    # code, it is an assumption: "both" on a setting where only the message differs
+    # today would keep hiding a future verdict regression.
+    for key in sorted(used):
+        scope, reason = entries[key]
+        declared = scope_dims(scope)
+        never = declared - observed_dims.get(key, set())
+        if never:
+            print("\nFAIL whitelist entry '%s' %r declares %s but that never differed (%s)"
+                  % (key[0], key[1], "+".join(sorted(never)), reason))
+            failures.append((key[0], key[1], 0, 0, [], [], "over-broad whitelist entry"))
 
     print("\n%d setting/value pairs, %d unexpected differences, %d stale entries"
           % (total, len(failures), len(stale)))

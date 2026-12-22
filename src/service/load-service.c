@@ -2320,10 +2320,12 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 "run-as-group");
     } break;
     case SETTING_NICE: {
-        /* Upstream does not enforce the scheduler's -20..19 band here (the kernel clamps,
-         * and setpriority() is the place that can report it); it only rejects values that
-         * cannot be an int. Enforcing the narrow band made `nice = 077` -- a valid octal
-         * 63 upstream -- fail to load. */
+        /* The bound is upstream's, exactly: it passes INT_MIN/2 .. INT_MAX/2 (see
+         * load-service.h, `case setting_id_t::NICE`), not the scheduler's -20..19 band,
+         * because the kernel clamps and setpriority() is where an out-of-range value can
+         * be reported. Enforcing -20..19 made `nice = 077` -- a valid octal 63 upstream --
+         * fail to load. Widening to the full int range would go the other way and accept
+         * values upstream rejects, so the halved range stays. */
         s->nice = (int)parse_snum_param(position, ha_string_cstr(&val), service_name,
                 INT_MIN / 2, INT_MAX / 2);
         s->nice_is_set = true;

@@ -1727,46 +1727,6 @@ static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_
     }
 }
 
-/* Settings that accept '+=' (upstream: setting_details::supp_plus_assign). */
-static bool setting_supports_plus_assign(const char *setting)
-{
-    static const char *const plus_ok[] = {
-        "command", "stop-command", "capabilities", "securebits",
-        nullptr
-    };
-    for (int i = 0; plus_ok[i] != nullptr; i++) {
-        if (strcmp(setting, plus_ok[i]) == 0) return true;
-    }
-    return false;
-}
-
-/* Every setting name this parser recognises (including the historical spellings the port
- * still accepts). Used to distinguish "known setting without '+=' support" from
- * "unknown setting", which upstream reports differently and in that order. */
-static bool setting_is_known(const char *setting)
-{
-    static const char *const known[] = {
-        "type", "command", "working-dir", "env-file", "socket-listen", "socket-permissions",
-        "socket-uid", "socket-gid", "stop-command", "pid-file", "depends-on", "depends-ms",
-        "waits-for", "waits-for.d", "depends-on.d", "depends-ms.d", "after", "before",
-        "prepared-by", "logfile", "logfile-permissions", "logfile-uid", "logfile-gid",
-        "log-type", "log-buffer-size", "consumer-of", "restart", "failure-conditions",
-        "smooth-recovery", "options", "load-options", "term-signal", "termsignal",
-        "restart-limit-interval", "restart-delay", "restart-limit-count", "stop-timeout",
-        "start-timeout", "run-as", "chain-to", "ready-notification", "inittab-id",
-        "inittab-line", "rlimit-nofile", "rlimit-core", "rlimit-data", "rlimit-addrspace",
-        "nice", "run-in-cgroup", "capabilities", "securebits", "ioprio", "oom-score-adj",
-        /* historical spellings kept for compatibility */
-        "restart-interval", "max-restarts", "run-as-group", "ready-notification-fd",
-        "ready-notification-var",
-        nullptr
-    };
-    for (int i = 0; known[i] != nullptr; i++) {
-        if (strcmp(setting, known[i]) == 0) return true;
-    }
-    return false;
-}
-
 static void process_service_line(void *ctx, const char *line, file_pos_ref_t position,
         const char *setting, setting_op_t op, char *i, const char *end)
 {
@@ -1786,18 +1746,24 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         return;
     }
 
-    /* '+=' is only defined for the accumulating settings; upstream rejects it everywhere
-     * else before the value is even looked at. Unknown settings are reported by the dispatch
-     * chain below, not here. */
-    if (op == SO_PLUSASSIGN && setting_is_known(setting) && !setting_supports_plus_assign(setting)) {
+    /* Which setting this line is, and what may be done with it, both come from
+     * all_settings[] (settings.c). Unknown names are still reported after the value
+     * has been read and substituted, so the diagnostics for a malformed line stay
+     * in the same order they have always been in. */
+    const setting_details_t *details = lookup_setting(setting);
+    const setting_id_t sid = (details != nullptr) ? details->setting_id
+            : SETTING_LAST; /* sentinel: no such setting in the table */
+
+    /* '+=' is only defined for the accumulating settings; upstream rejects it
+     * everywhere else before the value is even looked at. */
+    if (op == SO_PLUSASSIGN && details != nullptr && !details->supp_plus_assign) {
         report_parse_error(position, service_name, "cannot use '+=' with setting '%s'", setting);
         ha_string_free(&val);
         part_positions_clear(&parts);
         return;
     }
 
-    if (s->env_only_pass && strcmp(setting, "load-options") != 0
-            && strcmp(setting, "env-file") != 0) {
+    if (s->env_only_pass && sid != SETTING_LOAD_OPTIONS && sid != SETTING_ENV_FILE) {
         /* Pre-pass: only the settings which define the substitution environment matter
          * here; the value has been consumed so that parsing continues in step. */
         ha_string_free(&val);
@@ -1816,10 +1782,11 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         value_var_subst(setting, &val, &parts, resolve_env_var, &s->settings_envmap, s->argval);
     }
 
-    if (strcmp(setting, "type") == 0) {
+    switch (sid) {
+    case SETTING_TYPE: {
         handle_service_type(s, ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "command") == 0) {
+    } break;
+    case SETTING_COMMAND: {
         if (op != SO_PLUSASSIGN) {
             ha_string_clear(&s->command);
             part_positions_clear(&s->command_offsets);
@@ -1829,8 +1796,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         val.str_len = 0;
         s->command_offsets = parts;
         parts = nullptr;
-    }
-    else if (strcmp(setting, "stop-command") == 0) {
+    } break;
+    case SETTING_STOP_COMMAND: {
         if (op != SO_PLUSASSIGN) {
             ha_string_clear(&s->stop_command);
             part_positions_clear(&s->stop_command_offsets);
@@ -1840,16 +1807,16 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         val.str_len = 0;
         s->stop_command_offsets = parts;
         parts = nullptr;
-    }
-    else if (strcmp(setting, "working-dir") == 0) {
+    } break;
+    case SETTING_WORKING_DIR: {
         free(s->working_dir);
         s->working_dir = strdup(ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "pid-file") == 0) {
+    } break;
+    case SETTING_PID_FILE: {
         free(s->pid_file);
         s->pid_file = strdup(ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "load-options") == 0) {
+    } break;
+    case SETTING_LOAD_OPTIONS: {
         for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
             size_t len = p->end - p->start;
             const char *opt = ha_string_cstr(&val) + p->start;
@@ -1880,8 +1847,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 goto cleanup;
             }
         }
-    }
-    else if (strcmp(setting, "env-file") == 0) {
+    } break;
+    case SETTING_ENV_FILE: {
         free(s->env_file);
         s->env_file = strdup(ha_string_cstr(&val));
         /* Variables from the env file take part in substitution of settings that
@@ -1906,12 +1873,12 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 load_first_error = strdup(env_msg);
             }
         }
-    }
-    else if (strcmp(setting, "socket-listen") == 0) {
+    } break;
+    case SETTING_SOCKET_LISTEN: {
         free(s->socket_path);
         s->socket_path = strdup(ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "socket-permissions") == 0) {
+    } break;
+    case SETTING_SOCKET_PERMISSIONS: {
         const char *v = ha_string_cstr(&val);
         char *endp = nullptr;
         long mode = strtol(v, &endp, 8);
@@ -1921,16 +1888,16 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else {
             s->socket_perms = (int)mode;
         }
-    }
-    else if (strcmp(setting, "socket-uid") == 0) {
+    } break;
+    case SETTING_SOCKET_UID: {
         s->socket_uid = parse_uid_param(position, ha_string_cstr(&val), service_name,
                 "socket-uid", &s->socket_uid_gid);
-    }
-    else if (strcmp(setting, "socket-gid") == 0) {
+    } break;
+    case SETTING_SOCKET_GID: {
         s->socket_gid = parse_gid_param(position, ha_string_cstr(&val), service_name,
                 "socket-gid");
-    }
-    else if (strcmp(setting, "depends-on") == 0) {
+    } break;
+    case SETTING_DEPENDS_ON: {
         /* One dependency per setting. Upstream does not split the value on
          * whitespace: a list written on one line is a single (invalid) name. */
         char *dn = strdup(ha_string_cstr(&val));
@@ -1943,8 +1910,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else if (!daemon_settings_add_dep(s, dn, DT_REGULAR)) {
             goto cleanup;
         }
-    }
-    else if (strcmp(setting, "depends-ms") == 0) {
+    } break;
+    case SETTING_DEPENDS_MS: {
         /* One dependency per setting. Upstream does not split the value on
          * whitespace: a list written on one line is a single (invalid) name. */
         char *dn = strdup(ha_string_cstr(&val));
@@ -1957,8 +1924,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else if (!daemon_settings_add_dep(s, dn, DT_MILESTONE)) {
             goto cleanup;
         }
-    }
-    else if (strcmp(setting, "waits-for") == 0) {
+    } break;
+    case SETTING_WAITS_FOR: {
         /* One dependency per setting. Upstream does not split the value on
          * whitespace: a list written on one line is a single (invalid) name. */
         char *dn = strdup(ha_string_cstr(&val));
@@ -1971,68 +1938,69 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else if (!daemon_settings_add_dep(s, dn, DT_WAITS_FOR)) {
             goto cleanup;
         }
-    }
-    else if (strcmp(setting, "waits-for.d") == 0 || strcmp(setting, "depends-on.d") == 0
-            || strcmp(setting, "depends-ms.d") == 0) {
+    } break;
+    case SETTING_WAITS_FOR_D:
+    case SETTING_DEPENDS_ON_D:
+    case SETTING_DEPENDS_MS_D: {
         char **slot = strcmp(setting, "waits-for.d") == 0 ? &s->waits_for_d
                 : strcmp(setting, "depends-on.d") == 0 ? &s->depends_on_d : &s->depends_ms_d;
         free(*slot);
         *slot = strdup(ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "before") == 0) {
+    } break;
+    case SETTING_BEFORE: {
         /* Same rule as the dependency settings: the whole value is one name. */
         char *dn = strdup(ha_string_cstr(&val));
         char **slot = (char **)dvec_push_back(&s->before_svcs);
         if (slot == nullptr) { free(dn); goto cleanup; }
         *slot = dn;
-    }
-    else if (strcmp(setting, "after") == 0) {
+    } break;
+    case SETTING_AFTER: {
         /* Same rule as the dependency settings: the whole value is one name. */
         char *dn = strdup(ha_string_cstr(&val));
         char **slot = (char **)dvec_push_back(&s->after_svcs);
         if (slot == nullptr) { free(dn); goto cleanup; }
         *slot = dn;
-    }
-    else if (strcmp(setting, "prepared-by") == 0) {
+    } break;
+    case SETTING_PREPARED_BY: {
         char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_PREPARED_BY)) {
             free(dn);
             goto cleanup;
         }
-    }
-    else if (strcmp(setting, "chain-to") == 0) {
+    } break;
+    case SETTING_CHAIN_TO: {
         free(s->chain_to_name);
         s->chain_to_name = strdup(ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "consumer-of") == 0) {
+    } break;
+    case SETTING_CONSUMER_OF: {
         free(s->consumer_of_name);
         s->consumer_of_name = strdup(ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "log-type") == 0) {
+    } break;
+    case SETTING_LOG_TYPE: {
         handle_log_type(s, ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "logfile") == 0) {
+    } break;
+    case SETTING_LOGFILE: {
         free(s->logfile);
         s->logfile = strdup(ha_string_cstr(&val));
         /* Upstream: naming a log file implicitly selects file logging unless log-type gave
          * an explicit mode. */
         if (s->logfile[0] != '\0' && s->log_type == LT_NONE) s->log_type = LT_LOGFILE;
-    }
-    else if (strcmp(setting, "logfile-permissions") == 0) {
+    } break;
+    case SETTING_LOGFILE_PERMISSIONS: {
         s->logfile_perms = parse_perms(position, ha_string_cstr(&val), service_name, setting);
-    }
-    else if (strcmp(setting, "logfile-uid") == 0) {
+    } break;
+    case SETTING_LOGFILE_UID: {
         s->logfile_uid = parse_uid_param(position, ha_string_cstr(&val), service_name, setting,
                 &s->logfile_uid_gid);
-    }
-    else if (strcmp(setting, "logfile-gid") == 0) {
+    } break;
+    case SETTING_LOGFILE_GID: {
         s->logfile_gid = parse_gid_param(position, ha_string_cstr(&val), service_name, setting);
-    }
-    else if (strcmp(setting, "log-buffer-size") == 0) {
+    } break;
+    case SETTING_LOG_BUFFER_SIZE: {
         s->max_log_buffer_sz = (unsigned)parse_unum_param(position, ha_string_cstr(&val),
                 service_name, UINT_MAX / 2);
-    }
-    else if (strcmp(setting, "restart") == 0) {
+    } break;
+    case SETTING_RESTART: {
         const char *v = ha_string_cstr(&val);
         if (strcmp(v, "yes") == 0 || strcmp(v, "true") == 0) s->auto_restart = ARM_ALWAYS;
         else if (strcmp(v, "no") == 0 || strcmp(v, "false") == 0) s->auto_restart = ARM_NEVER;
@@ -2042,26 +2010,27 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else
             report_parse_error(position, service_name,
                     "restart must be one of: \"yes\", \"true\", \"no\", \"false\" or \"on-failure\"");
-    }
-    else if (strcmp(setting, "run-once") == 0) {
+    } break;
+    case SETTING_RUN_ONCE: {
         const char *v = ha_string_cstr(&val);
         s->run_once = (*v == 'y' || *v == 'Y' || *v == '1' || strcmp(v, "true") == 0);
-    }
-    else if (strcmp(setting, "smooth-recovery") == 0) {
+    } break;
+    case SETTING_SMOOTH_RECOVERY: {
         const char *v = ha_string_cstr(&val);
         s->smooth_recovery = (*v == 'y' || *v == 'Y' || *v == '1' || strcmp(v, "true") == 0);
-    }
-    else if (strcmp(setting, "options") == 0) {
+    } break;
+    case SETTING_OPTIONS: {
         handle_onstart_flags(s, ha_string_cstr(&val), op);
-    }
-    else if (strcmp(setting, "term-signal") == 0 || strcmp(setting, "termsignal") == 0) {
+    } break;
+    case SETTING_TERM_SIGNAL:
+    case SETTING_TERMSIGNAL: {
         /* "termsignal" is the pre-0.16 spelling, still accepted by upstream. */
         int sn = signal_name_to_number(ha_string_cstr(&val));
         if (sn >= 0) s->term_signal = sn;
         else report_parse_error(position, service_name,
                 "unknown/unsupported termination signal: %s", ha_string_cstr(&val));
-    }
-    else if (strcmp(setting, "failure-conditions") == 0) {
+    } break;
+    case SETTING_FAILURE_CONDITIONS: {
         const char *v = ha_string_cstr(&val);
         if (strcmp(v, "none") == 0) s->failure_conditions = FC_NONE;
         else if (strcmp(v, "process-fails") == 0) s->failure_conditions = FC_PROCESS_ERR;
@@ -2069,42 +2038,42 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else report_parse_error(position, service_name,
                 "failure-conditions value can contain only: \"none\", \"process-fails\", and "
                 "\"process-stops\"");
-    }
-    else if (strcmp(setting, "restart-limit-interval") == 0
-            || strcmp(setting, "restart-interval") == 0) {
+    } break;
+    case SETTING_RESTART_LIMIT_INTERVAL:
+    case SETTING_RESTART_INTERVAL: {
         parse_timespec(position, ha_string_cstr(&val), service_name, "restart-interval",
                 &s->restart_interval);
-    }
-    else if (strcmp(setting, "restart-delay") == 0) {
+    } break;
+    case SETTING_RESTART_DELAY: {
         parse_timespec(position, ha_string_cstr(&val), service_name, "restart-delay",
                 &s->restart_delay);
-    }
-    else if (strcmp(setting, "restart-limit-count") == 0
-            || strcmp(setting, "max-restarts") == 0) {
+    } break;
+    case SETTING_RESTART_LIMIT_COUNT:
+    case SETTING_MAX_RESTARTS: {
         s->max_restarts = (int)parse_snum_param(position, ha_string_cstr(&val), service_name, 0,
                 INT_MAX);
-    }
-    else if (strcmp(setting, "stop-timeout") == 0) {
+    } break;
+    case SETTING_STOP_TIMEOUT: {
         parse_timespec(position, ha_string_cstr(&val), service_name, "stop-timeout",
                 &s->stop_timeout);
-    }
-    else if (strcmp(setting, "start-timeout") == 0) {
+    } break;
+    case SETTING_START_TIMEOUT: {
         parse_timespec(position, ha_string_cstr(&val), service_name, "start-timeout",
                 &s->start_timeout);
-    }
-    else if (strcmp(setting, "run-as") == 0) {
+    } break;
+    case SETTING_RUN_AS: {
         s->run_as_uid = parse_uid_param(position, ha_string_cstr(&val), service_name, "run-as",
                 &s->run_as_uid_gid);
-    }
-    else if (strcmp(setting, "run-as-group") == 0) {
+    } break;
+    case SETTING_RUN_AS_GROUP: {
         s->run_as_gid = parse_gid_param(position, ha_string_cstr(&val), service_name,
                 "run-as-group");
-    }
-    else if (strcmp(setting, "nice") == 0) {
+    } break;
+    case SETTING_NICE: {
         s->nice = (int)parse_snum_param(position, ha_string_cstr(&val), service_name, -20, 19);
         s->nice_is_set = true;
-    }
-    else if (strcmp(setting, "ready-notification") == 0) {
+    } break;
+    case SETTING_READY_NOTIFICATION: {
         /* Upstream 0.18 syntax: 'ready-notification = pipefd:N' / 'pipevar:VAR'. */
         const char *v = ha_string_cstr(&val);
         if (strncmp(v, "pipefd:", 7) == 0) {
@@ -2122,23 +2091,23 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else {
             report_parse_error(position, service_name, "unrecognised setting: %s", v);
         }
-    }
-    else if (strcmp(setting, "ready-notification-fd") == 0) {
+    } break;
+    case SETTING_READY_NOTIFICATION_FD: {
         s->readiness_fd = (int)parse_snum_param(position, ha_string_cstr(&val), service_name, 0,
                 INT_MAX);
-    }
-    else if (strcmp(setting, "ready-notification-var") == 0) {
+    } break;
+    case SETTING_READY_NOTIFICATION_VAR: {
         free(s->readiness_var);
         s->readiness_var = strdup(ha_string_cstr(&val));
-    }
+    } break;
 #if SUPPORT_CGROUPS
-    else if (strcmp(setting, "run-in-cgroup") == 0) {
+    case SETTING_RUN_IN_CGROUP: {
         free(s->run_in_cgroup);
         s->run_in_cgroup = strdup(ha_string_cstr(&val));
-    }
+    } break;
 #endif
 #if SUPPORT_CAPABILITIES
-    else if (strcmp(setting, "capabilities") == 0) {
+    case SETTING_CAPABILITIES: {
         /* libcap's text format is comma-separated ("cap_chown,cap_net_bind_service") and
          * rejects blanks, so the value is handed over verbatim - exactly what upstream does
          * with its comma-separated read_setting_value() result. */
@@ -2147,8 +2116,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         if (!cap_iab_wrapper_parse(&s->capabilities, list)) {
             report_parse_error(position, service_name, "invalid capabilities: %s", list);
         }
-    }
-    else if (strcmp(setting, "securebits") == 0) {
+    } break;
+    case SETTING_SECUREBITS: {
         if (op != SO_PLUSASSIGN) s->secbits = 0;
         for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
             size_t plen = p->end - p->start;
@@ -2173,10 +2142,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             }
             s->secbits |= bit;
         }
-    }
+    } break;
 #endif
 #if SUPPORT_IOPRIO
-    else if (strcmp(setting, "ioprio") == 0) {
+    case SETTING_IOPRIO: {
         const char *v = ha_string_cstr(&val);
         if (strcmp(v, "none") == 0) {
             s->ioprio = 0;
@@ -2195,45 +2164,47 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else {
             report_parse_error(position, service_name, "invalid value for ioprio: %s", v);
         }
-    }
+    } break;
 #endif
 #if SUPPORT_OOM_ADJ
-    else if (strcmp(setting, "oom-score-adj") == 0) {
+    case SETTING_OOM_SCORE_ADJ: {
         s->oom_adj_is_set = true;
         s->oom_adj = (short)parse_snum_param(position, ha_string_cstr(&val), service_name,
                 -1000, 1000);
-    }
+    } break;
 #endif
-    else if (strcmp(setting, DINIT_SETTING_RLIMIT_NOFILE) == 0) {
+    case SETTING_RLIMIT_NOFILE: {
         service_rlimits_t *rl = find_rlimits(&s->rlimits, RLIMIT_NOFILE);
         if (rl != nullptr) parse_rlimit(ha_string_cstr(&val), position, service_name, setting, rl);
-    }
-    else if (strcmp(setting, DINIT_SETTING_RLIMIT_CORE) == 0) {
+    } break;
+    case SETTING_RLIMIT_CORE: {
         service_rlimits_t *rl = find_rlimits(&s->rlimits, RLIMIT_CORE);
         if (rl != nullptr) parse_rlimit(ha_string_cstr(&val), position, service_name, setting, rl);
-    }
-    else if (strcmp(setting, DINIT_SETTING_RLIMIT_DATA) == 0) {
+    } break;
+    case SETTING_RLIMIT_DATA: {
         service_rlimits_t *rl = find_rlimits(&s->rlimits, RLIMIT_DATA);
         if (rl != nullptr) parse_rlimit(ha_string_cstr(&val), position, service_name, setting, rl);
-    }
-    else if (strcmp(setting, DINIT_SETTING_RLIMIT_ADDRSPACE) == 0) {
+    } break;
+    case SETTING_RLIMIT_ADDRSPACE: {
         service_rlimits_t *rl = find_rlimits(&s->rlimits, RLIMIT_AS);
         if (rl != nullptr) parse_rlimit(ha_string_cstr(&val), position, service_name, setting, rl);
-    }
-    else if (strcmp(setting, "inittab-id") == 0) {
+    } break;
+    case SETTING_INITTAB_ID: {
 #if USE_UTMPX
         free(s->inittab_id);
         s->inittab_id = strdup(ha_string_cstr(&val));
 #endif
-    }
-    else if (strcmp(setting, "inittab-line") == 0) {
+    } break;
+    case SETTING_INITTAB_LINE: {
 #if USE_UTMPX
         free(s->inittab_line);
         s->inittab_line = strdup(ha_string_cstr(&val));
 #endif
-    }
-    else {
+    } break;
+    case SETTING_LAST: {
         report_parse_error(position, service_name, "unknown setting: '%s'.", setting);
+    }
+
     }
 
 cleanup:

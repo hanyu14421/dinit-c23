@@ -322,14 +322,6 @@ static size_t split_command(const char *command, stringview_t **parts_out)
     return count;
 }
 
-static char *stringview_dup(const stringview_t *sv)
-{
-    char *s = malloc(sv->len + 1);
-    if (s == nullptr) return nullptr;
-    memcpy(s, sv->data, sv->len);
-    s[sv->len] = '\0';
-    return s;
-}
 
 /* --------------------------------------------------------------------------
  * Environment variable set

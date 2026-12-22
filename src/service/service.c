@@ -2084,12 +2084,6 @@ shutdown_type_t service_set_get_shutdown_type(service_set_t *sset)
     return sset->shutdown_type;
 }
 
-static int service_set_get_set_type_id_default(service_set_t *sset)
-{
-    (void)sset;
-    return SSET_TYPE_NONE;
-}
-
 int service_set_get_set_type_id(service_set_t *sset)
 {
     if (sset->set_type_fn != nullptr) {

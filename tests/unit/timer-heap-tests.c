@@ -123,7 +123,7 @@ int main(void)
 
     /* The 14 ms timer must not be delayed behind the 100 ms one. */
     CHECK(fired[7] > 0 && fired[7] < 60,
-            "14 ms timer fired at %ld ms, expected before 60 ms", fired[7]);
+            "14 ms timer fired at %d ms, expected before 60 ms", (int)fired[7]);
 
     /* And nothing may fire before its own deadline. */
     for (int i = 0; i < TIMER_COUNT; i++) {

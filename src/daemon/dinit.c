@@ -1099,7 +1099,12 @@ static dinit_rearm_t control_socket_cb(int fd, unsigned revents, void *user)
             /* There is no connection object to reply through, but the socket exists: report
              * the failure directly instead of closing it silently. */
             char oom_pkt[] = { (char)CP_RPLY_OOM };
-            (void)write(newfd, oom_pkt, 1);
+            ssize_t wrote = write(newfd, oom_pkt, 1);
+            if (wrote != 1) {
+                /* The peer is already gone (or the write was interrupted). There is
+                 * nothing left to report through, and nothing recoverable here: the
+                 * socket is closed either way. */
+            }
             close(newfd);
         }
     }

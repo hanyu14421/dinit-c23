@@ -44,6 +44,16 @@ meson test -C build            # unit tests + differential tests
 sudo ninja -C build install    # dinit, dinitctl, dinit-check, dinit-monitor, shutdown
 ```
 
+Strict variant: warnings become errors, which turns the `-Wswitch` guard over
+`all_settings[]` from a complaint into a failed build. Use it in CI, not as the
+default (a new compiler is allowed to add a warning without breaking a
+downloader's build):
+
+```sh
+meson setup build-strict -Dwerror=true
+ninja -C build-strict && meson test -C build-strict
+```
+
 musl static build:
 
 ```sh
@@ -126,6 +136,10 @@ disagreed with), and the remaining known differences.
   mounted in the namespace, the first (v2) line is used instead of refusing to
   resolve a path. Decided with `statfs` on `/sys/fs/cgroup/*`, not by parsing
   `/proc/self/mountinfo`. Only applies when the first line really is the v2 one.
+- **An empty `stop-timeout` is refused.** Upstream parses an empty value as `0`,
+  and `0` means "wait forever", so a line truncated by an editor turns into a
+  stop that never completes without anything in the log to explain it. Every
+  other malformed value is rejected by both implementations with the same text.
 - A few rarely used service settings (`smooth-recovery`, `oom-score-adj`,
   `nice`/`ionice`, `logfile-permissions`, `inittab-*`, `chain-to`) are
   implemented by direct comparison with upstream source but have no dedicated

@@ -63,18 +63,28 @@ run_case() {
         # down, so the two transcripts differed by one missing line. Quiet-for-250ms
         # with a 5s cap is still neutral between the two implementations (it looks at
         # each side's own output, not at an expected value).
-        local last="" stable=0 cur
+        local last="" stable=0 cur settled=0
         for _ in $(seq 1 100); do
             cur=$(wc -c < "$log")
             if [ "$cur" = "$last" ]; then
                 stable=$((stable + 1))
-                [ "$stable" -ge 5 ] && break
+                if [ "$stable" -ge 5 ]; then settled=1; break; fi
             else
                 stable=0
                 last=$cur
             fi
             sleep 0.05
         done
+        if [ "$settled" -ne 1 ]; then
+            # Hitting the cap is not the same as having settled: something is still
+            # writing after 5s, and comparing two transcripts that are still growing
+            # would be comparing timing, not behaviour. Say so instead of proceeding.
+            echo "  [$impl] console output did not settle within 5s"
+            kill -9 "$pid" 2>/dev/null
+            fail=$((fail + 1))
+            failed_cases="$failed_cases $name($impl-did-not-settle)"
+            return 1
+        fi
         "$bindir/dinitctl" -p "$sock" shutdown > /dev/null 2>&1
         for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
         kill -9 "$pid" 2>/dev/null

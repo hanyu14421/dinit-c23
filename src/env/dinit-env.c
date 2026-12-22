@@ -77,7 +77,14 @@ static bool env_map_table_rehash(env_map_table_t *t)
     return true;
 }
 
-static bool env_map_table_insert(env_map_table_t *t, const char *name, size_t index)
+/* Insert an index entry for name. Takes ownership of `name` when it returns true; on false the
+ * caller still owns it and must free() it.
+ *
+ * It used to strdup() the name it was given, while every caller had already built a heap copy
+ * (name_z / nz) and dropped it on the floor after the call. That was one leaked name per
+ * variable per map build -- visible as a leak report for every environment_build*() call. The
+ * table is the only owner of the name, so it just keeps the string it is handed. */
+static bool env_map_table_insert(env_map_table_t *t, char *name, size_t index)
 {
     /* A map whose table could not be allocated has var_map_opaque == NULL; callers may keep
      * using it (the environment is then simply empty), so this must not dereference it. */
@@ -88,11 +95,10 @@ static bool env_map_table_insert(env_map_table_t *t, const char *name, size_t in
     size_t slot = env_map_find_slot(t, name);
     if (t->buckets[slot].occupied) {
         t->buckets[slot].index = index;
+        free(name);
         return true;
     }
-    char *name_copy = strdup(name);
-    if (name_copy == nullptr) return false;
-    t->buckets[slot].name = name_copy;
+    t->buckets[slot].name = name;
     t->buckets[slot].index = index;
     t->buckets[slot].occupied = true;
     t->size++;
@@ -231,64 +237,83 @@ __attribute__((unused)) static bool env_set_contains(dinit_hashset_t *set, const
  * Environment API
  * -------------------------------------------------------------------------- */
 
-dinit_string_view_t environment_get(const environment_t *env, const char *name)
+/* Look up a variable and return it as "NAME=VALUE" in a newly allocated string.
+ *
+ * Ownership: this used to return a dinit_string_view_t that was a borrow when the value came
+ * from set_vars and a fresh malloc (documented, in a comment, as "leaked") when it came from the
+ * parent environment. A caller could not tell the two apart, so every caller had to choose
+ * between a leak and a free() of memory it did not own. Upstream returns an std::string by value
+ * -- the caller owns it -- so the C version does the same and says so in the signature:
+ *
+ *   returns true,  *out == NULL   : the variable is not defined
+ *   returns true,  *out != NULL   : *out is "NAME=VALUE", caller must free()
+ *   returns false                 : out of memory (*out is set to NULL)
+ *
+ * The copy is what makes the answer independent of what happens to the environment (or the
+ * parent process environment) after the call, which is how upstream behaves too. */
+bool environment_get(const environment_t *env, const char *name, char **out)
 {
+    *out = NULL;
+    size_t name_len = strlen(name);
+
+    /* Build "NAME=VALUE" for a parent-environment value; shared by both branches below. */
+    #define ENV_GET_FROM_PARENT(val) do { \
+            const char *v_ = (val); \
+            size_t total = name_len + 1 + strlen(v_) + 1; \
+            char *buf = malloc(total); \
+            if (buf == NULL) return false; \
+            memcpy(buf, name, name_len); \
+            buf[name_len] = '='; \
+            strcpy(buf + name_len + 1, v_); \
+            *out = buf; \
+            return true; \
+        } while (0)
+
     if (env->keep_parent_env) {
-        if (dinit_hashset_contains(&env->undefine, name)) {
-            return dsv_from_parts(nullptr, 0);
+        if (dinit_hashset_contains((dinit_hashset_t *)&env->undefine, name)) {
+            return true;
         }
-        if (dinit_hashset_contains(&env->set_vars, name)) {
+        if (dinit_hashset_contains((dinit_hashset_t *)&env->set_vars, name)) {
             dinit_hashset_t *set = (dinit_hashset_t *)&env->set_vars;
             size_t h = dinit_hash_env_name(name) % set->bucket_count;
             while (set->buckets[h].occupied) {
                 const char *entry = set->buckets[h].key;
                 if (dinit_env_name_equal(entry, name)) {
-                    return dsv_from_parts(entry, strlen(entry));
+                    char *copy = strdup(entry);
+                    if (copy == NULL) return false;
+                    *out = copy;
+                    return true;
                 }
                 h = (h + 1) % set->bucket_count;
             }
-            return dsv_from_parts(nullptr, 0);
+            return true;
         }
         const char *parent_val = bp_getenv(name);
-        if (parent_val != nullptr) {
-            size_t total = strlen(name) + 1 + strlen(parent_val) + 1;
-            /* Note: this non-const buffer is leaked; callers needing persistent storage should
-             * copy. The original returned an std::string by value. */
-            char *buf = malloc(total);
-            if (buf == nullptr) return dsv_from_parts(nullptr, 0);
-            strcpy(buf, name);
-            strcat(buf, "=");
-            strcat(buf, parent_val);
-            return dsv_from_parts(buf, total - 1);
-        }
-        return dsv_from_parts(nullptr, 0);
+        if (parent_val != NULL) ENV_GET_FROM_PARENT(parent_val);
+        return true;
     }
 
     /* keep_parent_env == false: import only variables listed in import_from_parent. */
-    if (dinit_hashset_contains(&env->import_from_parent, name)) {
+    if (dinit_hashset_contains((dinit_hashset_t *)&env->import_from_parent, name)) {
         const char *parent_val = bp_getenv(name);
-        if (parent_val != nullptr) {
-            size_t total = strlen(name) + 1 + strlen(parent_val) + 1;
-            char *buf = malloc(total);
-            if (buf == nullptr) return dsv_from_parts(nullptr, 0);
-            strcpy(buf, name);
-            strcat(buf, "=");
-            strcat(buf, parent_val);
-            return dsv_from_parts(buf, total - 1);
-        }
+        if (parent_val != NULL) ENV_GET_FROM_PARENT(parent_val);
     }
-    if (dinit_hashset_contains(&env->set_vars, name)) {
+    if (dinit_hashset_contains((dinit_hashset_t *)&env->set_vars, name)) {
         dinit_hashset_t *set = (dinit_hashset_t *)&env->set_vars;
         size_t h = dinit_hash_env_name(name) % set->bucket_count;
         while (set->buckets[h].occupied) {
             const char *entry = set->buckets[h].key;
             if (dinit_env_name_equal(entry, name)) {
-                return dsv_from_parts(entry, strlen(entry));
+                char *copy = strdup(entry);
+                if (copy == NULL) return false;
+                *out = copy;
+                return true;
             }
             h = (h + 1) % set->bucket_count;
         }
     }
-    return dsv_from_parts(nullptr, 0);
+    return true;
+    #undef ENV_GET_FROM_PARENT
 }
 
 static bool env_map_append(env_map_t *map, const char *var)
@@ -497,7 +522,13 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
                 env_map_init(&map);
                 return map;
             }
-            env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z, map.env_list_count - 1);
+            if (!env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
+                    map.env_list_count - 1)) {
+                free(name_z);
+                env_map_free(&map);
+                env_map_init(&map);
+                return map;
+            }
         }
     }
 

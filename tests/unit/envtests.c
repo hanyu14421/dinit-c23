@@ -26,16 +26,16 @@ static int checks_failed = 0;
     } \
 } while (0)
 
-/* Fetch a variable the way the loader does, and report its value ("NAME=VAL"), or NULL. */
+/* Fetch a variable and report its value ("NAME=VAL"), or NULL. The returned string is owned by
+ * this helper (freed on the next call): environment_get() now hands out a copy the caller owns,
+ * so there is nothing to leak and nothing borrowed from the environment. */
 static const char *get_value(environment_t *env, const char *name)
 {
-    dinit_string_view_t v = environment_get(env, name);
-    if (v.s == NULL) return NULL;
-    static char buf[512];
-    size_t n = v.len < sizeof(buf) - 1 ? v.len : sizeof(buf) - 1;
-    memcpy(buf, v.s, n);
-    buf[n] = '\0';
-    return buf;
+    static char *held = NULL;
+    free(held);
+    held = NULL;
+    if (!environment_get(env, name, &held)) return NULL;
+    return held;
 }
 
 static void check_value(environment_t *env, const char *name, const char *expected)
@@ -208,28 +208,31 @@ static void case_set_var_join(void)
 
     environment_set_var_join(&env, "HOME", value);
 
-    dinit_string_view_t v = environment_get(&env, "HOME");
+    char *v = NULL;
+    CHECK(environment_get(&env, "HOME", &v));
     checks_run++;
-    if (v.s == NULL) {
+    if (v == NULL) {
         checks_failed++;
         printf("FAIL HOME: expected a value, got undefined\n");
     }
-    else if (v.len != 5 + value_len || memcmp(v.s, "HOME=", 5) != 0
-            || memcmp(v.s + 5, value, value_len) != 0) {
+    else if (strlen(v) != 5 + value_len || memcmp(v, "HOME=", 5) != 0
+            || memcmp(v + 5, value, value_len) != 0) {
         checks_failed++;
         printf("FAIL HOME: value was truncated or altered (%zu bytes, expected %zu)\n",
-                (size_t)v.len, 5 + value_len);
+                strlen(v), 5 + value_len);
     }
+    free(v);
 
     /* The value is copied: reusing the caller's buffer must not change what the environment
-     * holds. */
+     * holds, and the returned string must not alias anything the environment owns. */
     memset(value, 'x', value_len);
-    v = environment_get(&env, "HOME");
+    CHECK(environment_get(&env, "HOME", &v));
     checks_run++;
-    if (v.s == NULL || v.len != 5 + value_len || memcmp(v.s + 5, value, value_len) == 0) {
+    if (v == NULL || strlen(v) != 5 + value_len || memcmp(v + 5, value, value_len) == 0) {
         checks_failed++;
         printf("FAIL HOME: environment still shares the caller's buffer\n");
     }
+    free(v);
 
     free(value);
     environment_free(&env);

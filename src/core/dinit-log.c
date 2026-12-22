@@ -381,9 +381,13 @@ void log_msg_part(const char *msg)
 
 void log_msg_end(const char *msg)
 {
+    /* msg may be NULL: several error paths end a message that had no trailing part with
+     * log_msg_end(nullptr), which used to strlen() a null pointer -- the error handler crashed
+     * the daemon while reporting an error it had just survived. An empty tail and "no tail" are
+     * the same thing, so both are accepted. */
     for (int i = 0; i < DLOG_NUM; i++) {
         if (!log_current_line[i]) continue;
-        log_stream_append(&log_stream[i], msg, strlen(msg));
+        log_stream_append(&log_stream[i], msg != NULL ? msg : "", msg != NULL ? strlen(msg) : 0);
         log_stream_append(&log_stream[i], "\n", 1);
         log_stream_flush(&log_stream[i]);
         log_current_line[i] = false;

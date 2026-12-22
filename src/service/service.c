@@ -407,22 +407,30 @@ void service_record_init_loading(service_record_t *svc, service_set_t *set, cons
     svc->is_loading = true;
 }
 
-void service_record_init_with_deps(service_record_t *svc, service_set_t *set, const char *name,
+bool service_record_init_with_deps(service_record_t *svc, service_set_t *set, const char *name,
         service_type_t record_type, const prelim_dep_t *deplist, size_t deplist_count)
 {
-    service_record_init(svc, set, name);
+    /* The return value of service_record_init() was ignored here: with no name the record would
+     * carry a NULL service_name into the service set (which indexes by name), and every later
+     * lookup or log line built from it would be working on a record that does not identify
+     * itself. */
+    if (!service_record_init(svc, set, name)) {
+        return false;
+    }
     svc->record_type = record_type;
 
     for (size_t i = 0; i < deplist_count; i++) {
         if (service_record_add_dep(svc, deplist[i].to, deplist[i].dep_type) == nullptr) {
-            /* Roll back any dependencies already added. */
+            /* Roll back any dependencies already added (this also drops the dependents entries
+             * and any acquisition they took). */
             while (svc->depends_on_count > 0) {
                 remove_dep_at_index(svc, svc->depends_on_count - 1);
             }
             log_simple(DLOG_ERROR, "Out of memory while adding service dependencies");
-            return;
+            return false;
         }
     }
+    return true;
 }
 
 /* Destroy a record through its vtable; the vtable implementation owns the
@@ -2214,12 +2222,15 @@ int service_set_get_set_type_id(service_set_t *sset)
  * Placeholder service
  * -------------------------------------------------------------------------- */
 
-void placeholder_service_init(placeholder_service_t *svc, service_set_t *set, const char *name)
+bool placeholder_service_init(placeholder_service_t *svc, service_set_t *set, const char *name)
 {
-    service_record_init(&svc->base, set, name);
+    if (!service_record_init(&svc->base, set, name)) {
+        return false;
+    }
     svc->base.vtable = &placeholder_service_vtable;
     svc->log_output_fd = -1;
     svc->log_input_fd = -1;
+    return true;
 }
 
 void placeholder_service_destroy(placeholder_service_t *svc)
@@ -2269,12 +2280,15 @@ void placeholder_service_set_output_pipe(placeholder_service_t *svc, int read_fd
  * Triggered service
  * -------------------------------------------------------------------------- */
 
-void triggered_service_init(triggered_service_t *svc, service_set_t *set, const char *name)
+bool triggered_service_init(triggered_service_t *svc, service_set_t *set, const char *name)
 {
-    service_record_init(&svc->base, set, name);
+    if (!service_record_init(&svc->base, set, name)) {
+        return false;
+    }
     svc->base.record_type = ST_TRIGGERED;
     svc->base.vtable = &triggered_service_vtable;
     svc->is_triggered = false;
+    return true;
 }
 
 bool triggered_service_bring_up(triggered_service_t *svc)

@@ -45,7 +45,7 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
  * base_process_service methods
  * ======================================================================== */
 
-void base_process_service_init(base_process_service_t *bps, service_set_t *sset, const char *name,
+bool base_process_service_init(base_process_service_t *bps, service_set_t *sset, const char *name,
         service_type_t record_type, ha_string_t *command,
         const setting_part_position_t *command_offsets,
         const prelim_dep_t *deplist, size_t deplist_count);
@@ -158,10 +158,10 @@ struct process_service {
 #endif
 };
 
-void process_service_init(process_service_t *ps, service_set_t *sset, const char *name,
+bool process_service_init(process_service_t *ps, service_set_t *sset, const char *name,
         service_type_t s_type, ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count);
-void process_service_init_default(process_service_t *ps, service_set_t *sset, const char *name,
+bool process_service_init_default(process_service_t *ps, service_set_t *sset, const char *name,
         ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count);
 void process_service_destroy(process_service_t *ps);
@@ -212,7 +212,7 @@ struct bgproc_service {
     bool monitoring_daemon;
 };
 
-void bgproc_service_init(bgproc_service_t *bs, service_set_t *sset, const char *name,
+bool bgproc_service_init(bgproc_service_t *bs, service_set_t *sset, const char *name,
         ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count);
 void bgproc_service_destroy(bgproc_service_t *bs);
@@ -237,7 +237,7 @@ struct scripted_service {
     bool has_run;
 };
 
-void scripted_service_init(scripted_service_t *ss, service_set_t *sset, const char *name,
+bool scripted_service_init(scripted_service_t *ss, service_set_t *sset, const char *name,
         ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count);
 void scripted_service_destroy(scripted_service_t *ss);

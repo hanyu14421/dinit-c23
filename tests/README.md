@@ -41,7 +41,7 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 
 ```bash
 meson compile -C meson-glibc proctests && ./meson-glibc/proctests
-# 1033 checks, 0 failures
+# 1136 checks, 0 failures
 ```
 
 按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted
@@ -76,20 +76,25 @@ meson compile -C meson-glibc proctests && ./meson-glibc/proctests
 ## 环境变量 / 输入流 / 加载器单元测试
 
 ```bash
-meson test -C meson-glibc envtests            # 19 checks（上游 envtests.cc，2 用例）
+meson test -C meson-glibc envtests            # 21 checks（上游 envtests.cc，2 用例）
 meson test -C meson-glibc iostreamtests       # 67 checks（上游 iostreamtests.cc，7 用例）
-meson test -C meson-glibc load-tests          # 262 checks（上游 loadtests.cc，15 用例 + 本地补充）
+meson test -C meson-glibc load-tests          # 353 checks（上游 loadtests.cc，15 用例 + 本地补充）
 ```
 
 `envtests.cc` / `iostreamtests.cc` 上游依赖 `bp_sys` 的假 fd（`allocfd` / `supply_read_data` /
 `extract_written_data`），这里改用真实 pipe 产生同样的读写时序；测的仍是同一份 `dinit-env.c`
 与 `dinit-iostream.c`。`load-tests.c` 是加载器的白盒测试，服务描述直接写在临时目录里再用真实加载路径解析。
 
+`environment_get()` 的契约是"调用方拥有返回值"：`true` + `*out == NULL` 表示变量未定义，`true` +
+非空 `*out` 是 `NAME=VALUE` 的新分配串（调用方必须 `free()`），`false` 是 OOM。`get_value()` 用
+`static char *held` 持有上一次的结果并在下次调用前释放——旧契约（命中 set_vars 时借用 hashset 内部
+指针、命中父环境时返回 `malloc` 串且不告诉调用方）让任何调用点都至少错一半。
+
 ## 控制协议单元测试（上游 cptests 移植）
 
 ```bash
 meson compile -C meson-glibc cptests && ./meson-glibc/cptests
-# 1220 checks, 0 failures（27 个用例）
+# 1221 checks, 0 failures（28 个用例）
 ```
 
 按上游 `src/tests/cptests/cptests.cc` 逐用例搬运。上游用 `bp_sys::allocfd()` 伪造 fd 并手工注入
@@ -261,9 +266,9 @@ DINIT_NEW=meson-glibc DINIT_REF=<上游 src> bash tests/prepared-by-check-tests.
 
 ## 事件循环单元测试
 
-`unit/event-loop-tests.c`（meson `event-loop-tests`，79 checks）压三件只会被"写得太自然"的代码
-弄坏的事：epoll 事件标签的位宽、watcher 在回调期间被增删时的遍历安全性、以及 watcher ID
-分配器的溢出与回绕。
+`unit/event-loop-tests.c`（meson `event-loop-tests`，87 checks）压四类只会被"写得太自然"的代码
+弄坏的事：epoll 事件标签的位宽、watcher 在回调期间被增删时的遍历安全性、watcher ID
+分配器的溢出与回绕，以及 timerfd 坏掉之后的降级唤醒。
 
 - 标签回环：`(0,0)`、`(65535,65535)`、`(65536,65536)`、`(70000,100000)`、`(524288,INT_MAX)`
   必须还原成原值，且 `(1,2)` 与 `(2,1)` 不能碰撞。
@@ -280,6 +285,14 @@ DINIT_NEW=meson-glibc DINIT_REF=<上游 src> bash tests/prepared-by-check-tests.
   （0 永不发放）、从 `0x80000000`/`0xffffffff` 出发连续 32 次分配的 ID 全部为正、回绕后仍被占用
   的 ID 必须跳过、以及"被占用的 ID 比存活 watcher 还多"这种不一致输入必须报
   `DINIT_WATCHER_INVALID` 而不是死循环。
+
+- timerfd 降级：加一个 40 ms 的 timer，然后 `dinit_event_loop_break_timerfds()` 关掉两个 timerfd
+  （等价于 `timerfd_settime` 之后再也成功不了），单轮 `dinit_event_loop_run()` 必须仍按时触发、
+  且总耗时 `< 400 ms`。未修版本靠"1 秒兜底"会在 1001 ms 才醒——对 100 ms 级的启动超时，那就是另一
+  个程序的行为。
+- `log_msg_end(NULL)`：事件循环的四处错误路径用 `log_msg_end(nullptr)` 结束"没有尾段"的消息，而
+  `log_msg_end()` 原来直接 `strlen(msg)`——`timerfd_settime` 一失败就把 daemon 打死在报告错误这一步。
+  用例直接 `log_msg_begin(DLOG_ERROR, ...)` + `log_msg_end(NULL)` 断言不崩；把保护改回去立刻 SIGSEGV。
 
 每个阶段都挂 `alarm()` 看门狗：这类回归的表现是"事件永远不来"，没有看门狗就是挂住测试套件。
 

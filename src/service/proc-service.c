@@ -665,13 +665,19 @@ eof_read:
  * base_process_service implementation
  * ======================================================================== */
 
-void base_process_service_init(base_process_service_t *bps, service_set_t *sset, const char *name,
+bool base_process_service_init(base_process_service_t *bps, service_set_t *sset, const char *name,
         service_type_t record_type, ha_string_t *command,
         const setting_part_position_t *command_offsets,
         const prelim_dep_t *deplist, size_t deplist_count)
 {
-    /* TODO: service_record_init_with_deps needs the correct signature once service.c is ported. */
-    service_record_init_with_deps(&bps->base, sset, name, record_type, deplist, deplist_count);
+    /* A record without its dependencies would start before the services it depends on; a record
+     * without its name cannot be looked up at all. Neither is recoverable later, so fail here and
+     * let the loader drop the service (and report it) instead of building a half-record. */
+    if (!service_record_init_with_deps(&bps->base, sset, name, record_type, deplist, deplist_count)) {
+        /* Nothing else in bps is initialised yet, so the caller may only free() the shell; it
+         * must not run the destructor (see the note in create_service_from_settings()). */
+        return false;
+    }
     bps->base.vtable = &base_process_service_vtable;
 
     ha_string_init(&bps->program_name);
@@ -762,6 +768,7 @@ void base_process_service_init(base_process_service_t *bps, service_set_t *sset,
     }
 
     proc_timer_add(&bps->process_timer);
+    return true;
 }
 
 void base_process_service_destroy(base_process_service_t *bps)
@@ -2101,12 +2108,14 @@ failure_out:
  * process_service implementation
  * ======================================================================== */
 
-void process_service_init(process_service_t *ps, service_set_t *sset, const char *name,
+bool process_service_init(process_service_t *ps, service_set_t *sset, const char *name,
         service_type_t s_type, ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count)
 {
-    base_process_service_init(&ps->base, sset, name, s_type, command, command_offsets,
-            depends_p, depends_count);
+    if (!base_process_service_init(&ps->base, sset, name, s_type, command, command_offsets,
+            depends_p, depends_count)) {
+        return false;
+    }
     ps->base.base.vtable = (s_type == ST_BGPROCESS) ? &bgproc_service_vtable
                                                     : &process_service_vtable;
 
@@ -2128,13 +2137,14 @@ void process_service_init(process_service_t *ps, service_set_t *sset, const char
     ps->inittab_id = nullptr;
     ps->inittab_line = nullptr;
 #endif
+    return true;
 }
 
-void process_service_init_default(process_service_t *ps, service_set_t *sset, const char *name,
+bool process_service_init_default(process_service_t *ps, service_set_t *sset, const char *name,
         ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count)
 {
-    process_service_init(ps, sset, name, ST_PROCESS, command, command_offsets,
+    return process_service_init(ps, sset, name, ST_PROCESS, command, command_offsets,
             depends_p, depends_count);
 }
 
@@ -2726,13 +2736,13 @@ const char *process_service_get_utmp_line(const process_service_t *ps)
  * bgproc_service implementation
  * ======================================================================== */
 
-void bgproc_service_init(bgproc_service_t *bs, service_set_t *sset, const char *name,
+bool bgproc_service_init(bgproc_service_t *bs, service_set_t *sset, const char *name,
         ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count)
 {
-    process_service_init(&bs->base, sset, name, ST_BGPROCESS, command, command_offsets,
-            depends_p, depends_count);
     bs->pid_file = nullptr;
+    return process_service_init(&bs->base, sset, name, ST_BGPROCESS, command, command_offsets,
+            depends_p, depends_count);
 }
 
 void bgproc_service_destroy(bgproc_service_t *bs)
@@ -3013,15 +3023,21 @@ const char *bgproc_service_get_pid_file(const bgproc_service_t *bs)
  * scripted_service implementation
  * ======================================================================== */
 
-void scripted_service_init(scripted_service_t *ss, service_set_t *sset, const char *name,
+bool scripted_service_init(scripted_service_t *ss, service_set_t *sset, const char *name,
         ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count)
 {
-    base_process_service_init(&ss->base, sset, name, ST_SCRIPTED, command, command_offsets,
-            depends_p, depends_count);
+    if (!base_process_service_init(&ss->base, sset, name, ST_SCRIPTED, command, command_offsets,
+            depends_p, depends_count)) {
+        ss->base.base.vtable = &scripted_service_vtable;
+        ss->interrupting_start = false;
+        ss->has_run = false;
+        return false;
+    }
     ss->base.base.vtable = &scripted_service_vtable;
     ss->interrupting_start = false;
     ss->has_run = false;
+    return true;
 }
 
 void scripted_service_destroy(scripted_service_t *ss)

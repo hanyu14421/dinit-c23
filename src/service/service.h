@@ -464,7 +464,13 @@ void base_process_service_run_child_proc(base_process_service_t *svc, const run_
 bool service_record_init(service_record_t *svc, service_set_t *set, const char *name);
 void service_set_state(service_record_t *svc, service_state_t new_state);
 void service_record_init_loading(service_record_t *svc, service_set_t *set, const char *name);
-void service_record_init_with_deps(service_record_t *svc, service_set_t *set, const char *name,
+/* Initialise a record and add its preliminary dependencies. Returns false if the record could
+ * not be set up (allocation failure) -- in that case any dependencies already added have been
+ * removed again and the caller must destroy/free the record. It used to return void, which meant
+ * a record could silently end up with fewer dependencies than its description asked for: a
+ * service that starts before the things it depends on, which is exactly the failure mode the
+ * loader is otherwise careful to prevent. */
+bool service_record_init_with_deps(service_record_t *svc, service_set_t *set, const char *name,
         service_type_t record_type, const prelim_dep_t *deplist, size_t deplist_count);
 void service_record_destroy(service_record_t *svc);
 void service_record_destroy_record(service_record_t *svc);
@@ -580,7 +586,7 @@ typedef struct placeholder_service {
     int log_input_fd;
 } placeholder_service_t;
 
-void placeholder_service_init(placeholder_service_t *svc, service_set_t *set, const char *name);
+bool placeholder_service_init(placeholder_service_t *svc, service_set_t *set, const char *name);
 void placeholder_service_destroy(placeholder_service_t *svc);
 int placeholder_service_get_output_pipe_fd(placeholder_service_t *svc);
 void placeholder_service_transfer_output_pipe(placeholder_service_t *svc, int *read_fd, int *write_fd);
@@ -592,7 +598,7 @@ typedef struct triggered_service {
     bool is_triggered;
 } triggered_service_t;
 
-void triggered_service_init(triggered_service_t *svc, service_set_t *set, const char *name);
+bool triggered_service_init(triggered_service_t *svc, service_set_t *set, const char *name);
 bool triggered_service_bring_up(triggered_service_t *svc);
 bool triggered_service_can_interrupt_start(triggered_service_t *svc);
 void triggered_service_set_trigger(triggered_service_t *svc, bool new_trigger);

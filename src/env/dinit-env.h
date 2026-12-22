@@ -107,8 +107,16 @@ static inline void environment_notify_listeners(environment_t *env, const char *
     }
 }
 
-/* Return environment variable in form NAME=VALUE. Assumes the real environment is the parent. */
-dinit_string_view_t environment_get(const environment_t *env, const char *name);
+/* Return environment variable in form "NAME=VALUE".
+ *
+ * Ownership: returns true and sets *out to a newly allocated string the caller must free(), or
+ * to NULL when the variable is not defined; returns false on allocation failure. One rule for
+ * all cases -- the previous version returned a dinit_string_view_t that was a borrow for values
+ * set in this environment and a fresh allocation for values inherited from the parent, so the
+ * caller had no way to know whether to free it.
+ *
+ * Assumes the real environment is the parent (see keep_parent_env / import_from_parent). */
+bool environment_get(const environment_t *env, const char *name, char **out);
 
 env_map_t environment_build_excluding(const environment_t *env, const dinit_hashset_t *exclude);
 

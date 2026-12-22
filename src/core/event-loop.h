@@ -104,6 +104,11 @@ int dinit_event_loop_alloc_watcher_id(unsigned *next, size_t live, dinit_id_take
 /* Test hook: reports whether the internal timer heap still satisfies heap order. */
 bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop);
 
+/* Test-only: close the timerfds so that arming them fails, and report whether either timer
+ * queue has fallen back to deadline-based wakeups. The daemon never calls these. */
+void dinit_event_loop_break_timerfds(dinit_event_loop_t *loop);
+bool dinit_event_loop_timers_degraded(const dinit_event_loop_t *loop);
+
 /* Deadlines are on CLOCK_MONOTONIC; see dinit_event_loop_get_time(). */
 dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
         const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user);

@@ -88,6 +88,7 @@ void log_msg_begin(loglevel_t lvl, const char *msg);
  * complete, flushed line, so mixing the two splits the message in half. */
 void log_msg_begin_multi(loglevel_t lvl, const char *const *parts);
 void log_msg_part(const char *msg);
+/* msg may be NULL, meaning the message has no trailing part. */
 void log_msg_end(const char *msg);
 
 void log_service_started(const char *service_name);

@@ -365,7 +365,7 @@ static void make_process_service(process_service_t *ps, service_set_t *sset, con
 {
     ha_string_t command = make_command(cmd);
     setting_part_position_t *offsets = make_offsets(strlen(cmd));
-    process_service_init_default(ps, sset, name, &command, offsets, nullptr, 0);
+    CHECK(process_service_init_default(ps, sset, name, &command, offsets, nullptr, 0));
     init_service_defaults(ps);
     free(offsets);
 }
@@ -376,7 +376,7 @@ static void make_bgproc_service(bgproc_service_t *bs, service_set_t *sset, const
 {
     ha_string_t command = make_command(cmd);
     setting_part_position_t *offsets = make_offsets(strlen(cmd));
-    bgproc_service_init(bs, sset, name, &command, offsets, nullptr, 0);
+    CHECK(bgproc_service_init(bs, sset, name, &command, offsets, nullptr, 0));
     init_service_defaults(&bs->base);
     bgproc_service_set_pid_file(bs, strdup(pid_file));
     free(offsets);
@@ -398,7 +398,7 @@ static void make_scripted_service(scripted_service_t *ss, service_set_t *sset, c
 {
     ha_string_t command = make_command(cmd);
     setting_part_position_t *offsets = make_offsets(strlen(cmd));
-    scripted_service_init(ss, sset, name, &command, offsets, nullptr, 0);
+    CHECK(scripted_service_init(ss, sset, name, &command, offsets, nullptr, 0));
     free(offsets);
 }
 

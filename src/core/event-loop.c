@@ -49,6 +49,13 @@ typedef struct timer_queue {
     size_t capacity;
     int fd;
     clockid_t clock;
+    /* The timerfd is an accuracy optimisation, not the source of truth: timers are also
+     * dispatched from the deadline itself after every epoll_wait(). This flag records that the
+     * tunable side is not trusted (timerfd_settime() failed, or reading the fd failed), so the
+     * loop can fall back to computing an exact epoll timeout instead of the usual 1-second
+     * cap. Without it, a daemon whose timerfd stopped working would still fire every timer --
+     * just up to a second late, which for a 100 ms start timeout is a different program. */
+    bool degraded;
 } timer_queue_t;
 
 struct dinit_event_loop {
@@ -335,8 +342,21 @@ static void timer_queue_arm(timer_queue_t *q)
         }
     }
     if (timerfd_settime(q->fd, 0, &its, nullptr) < 0) {
-        log_msg_begin(DLOG_ERROR, "timerfd_settime failed: ");
-        log_msg_part(strerror(errno));
+        /* Report the transition, not every re-arm: the queue is re-armed after each dispatch,
+         * so a permanently failing fd would otherwise write one log line per timer per round. */
+        if (!q->degraded) {
+            q->degraded = true;
+            log_msg_begin(DLOG_ERROR, "timerfd_settime failed (falling back to deadline-based "
+                    "wakeups): ");
+            log_msg_part(strerror(errno));
+            log_msg_end(nullptr);
+        }
+        return;
+    }
+    if (q->degraded) {
+        /* The fd works again; say so once and go back to the cheap 1-second cap. */
+        q->degraded = false;
+        log_msg_begin(DLOG_NOTICE, "timerfd_settime works again (restoring timerfd wakeups)");
         log_msg_end(nullptr);
     }
 }
@@ -345,7 +365,19 @@ static void timer_queue_dispatch(timer_queue_t *q)
 {
     uint64_t exp;
     ssize_t r = read(q->fd, &exp, sizeof(exp));
-    (void)r;
+    if (r < 0 && errno != EAGAIN && errno != EINTR) {
+        /* The fd is gone (EBADF) or otherwise unusable. Stop trusting it: waking up on the
+         * deadline below still works, and the loop will compute a precise timeout from now on.
+         * Read errors used to be discarded entirely, which meant a broken timerfd silently
+         * turned every deadline into "whenever something else wakes the loop". */
+        if (!q->degraded) {
+            q->degraded = true;
+            log_msg_begin(DLOG_ERROR, "timerfd read failed (falling back to deadline-based "
+                    "wakeups): ");
+            log_msg_part(strerror(errno));
+            log_msg_end(nullptr);
+        }
+    }
 
     struct timespec now_ts;
     clock_gettime(q->clock, &now_ts);
@@ -566,6 +598,57 @@ void dinit_event_loop_free(dinit_event_loop_t *loop)
     free(loop);
 }
 
+/* --------------------------------------------------------------------------
+ * Test hook: simulate a timerfd that cannot be armed.
+ *
+ * Closing the fds makes every later timerfd_settime() fail with EBADF, which is the same code
+ * path as any other arming failure. The point of the hook is that the timer must still fire on
+ * time, because the loop's epoll timeout falls back to the earliest deadline. Tests use it to
+ * distinguish "timers still work, up to a second late" from "timers still work, on time".
+ * Not used by the daemon.
+ * -------------------------------------------------------------------------- */
+void dinit_event_loop_break_timerfds(dinit_event_loop_t *loop)
+{
+    if (loop->timers_mono.fd >= 0) {
+        close(loop->timers_mono.fd);
+        loop->timers_mono.fd = -1;
+    }
+    if (loop->timers_sys.fd >= 0) {
+        close(loop->timers_sys.fd);
+        loop->timers_sys.fd = -1;
+    }
+}
+
+bool dinit_event_loop_timers_degraded(const dinit_event_loop_t *loop)
+{
+    return loop->timers_mono.degraded || loop->timers_sys.degraded;
+}
+
+/* Milliseconds until q's earliest deadline, clamped to [0, cap_ms]. Used as the epoll timeout:
+ * as a 1-second safety net in the normal case, and as the actual wakeup mechanism when the
+ * timerfd is degraded. Returns -1 when the queue is empty. */
+static int timer_queue_timeout_ms(const timer_queue_t *q, int cap_ms)
+{
+    if (q->count == 0) return -1;
+
+    struct timespec now_ts;
+    clock_gettime(q->clock, &now_ts);
+    dinit_timeval_t now;
+    dinit_timeval_from_timespec(&now, &now_ts);
+
+    const dinit_timeval_t *deadline = &q->entries[0].deadline;
+    if (dinit_timeval_compare(deadline, &now) <= 0) return 0;
+
+    long long diff_ns = (long long)(deadline->sec - now.sec) * 1000000000LL
+            + (long long)(deadline->nsec - now.nsec);
+    if (diff_ns <= 0) return 0;
+    /* Round up: returning 0 would spin, returning a truncated value would fire early. */
+    long long ms = (diff_ns + 999999LL) / 1000000LL;
+    if (ms > cap_ms) ms = cap_ms;
+    if (ms < 0) ms = 0;
+    return (int)ms;
+}
+
 int dinit_event_loop_run(dinit_event_loop_t *loop)
 {
     /* Process one batch of events and return.  Callers that want to keep running
@@ -578,9 +661,22 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
     struct epoll_event events[EVENT_LOOP_MAX_EVENTS];
     int timeout = -1;
 
-    /* If we have timers or pending children, use a short timeout. */
+    /* Timers are the reason to wake up early: normally the timerfd does that precisely and the
+     * 1-second timeout only bounds how long a child-exit or a lost wakeup can go unnoticed. If a
+     * timerfd is degraded, nothing else will wake us on the deadline, so the timeout itself has
+     * to be the deadline (still capped at a second so pending children keep being polled). */
     if (loop->timers_mono.count > 0 || loop->timers_sys.count > 0 || loop->child_count > 0) {
-        timeout = 1000; /* 1 second; refined by timerfd */
+        timeout = 1000;
+    }
+    /* A queue whose fd is gone is treated the same as a degraded one, so that a descriptor
+     * closed behind the loop's back cannot silently cost a second of accuracy. */
+    if (loop->timers_mono.degraded || loop->timers_mono.fd < 0) {
+        int t = timer_queue_timeout_ms(&loop->timers_mono, 1000);
+        if (t >= 0 && (timeout < 0 || t < timeout)) timeout = t;
+    }
+    if (loop->timers_sys.degraded || loop->timers_sys.fd < 0) {
+        int t = timer_queue_timeout_ms(&loop->timers_sys, 1000);
+        if (t >= 0 && (timeout < 0 || t < timeout)) timeout = t;
     }
 
     int n;

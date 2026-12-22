@@ -1434,7 +1434,7 @@ static void make_process_service(process_service_t *ps, service_set_t *sset, con
 {
     ha_string_t command = make_command(cmd);
     setting_part_position_t *offsets = make_offsets(strlen(cmd));
-    process_service_init_default(ps, sset, name, &command, offsets, NULL, 0);
+    CHECK(process_service_init_default(ps, sset, name, &command, offsets, NULL, 0));
     init_service_defaults_bp(&ps->base);
     free(offsets);
 }

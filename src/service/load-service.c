@@ -2902,9 +2902,16 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         if (settings->service_type == ST_BGPROCESS) {
             bgproc_service_t *bs = (bgproc_service_t *)malloc(sizeof(bgproc_service_t));
             if (bs == nullptr) return nullptr;
-            bgproc_service_init(bs, &sset->base, settings->name, &settings->command,
+            if (!bgproc_service_init(bs, &sset->base, settings->name, &settings->command,
                     settings->command_offsets,
-                    nullptr, 0);
+                    nullptr, 0)) {
+                free(bs);
+                load_description_errors++;
+                if (load_first_error == nullptr) {
+                    load_first_error = strdup("out of memory creating service record");
+                }
+                return nullptr;
+            }
             if (settings->pid_file != nullptr) {
                 bgproc_service_set_pid_file(bs, settings->pid_file);
                 settings->pid_file = nullptr;
@@ -2915,18 +2922,32 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         else if (settings->service_type == ST_SCRIPTED) {
             scripted_service_t *ss = (scripted_service_t *)malloc(sizeof(scripted_service_t));
             if (ss == nullptr) return nullptr;
-            scripted_service_init(ss, &sset->base, settings->name, &settings->command,
+            if (!scripted_service_init(ss, &sset->base, settings->name, &settings->command,
                     settings->command_offsets,
-                    nullptr, 0);
+                    nullptr, 0)) {
+                free(ss);
+                load_description_errors++;
+                if (load_first_error == nullptr) {
+                    load_first_error = strdup("out of memory creating service record");
+                }
+                return nullptr;
+            }
             apply_common_proc_settings(&ss->base, settings);
             rval = &ss->base.base;
         }
         else {
             process_service_t *ps = (process_service_t *)malloc(sizeof(process_service_t));
             if (ps == nullptr) return nullptr;
-            process_service_init_default(ps, &sset->base, settings->name, &settings->command,
+            if (!process_service_init_default(ps, &sset->base, settings->name, &settings->command,
                     settings->command_offsets,
-                    nullptr, 0);
+                    nullptr, 0)) {
+                free(ps);
+                load_description_errors++;
+                if (load_first_error == nullptr) {
+                    load_first_error = strdup("out of memory creating service record");
+                }
+                return nullptr;
+            }
             apply_common_proc_settings(&ps->base, settings);
 #if USE_UTMPX
             if (settings->inittab_id != nullptr) {
@@ -2950,13 +2971,29 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         /* Dependencies are added by update_depenencies() once the names in
          * settings->depends have been resolved to service records; at this point
          * they still hold the dependency name strings. */
-        triggered_service_init(ts, &sset->base, settings->name);
+        if (!triggered_service_init(ts, &sset->base, settings->name)) {
+            service_record_destroy(&ts->base);
+            free(ts);
+            load_description_errors++;
+            if (load_first_error == nullptr) {
+                load_first_error = strdup("out of memory creating service record");
+            }
+            return nullptr;
+        }
         rval = &ts->base;
     }
     else {
         service_record_t *svc = (service_record_t *)malloc(sizeof(service_record_t));
         if (svc == nullptr) return nullptr;
-        service_record_init(svc, &sset->base, settings->name);
+        if (!service_record_init(svc, &sset->base, settings->name)) {
+            service_record_destroy(svc);
+            free(svc);
+            load_description_errors++;
+            if (load_first_error == nullptr) {
+                load_first_error = strdup("out of memory creating service record");
+            }
+            return nullptr;
+        }
         svc->record_type = settings->service_type;
         rval = svc;
     }

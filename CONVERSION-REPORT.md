@@ -1585,6 +1585,62 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     "enable/disable 的加载器集成只做了一半"的结论。删掉，并在原位留一段说明它们为什么被删、
     `@meta enable-via` 现在由 `enable_meta_cb()` 读。
 
+157. **`log_msg_end(nullptr)` 是 `strlen(NULL)`：错误处理器一触发就打死进程**。事件循环原来有四处
+    （`epoll_wait` 失败、两次 `timerfd_settime` 失败、`read()` 失败）用
+    `log_msg_begin(...); log_msg_part(strerror(errno)); log_msg_end(nullptr);` 收尾，而
+    `log_msg_end()` 的实现是 `log_stream_append(..., msg, strlen(msg))`——`strlen(NULL)` 是未定义
+    行为，本机 glibc 上是当场 `SIGSEGV`。也就是说"timerfd 坏了"这条兜底路径不是"丢精度"，而是
+    **把刚刚挺过一次错误的 daemon 打死在报告错误这一步**（ASan 栈：`log_msg_end` →
+    `timer_queue_dispatch` → `dinit_event_loop_run`）。修法：`log_msg_end()` 接受 `NULL`，按空串处理
+    （`msg != NULL ? msg : ""`，长度 0），头文件注明。回归：`event-loop-tests` 新增
+    `case_log_null_tail`，直接 `log_msg_begin(DLOG_ERROR, ...) + log_msg_end(NULL)`；把保护改回
+    `strlen(msg)` 后该用例立刻 `SIGSEGV`（exit 139）。
+
+158. **`timerfd_settime()` 失败后的语义是"最长 1 秒的唤醒"，对一个 100 ms 级超时的服务管理器
+    等于换了另一个程序**。主循环的兜底是"有 timer 就 `epoll_wait` 超时 1 s"，且每轮都会按 `now`
+    做 `timer_queue_dispatch()`，所以不会挂死，但到期检查的粒度从毫秒退到秒——`start-timeout = 100`
+    的服务会晚 0.9 s 才被判超时。现在 `timer_queue_t` 带 `degraded` 标记：`timerfd_settime` 失败时
+    置位并**只在 false→true 时**打一条日志（否则每次 re-arm 刷屏），重新成功时打一条 `DLOG_NOTICE`
+    复位；`read()` 失败（原先 `(void)r` 连 EBADF 都吞掉）同样置位；`dinit_event_loop_run()` 在
+    `degraded` 或 `fd < 0` 时用 `timer_queue_timeout_ms()` 按 `entries[0].deadline` 算出精确的
+    `epoll_wait` 超时（clamp 到 `[0, 1000]`，保留 1 s 上限以便继续 poll pending child）。
+    回归：`event-loop-tests` 的 `case_timerfd_degraded`（40 ms 定时器 + 关掉两个 timerfd，断言
+    单轮 `run()` 内按时触发且耗时 < 400 ms）。变异验证：把 `degraded || fd < 0` 分支改成 `if (0)`，
+    用例立刻报"timer fired after 1001 ms"。
+
+159. **`service_record_init_with_deps()` 及四个 `*_service_init()` 丢弃返回值，OOM 时留下没有名字的
+    记录**。真实调用链是 `create_service_from_settings()` → `process_service_init_default()` /
+    `bgproc_service_init()` / `scripted_service_init()` / `triggered_service_init()` /
+    `placeholder_service_init()` → `base_process_service_init()` → `service_record_init_with_deps()`
+    → `service_record_init()`。产线路径上传的 `deplist` 恒为 `nullptr, 0`（依赖是之后由
+    `update_dependencies()` 按名字加的），所以"dep 加失败回滚"那条分支在线上一辈子不触发；真正会踩的
+    是 `service_record_init()` 里 `strdup(name)` 失败被**完全忽略**——记录带着 `service_name == NULL`
+    继续进 `service_set_add_service()`（按名字建索引）和日志。现在整条链都返回 `bool`，dep 失败先把
+    已加的依赖全量回滚再失败，`create_service_from_settings()` 的五个分支检查返回值、`free()` 外壳、
+    计 `load_description_errors++` 并给 `load_first_error`。
+    **这里踩到一个设计陷阱**：`init` 失败时对象是半初始化的（`bps->process_timer` 等字段还没赋值），
+    调用析构函数会读未初始化字段（`proc_timer_stop()` → `timer_queue_remove()` 越界，`oom-tests`
+    的 `arm=309/310/432/433` 就是这么崩的）。所以约定：**`*_service_init()` 失败后调用方只能 `free()`
+    外壳，禁止 destroy**；`service_record_init()` 另外保证失败时记录已被 `memset` 归零（`free()` 名字
+    之外无残留）。`oom-tests` 809 个注入点全过。
+
+160. **`environment_get()` 用一个返回值表达两种所有权：命中的是 hashset 内部指针（借用），父环境
+    命中的是 `malloc` 出来的串并且实现自己注释了 "this non-const buffer is leaked"（转移、但调用方
+    不知道要 `free`）**。调用方无论 free 还是不 free 都错一半；而唯一的调用方（`envtests`）把 view
+    拷进静态 buffer 后丢弃，等于每次走父环境分支都漏一小块。改成
+    `bool environment_get(const environment_t *, const char *name, char **out)`，语义统一为"调用方
+    拥有"：`true + *out == NULL` 表示未定义、`true + *out != NULL` 是 `NAME=VALUE` 新串（必须
+    `free()`）、`false` 是 OOM。对应上游 `environment::get()` 返回 `std::string` by value——一个函数
+    只能有一套所有权规则。
+
+161. **`env_map_table_insert()` 每次插入都漏掉调用方刚建的名字串**。五个调用点都是"自己 `malloc` 一个
+    `name_z` 传进去"，而 `env_map_table_insert()` 内部又 `strdup()` 一份存进表里，调用方那份成功时
+    既不使用也不释放——每个变量、每次 `environment_build*()` 漏一个名字。ASan 下
+    `envtests` 报 110 字节 / 22 个分配（`environment_build_from_parent` 与 `environment_build_excluding`
+    各若干），此前从没在 ASan 下跑过 `envtests`。改成**接管**语义：成功时表直接保存传入指针（同名
+    覆盖分支 `free()` 掉传入的），失败时所有权仍在调用方；`environment_build_from_parent()` 里唯一
+    忽略返回值的调用点（`set_vars` 覆盖后的插入）补上失败清理。修完 `envtests` 的 ASan 泄漏归零。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1626,6 +1682,15 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
 - **未检查分配结果的剩余部分**：12 处 `load_first_error = strdup(...)` 只丢诊断文本（加载本来就失败），
   不改；工具侧已改为报错退出（第 149 条）。若将来 `dinit-check` 需要"尽量出报告"，这些就要改成
   "带 OOM 标记的可用报告"。
+- **`log_msg_part()` 仍不防 `NULL`**：本轮只给 `log_msg_end()` 加了 `NULL` 容忍（它有四个调用点
+  真的传 `nullptr`）。`log_msg_part()` 同样直接 `strlen(msg)`，但当前没有任何调用点传 `NULL`，
+  保持最小改动面；将来若新增 `log_msg_part(NULL)` 用法，需要同样处理。
+- **`environment_get()` 在生产代码里没有调用方**：只有 `envtests` 用。它被修成"调用方拥有"的
+  语义，是为了与上游 `environment::get()`（返回 `std::string` by value）对齐；如果后续确认没有
+  使用者，应当删除而不是继续维护。
+- **`env_map` 的 ASan 覆盖只到 `envtests` 层面**：第 161 条修掉的"每次插入漏一个名字"是靠
+  `envtests` 在 ASan 下的泄漏报告发现的。`load-tests` / `cptests` 有既知测试侧泄漏，会掩盖同类的
+  小泄漏（本轮的 110 字节就是在既有报告里没被区分出来）。
 - **协议 v7 的 enable/disable 没有 OOM 注入**：`cptest_enable_v7`（第 154 条）只覆盖正常布局与
   `dep_exists` / `did_remove` 语义；v7 分支在 `queue_packet_copy()` 失败时走 `oom_close`，那条路径
   仍只有代码可读、没有注入器（`cptests` 的层是逐字节协议测试，注入分配失败还要重跑整个连接状态机）。
@@ -1684,10 +1749,11 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 18 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **22 项，
-> 21 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 345、
-> `state-tests` 670、`proctests` 1037、`cptests` 1191、`oom-tests` 809 个注入点、
-> `oom-proctests` 两段扫描（0 / 1 个分配点）。`bstrict`（`-Dwerror=true`）14 项全过。
+> 第 20 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **22 项，
+> 21 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
+> `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` 87、`envtests` 21、
+> `system-timer-tests` 116、`oom-tests` 809 个注入点、`oom-proctests` 两段扫描（0 / 1 个分配点）。
+> `bstrict`（`-Dwerror=true`）14 项全过。
 > 注意：`console-` / `monitor-` / `env-file-` / `dinitctl-enable-` 四个脚本测试共用
 > `tests/*-out` 目录，**必须 `-j 4` 或更低**跑；默认并发下它们会互相踩到 300 s 超时
 > （不是产品问题，单独跑都是秒级）。

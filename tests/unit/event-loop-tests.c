@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "core/event-loop.h"
+#include "core/dinit-log.h"
 
 static int checks = 0;
 static int failures = 0;
@@ -488,6 +489,75 @@ static void case_id_counter_wrap(void)
             "allocation must report exhaustion instead of spinning");
 }
 
+/* 5. a broken timerfd must not turn deadlines into "whenever something else wakes us"     */
+/* -------------------------------------------------------------------------------------- */
+
+static int degraded_fired;
+
+static void degraded_timer_cb(void *user)
+{
+    (void)user;
+    degraded_fired++;
+}
+
+/* The loop's own error paths end a message with no trailing part as log_msg_end(nullptr):
+ * "timerfd_settime failed (...): <strerror>" has its last part in log_msg_part(). log_msg_end()
+ * used to pass its argument straight to strlen(), so the first failed timerfd_settime -- or any
+ * of the other three log_msg_end(nullptr) call sites -- took the daemon down with SIGSEGV while
+ * it was in the middle of reporting a recoverable error. */
+static void case_log_null_tail(void)
+{
+    log_msg_begin(DLOG_ERROR, "log_msg_end(NULL) probe");
+    log_msg_end(NULL);
+    CHECK(1, "log_msg_end(NULL) must not crash");
+}
+
+static void case_timerfd_degraded(void)
+{
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    CHECK(loop != nullptr, "loop must be created");
+    if (loop == nullptr) return;
+
+    dinit_timeval_t now;
+    dinit_event_loop_get_time(loop, &now);
+
+    dinit_timeval_t deadline = now;
+    deadline.nsec += 40000000; /* 40 ms */
+    if (deadline.nsec >= 1000000000) { deadline.nsec -= 1000000000; deadline.sec++; }
+
+    dinit_timer_watcher_t t = dinit_event_loop_add_timer(loop, &deadline, degraded_timer_cb,
+            nullptr);
+    CHECK(t != DINIT_WATCHER_INVALID, "timer must register");
+    CHECK(!dinit_event_loop_timers_degraded(loop), "a fresh loop is not degraded");
+
+    /* Break the timerfds: every later timerfd_settime() fails with EBADF, exactly like any
+     * other arming failure. The deadline is now the only thing that can wake the loop on time. */
+    dinit_event_loop_break_timerfds(loop);
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    watchdog(5);
+    /* One round is enough: the timeout must already be the deadline, not the 1-second cap. */
+    CHECK(dinit_event_loop_run(loop) == 0, "loop run must succeed with a broken timerfd");
+    watchdog_off();
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+
+    CHECK(degraded_fired == 1, "timer fired %d times with a broken timerfd, expected 1",
+            degraded_fired);
+    CHECK(dinit_event_loop_timers_degraded(loop),
+            "the loop must record that it fell back to deadline-based wakeups");
+    /* 40 ms deadline: allowing 400 ms still fails the un-fixed version, which waits the full
+     * 1-second cap before noticing. */
+    CHECK(elapsed_ms >= 35 && elapsed_ms < 400,
+            "timer fired after %ld ms with a broken timerfd (expected ~40 ms, the un-fixed "
+            "loop waits 1000 ms)", elapsed_ms);
+
+    dinit_event_loop_free(loop);
+}
+
 int main(void)
 {
     struct sigaction sa = {0};
@@ -502,6 +572,8 @@ int main(void)
     case_add_during_dispatch();
     case_repeat();
     case_timer_reentry();
+    case_log_null_tail();
+    case_timerfd_degraded();
     case_id_counter_wrap();
 
     printf("%d checks, %d failures\n", checks, failures);

@@ -146,6 +146,17 @@ disagreed with), and the remaining known differences.
   enforces it in one place instead of inside each case body. A setting added to
   the table cannot be silently unvalidated; `tests/unit/settings-tests.c`
   asserts the column's contents, and flipping one entry to `SV_NONE` fails it.
+- **`dinitctl enable svc@arg` writes a *working* link target.** The link entry is
+  named `svc@arg` (the dependency name), but its target is `../svc` — the argument
+  is not part of the description file name. Upstream appends the full argument
+  string, so its target is a dangling link (its own comment concedes the target
+  "may be broken"; nothing reads it). Also differs: a name too long to fit in a
+  relative target is refused instead of silently truncated.
+- **`dinitctl enable` offline and online behave differently, on purpose.**
+  Without `--offline` the daemon is told about the new dependency
+  (`ENABLESERVICE`/`REM_DEP` with the two service handles) in addition to the
+  link being written; with `--offline` only the link is written. Both directions
+  are pinned by `tests/dinitctl-enable-tests.sh`.
 - **`known-divergences.txt` is the only list of intentional differences.**
   `tests/diff/settings-matrix.py` (meson test `settings-matrix`) runs every
   setting in the table against 19 edge-case values on both binaries and compares

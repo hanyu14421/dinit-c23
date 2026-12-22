@@ -894,6 +894,34 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     `sigprocmask(..., &saved_mask)` 保存现场、失败后恢复。这一段的可执行验证只能在 PID 1 里做
     （QEMU 用例），本机未装 qemu 时属于"看过 diff、编译通过、无自动化覆盖"，如实记在这里。
 
+97. **在线 `enable`/`disable` 只改文件、不改运行中的服务**（上游 `cff4810` 一族）：`dinitctl
+    enable` 在守护进程可达时，上游会先发 `ENABLESERVICE`/`REM_DEP`（`dependency_type::WAITS_FOR`
+    + 两端 handle）把依赖加进活着的 `service_record`，再写 `waits-for.d` 符号链接；移植版把
+    `dinit_conn` 直接 `(void)` 掉，只写链接。后果是"命令返回成功、守护进程不知道"，要等下一次
+    reload 才生效——正是"静默降级"这一类。修法：`enable_disable_service()` 收 `dinit_conn`（离线
+    传 `NULL`），在线时用 `load_service()` 拿两端 handle，新增 `send_dependency_cmd()` 按上游报文
+    发 `ENABLESERVICE`/`REM_DEP` 并检查 ACK；链接创建失败时补发一次 `REM_DEP` 回滚，避免守护
+    进程记着一条文件系统上看不见的依赖。`'boot'` 已启动时也按上游打
+    `warning: enabling dependency for non-started service`。
+    新增 `tests/dinitctl-enable-tests.sh`（meson: `dinitctl-enable-tests`，6 个用例）：核心用例
+    是**行为**断言——`boot` 已启动的情况下在线 enable `foo`，再 `start boot`，`foo` 必须真的起来；
+    把 `socknum` 强行改回 `-1` 后该用例失败，其余 4 个仍通过，说明它验的正是协议这一条。
+    同一套里另一个用例反过来钉住 `--offline` 的语义：离线 enable 必须**不**让守护进程看到依赖
+    （同样场景下 `is-started foo` 必须失败），两个用例互为对照，谁把 `--offline` 接到协议上都
+    会被抓。
+98. **`enable` 的符号链接目标会静默截断**：`@arg` 分支用定长 buffer 拼 `"../" + 服务名`，超长时
+    `if (n >= sizeof(target) - 3) n = sizeof(target) - 4;` **截断后照样建链接**；非 `@arg` 分支的
+    `snprintf(target, sizeof(target), "../%s", to)` 同样会截断。dinit 取依赖名用的是链接**文件名**
+    而不是目标，所以断掉的链接不会被任何一方报错。修法：两个分支合并成一处长度检查，超长直接
+    `dinitctl: service name too long for a relative link target` 并返回失败，不建链接。诚实说明：
+    该分支实际上不可达——`locate_service_desc()` 要求描述文件能 `open()`，因此名字的每个分量受
+    `NAME_MAX`(255) 限制，`"../" + 255 + NUL` 永远小于 `PATH_MAX`；这个检查是防御性的，测试覆盖
+    的是"超长名字被拒绝且不留下垃圾条目"这一外部行为，不是该分支本身。
+    顺带确认 `@arg` 的目标语义：条目名带 `@arg`（`svc1@hello`），目标驻留到 `../svc1`（参数不属于
+    描述文件名），因此链接是通的；上游此处用 `"../" + to`，目标为 `../svc1@hello`——是个断链
+    （上游注释也承认"the link may be broken"）。这是有意的偏离，已在用例里断言"目标必须能解析到
+    描述文件"，并且与上游的退出码一致性另有用例对比。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

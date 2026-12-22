@@ -89,6 +89,25 @@ DINIT_NEW=$PWD/meson-musl bash tests/console-tests.sh
 meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=<上游 src>
 ```
 
+## dinitctl enable/disable
+
+`dinitctl-enable-tests.sh` 覆盖 `enable`/`disable` 这两条**既动文件系统又必须跟守护进程说话**的
+路径：`waits-for.d` 里的链接决定下一次启动读什么，活着的 `service_record` 决定现在有没有这条依赖，
+少任何一半都会出现"命令成功、行为没变"。6 个用例：
+
+- `online-propagates`：`boot` 已启动时在线 enable `foo`，再 `start boot`，`foo` 必须真的起来
+  （把在线分支禁用后此例失败，其余通过）。
+- `offline-no-propagate`：同一场景加 `--offline`，链接要建、守护进程必须**不知道**（互相对照）。
+- `disable`：删链接，且重复 disable 必须报错。
+- `service-arg`：`svc1@hello` 的条目名带参数、目标必须是 `../svc1` 且能解析到描述文件。
+- `refusals`：固定依赖、缺 `waits-for.d`、超长服务名三种情况都要**拒绝**且不留垃圾条目。
+- `parity`：与上游比 `enable`/`disable`/`@arg` 的退出码（需要 `DINIT_REF`）。
+
+```bash
+DINIT_NEW=/path/to/build bash tests/dinitctl-enable-tests.sh
+meson test -C build dinitctl-enable-tests
+```
+
 之所以要单独立一套，是因为差分套件为了输出稳定都带 `--quiet`，而 `--quiet` 恰好会把
 状态行一起关掉。曾经有一个"console 级别被判了两次"的 bug 让所有 `[  OK  ]` 消失、
 只留 `[FAILED]`，全部 40 个差分用例和 1,938 项单测断言都没发现它。同理，状态行漏进主日志

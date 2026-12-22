@@ -705,7 +705,8 @@ int dinitctl_main(int argc, char **argv)
         }
 
         if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
-            return enable_disable_service(dinit_conn, &service_dir_opts, service_name, to_service_name,
+            /* No connection: --offline only edits the waits-for.d directory. */
+            return enable_disable_service(NULL, &service_dir_opts, service_name, to_service_name,
                     command == CTL_CMD_ENABLE_SERVICE, env_file, verbose);
         }
     }
@@ -2428,10 +2429,41 @@ static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char 
     return false;
 }
 
+/* Tell the running daemon to add (or remove) a waits-for dependency between two already
+ * loaded services. Mirrors upstream's ENABLESERVICE / REM_DEP exchange: the reply is a bare
+ * ACK/NAK byte. */
+static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, bool enable,
+        handle_t from_handle, handle_t to_handle)
+{
+    membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, enable ? (char)CP_CMD_ENABLESERVICE : (char)CP_CMD_REM_DEP);
+    mb_append_char(&m, (char)DT_WAITS_FOR);
+    mb_append_handle(&m, from_handle);
+    mb_append_handle(&m, to_handle);
+
+    write_all_x(socknum, m.data, m.len);
+    wait_for_reply(rbuffer, socknum);
+
+    char reply = cpbuffer_get_char(rbuffer, 0);
+    if (reply == (char)CP_RPLY_NAK) {
+        CERR_CSTR(DINITCTL_APPNAME ": could not ");
+        CERR_CSTR(enable ? "enable" : "disable");
+        CERR_CSTR(" service: circular dependency or wrong service state\n");
+        return 1;
+    }
+    if (reply != (char)CP_RPLY_ACK) {
+        CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
+        return 1;
+    }
+    return 0;
+}
+
 static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *service_dir_opts,
         const char *from, const char *to, bool enable, const char *environment_file, bool verbose)
 {
-    (void)dinit_conn;
+    /* dinit_conn is NULL in --offline mode: only the waits-for.d directory is touched and the
+     * running daemon (if any) is not told about the change. */
     (void)environment_file;
 
     if (to == NULL) {
@@ -2530,38 +2562,68 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
 
     struct stat st;
     bool exists = (lstat(link_path, &st) == 0);
-
     int result = EXIT_SUCCESS;
-    if (enable) {
+
+    /* Online mode: the on-disk link alone only takes effect after a reload, so also update the
+     * running daemon's dependency graph (upstream sends ENABLESERVICE / REM_DEP here). */
+    int socknum = (dinit_conn != NULL) ? dinit_conn->fd : -1;
+    handle_t from_handle = 0;
+    handle_t to_handle = 0;
+    if (socknum >= 0) {
+        service_state_t from_state = SS_STARTED;
+        if (!load_service(dinit_conn, from, &from_handle, &from_state, true)
+                || !load_service(dinit_conn, to, &to_handle, NULL, true)) {
+            free(waits_for_d);
+            free(from_alloc);
+            return EXIT_FAILURE;
+        }
+        if (enable && from_state != SS_STARTED) {
+            CERR_CSTR(DINITCTL_APPNAME ": warning: enabling dependency for non-started service\n");
+        }
+    }
+
+    /* The link target is not important to dinit (the directory entry name is the dependency
+     * name); keep it relative for readability. Link to the description file itself (the
+     * argument part "@arg" is not part of the file name). */
+    char target[PATH_MAX];
+    const char *atpos = strchr(to, '@');
+    size_t name_len = (atpos != NULL) ? (size_t)(atpos - to) : strlen(to);
+    /* "../" + name + NUL must fit. Refuse instead of truncating: dinit keys the dependency off
+     * the link *name*, so a truncated target produces a silently broken link that nothing
+     * reports. */
+    if (name_len + 4 > sizeof(target)) {
+        CERR_CSTR(DINITCTL_APPNAME ": service name too long for a relative link target\n");
+        result = EXIT_FAILURE;
+    }
+    else {
+        target[0] = '.';
+        target[1] = '.';
+        target[2] = '/';
+        memcpy(target + 3, to, name_len);
+        target[name_len + 3] = '\0';
+    }
+
+    if (result == EXIT_SUCCESS && enable) {
         if (exists) {
             CERR_CSTR(DINITCTL_APPNAME ": service already enabled.\n");
             result = EXIT_FAILURE;
         }
         else {
-            /* The link target is not important to dinit (the directory entry name is the
-             * dependency name); keep it relative for readability. */
-            /* Link to the description file itself (the argument part "@arg" is not part
-             * of the file name). */
-            char target[PATH_MAX];
-            const char *atpos = strchr(to, '@');
-            if (atpos != NULL) {
-                size_t n = (size_t)(atpos - to);
-                if (n >= sizeof(target) - 3) n = sizeof(target) - 4;
-                target[0] = '.';
-                target[1] = '.';
-                target[2] = '/';
-                memcpy(target + 3, to, n);
-                target[n + 3] = '\0';
+            if (socknum >= 0
+                    && send_dependency_cmd(socknum, &dinit_conn->buffer, true,
+                            from_handle, to_handle) != 0) {
+                result = EXIT_FAILURE;
             }
-            else {
-                snprintf(target, sizeof(target), "../%s", to);
-            }
-            if (symlink(target, link_path) != 0) {
+            else if (symlink(target, link_path) != 0) {
                 CERR_CSTR(DINITCTL_APPNAME ": could not create symlink at ");
                 CERR(link_path);
                 CERR_CSTR(": ");
                 CERR_CSTR(strerror(errno));
                 CERR_CSTR("\n");
+                /* Do not leave the daemon holding a dependency the file system does not show. */
+                if (socknum >= 0) {
+                    send_dependency_cmd(socknum, &dinit_conn->buffer, false, from_handle, to_handle);
+                }
                 result = EXIT_FAILURE;
             }
             else if (verbose) {
@@ -2573,9 +2635,14 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
             }
         }
     }
-    else {
+    else if (result == EXIT_SUCCESS) {
         if (!exists) {
             CERR_CSTR(DINITCTL_APPNAME ": service not currently enabled\n");
+            result = EXIT_FAILURE;
+        }
+        else if (socknum >= 0
+                && send_dependency_cmd(socknum, &dinit_conn->buffer, false,
+                        from_handle, to_handle) != 0) {
             result = EXIT_FAILURE;
         }
         else if (unlink(link_path) != 0) {

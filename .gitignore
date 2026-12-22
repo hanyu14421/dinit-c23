@@ -7,6 +7,7 @@ tests/.longrun-work/
 tests/check-out/
 tests/console-out/
 tests/monitor-out/
+tests/dinitctl-out/
 tests/pid1-out/
 tests/run*/
 *.o

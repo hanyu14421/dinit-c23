@@ -265,6 +265,18 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe, dinit_monitor_exe],
       timeout : 300)
 
+    # dinitctl enable/disable: the waits-for.d symlink plus the control-protocol dependency
+    # update of the running daemon, including "name@arg". Kept out of console-tests because it
+    # asserts behaviour (did the enabled service start?) rather than console text.
+    test('dinitctl-enable-tests', find_program('bash'),
+      args : [files('tests/dinitctl-enable-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+        'DINIT_REF' : ref_bindir,
+      },
+      depends : [dinit_exe, dinitctl_exe],
+      timeout : 300)
+
     # dinit-check: offline and --online differential cases. Needs a daemon per
     # implementation, so it starts its own throwaway instances.
     test('check-tests', find_program('bash'),

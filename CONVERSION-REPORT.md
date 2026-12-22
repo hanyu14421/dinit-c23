@@ -1798,8 +1798,10 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 > 第 21 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` 99、`envtests` 22、
-> `system-timer-tests` 116、`oom-tests` 809 个注入点、`oom-proctests` 两段扫描（0 / 1 个分配点）、
+> `system-timer-tests` 116、`oom-tests` **763** 个注入点、`oom-proctests` 两段扫描（0 / 1 个分配点）、
 > `env-oom-tests` 232 个注入点。`bstrict`（`-Dwerror=true`）15 项全过。
+> 注入点数从第 20 轮的 809 降到 763，不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次
+> `strdup()`（第 161 条），每个服务描述少一个可失败的分配点。
 > 注意：`console-` / `monitor-` / `env-file-` / `dinitctl-enable-` 四个脚本测试共用
 > `tests/*-out` 目录，**必须 `-j 4` 或更低**跑；默认并发下它们会互相踩到 300 s 超时
 > （不是产品问题，单独跑都是秒级）。

@@ -2337,6 +2337,40 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       `failalloc.c` ×2）。**真正消没消掉新类别的那三条，要等下一次在有新 gcc 的机器上跑
       `tests/analyzer-check.sh`**——这也是把它做成脚本而不是一次性手工核对的原因。
 
+177. **编译器矩阵从一次性脚本变成仓库门禁，分析器那一行接上基线比对**。第 32 轮。
+    - 背景：矩阵原本是装有多版本编译器的机器上的一段临时 shell，四个 `-Dwerror=true` 组合
+      加一个 `-Danalyzer=true`。它能证明"编译通过"，但有两个空洞：
+      1. **分析器那一行只把 ninja 输出 `tee` 到 `analyzer-build.log`，没有任何人比对**。
+         `-Danalyzer=true` 里那几个 `-Wno-error=` 就是为了不打断构建，于是"构建成功"完全
+         不代表"没有新诊断"——第 31 轮加的 `tests/analyzer-check.sh` 没有被调用，等于空转。
+      2. **矩阵只构建、不跑测试**。"ALL BUILDS COMPLETED SUCCESSFULLY" 这句话里不包含任何
+         行为验证。
+    - 改法：新增 `tests/compiler-matrix.sh`（收进仓库），四行 `gcc|clang × c23|c2y` 全部
+      `-Dwerror=true -Dbuildtype=debug`，第五行的出口改成 `tests/analyzer-check.sh`：
+
+      ```bash
+      run_analyzer() {
+          ... meson setup ... -Danalyzer=true
+          tests/analyzer-check.sh "$builddir"   # 它自己 touch + 重编 + 比对基线
+      }
+      ```
+
+      分析器只在翻译单元真的被重编时才运行，所以 `analyzer-check.sh` 必须自己负责编译；
+      矩阵脚本因此**不再**在它前面跑 `ninja`，否则全量编译两遍。
+    - 三个实现细节，都是踩过的：
+      - **`run_build` 里每一步都写 `|| return 1`。** `set -e` 对"从 `if` 条件里调用的函数"
+        不生效，只写 `set -Eeuo pipefail` 时 `ninja` 失败会继续往下走，那一行还会被记成通过。
+      - **某一行失败不中断其余行**：所有行用 `run_row` 包起来，最后打印 `passed` / `FAILED`
+        汇总并 `exit 1`。用一个必失败行 + 必成功行验证过：失败被捕获、其余行继续、rc=1；
+        全成功时 rc=0。
+      - **`CC` 只在首次 `meson setup` 生效**，`--reconfigure` 改不了编译器，所以目录名必须
+        带编译器名（`build-gcc-c23` 等）；脚本注释里写明了，避免有人原地换编译器。
+    - `--with-tests` 打开后每行再跑 `meson test --no-suite long -j 4`（`-j 4` 是硬要求，
+      四个集成脚本共用 `tests/*-out`）。
+    - 本机（gcc 11.4）跑不了这个矩阵：`-std=c23` / `-std=c2y` 都不支持。所以本机能验证的是
+      脚本自身的语法（`bash -n`）、失败汇总与退出码（用替身行），以及 `analyzer-check.sh`
+      在 `banalyzer` 上的 rc=0；四行编译矩阵的真实结果来自用户环境。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2451,7 +2485,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 31 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 32 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /

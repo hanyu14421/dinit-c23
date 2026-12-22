@@ -37,6 +37,21 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 ./meson-glibc/state-tests                # 直接跑，退出码 0 表示全通过
 ```
 
+### 编译器矩阵（`compiler-matrix.sh`，需要 gcc ≥ 14 / clang ≥ 18）
+
+```bash
+tests/compiler-matrix.sh                # gcc/clang × c23/c2y 四行 + 分析器一行
+tests/compiler-matrix.sh --with-tests    # 每行再跑 meson test
+JOBS=8 tests/compiler-matrix.sh
+```
+
+每个组合一个 `build-<name>` 目录；某一行失败不会中断其余行，最后汇总并返回非零。
+**分析器那一行的出口是 `tests/analyzer-check.sh`，不是"构建成功"** —— 之前矩阵只把
+分析器输出 `tee` 到日志，没人比对，新诊断等于不存在。
+
+本机（gcc 11.4）跑不了这个矩阵：`-std=c23`/`-std=c2y` 都不支持。矩阵脚本是给装有多版本
+编译器的机器用的，本机只能跑单配置构建。
+
 ### 静态分析构建（`-Danalyzer=true`）
 
 ```bash

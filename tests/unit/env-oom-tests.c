@@ -1,0 +1,223 @@
+/* env-oom-tests.c - allocation-failure coverage for environment_build_from_parent().
+ *
+ * Issue #2: env_map_init() allocates the name index and cannot report failure, so a map can
+ * exist with var_map_opaque == NULL. When the parent environment contributes no entries the
+ * copy loop never calls env_map_table_insert(), so it never returns early; an environment with
+ * a non-empty `undefine` or `set_vars` set then reached
+ *
+ *     env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name)
+ *
+ * with a null table, and env_map_table_lookup() dereferenced t->bucket_count. That is a
+ * statically visible null dereference that only shows up when the allocator is already failing
+ * -- exactly when a crash is least useful.
+ *
+ * Issue #4: the set_vars loop used to ignore env_map_table_insert()'s result, which could leave
+ * a variable in env_list that no lookup could find (a map with an entry and no index for it).
+ *
+ * Both are reached only under allocation failure, so this test walks every allocation point of
+ * the sequence with the failalloc shim and asserts two things for each one:
+ *
+ *   1. the build returns (no crash), and
+ *   2. the result is internally consistent: every entry in env_list can be found by name.
+ *
+ * Usage: LD_PRELOAD=<build>/libfailalloc.so ./env-oom-tests [-v]
+ *        (without the shim the suite skips, exit 77)
+ *
+ * SPDX-License-Identifier: 0BSD
+ */
+
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "env/dinit-env.h"
+
+static int verbose;
+static int checks;
+static int failures;
+
+#define CHECK(cond, ...) do { \
+        checks++; \
+        if (!(cond)) { \
+            failures++; \
+            printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+            printf(__VA_ARGS__); \
+            printf("\n"); \
+        } \
+    } while (0)
+
+static void (*shim_arm)(long);
+static void (*shim_disarm)(void);
+static long (*shim_count)(void);
+static void (*shim_trace)(int);
+static void (*shim_arm2)(long, long);
+
+/* One scenario: an environment whose parent contributes nothing, with entries in `undefine`
+ * and/or `set_vars`. `parent_has_vars` adds one inherited variable so the parent copy loop does
+ * run (that path already checked insertion and bailed out).
+ *
+ * Returns the number of entries the built map ended up with, or -1 if it is inconsistent. */
+static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_vars,
+        long *build_allocs)
+{
+    /* Every scenario starts from an empty environ so that "empty parent" is really empty and a
+     * variable set by an earlier scenario cannot leak in. */
+    clearenv();
+
+    environment_t parent;
+    environment_t env;
+    environment_init(&parent);
+    environment_init(&env);
+    env.keep_parent_env = true;
+
+    if (parent_has_vars) {
+        /* environment_build() walks the real environ, so the parent contributes through it, not
+         * through the parent object's own set_vars. */
+        setenv("PINHERIT", "from-parent", 1);
+    }
+    if (with_undefine) {
+        environment_undefine_var(&env, "PUNDEF", false);
+        environment_undefine_var(&env, "PINHERIT", false);
+    }
+    if (with_set_vars) {
+        environment_set_var(&env, "PSET=from-set", false);
+        environment_set_var(&env, "PSET2=second", false);
+    }
+
+    env_map_t map = environment_build_from_parent(&env, &parent);
+    if (build_allocs != NULL) *build_allocs = shim_count != NULL ? shim_count() : 0;
+    /* Stop injecting before looking at the result: env_map_lookup() allocates a name buffer, and
+     * an armed shim that has not fired yet (because a disabled branch skipped its allocation)
+     * would fail that allocation and make the map look inconsistent when it is not. */
+    if (shim_disarm != NULL) shim_disarm();
+
+    /* The index may be gone (that is the point of scenario #2) but never inconsistent: an entry
+     * that env_list holds must be findable, otherwise a later set/remove would append a second
+     * copy of the same name and lookups would disagree with the list. */
+    int bad = 0;
+    for (size_t i = 0; i < map.env_list_count; i++) {
+        const char *var = map.env_list[i];
+        dinit_string_view_t name = env_find_var_name(var);
+        const char *val = env_map_lookup(&map, &name);
+        if (val == NULL) {
+            bad = 1;
+            if (verbose) {
+                printf("  inconsistent: entry \"%s\" is listed but not indexed\n", var);
+            }
+            break;
+        }
+    }
+
+    int count = bad ? -1 : (int)map.env_list_count;
+    env_map_free(&map);
+    environment_free(&env);
+    environment_free(&parent);
+    return count;
+}
+
+struct scenario {
+    const char *name;
+    bool undefine;
+    bool set_vars;
+    bool parent_vars;
+};
+
+static const struct scenario scenarios[] = {
+    { "undefine only, empty parent (issue #2 path a)", true,  false, false },
+    { "set_vars only, empty parent (issue #2 path b)", false, true,  false },
+    { "undefine + set_vars, empty parent",             true,  true,  false },
+    { "undefine + set_vars, parent contributes",       true,  true,  true  },
+};
+
+#define NUM_SCENARIOS (sizeof(scenarios) / sizeof(scenarios[0]))
+
+int main(int argc, char **argv)
+{
+    long single_arm = -1;
+    int want_trace = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0) verbose = 1;
+        else if (strcmp(argv[i], "--trace") == 0) want_trace = 1;
+        else if (strcmp(argv[i], "--arm") == 0 && i + 1 < argc) single_arm = strtol(argv[++i], NULL, 10);
+        else {
+            printf("usage: LD_PRELOAD=<build>/libfailalloc.so %s [-v] [--trace] [--arm N]\n", argv[0]);
+            return 2;
+        }
+    }
+
+    shim_arm = (void (*)(long))dlsym(RTLD_DEFAULT, "failalloc_arm");
+    shim_disarm = (void (*)(void))dlsym(RTLD_DEFAULT, "failalloc_disarm");
+    shim_count = (long (*)(void))dlsym(RTLD_DEFAULT, "failalloc_count");
+    shim_trace = (void (*)(int))dlsym(RTLD_DEFAULT, "failalloc_trace");
+    shim_arm2 = (void (*)(long, long))dlsym(RTLD_DEFAULT, "failalloc_arm2");
+    if (shim_arm == NULL || shim_disarm == NULL || shim_count == NULL) {
+        printf("SKIP: libfailalloc.so is not preloaded (LD_PRELOAD)\n");
+        return 77;
+    }
+
+    /* environment_build() reads the real environ; start from nothing so that "empty parent"
+     * really is empty and the injection counts stay stable. */
+    clearenv();
+
+    if (want_trace && shim_trace != NULL) shim_trace(1);
+
+    long total = 0;
+
+    for (size_t s = 0; s < NUM_SCENARIOS; s++) {
+        const struct scenario *sc = &scenarios[s];
+
+        /* Count the allocations of one uninjected run, so the arm sweep covers exactly them. */
+        long allocations = 0;
+        shim_arm(0x7fffffffL); /* arm without firing: just reset the allocation counter */
+        int baseline = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, &allocations);
+        shim_disarm();
+
+        CHECK(baseline >= 0, "%s: uninjected build must be consistent", sc->name);
+
+        if (verbose) {
+            printf("%s: %ld allocation points (built %d entries)\n", sc->name, allocations,
+                    baseline);
+        }
+
+        for (long k = 1; k <= allocations; k++) {
+            if (single_arm >= 0 && k != single_arm) continue;
+            bool old = verbose;
+            shim_arm(k);
+            int built = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, NULL);
+            if (old && built < 0) {
+                printf("  arm=%ld produced an inconsistent map\n", k);
+            }
+            /* -1 is the consistency failure; any non-negative count is an acceptable outcome:
+             * the build either degraded (fewer entries) or completed. */
+            CHECK(built >= 0, "%s: arm=%ld left an entry that no lookup can find", sc->name, k);
+            total++;
+        }
+
+        /* Two failures in a row: the index allocation fails and so does the retry made right
+         * after it (env_map_ensure_table()). That is the only way to reach the null-index
+         * lookups in environment_build_from_parent() -- a one-shot injector always leaves the
+         * retry a working allocator. */
+        if (shim_arm2 != NULL) {
+            for (long k = 1; k <= allocations; k++) {
+                for (long gap = 1; gap <= 3 && k + gap <= allocations; gap++) {
+                    shim_arm2(k, k + gap);
+                    int built = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, NULL);
+                    CHECK(built >= 0,
+                            "%s: arm2=(%ld,%ld) left an entry that no lookup can find",
+                            sc->name, k, k + gap);
+                    total++;
+                }
+            }
+        }
+    }
+
+    printf("env-oom: %ld injection points across %zu scenarios\n", total, NUM_SCENARIOS);
+
+    if (failures == 0) {
+        printf("PASSED (%d checks)\n", checks);
+        return 0;
+    }
+    printf("FAILED (%d of %d checks)\n", failures, checks);
+    return 1;
+}

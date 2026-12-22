@@ -204,7 +204,11 @@ static bool fd_id_taken(void *ctx, int id)
 static int fd_entry_alloc(dinit_event_loop_t *loop)
 {
     if (loop->fd_count == loop->fd_capacity) {
-        size_t new_cap = loop->fd_capacity ? loop->fd_capacity * 2 : EVENT_LOOP_INITIAL_FD_CAPACITY;
+        size_t new_cap;
+        if (!dinit_grow_capacity(loop->fd_capacity, EVENT_LOOP_INITIAL_FD_CAPACITY,
+                sizeof(*loop->fds), &new_cap)) {
+            return -1;
+        }
         struct fd_entry *new_fds = realloc(loop->fds, new_cap * sizeof(*new_fds));
         if (!new_fds) return -1;
         loop->fds = new_fds;
@@ -306,7 +310,11 @@ static int timer_entry_next_id(dinit_event_loop_t *loop)
 static bool timer_queue_reserve(timer_queue_t *q)
 {
     if (q->count < q->capacity) return true;
-    size_t new_cap = q->capacity ? q->capacity * 2 : EVENT_LOOP_INITIAL_TIMER_CAPACITY;
+    size_t new_cap;
+    if (!dinit_grow_capacity(q->capacity, EVENT_LOOP_INITIAL_TIMER_CAPACITY,
+            sizeof(*q->entries), &new_cap)) {
+        return false;
+    }
     struct timer_entry *new_entries = realloc(q->entries, new_cap * sizeof(*new_entries));
     if (!new_entries) return false;
     q->entries = new_entries;
@@ -918,8 +926,11 @@ dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t
     if (pid <= 0 || !cb) return DINIT_WATCHER_INVALID;
 
     if (loop->child_count == loop->child_capacity) {
-        size_t new_cap = loop->child_capacity ? loop->child_capacity * 2
-                                              : EVENT_LOOP_INITIAL_CHILD_CAPACITY;
+        size_t new_cap;
+        if (!dinit_grow_capacity(loop->child_capacity, EVENT_LOOP_INITIAL_CHILD_CAPACITY,
+                sizeof(*loop->children), &new_cap)) {
+            return DINIT_WATCHER_INVALID;
+        }
         struct child_entry *new_children = realloc(loop->children, new_cap * sizeof(*new_children));
         if (!new_children) return DINIT_WATCHER_INVALID;
         loop->children = new_children;
@@ -985,8 +996,11 @@ dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int
     if (signo <= 0 || !cb) return DINIT_WATCHER_INVALID;
 
     if (loop->signal_count == loop->signal_capacity) {
-        size_t new_cap = loop->signal_capacity ? loop->signal_capacity * 2
-                                               : EVENT_LOOP_INITIAL_SIGNAL_CAPACITY;
+        size_t new_cap;
+        if (!dinit_grow_capacity(loop->signal_capacity, EVENT_LOOP_INITIAL_SIGNAL_CAPACITY,
+                sizeof(*loop->signals), &new_cap)) {
+            return DINIT_WATCHER_INVALID;
+        }
         struct signal_entry *new_signals = realloc(loop->signals, new_cap * sizeof(*new_signals));
         if (!new_signals) return DINIT_WATCHER_INVALID;
         loop->signals = new_signals;

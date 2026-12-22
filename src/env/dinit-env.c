@@ -58,7 +58,10 @@ static bool env_map_table_rehash(env_map_table_t *t)
 {
     size_t old_count = t->bucket_count;
     env_map_entry_t *old_buckets = t->buckets;
-    size_t new_count = old_count ? old_count * 2 : 16;
+    size_t new_count;
+    /* The doubling here has the same wrap risk as the event loop's arrays (issue #5): a wrapped
+     * capacity would hand calloc() a tiny request and then index it out of bounds. */
+    if (!dinit_grow_capacity(old_count, 16, sizeof(env_map_entry_t), &new_count)) return false;
     env_map_entry_t *new_buckets = calloc(new_count, sizeof(env_map_entry_t));
     if (new_buckets == nullptr) return false;
     t->buckets = new_buckets;
@@ -105,9 +108,17 @@ static bool env_map_table_insert(env_map_table_t *t, char *name, size_t index)
     return true;
 }
 
+/* Returns -1 when the name is not indexed -- including when there is no index at all.
+ *
+ * The index object is allocated by env_map_init(), which cannot report failure; a map can
+ * therefore exist with var_map_opaque == NULL. Callers reach this with a null table whenever the
+ * parent environment contributed no entries (so the copy loop never called insert()) and the
+ * environment also has undefine/set_vars entries: dereferencing t->bucket_count there was a
+ * statically visible null dereference under allocation failure. A missing index means "nothing
+ * is indexed", which is exactly what -1 says. */
 static ssize_t env_map_table_lookup(const env_map_table_t *t, const char *name)
 {
-    if (t->bucket_count == 0) return -1;
+    if (t == nullptr || t->bucket_count == 0) return -1;
     size_t slot = env_map_find_slot(t, name);
     if (!t->buckets[slot].occupied) return -1;
     return (ssize_t)t->buckets[slot].index;
@@ -459,6 +470,10 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
     env_map_free(&parent_map);
 
     /* Apply undefine entries. */
+    /* The index may be missing if env_map_init() could not allocate it and the parent
+     * contributed nothing; retry once, and if it still fails the lookups below degrade to "not
+     * indexed" instead of dereferencing a null table (issue #2). */
+    env_map_ensure_table(&map);
     dinit_hashset_t *undef = (dinit_hashset_t *)&env->undefine;
     for (size_t i = 0; i < undef->bucket_count; i++) {
         if (!undef->buckets[i].occupied) continue;

@@ -123,6 +123,40 @@ static inline char dsv_char_at(const dinit_string_view_t *sv, size_t index)
 }
 
 /* ==========================================================================
+ * Checked capacity growth
+ * ========================================================================== */
+
+/* Compute the capacity that a full dynamic array should grow to, or fail when the arithmetic
+ * would wrap.
+ *
+ * Growing an array involves two multiplications that can both overflow size_t: the doubling
+ * (cap * 2) and the allocation size (next * elem_size). Either one wrapping produces an
+ * undersized allocation followed by out-of-bounds writes -- silent heap corruption instead of a
+ * clean allocation failure, and at a capacity where nothing else is left to notice it.
+ *
+ * Every growth site shares this one rule: check the doubling, then check the element
+ * multiplication. On success *new_cap receives the new capacity and the caller may realloc. On
+ * failure nothing is written, so the caller keeps its current pointer and capacity untouched and
+ * returns its own "cannot register the watcher" error.
+ *
+ * `initial_cap` is used when cap == 0; it is checked against elem_size too. */
+static inline bool dinit_grow_capacity(size_t cap, size_t initial_cap, size_t elem_size,
+        size_t *new_cap)
+{
+    size_t next;
+    if (cap == 0) {
+        next = initial_cap;
+    }
+    else {
+        if (cap > SIZE_MAX / 2) return false;
+        next = cap * 2;
+    }
+    if (elem_size != 0 && next > SIZE_MAX / elem_size) return false;
+    *new_cap = next;
+    return true;
+}
+
+/* ==========================================================================
  * Dynamic array (dinit_vector)
  * ========================================================================== */
 
@@ -144,6 +178,9 @@ static inline void dvec_init(dinit_vector_t *vec, size_t elem_size)
 static inline bool dvec_reserve(dinit_vector_t *vec, size_t new_cap)
 {
     if (new_cap <= vec->capacity) return true;
+    /* Same overflow rule as dinit_grow_capacity(): an oversized request must fail cleanly rather
+     * than wrap into a small allocation. */
+    if (vec->elem_size != 0 && new_cap > SIZE_MAX / vec->elem_size) return false;
     void *new_data = realloc(vec->data, new_cap * vec->elem_size);
     if (new_data == nullptr) return false;
     vec->data = new_data;

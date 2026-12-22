@@ -76,7 +76,7 @@ meson compile -C meson-glibc proctests && ./meson-glibc/proctests
 ## 环境变量 / 输入流 / 加载器单元测试
 
 ```bash
-meson test -C meson-glibc envtests            # 21 checks（上游 envtests.cc，2 用例）
+meson test -C meson-glibc envtests            # 22 checks（上游 envtests.cc，2 用例 + 本地 1 用例）
 meson test -C meson-glibc iostreamtests       # 67 checks（上游 iostreamtests.cc，7 用例）
 meson test -C meson-glibc load-tests          # 353 checks（上游 loadtests.cc，15 用例 + 本地补充）
 ```
@@ -266,7 +266,7 @@ DINIT_NEW=meson-glibc DINIT_REF=<上游 src> bash tests/prepared-by-check-tests.
 
 ## 事件循环单元测试
 
-`unit/event-loop-tests.c`（meson `event-loop-tests`，87 checks）压四类只会被"写得太自然"的代码
+`unit/event-loop-tests.c`（meson `event-loop-tests`，99 checks）压四类只会被"写得太自然"的代码
 弄坏的事：epoll 事件标签的位宽、watcher 在回调期间被增删时的遍历安全性、watcher ID
 分配器的溢出与回绕，以及 timerfd 坏掉之后的降级唤醒。
 
@@ -290,6 +290,9 @@ DINIT_NEW=meson-glibc DINIT_REF=<上游 src> bash tests/prepared-by-check-tests.
   （等价于 `timerfd_settime` 之后再也成功不了），单轮 `dinit_event_loop_run()` 必须仍按时触发、
   且总耗时 `< 400 ms`。未修版本靠"1 秒兜底"会在 1001 ms 才醒——对 100 ms 级的启动超时，那就是另一
   个程序的行为。
+- 扩容溢出：`dinit_grow_capacity()` 的边界值——初始容量、正常翻倍、`SIZE_MAX/2`（仍可翻倍）、
+  `SIZE_MAX/2+1` 与 `SIZE_MAX`（拒绝且不写输出参数，调用方保持原指针）、两个元素乘法溢出边界、
+  以及 `elem_size == 0`（不得除零）。事件循环的四处扩容与 `env_map_table_rehash()` 都走这一个 helper。
 - `log_msg_end(NULL)`：事件循环的四处错误路径用 `log_msg_end(nullptr)` 结束"没有尾段"的消息，而
   `log_msg_end()` 原来直接 `strlen(msg)`——`timerfd_settime` 一失败就把 daemon 打死在报告错误这一步。
   用例直接 `log_msg_begin(DLOG_ERROR, ...)` + `log_msg_end(NULL)` 断言不崩；把保护改回去立刻 SIGSEGV。
@@ -300,6 +303,25 @@ DINIT_NEW=meson-glibc DINIT_REF=<上游 src> bash tests/prepared-by-check-tests.
 meson test -C build event-loop-tests
 ./build/event-loop-tests        # 直接跑，输出 N checks, M failures
 ```
+
+## 环境构建的分配失败扫描（`env-oom-tests`）
+
+```bash
+LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/env-oom-tests [-v] [--trace] [--arm N]
+```
+
+`environment_build_from_parent()` 的两条缺陷都只在分配失败时出现：`env_map_init()` 分配索引且无法
+报告失败，所以一个 map 可以带着 `var_map_opaque == NULL` 存在（父环境没有条目时拷贝循环一次
+insert 都不会调用，于是也不会提前返回）；而 `set_vars` 的插入曾经忽略返回值，可能留下"列表里有、
+索引里没有"的条目。
+
+四个场景（只 undefine / 只 set_vars / 两者 / 两者且父环境有条目），每个都扫全部单点注入和
+相邻双点注入，共 **232 个注入点**。每个注入点断言两件事：构建返回（不崩），以及 `env_list` 里的
+每个条目都能按名查到（列表与索引不脱节）。
+
+"相邻双点"是必需的：单点注入之后重试一定拿到可用分配器，只有连续两次 OOM 才能让空索引真正走到
+lookup。为此 `tests/unit/failalloc.c` 增加了 `failalloc_arm2(a, b)`（第 a 与第 b 个分配点各失败一次），
+`failalloc_arm()` 的行为不变。
 
 ## 安装路径一致性
 

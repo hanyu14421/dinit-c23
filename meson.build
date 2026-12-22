@@ -293,6 +293,14 @@ if get_option('tests')
   # exec, stop, reap), which oom-tests does not reach.
   test('oom-proctests', test_programs['proctests'], args : ['--oom'], timeout : 300,
     env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
+  # Allocation failure while building an environment: env_map_init() cannot report failure, so
+  # the name index can be missing entirely (issue #2), and an insertion that fails after the
+  # entry is already in env_list would leave a map whose list and index disagree (issue #4).
+  env_oom_exe = executable('env-oom-tests', test_base, files('tests/unit/env-oom-tests.c'),
+    include_directories : inc, dependencies : cap_dep, install : false,
+    link_args : ['-no-pie'])
+  test('env-oom-tests', env_oom_exe, timeout : 120,
+    env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
 
   # Console status lines, compared byte for byte against a reference build.
   # Needs the daemon binaries, so it only runs when a reference is configured:

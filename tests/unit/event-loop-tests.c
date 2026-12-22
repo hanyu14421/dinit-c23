@@ -505,6 +505,50 @@ static void degraded_timer_cb(void *user)
  * used to pass its argument straight to strlen(), so the first failed timerfd_settime -- or any
  * of the other three log_msg_end(nullptr) call sites -- took the daemon down with SIGSEGV while
  * it was in the middle of reporting a recoverable error. */
+/* Issue #5: the four array-growth sites (fd entries, timer entries, child watchers, signal
+ * watchers) doubled their capacity and multiplied by the element size without checking for
+ * size_t overflow. A wrap there requests a small allocation and then writes past it -- heap
+ * corruption instead of a clean allocation failure, at exactly the capacity where nothing else
+ * is left to notice. All four now share dinit_grow_capacity(), which is checked here at the
+ * boundaries; allocating arrays that big is not necessary to test the arithmetic. */
+static void case_growth_overflow(void)
+{
+    size_t cap;
+    const size_t sentinel = 0x5a5a5a5a5a5a5a5au;
+
+    cap = sentinel;
+    CHECK(dinit_grow_capacity(0, 16, 8, &cap) && cap == 16, "empty array grows to the initial cap");
+    cap = sentinel;
+    CHECK(dinit_grow_capacity(16, 16, 8, &cap) && cap == 32, "full array doubles");
+
+    /* The largest cap that can still be doubled without wrapping. */
+    cap = sentinel;
+    CHECK(dinit_grow_capacity(SIZE_MAX / 2, 16, 1, &cap) && cap == SIZE_MAX - 1,
+            "SIZE_MAX/2 is still doubleable");
+
+    /* Doubling wraps here: one past the largest doubleable capacity. */
+    cap = sentinel;
+    CHECK(!dinit_grow_capacity(SIZE_MAX / 2 + 1, 16, 1, &cap), "SIZE_MAX/2+1 must not double");
+    CHECK(cap == sentinel, "a refused growth must not write the output capacity");
+    cap = sentinel;
+    CHECK(!dinit_grow_capacity(SIZE_MAX, 16, 1, &cap), "SIZE_MAX must not double");
+    CHECK(cap == sentinel, "a refused growth must not write the output capacity");
+
+    /* The element multiplication wraps even though the doubling itself does not. */
+    cap = sentinel;
+    CHECK(!dinit_grow_capacity(0, 16, SIZE_MAX / 16 + 1, &cap),
+            "initial 16 entries of HUGE_ELEM must not fit");
+    CHECK(cap == sentinel, "a refused growth must not write the output capacity");
+    cap = sentinel;
+    CHECK(!dinit_grow_capacity(4, 16, SIZE_MAX / 4, &cap),
+            "8 entries of SIZE_MAX/4 bytes must not fit");
+    CHECK(cap == sentinel, "a refused growth must not write the output capacity");
+
+    /* elem_size 0 cannot overflow; the helper must not divide by it. */
+    cap = sentinel;
+    CHECK(dinit_grow_capacity(0, 16, 0, &cap) && cap == 16, "elem_size 0 skips the multiply check");
+}
+
 static void case_log_null_tail(void)
 {
     log_msg_begin(DLOG_ERROR, "log_msg_end(NULL) probe");
@@ -572,6 +616,7 @@ int main(void)
     case_add_during_dispatch();
     case_repeat();
     case_timer_reentry();
+    case_growth_overflow();
     case_log_null_tail();
     case_timerfd_degraded();
     case_id_counter_wrap();

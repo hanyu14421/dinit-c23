@@ -1641,6 +1641,47 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     覆盖分支 `free()` 掉传入的），失败时所有权仍在调用方；`environment_build_from_parent()` 里唯一
     忽略返回值的调用点（`set_vars` 覆盖后的插入）补上失败清理。修完 `envtests` 的 ASan 泄漏归零。
 
+162. **空索引被当成有效索引：`environment_build_from_parent()` 在 OOM 下解引用 NULL 表**（issue #2）。
+    `env_map_init()` 分配索引对象且**无法报告失败**，所以一个 map 可以带着
+    `var_map_opaque == NULL` 存在。父环境没有任何条目时，拷贝循环一次 `env_map_table_insert()`
+    都不会调用，也就不会提前返回；此时环境自身若有 `undefine` 或 `set_vars` 条目，就会走到
+    `env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name)`，而该函数直接读
+    `t->bucket_count` ——在分配器已经开始失败的时候空指针崩溃。修法两层：`env_map_table_lookup()`
+    对 NULL 表返回 -1（"什么都没被索引"正是 -1 的含义），并在 `undefine` 循环前
+    `env_map_ensure_table()` 重试一次；重试仍失败则退化为"有列表、无按名索引"，这与
+    `env_map_lookup()` 已有的容忍语义一致（`env_list` 才是 execve 看到的环境，索引只用于去重）。
+    回归：新增 `tests/unit/env-oom-tests.c`（meson `env-oom-tests`，链接 failalloc），四个场景
+    （只 undefine / 只 set_vars / 两者 / 两者且父环境有条目）× 全部注入点 × 单点与相邻双点，
+    共 **232 个注入点**，每个都断言"构建返回且 `env_list` 里每个条目都能按名查到"。
+    为此给注入器加了 `failalloc_arm2(a, b)`：**单点注入无法复现这条路径**，因为 one-shot 之后
+    重试一定拿到可用分配器，只有"连续两次 OOM"才能让空表走到 lookup。变异验证：去掉
+    `t == nullptr` 判空，该测试直接 SIGSEGV（exit 139）。
+
+163. **动态数组扩容没有溢出检查**（issue #5）。`src/core/event-loop.c` 四处扩容
+    （`fd_entry_alloc`、`timer_queue_reserve`、`dinit_event_loop_add_child`、
+    `dinit_event_loop_add_signal`）都是 `cap * 2` 再 `realloc(new_cap * sizeof *p)`，两个乘法都能在
+    `size_t` 上回绕；回绕会请求一块过小的内存然后越界写，比"分配失败"糟得多。新增
+    `dinit_grow_capacity(cap, initial, elem_size, &new_cap)`（`src/core/dinit-util.h`，`static inline`）
+    统一规则：`cap > SIZE_MAX/2` 时拒绝翻倍，`next > SIZE_MAX/elem_size` 时拒绝分配，**失败时不写
+    输出参数**，调用方保持原指针与原容量不变。四处改为调用它；`dvec_reserve()` 的
+    `new_cap * elem_size`（同类风险）也加上同一检查；`env_map_table_rehash()` 的 `old_count * 2`
+    同样改用该 helper。回归：`event-loop-tests` 新增 `case_growth_overflow`，覆盖初始容量、正常翻倍、
+    `SIZE_MAX/2`（仍可翻倍，等于 `SIZE_MAX-1`）、`SIZE_MAX/2+1` 与 `SIZE_MAX`（拒绝且不写输出）、
+    两个元素乘法溢出边界、以及 `elem_size == 0`（不得触发除零）。变异验证：分别去掉翻倍检查与
+    乘法检查，各红 4 条断言。
+
+164. **`set_vars` 插入忽略返回值**（issue #4）：第 20 轮（第 161 条）已改成"失败即释放临时名、清空
+    并归零返回"，本轮补上能真正抓住它的测试。`env-oom-tests` 的一致性断言（列表里的每个条目都
+    必须能按名查到）正是这条的判据；把那一处改回"忽略返回值"，测试立刻报
+    `arm=23 left an entry that no lookup can find`（3 条失败）。
+
+165. **`env_map` 的临时名字串泄漏**（issue #3）：第 20 轮（第 161 条）把
+    `env_map_table_insert()` 改成接管语义（成功即拥有传入指针，撞名分支 `free()`），本来已经让
+    `envtests` 的 ASan 泄漏归零；本轮按 issue 的要求补一个"反复构建"的定向测试：
+    `envtests` 新增 `case_repeated_build`，200 次 `environment_build_from_parent()` + `env_map_free()`，
+    同时断言条目数与两个变量值（确认所有权移交没有破坏存进去的名字）。变异验证：把 insert 改回
+    内部 `strdup()`，ASan 报 **5910 字节 / 622 个分配**泄漏；恢复后为 0。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1682,6 +1723,11 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
 - **未检查分配结果的剩余部分**：12 处 `load_first_error = strdup(...)` 只丢诊断文本（加载本来就失败），
   不改；工具侧已改为报错退出（第 149 条）。若将来 `dinit-check` 需要"尽量出报告"，这些就要改成
   "带 OOM 标记的可用报告"。
+- **索引分配失败时环境仍会"降级"而不是报错**：`env_map_init()` 无法报告失败，所以
+  `environment_build_from_parent()` 在拿不到索引时给出的是"完整列表 + 无按名索引"的环境。按名查找
+  会返回"未定义"，重复的变量名因此可能同时出现在列表里。这与上游（抛 `service_load_exc` 终止加载）
+  不同，是**故意**的：`env_list` 才是子进程看到的环境，为这一条打通错误通道要改
+  `environment_build_excluding()` 的六个调用者。只在内存已经耗尽时出现，且不会崩溃（第 162 条）。
 - **`log_msg_part()` 仍不防 `NULL`**：本轮只给 `log_msg_end()` 加了 `NULL` 容忍（它有四个调用点
   真的传 `nullptr`）。`log_msg_part()` 同样直接 `strlen(msg)`，但当前没有任何调用点传 `NULL`，
   保持最小改动面；将来若新增 `log_msg_part(NULL)` 用法，需要同样处理。
@@ -1749,11 +1795,11 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 20 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **22 项，
-> 21 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
-> `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` 87、`envtests` 21、
-> `system-timer-tests` 116、`oom-tests` 809 个注入点、`oom-proctests` 两段扫描（0 / 1 个分配点）。
-> `bstrict`（`-Dwerror=true`）14 项全过。
+> 第 21 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
+> `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` 99、`envtests` 22、
+> `system-timer-tests` 116、`oom-tests` 809 个注入点、`oom-proctests` 两段扫描（0 / 1 个分配点）、
+> `env-oom-tests` 232 个注入点。`bstrict`（`-Dwerror=true`）15 项全过。
 > 注意：`console-` / `monitor-` / `env-file-` / `dinitctl-enable-` 四个脚本测试共用
 > `tests/*-out` 目录，**必须 `-j 4` 或更低**跑；默认并发下它们会互相踩到 300 s 超时
 > （不是产品问题，单独跑都是秒级）。

@@ -40,8 +40,12 @@ static void *(*real_calloc)(size_t, size_t);
 static void *(*real_realloc)(void *, size_t);
 static char *(*real_strdup)(const char *);
 
-/* state: armed means "count allocations, fail the one at fail_at" */
+/* state: armed means "count allocations, fail the one at fail_at". A second slot
+ * (fail_at_b) exists so that a caller can require two consecutive failures -- the "the
+ * allocator is still exhausted when the recovery path retries" case, which a one-shot
+ * injector cannot express. */
 static long fail_at;
+static long fail_at_b;
 static long count;
 static int trace_on;
 
@@ -63,9 +67,12 @@ static void failalloc_init(void)
 static int fail_this(void)
 {
     count++;
-    if (fail_at <= 0) return 0;
-    if (count == fail_at) {
-        fail_at = 0; /* one shot: the recovery path gets a working allocator */
+    if (fail_at <= 0 && fail_at_b <= 0) return 0;
+    int hit = 0;
+    if (fail_at > 0 && count == fail_at) { fail_at = 0; hit = 1; }
+    else if (fail_at_b > 0 && count == fail_at_b) { fail_at_b = 0; hit = 1; }
+    if (!hit) return 0;
+    {
         if (trace_on && real_malloc != NULL) {
             /* Report the failure with write(2) and a hand-rolled hex formatter: every
              * stdio call allocates, which would shift the very allocation count that
@@ -92,19 +99,29 @@ static int fail_this(void)
         }
         return 1;
     }
-    return 0;
 }
 
 void failalloc_arm(long n)
 {
     if (real_malloc == NULL) failalloc_init();
     fail_at = n;
+    fail_at_b = 0;
+    count = 0;
+}
+
+/* Fail two allocation points, e.g. an allocation and the retry made right after it. */
+void failalloc_arm2(long a, long b)
+{
+    if (real_malloc == NULL) failalloc_init();
+    fail_at = a;
+    fail_at_b = b;
     count = 0;
 }
 
 void failalloc_disarm(void)
 {
     fail_at = 0;
+    fail_at_b = 0;
 }
 
 long failalloc_count(void)

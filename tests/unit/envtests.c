@@ -240,11 +240,57 @@ static void case_set_var_join(void)
     printf("PASSED\n");
 }
 
+/* Issue #3: environment_build_from_parent() built a temporary name buffer per variable and
+ * passed it to env_map_table_insert(), which duplicated it again -- the caller's copy was
+ * neither used nor freed, so every variable of every build leaked one small allocation. The
+ * table now takes ownership, and this loops enough times that a reintroduced leak shows up in
+ * the ASan build (and as unbounded growth in a long-running daemon, which is where it would
+ * actually matter). The functional assertions double as a check that the ownership handover
+ * did not corrupt the stored names. */
+static void case_repeated_build(void)
+{
+    printf("repeated build/free...       ");
+
+    clearenv();
+    setenv("RB_INHERIT", "inherited", 1);
+
+    environment_t parent;
+    environment_t env;
+    environment_init(&parent);
+    environment_init(&env);
+    environment_undefine_var(&env, "RB_UNDEF", false);
+    environment_set_var(&env, "RB_SET=set-value", false);
+
+    int bad = 0;
+    for (int i = 0; i < 200; i++) {
+        env_map_t map = environment_build_from_parent(&env, &parent);
+        if (map.env_list_count != 2) {
+            bad++;
+        }
+        else {
+            dinit_string_view_t n1 = dsv_from_cstr("RB_INHERIT");
+            dinit_string_view_t n2 = dsv_from_cstr("RB_SET");
+            const char *v1 = env_map_lookup(&map, &n1);
+            const char *v2 = env_map_lookup(&map, &n2);
+            if (v1 == NULL || strcmp(v1, "inherited") != 0) bad++;
+            if (v2 == NULL || strcmp(v2, "set-value") != 0) bad++;
+        }
+        env_map_free(&map);
+    }
+
+    CHECK(bad == 0);
+
+    environment_free(&env);
+    environment_free(&parent);
+    printf("%s\n", bad == 0 ? "OK" : "FAILED");
+}
+
 int main(void)
 {
     case_env_1();
     case_env_2();
     case_set_var_join();
+    case_repeated_build();
 
     printf("\n%d checks, %d failures\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;

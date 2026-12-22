@@ -1102,7 +1102,23 @@ static void service_record_do_start(service_record_t *svc)
             return;
         }
 
+        /* The stop can be interrupted, which means the process was never brought down:
+         * `waiting_for_deps` is still set, i.e. the service is still internally up. Going
+         * through initiate_start() here would enter STARTING and run bring_up() again --
+         * i.e. restart a process that never stopped (upstream #603: a chain-to load that
+         * re-requests a shared dependency while its stop is pending relaunched it). The
+         * correct transition is straight back to STARTED, then release the dependents that
+         * were blocked on this service. Mirrors upstream 5433c9e. */
         service_record_notify_listeners(svc, SEVT_STOPCANCELLED);
+        svc->service_state = SS_STARTED;
+        for (size_t i = 0; i < svc->dependents_count; i++) {
+            service_dep_t *dept = svc->dependents[i];
+            if (dept->waiting_on) {
+                service_record_dependency_started(dept->from);
+                dept->waiting_on = false;
+            }
+        }
+        return;
     }
     else {
         service_set_service_active(svc->services, svc);

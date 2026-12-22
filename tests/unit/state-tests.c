@@ -107,6 +107,7 @@ static void check_reason_at(service_record_t *svc, stopped_reason_t expected, in
 
 typedef struct test_service {
     service_record_t base;
+    int bring_up_count;  /* how many times bring_up() ran: a restart shows up here */
     bool bring_up_reqd;
     bool bring_down_reqd;
     bool start_interruptible;
@@ -115,7 +116,9 @@ typedef struct test_service {
 
 static bool ts_bring_up(service_record_t *svc)
 {
-    ((test_service_t *)svc)->bring_up_reqd = true;
+    test_service_t *ts = (test_service_t *)svc;
+    ts->bring_up_count++;
+    ts->bring_up_reqd = true;
     return true;
 }
 
@@ -2066,6 +2069,65 @@ static void test_dll(void)
 
 /* -------------------------------------------------------------------------- */
 
+/* Interruptible stop: a start request on a service whose stop has not yet taken the
+ * process down must not relaunch it.
+ *
+ * This is the shape of upstream #603 (fixed in upstream 5433c9e): B depends on A and is
+ * being stopped, which puts A in STOPPING while A is still internally up (it is waiting
+ * for its dependents, i.e. for B, to go down). C then starts and asks for A, which cancels
+ * the pending stop. A must go straight back to STARTED and release C; going through
+ * initiate_start() would enter STARTING and call bring_up() again, i.e. re-exec a process
+ * that never stopped. */
+static void test_stopcancel1(void)
+{
+    current_case = "stopcancel1";
+    service_set_t sset; service_set_init(&sset);
+
+    test_service_t *a = ts_new(&sset, "test-service-a");
+    test_service_t *b = ts_new(&sset, "test-service-b");
+    test_service_t *c = ts_new(&sset, "test-service-c");
+    a->auto_stop = false;
+    b->auto_stop = false;
+    c->auto_stop = false;
+    dep(&b->base, &a->base, DT_REGULAR);   /* b depends on a */
+    dep(&c->base, &a->base, DT_REGULAR);   /* c depends on a */
+
+    /* b comes up, pulling a up with it. */
+    service_set_start_service(&sset, &b->base);
+    service_set_process_queues(&sset);
+    STATE(&a->base, SS_STARTING);
+    ts_started(a);
+    service_set_process_queues(&sset);
+    ts_started(b);
+    service_set_process_queues(&sset);
+    STATE(&a->base, SS_STARTED);
+    STATE(&b->base, SS_STARTED);
+    CHECK(a->bring_up_count == 1);
+    a->bring_up_reqd = false;
+
+    /* b is stopped (its chain is done). a loses its only holder, starts stopping, but b
+     * is still going down, so a waits: STOPPING with an interruptible stop. */
+    service_record_stop(&b->base, true);
+    service_set_process_queues(&sset);
+    STATE(&b->base, SS_STOPPING);
+    STATE(&a->base, SS_STOPPING);
+    CHECK(a->base.waiting_for_deps);
+
+    /* c now starts, which requires a. */
+    service_set_start_service(&sset, &c->base);
+    service_set_process_queues(&sset);
+
+    /* The pending stop is cancelled: a is simply STARTED again, its process untouched. */
+    STATE(&a->base, SS_STARTED);
+    CHECK(a->bring_up_count == 1);          /* not relaunched */
+    CHECK(!a->bring_down_reqd);             /* never taken down either */
+
+    /* And c is no longer blocked on it. */
+    STATE(&c->base, SS_STARTING);
+    CHECK(c->bring_up_reqd);
+    CHECK(!c->base.waiting_for_deps);
+}
+
 int main(void)
 {
     test_sll();
@@ -2101,6 +2163,8 @@ int main(void)
     test_softdep6();
     test_softdep7();
     test_softdep8();
+
+    test_stopcancel1();
 
     test_other1();
     test_other2();

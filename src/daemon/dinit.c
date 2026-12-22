@@ -930,12 +930,24 @@ run_event_loop:
             cmd_arg = "-p";
         }
 
-        /* Fork and execute dinit-reboot. */
+        /* Execute the shutdown binary, which performs the actual shutdown/reboot. */
         log_flush_all();
         control_conn_close_all();
         execl(shutdown_exec, shutdown_exec, "--system", cmd_arg, nullptr);
-        log_parts(DLOG_ERROR, "Error executing ", shutdown_exec, ": ", strerror(errno), nullptr);
 
+        /* Failed to exec shutdown. This is the last line of defence for PID 1, so do what
+         * can still be done without it: push dirty pages to disk, and on Linux hand the
+         * ctrl+alt+del key combination back to the kernel (dinit had taken it over, so
+         * otherwise the one remaining way out of a dead box is a hard reset).
+         * Mirrors upstream ece7ff6. */
+        log_parts(DLOG_ERROR, "Error executing ", shutdown_exec, ": ", strerror(errno), nullptr);
+        flush_log();
+        sync();
+#ifdef __linux__
+        reboot(RB_ENABLE_CAD);
+#endif
+
+        /* PID 1 must not exit: keeping the event loop alive avoids a kernel panic. */
         while (true) {
             dinit_event_loop_run(dinit_event_loop);
         }
@@ -1061,9 +1073,16 @@ static void do_soft_reboot(char **argv)
         }
     }
 
-    /* Re-exec the dinit process. */
-    sigprocmask(SIG_SETMASK, &orig_signal_mask, nullptr);
+    /* Re-exec the dinit process. The regular mask (everything blocked) has to be in place
+     * for the new image, but if the exec fails the old image keeps running and must not be
+     * left with a mask it did not have: ctrl+alt+del would then kill dinit and take the
+     * kernel down with it. Mirrors upstream ece7ff6. */
+    sigset_t saved_mask;
+    sigprocmask(SIG_SETMASK, &orig_signal_mask, &saved_mask);
     execv(dinit_exec, argv);
+
+    /* Exec failed; restore the mask from before the attempt, log, and return. */
+    sigprocmask(SIG_SETMASK, &saved_mask, nullptr);
     log_parts(DLOG_ERROR, "Error executing ", dinit_exec, ": ", strerror(errno), nullptr);
 }
 
@@ -1594,7 +1613,11 @@ static void sigquit_cb(int signo, void *user)
     close_control_socket();
     execl(shutdown_exec, shutdown_exec, "--system", (char *)0);
     log_parts(DLOG_ERROR, "Error executing ", shutdown_exec, ": ", strerror(errno), nullptr);
-    sync(); 
+    sync();
+#ifdef __linux__
+    /* Ctrl+alt+del is still ours; give it back so the kernel can reboot. */
+    reboot(RB_ENABLE_CAD);
+#endif
 }
 
 static void sigterm_cb(int signo, void *user)

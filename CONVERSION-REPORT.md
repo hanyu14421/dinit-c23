@@ -875,6 +875,25 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     白名单的 staleness/over-broad 检查按"本次实际跑过的阶段"过滤——否则 `--only scenarios`
     会把整个 settings 阶段的白名单条目误报成过期。
 
+95. **中断停止被取消时会重新拉起进程**（上游 #603，修复于上游 `5433c9e`）：`do_start()` 在
+    "STOPPING 但还能中断"这一支里，先通知 `STOPCANCELLED`，然后**继续往下走**
+    `initiate_start()`——那会把状态设成 STARTING、`waiting_for_deps = true`，于是
+    `bring_up()` 再跑一次。可这条分支的前提正是"进程根本没被拿下去"（`can_interrupt_stop()`
+    要求 `waiting_for_deps`），所以这是把一个没停过的进程重新 exec 一遍。
+    触发形状是 chain-to：`chain-to` 载入过程中共享依赖的停止被后继服务重新请求（`base` 被
+    `part1`、`part2` 同时依赖），于是 base 被重复执行。按上游修复改：通知后**直接**置
+    `SS_STARTED`、把 `waiting_on` 的依赖方 `dependency_started()` 掉、`waiting_on = false`、
+    返回，不进 `initiate_start()`。`tests/unit/state-tests.c` 新增 `test_stopcancel1`
+    （用 `bring_up` 计数断言"只执行过一次"），撤掉修复后该用例 4 条断言失败。
+96. **PID 1 关机 exec 失败后的兜底只有一半**（上游 `ece7ff6`）：`execl(shutdown)` 失败后只打
+    一行日志就进事件循环，缺 `sync()`（脏页可能丢）和 Linux 上 `reboot(RB_ENABLE_CAD)`
+    （Ctrl+Alt+Del 被 dinit 接管了，不还给内核，箱子就只剩硬复位一条路）；`do_soft_reboot()`
+    里 `sigprocmask(SIG_SETMASK, &orig_signal_mask, ...)` 之后 exec 失败，**没有恢复**调用前的
+    mask——旧镜像继续跑，却带着一个它本来没有的 mask（ctrl+alt+del 因此会杀掉 dinit）。
+    三条路径（主关机、SIGQUIT、soft reboot）现在都按上游补齐；soft reboot 用
+    `sigprocmask(..., &saved_mask)` 保存现场、失败后恢复。这一段的可执行验证只能在 PID 1 里做
+    （QEMU 用例），本机未装 qemu 时属于"看过 diff、编译通过、无自动化覆盖"，如实记在这里。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

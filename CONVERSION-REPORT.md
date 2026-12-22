@@ -953,6 +953,44 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      重算本服务深度，也没有把变化传给 dependents。修法是在相位 2 之后做超限检查并写入深度，相位 3
      （删边）之后再用 updater 重算一次并向上传播；这一步失败只记 `DLOG_WARN`，因为此时图已经改完，
      深度只是元数据，不该让一次成功的 reload 变成失败。
+101. **进程在 exec 状态到达之前退出，启动定时器会在空档里再拉起一次进程**。`service_child_status_change()`
+     先 `sr->pid = -1`，再看 `waiting_for_execstat`：还没读到 exec 状态就直接 `return`，而"停 start
+     定时器"写在 `handle_exit_status()` 里（上游 6d715d4 把它从 watcher 挪到这里，并加了
+     `stop_pid == -1` 守卫，因为 bgproc 的 stop 命令还在跑时必须留着 stop 超时）。提前 return 的情形
+     下那段代码根本不执行，定时器留在原处；超时若在这个空档里到期，
+     `base_process_service_timer_expired()` 看到 `pid == -1` + `STARTING`，走的是"重启延时到期"分支
+     ——`launch_process()`，于是 scripted 服务的启动脚本被跑第二遍。
+    - **归属澄清**：这不是"漏搬 26cb0a7"。6d715d4 之后上游把 26cb0a7 的那个位置删了，改成
+      `handle_exit_status()` 里的守卫形态；本移植早已是 6d715d4 之后的形态（`process_service_handle_exit_status`
+      与 `bgproc_service_handle_exit_status` 里都是 `waiting_stopstart_timer && stop_pid == -1`）。
+      **当前上游 master 同样有这个空档**——`service_child_watcher::status_change()` 里也没有停定时器。
+      所以这是上游仍在的一个窗口，不是移植退化。
+    - 修法：在 `service_child_status_change()` 的提前返回之前，按同一把守卫停定时器
+      （新增小助手 `bps_pending_stop_pid()`：scripted 没有 stop 命令返回 -1，process/bgprocess 返回
+      `stop_pid`）。空档里定时器不再存在，后面 `exec_status_pipe_event()` 的 `r == 0` 分支照旧
+      `if (sr->pid == -1) bps_handle_exit_status(sr)` 收尾。
+    - 验证：`proctests` 新增 `case_scripted_start_timer_window`——`start` → `handle_exit` →
+      **在 exec 状态到达之前** `test_loop_advance(DEFAULT_START_TIMEOUT)` → 断言 `last_forked_pid`
+      没变 → 再 `exec_succeeded` → `STARTED` 且 pid 仍未变 → 再推进一次时间仍不重跑 → `stop` 后
+      `test_loop_active_timers() == 0`。修之前 7 条断言失败（脚本被跑第二遍，随后状态停在 STARTING）。
+    - 守卫本身也有测试看住：`case_bgproc_stop_timeout_2`（stop 命令在跑、守护进程先退或后退两种顺序、
+      超时必须发出两个 SIGKILL）。把守卫改成无条件停定时器 → `proc_stop_timeout_5` 2 条失败
+      （stop 定时器被提前取消，等不到 SIGKILL）；把整段删掉 → 新用例 7 条失败。
+102. **`dinitctl enable/disable` 会把无法确定的目标写错地方，而且报告成功**。这两个命令靠
+     `find_setting_in_text()` 逐行文本扫描取 `via` / `waits-for.d` / 固定依赖判定，不跟 `@include`
+     （被 include 的文件是**原地拼接**，可以设置或覆盖这些设置），也不展开变量。上游走的是完整加载器
+     （跟 include、用守护进程环境 + `--env-file` 展开）。
+    - 为什么不是照抄加载器：`load-service.c` 依赖大量守护端符号，把它链进 `dinitctl` 等于把
+      `dinit-check` 的那套 stub 也搬过来；而 `value_var_subst()` 的语义（`$$`、`$/`、`${}`、`$1`、
+      `:-` 等）独立重写一遍更容易写错。
+    - 修法（有意偏离，宁可拒绝）：新增 `refuse_unscannable()`——扫描到 `@include`/`@include-opt`，
+      或需要用的值里出现 `$`，就带说明失败退出，并明确提示手工加依赖或把描述摊平；`--env-file`
+      给出"被忽略、不支持展开"的警告而不是静默接受。普通描述不受影响。
+    - 验证：`tests/dinitctl-enable-tests.sh` 新增 `unscannable-refused`——带 `@include` 的 `boot`
+      （include 里 `waits-for.d = other.d`）必须非 0 退出、消息含 `@include`、`wf.d` 下不得留下条目；
+      `waits-for.d = $WFD` 必须非 0 退出且消息含 `variable reference`；纯文本描述必须照旧成功建链。
+      变异（让 `refuse_unscannable()` 恒返回 false）→ 该用例失败，且失败输出正好暴露原来那个静默错位：
+      它按 `wf.d` 建了链、报 `enabled`，而描述里的 include 说的是 `other.d`。
 
 ## 5. 已知未完成项
 
@@ -975,6 +1013,12 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
   本机只有 gcc，所以用固定种子的确定性输入集代替，并跑在 ASan/UBSan 构建下。
 - **ASan 下的测试侧泄漏未清理**：proctests 13,264 B、load-tests 503,937 B、cptests 13,259 B、
   iostream 65,632 B，均为测试未销毁对象，无内存错误、无非法访问。
+- **`reload` 深度更新的 OOM 路径仍无故障注入**：重新载入后重算/传播深度失败时只记 `DLOG_WARN`
+  （见第 100 条）。要真正验证这条路径，需要给分配器加一个测试用的失败注入点（当前全树直接用
+  `malloc`/`strdup`，没有包装函数），这属于测试基建改动，尚未做。
+- ~~`enable/disable` 不跟 `@include`、不展开变量~~ **已改为显式拒绝**（第 102 条）：不确定就不写。
+  完整的加载器级解析（跟 include、按守护进程环境/`--env-file` 展开）仍是未实现的功能差异，
+  但目前不会静默写错。
 - ~~两个互不依赖的服务在 shutdown 时的停止顺序~~ **已确认无差异**：此前记录的 `p1` → `boot`
   是在 `p1` 依赖 `boot` 的场景下观察到的（依赖决定顺序），把它推广到"平级服务"是误判。
   平级场景下两侧都是按记录顺序停（`boot` → `p1`），三轮重复一致；该场景现已固定在

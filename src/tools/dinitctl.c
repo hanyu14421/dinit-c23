@@ -2400,6 +2400,61 @@ static char *find_setting_in_text(const char *text, const char *setting)
     return NULL;
 }
 
+/* Does the description text contain an '@include' / '@include-opt' directive? */
+static bool text_has_include(const char *text)
+{
+    const char *p = text;
+
+    while (*p != '\0') {
+        const char *line_end = strchr(p, '\n');
+        size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
+
+        size_t i = 0;
+        while (i < line_len && (p[i] == ' ' || p[i] == '\t')) i++;
+
+        if (i + 8 <= line_len && p[i] == '@' && strncmp(p + i + 1, "include", 7) == 0) {
+            /* Match the directive name exactly: "include" and "include-opt" are both includes
+             * (a following '-' is part of the name, a following space/tab/EOL is the end). */
+            size_t after = i + 8;
+            if (after == line_len || p[after] == ' ' || p[after] == '\t' || p[after] == '\r'
+                    || p[after] == '\n' || p[after] == '-') {
+                return true;
+            }
+        }
+
+        if (!line_end) break;
+        p = line_end + 1;
+    }
+    return false;
+}
+
+/* enable/disable works out the target of the dependency ('via') and the directory it goes in
+ * ('waits-for.d') by scanning the service description as text. A text scan cannot follow
+ * '@include' (the included file is spliced in at that point, so it can set or override those
+ * settings) and cannot expand variables. Guessing anyway would put the dependency entry
+ * somewhere the daemon never reads, so those cases are refused with an explanation. */
+static bool refuse_unscannable(const char *text, const char *path, const char *setting,
+        const char *value)
+{
+    if (text != NULL && text_has_include(text)) {
+        CERR_CSTR(DINITCTL_APPNAME ": service description '");
+        CERR(path);
+        CERR_CSTR("' uses '@include', which enable/disable cannot resolve; add the dependency "
+                "by hand or flatten the description\n");
+        return true;
+    }
+    if (value != NULL && strchr(value, '$') != NULL) {
+        CERR_CSTR(DINITCTL_APPNAME ": '");
+        CERR(setting);
+        CERR_CSTR("' in '");
+        CERR(path);
+        CERR_CSTR("' contains a variable reference, which enable/disable cannot expand; add the "
+                "dependency by hand\n");
+        return true;
+    }
+    return false;
+}
+
 /* Locate a service description file within the configured service directories. */
 static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char *name,
         char *out_path, size_t out_size)
@@ -2464,7 +2519,13 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
 {
     /* dinit_conn is NULL in --offline mode: only the waits-for.d directory is touched and the
      * running daemon (if any) is not told about the change. */
-    (void)environment_file;
+    if (environment_file != NULL) {
+        /* Upstream resolves the description's variables against this file. We cannot expand
+         * variables at all (see refuse_unscannable), so the option can have no effect; say so
+         * rather than accepting it silently. */
+        CERR_CSTR(DINITCTL_APPNAME ": warning: '--env-file' is ignored by enable/disable "
+                "(variable expansion is not supported)\n");
+    }
 
     if (to == NULL) {
         CERR_CSTR(DINITCTL_APPNAME ": enable/disable requires a service name\n");
@@ -2485,8 +2546,16 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     if (from == NULL) {
         char *to_text = read_text_file(to_path);
         if (to_text != NULL) {
+            if (refuse_unscannable(to_text, to_path, "via", NULL)) {
+                free(to_text);
+                return EXIT_FAILURE;
+            }
             from_alloc = find_setting_in_text(to_text, "via");
             free(to_text);
+        }
+        if (from_alloc != NULL && refuse_unscannable(NULL, to_path, "via", from_alloc)) {
+            free(from_alloc);
+            return EXIT_FAILURE;
         }
         if (from_alloc == NULL || from_alloc[0] == '\0') {
             free(from_alloc);
@@ -2513,10 +2582,22 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         return EXIT_FAILURE;
     }
 
+    if (refuse_unscannable(from_text, from_path, NULL, NULL)) {
+        free(from_text);
+        free(from_alloc);
+        return EXIT_FAILURE;
+    }
+
     /* A fixed dependency on the target means the enable/disable is meaningless. */
     static const char *fixed_dep_settings[] = { "depends-on", "waits-for", "depends-ms" };
     for (size_t i = 0; i < sizeof(fixed_dep_settings) / sizeof(fixed_dep_settings[0]); i++) {
         char *val = find_setting_in_text(from_text, fixed_dep_settings[i]);
+        if (val != NULL && refuse_unscannable(NULL, from_path, fixed_dep_settings[i], val)) {
+            free(val);
+            free(from_text);
+            free(from_alloc);
+            return EXIT_FAILURE;
+        }
         if (val != NULL && strcmp(val, to) == 0) {
             CERR_CSTR(DINITCTL_APPNAME ": there is a fixed dependency to service '");
             CERR(to);
@@ -2536,6 +2617,12 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         CERR_CSTR(DINITCTL_APPNAME ": service '");
         CERR(from);
         CERR_CSTR("' has no waits-for.d directory specified\n");
+        free(waits_for_d);
+        free(from_text);
+        free(from_alloc);
+        return EXIT_FAILURE;
+    }
+    if (refuse_unscannable(NULL, from_path, "waits-for.d", waits_for_d)) {
         free(waits_for_d);
         free(from_text);
         free(from_alloc);

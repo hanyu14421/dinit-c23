@@ -2770,6 +2770,53 @@ static void case_scripted_start_race(void)
     teardown_loop();
 }
 
+/* The child terminates before its exec() status has been read, and the start timer expires
+ * while the exec status is still outstanding. Nothing must be re-launched: the script has
+ * already run, and the pending exec status is what decides the outcome of the start. */
+static void case_scripted_start_timer_window(void)
+{
+    current_case = "scripted_start_timer_window";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    scripted_service_t p;
+    make_scripted_service(&p, &sset, "testscripted", "test-command");
+    init_service_defaults_bp(&p.base);
+
+    start(&sset, (process_service_t *)&p);
+    STATE(&p.base.base, SS_STARTING);
+
+    pid_t first_pid = last_forked_pid;
+
+    /* Termination seen before the exec-status pipe event. */
+    handle_exit_bp(&p.base, 0);
+    CHECK(p.base.base.waiting_for_execstat);
+    STATE(&p.base.base, SS_STARTING);
+
+    /* Start timer expires in that window. */
+    test_loop_advance(DEFAULT_START_TIMEOUT, 0);
+    CHECK(last_forked_pid == first_pid);
+
+    /* Now the exec status finally arrives. */
+    exec_succeeded_bp(&p.base);
+    STATE(&p.base.base, SS_STARTED);
+    CHECK(last_forked_pid == first_pid);
+    CHECK(service_set_count_active_services(&sset) == 1);
+
+    /* A later timer expiry must not re-run the script either. */
+    test_loop_advance(DEFAULT_START_TIMEOUT, 0);
+    CHECK(last_forked_pid == first_pid);
+
+    stop(&sset, (process_service_t *)&p);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+    CHECK(service_set_count_active_services(&sset) == 0);
+
+    teardown_loop();
+}
+
 static void case_scripted_stop_fail(void)
 {
     current_case = "scripted_stop_fail";
@@ -3236,6 +3283,7 @@ int main(void)
     case_scripted_stop_timeout();
     case_scripted_start_fail();
     case_scripted_start_race();
+    case_scripted_start_timer_window();
     case_scripted_stop_fail();
     case_scripted_start_skip();
     case_scripted_start_skip2();

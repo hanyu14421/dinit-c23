@@ -194,8 +194,48 @@ case_refusals() {
 }
 
 # ---------------------------------------------------------------------------
-# 6. exit status parity with the reference build (skipped without DINIT_REF)
+# 5b. text scanning that cannot be trusted must be refused, not guessed
 # ---------------------------------------------------------------------------
+case_unscannable_refused() {
+    local d="$ROOT/unscannable"
+    local rc out
+
+    # '@include' can set or override waits-for.d/via, so the scan cannot know where the
+    # dependency belongs. Refusing keeps us from quietly writing it in the wrong place.
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/inc"
+    printf 'type = internal\n@include inc/boot-extra\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    printf 'waits-for.d = other.d\n' > "$d/svc/inc/boot-extra"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
+    if [ $rc -eq 0 ]; then bad refuse-include "enable with @include exited 0 ($out)"; return; fi
+    if [ ! -L "$d/svc/wf.d/foo" ] && [ -n "$(ls -A "$d/svc/wf.d" 2>/dev/null)" ]; then
+        bad refuse-include "an entry was written despite the refusal"; return
+    fi
+    case $out in
+        *"@include"*) ;;
+        *) bad refuse-include "refusal did not mention @include: $out"; return ;;
+    esac
+
+    # A variable reference in the value cannot be expanded here either.
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+    printf 'type = internal\nwaits-for.d = $WFD\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
+    if [ $rc -eq 0 ]; then bad refuse-variable "enable with a variable value exited 0 ($out)"; return; fi
+    case $out in
+        *"variable reference"*) ;;
+        *) bad refuse-variable "refusal did not mention the variable: $out"; return ;;
+    esac
+
+    # A plain description must still work (the refusals must not over-reach).
+    make_dirs "$d"
+    "$NEW/dinitctl" -d "$d/svc" --offline enable foo > /dev/null 2>&1 || {
+        bad refuse-include "plain description was refused"; return; }
+    if [ ! -L "$d/svc/wf.d/foo" ]; then bad refuse-include "plain description wrote no entry"; return; fi
+    ok unscannable-refused
+}
+
+
 case_ref_parity() {
     [ -n "$REF" ] || return 0
     local d="$ROOT/parity"
@@ -226,6 +266,7 @@ case_offline_does_not_propagate
 case_disable
 case_service_arg
 case_refusals
+case_unscannable_refused
 case_ref_parity
 
 echo "----"

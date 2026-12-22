@@ -167,6 +167,17 @@ disagreed with), and the remaining known differences.
   (`ENABLESERVICE`/`REM_DEP` with the two service handles) in addition to the
   link being written; with `--offline` only the link is written. Both directions
   are pinned by `tests/dinitctl-enable-tests.sh`.
+- **`dinitctl enable/disable` refuses descriptions it cannot resolve.**
+  Both read `via` / `waits-for.d` / fixed-dependency settings out of the
+  description as plain text. Upstream instead runs the full loader (following
+  `@include`, expanding variables against the daemon's environment and
+  `--env-file`). A text scan cannot see a setting that an included file sets or
+  overrides, and cannot expand `$VAR`, so rather than writing the dependency
+  entry into the wrong directory and reporting success, we refuse with an
+  explanation when the description uses `@include` or when a value we need
+  contains a variable reference. `--env-file` is accepted but warns that it has
+  no effect. `tests/dinitctl-enable-tests.sh` pins both refusals and checks that
+  a plain description still works.
 - **`known-divergences.txt` is the only list of intentional differences.**
   `tests/diff/settings-matrix.py` (meson test `settings-matrix`) runs every
   setting in the table against 19 edge-case values on both binaries and compares

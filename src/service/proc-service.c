@@ -551,6 +551,16 @@ static void ready_notify_event(process_service_t *service, int fd)
     }
 }
 
+/* The pid of a stop command that is still running, or -1. Scripted services have no stop
+ * command; process and bgprocess records keep theirs in the process_service part. */
+static pid_t bps_pending_stop_pid(base_process_service_t *bps)
+{
+    if (bps->base.record_type == ST_PROCESS || bps->base.record_type == ST_BGPROCESS) {
+        return ((process_service_t *)bps)->stop_pid;
+    }
+    return -1;
+}
+
 /* service_child_watcher::status_change */
 static void service_child_status_change(base_process_service_t *sr, proc_status_t status)
 {
@@ -560,6 +570,17 @@ static void service_child_status_change(base_process_service_t *sr, proc_status_
     proc_child_watch_stop(&sr->child_listener);
 
     if (sr->base.waiting_for_execstat) {
+        /* The process is gone but its exec() status has not been read yet, and that pending
+         * status is what decides whether the start succeeded; there is nothing left for the
+         * start timer to measure. Upstream stops this timer inside handle_exit_status()
+         * (6d715d4, guarded by stop_pid == -1 so a running stop command keeps its stop
+         * timeout), but that code does not run when the early return below is taken. Left
+         * armed, an expiry in the gap sees pid == -1 with the record still STARTING and
+         * launches the process again - running a scripted service's script a second time. */
+        if (sr->waiting_stopstart_timer && bps_pending_stop_pid(sr) == -1) {
+            proc_timer_stop(&sr->process_timer);
+            sr->waiting_stopstart_timer = false;
+        }
         return;
     }
 

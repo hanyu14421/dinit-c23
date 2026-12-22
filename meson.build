@@ -274,6 +274,16 @@ if get_option('tests')
     test(name, exe, timeout : 300)
   endforeach
 
+  # Allocation-failure injection: a preload shim fails the Nth allocation from an
+  # arm point, and oom-tests runs the load/reload/unload/dependency sequence with
+  # every arm point in turn. Skips (77) when the shim is not preloaded.
+  failalloc_lib = shared_library('failalloc', files('tests/unit/failalloc.c'),
+    install : false)
+  oom_exe = executable('oom-tests', test_base, files('tests/unit/oom-tests.c'),
+    include_directories : inc, dependencies : cap_dep, install : false)
+  test('oom-tests', oom_exe, timeout : 300,
+    env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
+
   # Console status lines, compared byte for byte against a reference build.
   # Needs the daemon binaries, so it only runs when a reference is configured:
   #   meson configure -Dreference_bindir=/path/to/upstream/src

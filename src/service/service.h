@@ -456,7 +456,7 @@ void base_process_service_run_child_proc(base_process_service_t *svc, const run_
 
 /* Service record lifecycle and methods.
  * Most complex methods are declared here and implemented in service.c. */
-void service_record_init(service_record_t *svc, service_set_t *set, const char *name);
+bool service_record_init(service_record_t *svc, service_set_t *set, const char *name);
 void service_set_state(service_record_t *svc, service_state_t new_state);
 void service_record_init_loading(service_record_t *svc, service_set_t *set, const char *name);
 void service_record_init_with_deps(service_record_t *svc, service_set_t *set, const char *name,

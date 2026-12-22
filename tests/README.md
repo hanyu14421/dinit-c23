@@ -109,6 +109,25 @@ meson compile -C meson-glibc cptests && ./meson-glibc/cptests
 注意：`control_conn_cb()` 在需要关闭连接时会 `control_conn_free(conn)`，测试若把 conn 当作稳定的
 句柄继续使用就会 UAF；所以本套测试不用 `control_conn_cb()` 驱动，直接调 `control_conn_data_ready()`。
 
+## 分配失败（OOM）注入
+
+```bash
+meson test -C meson-glibc oom-tests
+LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests -v   # 手动跑，看每一步
+LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279
+```
+
+`tests/unit/failalloc.c` 编成 `libfailalloc.so`，用 `LD_PRELOAD` 只作用于测试进程，导出
+`failalloc_arm(n)`：从此刻起第 n 次分配返回 NULL，**且只返回一次**。只失败一次是刻意的——失败之后
+分配器恢复正常，同一个场景里既能看"操作失败得干净"，也能看"失败之后对象图还能用"。
+`oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 503），再对每个分配点各起一个子进程
+逐一注入，场景是加载 → 重载被消费的服务 → 卸载生产者（生成 placeholder）→ 重新加载 → 动态增删依赖；
+每个子进程结束时检查记录非 NULL、记录有名字、每条依赖的 `from`/`to` 反向指针与持有者一致。
+崩溃由 `SIGSEGV` 处理器打栈后重抛，父进程报 `died from signal`。
+
+`known-inconsistent` 行是已知未修缺陷（目前 29 个，全部是同一处：重载失败时消费者链接的单向残留），
+`KNOWN_INCONSISTENT_MAX` 是它的上限，只能下调；新增的不一致点会让测试变红。
+
 ## 控制台输出对比
 
 `console-tests.sh` 单独检查最显眼、也最容易悄悄退化的部分：`[  OK  ] svc` / `[FAILED] svc`

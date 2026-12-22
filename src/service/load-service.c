@@ -1672,10 +1672,18 @@ typedef struct daemon_settings {
 #endif
 } daemon_settings_t;
 
-static void daemon_settings_init(daemon_settings_t *s, const char *name)
+/* Returns false only when the name cannot be copied. Callers must not continue with a
+ * settings block whose name is NULL: the name is used for the record itself, for every
+ * diagnostic, and for the final strdup that gives the record its identity, so a caller that
+ * ignores this and carries on dereferences NULL deep inside the load (found by
+ * oom-tests, injection point 8). */
+static bool daemon_settings_init(daemon_settings_t *s, const char *name)
 {
     memset(s, 0, sizeof(*s));
     s->name = name ? strdup(name) : nullptr;
+    if (name != nullptr && s->name == nullptr) {
+        return false;
+    }
     s->service_type = ST_INTERNAL;
     s->term_signal = SIGTERM;
     s->auto_restart = ARM_NEVER;
@@ -1713,6 +1721,7 @@ static void daemon_settings_init(daemon_settings_t *s, const char *name)
     dvec_init(&s->rlimits, sizeof(service_rlimits_t));
     environment_init(&s->settings_env);
     s->settings_envmap = environment_build(&main_env);
+    return true;
 }
 
 static void daemon_settings_free(daemon_settings_t *s)
@@ -2772,6 +2781,18 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         rval = svc;
     }
 
+    /* No record may leave this block without a name: it is the key for every lookup, and
+     * every diagnostic prints it. Bail out here instead of carrying a nameless record into
+     * dependency resolution (found by oom-tests, injection points 279-495). */
+    if (rval != nullptr && service_record_get_name(rval) == nullptr) {
+        service_record_destroy_record(rval);
+        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", settings->name);
+        if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+        load_description_errors++;
+        load_error_was_dep = true;
+        return nullptr;
+    }
+
     /* 'load-options': publish passwd-derived variables and/or the service name into the
      * service environment. Upstream does this in load_service_record *before* reading the
      * env file, so a value given in the env file wins (e.g. a service may override SHELL). */
@@ -3677,7 +3698,14 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     daemon_settings_t settings;
     /* The record keeps the full name (including any "@arg" part), exactly as upstream does;
      * only the description file lookup uses the base name. */
-    daemon_settings_init(&settings, fullname);
+    if (!daemon_settings_init(&settings, fullname)) {
+        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", fullname);
+        free(argval);
+        load_description_errors++;
+        load_error_was_dep = true;
+        if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+        return nullptr;
+    }
     settings.get_service_set = &sset->base;
 
     dio_istream_t stream;
@@ -4274,7 +4302,9 @@ int load_service_for_enable(const char *fullname, const char *full_path, const c
     const char *argval = nullptr;
 
     daemon_settings_t settings;
-    daemon_settings_init(&settings, fullname);
+    if (!daemon_settings_init(&settings, fullname)) {
+        return false;
+    }
     settings.argval = argval;
     settings.res_ctx = res_ctx;
     settings.res_fn = res_fn;
@@ -4371,7 +4401,10 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     }
 
     daemon_settings_t settings;
-    daemon_settings_init(&settings, fullname);
+    if (!daemon_settings_init(&settings, fullname)) {
+        free(argval);
+        return CHECK_LOAD_NOT_FOUND;
+    }
     settings.argval = argval;
     settings.res_ctx = res_ctx;
     settings.res_fn = res_fn;

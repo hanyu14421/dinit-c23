@@ -1317,6 +1317,74 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      → `$1` 真的被代入进程命令、`seen.txt` 内容为 `hello`）。变异验证：把名称校验改回旧版 →
      cptests 10 处失败、`enable/inst-name` 失败且客户端这时才打印出 `daemon rejected the request`。
 
+129. **分配失败（OOM）路径此前只被读过，从未被执行过**（第 15 轮评审的总体建议、§5 长期挂账项）。全树直接用
+     `malloc`/`strdup`，没有分配器钩子，所以"容量先分配、失败就回滚"这类代码从来没在失败条件下跑过。
+     本轮加了外部注入点而不是改全树：`tests/unit/failalloc.c` 编成 `libfailalloc.so`，用 `LD_PRELOAD`
+     只对测试进程生效，导出 `failalloc_arm(n)`——**从此刻起的第 n 次分配返回 NULL，且只返回一次**。
+     "只失败一次"是关键：失败之后分配器恢复正常，于是同一个场景里既能验证"操作失败得干净"，也能验证
+     "失败之后对象图还能继续用"。
+     新测试 `tests/unit/oom-tests.c`（`meson test oom-tests`）先跑一遍无注入基线（并借它数出整个序列的
+     分配次数，当前 503），然后**对每一个分配点各起一个子进程**逐一注入，场景是：
+     `chain`（internal，`depends-on = a`、`waits-for = b`）加载 → 重载被消费的 `b` → 卸载 `a`（生成
+     placeholder 接管输出管道与消费者）→ 重新加载 `a` → 动态 `add-dep` / `rm-dep`。每个子进程结束时检查
+     三条不变式：记录不为 NULL、每条记录有名字、每个 `service_dep` 的 `from`/`to` 反向指针与持有者一致；
+     崩溃用 `SIGSEGV` 处理器打栈后原样重抛（父进程报"died from signal"）。
+     第一次跑：**503 个注入点里 42 个崩溃或留下不一致图**（其中 10 个是 SIGSEGV）。这正是"从来没执行过"
+     的代价。
+130. **`daemon_settings_init()` 的 `strdup` 失败被忽略，随后整条路径拿着 `name == NULL` 走下去**
+     （OOM 注入点 8，SIGSEGV）。`settings->name` 是记录的键、每条诊断的 `%s`、最后还要再 `strdup` 一次交给
+     `service_record_init`，所以名字为 NULL 时崩在 `strdup(NULL)` 里而不是干净失败。
+     改为返回 `bool`，三个调用点（`load_reload_inner`、`dinitctl enable` 的 `load_service_for_enable`、
+     `dinit-check` 的加载）分别按各自语义处理：加载失败计入 `load_description_errors()` 并留下
+     "out of memory" 作为首个错误，enable 的解析直接失败，检查器返回 `CHECK_LOAD_NOT_FOUND`。
+131. **`service_record_init()` 的名字拷贝失败会造出一个"无名记录"，而查找是按名字做的**（OOM 注入点
+     279/344/401/446/494，SIGSEGV）。`find_service_internal()` 直接 `strcmp(service_record_get_name(...), name)`，
+     名字为 NULL 立刻段错误。两处一起改：
+     - `service_record_init()` 返回 `bool`，失败时记录仍是 `ST_PLACEHOLDER`/`SS_STOPPED` 的无害初值；
+     - `create_service_from_settings()` 在类型分发之后统一检查：名字为空就 `service_record_destroy_record()`
+       掉这条记录并按 OOM 报错返回，绝不把无名记录带进依赖解析；
+     - `create_placeholder()` 同样检查，失败时不把 placeholder 放进 service set（否则它永远不会被再次
+       找到、也不会被释放，却仍指向被迁移的依赖）；
+     - `find_service_internal()` 对 NULL 名字做防御性跳过（正常路径不会再有这种记录，这一层只是保证
+       一个漏网的记录不会变成崩溃）。
+132. **`env_map` 的表分配失败会让 `environment_build_from_parent()` 解引用 NULL**（OOM 注入点
+     344/446，SIGSEGV，栈落在 `env_map_table_rehash` 第一行）。`env_map_init()` 分配表失败时
+     `var_map_opaque` 保持 NULL，而 `environment_build_from_parent()` 有两处直接
+     `env_map_table_insert(m, ...)` 不看返回值。`env_map_table_insert()` 现在对 `t == nullptr` 直接返回
+     false，两处调用点按该函数既有的失败约定处理（释放并返回空 map——OOM 下服务环境为空，与
+     "变量一律未定义"的既有降级一致）。
+133. **重载失败时"消费者 → 生产者"的单向链接没有回滚**（剩余 29 个 OOM 注入点，全部是同一处缺陷，
+     尚未修）。场景：`b` 消费 `a`，重载 `b` 在中途失败——新记录 `b'` 已经写了 `a->log_consumer = b'`，
+     失败清理 `service_record_destroy_record(b')` 又会把 `a->log_consumer` 清成 NULL，但**旧记录 `b`
+     的 `consumer_for` 仍指向 `a`**，两个方向的链接从此不对称。后果在随后卸载 `a` 时暴露：
+     `service_record_get_log_consumer(a)` 为 NULL，`service_set_unload_service()` 认为没有管道要接管，
+     于是**不建 placeholder**就删掉 `a`，而 `b->consumer_for` 变成悬空指针。
+     `oom-tests` 把这类点标成 `known-inconsistent` 并有一个上限（当前 29）——上限只能往下调，
+     也就是"修好一个就改小这个数"，同时任何新的不一致点都会让它变红。修法是把消费者链接的建立
+     挪到重载的最后一步，或在每个失败返回点恢复旧链接；两条路都要过一遍 `load_reload_inner()` 里
+     六个失败出口，留到下一轮做。
+134. **第 16 轮评审的两条"功能差异"结论：一条已经不成立，一条是误判**。评审列表里仍写着
+     "`@meta enable-via` 的参数化 holder 查找仍有功能缺口"和"在线 enable/disable 的服务描述目录查询
+     与上游机制不完全相同"。前者实际是**上游本来就拒绝** `holder@inst`（`read_config_name` 遇 `@` 截断后
+     残留即 malformed），移植侧第 15 轮起也已拒绝，两侧一致；后者第 15 轮已改成走 `QUERYSERVICEDSCDIR`，
+     由 `case_online_uses_daemon_dir()` 钉住。两条都是上一轮评审写了、这一轮没核对的旧结论。
+135. **第 16 轮评审列的五个上游 Bug：逐个核对，均未继承（结论一致，证据补在这里）**：
+     - `f719305`（offline enable/disable 带 `service@arg` 时缓冲区越界/OOM）：上游是在
+       `find_service_desc()` 里用错误的长度构造 `string_view` 交给 `combine_paths()`。移植侧没有
+       `string_view`，`locate_service_desc()` 用 `strchr(name,'@')` 截断后走 C 字符串，另有
+       `snprintf` 长度检查；`case_service_arg` 覆盖。
+     - `ece7ff`（shutdown exec 失败兜底）：三处 exec 失败分支都已有 `flush_log()` / `sync()` /
+       Linux 下 `reboot(RB_ENABLE_CAD)`，soft reboot 的 `sigprocmask` 用 `saved_mask` 保存原掩码再恢复。
+     - `5433c9`（interruptible stopping 时重复启动）：`service_record_do_start()` 的可中断停止分支
+       直接转 `SS_STARTED` 并释放 `waiting_on` 的依赖方，注释里即引用该上游提交。
+     - `7b89c9`（shutdown 多余的 console FD）：`do_system_shutdown()` 在 `dup2` 之后
+       `close(consfd)`。
+     - `b58775`（consumer 在卸载/重载时的悬空引用）：卸载时 placeholder 接管管道并写双向链接
+       （`service_record_set_log_consumer(&ph->base, consumer)` + `process_service_set_consumer_for`），
+       重载时 `service_record_absorb_placeholder()` 把管道与 consumer 双向搬到新记录并清空 placeholder
+       一侧。**但**这条在 OOM 路径上仍不完整，见第 133 条——这是本轮唯一"这类问题仍存在"的地方，
+       而且只在分配失败时出现。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1338,9 +1406,10 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
   本机只有 gcc，所以用固定种子的确定性输入集代替，并跑在 ASan/UBSan 构建下。
 - **ASan 下的测试侧泄漏未清理**：proctests 13,264 B、load-tests 503,937 B、cptests 13,259 B、
   iostream 65,632 B，均为测试未销毁对象，无内存错误、无非法访问。
-- **`reload` 深度更新的 OOM 路径仍无故障注入**：重新载入后重算/传播深度失败时只记 `DLOG_WARN`
-  （见第 100 条）。要真正验证这条路径，需要给分配器加一个测试用的失败注入点（当前全树直接用
-  `malloc`/`strdup`，没有包装函数），这属于测试基建改动，尚未做。
+- **OOM 注入已建成，但"重载失败时消费者链接的单向残留"仍未修**（第 129~133 条）：`oom-tests` 现在覆盖
+  503 个分配点，其中 29 个仍会让服务图不一致（悬空的 `consumer_for`），另有 0 个崩溃（修之前是 10 个）。
+  测试里有一个 `KNOWN_INCONSISTENT_MAX = 29` 的上限，只能下调；修好之后必须同步改小，否则"已知缺陷"
+  会重新变成沉默。
 - ~~`enable/disable` 不跟 `@include`、不展开变量~~ **已实现加载器级解析**（第 109 条）：描述文件由
   真加载器读，`@include`、`$VAR`（在线时按守护进程环境展开）、`@meta enable-via` 都生效。
 - ~~在线 enable/disable 按本地 `-d` 找描述文件~~ **已改为问守护进程**（第 125 条）：

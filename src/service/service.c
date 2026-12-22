@@ -326,7 +326,11 @@ static void unlink_dep_at_index(service_record_t *svc, size_t idx)
  * service_record lifecycle
  * -------------------------------------------------------------------------- */
 
-void service_record_init(service_record_t *svc, service_set_t *set, const char *name)
+/* Returns false if the name cannot be copied. A record without a name is not usable:
+ * everything finds services by name, so a NULL here becomes strcmp(NULL, ...) later. Callers
+ * that ignore the result keep a record whose name is NULL, which is why the loader checks
+ * for it before doing anything else with a freshly built record. */
+bool service_record_init(service_record_t *svc, service_set_t *set, const char *name)
 {
     memset(svc, 0, sizeof(*svc));
 
@@ -343,6 +347,8 @@ void service_record_init(service_record_t *svc, service_set_t *set, const char *
     svc->vtable = &service_record_default_vtable;
 
     environment_init(&svc->service_env);
+
+    return svc->service_name != nullptr;
 }
 
 /* Legal (from -> to) pairs for service_state. This table is the single place
@@ -1720,7 +1726,10 @@ static service_record_t *find_service_internal(const service_record_t **records,
         const char *name)
 {
     for (size_t i = 0; i < count; i++) {
-        if (strcmp(service_record_get_name(records[i]), name) == 0) {
+        /* A record can only be nameless if an allocation failed while it was being built; it
+         * is skipped here rather than crashing the lookup, and callers never add one. */
+        const char *rname = service_record_get_name(records[i]);
+        if (rname != nullptr && strcmp(rname, name) == 0) {
             return (service_record_t *)records[i];
         }
     }
@@ -1844,6 +1853,13 @@ static placeholder_service_t *create_placeholder(service_set_t *sset, const char
         return nullptr;
     }
     placeholder_service_init(ph, sset, name);
+    if (service_record_get_name(&ph->base) == nullptr) {
+        /* The placeholder has to be found by name (the next load adopts it), so a record
+         * without one is useless and must never enter the set. */
+        service_record_destroy(&ph->base);
+        free(ph);
+        return nullptr;
+    }
 
     /* service_set_add_service() cannot fail loudly (it is void), so verify that the
      * record really entered the set: a placeholder the set does not track would never

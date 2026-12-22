@@ -1,0 +1,131 @@
+/* failalloc.c - LD_PRELOAD allocation-failure injector for the OOM tests.
+ *
+ * The daemon has no allocator hook, and adding one would mean routing every
+ * malloc/strdup call in the tree through a wrapper. Instead this shim interposes
+ * malloc/calloc/realloc/strdup/strndup for the test process only:
+ *
+ *     LD_PRELOAD=./libfailalloc.so ./oom-tests
+ *
+ * The test arms the shim immediately before the operation under test:
+ *
+ *     failalloc_arm(23)   -> the 23rd allocation from now returns NULL, once
+ *     failalloc_disarm()  -> stop failing (also happens automatically)
+ *     failalloc_count()   -> allocations since the last arm
+ *
+ * Exactly one allocation fails, so the caller's recovery path runs with a working
+ * allocator afterwards - which is what makes "did it roll back cleanly?" testable:
+ * the operation may fail, but the object graph must still be usable.
+ *
+ * glibc-specific (`__libc_malloc` as the fallback when dlsym is not usable yet).
+ * Deliberately not built for anything else; the OOM test skips when it is absent.
+ *
+ * SPDX-License-Identifier: 0BSD
+ */
+
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void *__libc_malloc(size_t);
+extern void *__libc_calloc(size_t, size_t);
+extern void *__libc_realloc(void *, size_t);
+
+static void *(*real_malloc)(size_t);
+static void *(*real_calloc)(size_t, size_t);
+static void *(*real_realloc)(void *, size_t);
+static char *(*real_strdup)(const char *);
+
+/* state: armed means "count allocations, fail the one at fail_at" */
+static long fail_at;
+static long count;
+
+__attribute__((constructor))
+static void failalloc_init(void)
+{
+    real_malloc = (void *(*)(size_t))dlsym(RTLD_NEXT, "malloc");
+    real_calloc = (void *(*)(size_t, size_t))dlsym(RTLD_NEXT, "calloc");
+    real_realloc = (void *(*)(void *, size_t))dlsym(RTLD_NEXT, "realloc");
+    real_strdup = (char *(*)(const char *))dlsym(RTLD_NEXT, "strdup");
+}
+
+/* Returns true when this allocation must fail. */
+static int fail_this(void)
+{
+    count++;
+    if (fail_at <= 0) return 0;
+    if (count == fail_at) {
+        fail_at = 0; /* one shot: the recovery path gets a working allocator */
+        if (getenv("FAILALLOC_TRACE") != NULL && real_malloc != NULL) {
+            void *bt[32];
+            int n = backtrace(bt, 32);
+            fprintf(stderr, "failalloc: failing allocation #%ld\n", count);
+            backtrace_symbols_fd(bt, n, 2);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void failalloc_arm(long n)
+{
+    if (real_malloc == NULL) failalloc_init();
+    fail_at = n;
+    count = 0;
+}
+
+void failalloc_disarm(void)
+{
+    fail_at = 0;
+}
+
+long failalloc_count(void)
+{
+    return count;
+}
+
+void *malloc(size_t n)
+{
+    if (fail_this()) return NULL;
+    if (real_malloc == NULL) failalloc_init();
+    return real_malloc ? real_malloc(n) : __libc_malloc(n);
+}
+
+void *calloc(size_t n, size_t sz)
+{
+    if (fail_this()) return NULL;
+    if (real_calloc == NULL) failalloc_init();
+    return real_calloc ? real_calloc(n, sz) : __libc_calloc(n, sz);
+}
+
+void *realloc(void *p, size_t n)
+{
+    if (fail_this()) return NULL;
+    if (real_realloc == NULL) failalloc_init();
+    return real_realloc ? real_realloc(p, n) : __libc_realloc(p, n);
+}
+
+char *strdup(const char *s)
+{
+    if (fail_this()) return NULL;
+    if (real_strdup == NULL) failalloc_init();
+    if (real_strdup != NULL) return real_strdup(s);
+    size_t n = strlen(s) + 1;
+    char *d = (char *)malloc(n);
+    if (d != NULL) memcpy(d, s, n);
+    return d;
+}
+
+char *strndup(const char *s, size_t max)
+{
+    size_t n = 0;
+    while (n < max && s[n] != '\0') n++;
+    char *d = (char *)malloc(n + 1);
+    if (d == NULL) return NULL;
+    memcpy(d, s, n);
+    d[n] = '\0';
+    return d;
+}

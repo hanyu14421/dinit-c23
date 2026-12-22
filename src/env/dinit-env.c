@@ -79,6 +79,9 @@ static bool env_map_table_rehash(env_map_table_t *t)
 
 static bool env_map_table_insert(env_map_table_t *t, const char *name, size_t index)
 {
+    /* A map whose table could not be allocated has var_map_opaque == NULL; callers may keep
+     * using it (the environment is then simply empty), so this must not dereference it. */
+    if (t == nullptr) return false;
     if (t->bucket_count == 0 || t->size * 4 >= t->bucket_count * 3) {
         if (!env_map_table_rehash(t)) return false;
     }
@@ -419,7 +422,14 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
         }
         memcpy(name_z, name.s, name.len);
         name_z[name.len] = '\0';
-        env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z, map.env_list_count - 1);
+        if (!env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
+                map.env_list_count - 1)) {
+            free(name_z);
+            env_map_free(&parent_map);
+            env_map_free(&map);
+            env_map_init(&map);
+            return map;
+        }
     }
     env_map_free(&parent_map);
 
@@ -451,7 +461,12 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
                 }
                 memcpy(nz, n.s, n.len);
                 nz[n.len] = '\0';
-                env_map_table_insert(t, nz, j);
+                if (!env_map_table_insert(t, nz, j)) {
+                    free(nz);
+                    env_map_free(&map);
+                    env_map_init(&map);
+                    return map;
+                }
             }
         }
     }

@@ -3316,6 +3316,42 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         log_fmt_unknown(DLOG_ERROR, "%s: out of memory adding dependency", svc_name);
         return false;
     }
+    /* ---- Phase 2.5: dependency depth ---- */
+
+    /* Nothing initialised this before: every freshly loaded record kept the 0 from its
+     * struct initialiser, so the depth limit could never fire for a statically loaded graph
+     * and the dynamic add/remove paths started from a wrong baseline. Dependencies are
+     * loaded before the dependent (the loader recurses), so their depths are final here.
+     *
+     * The limit is enforced at this point, where the additions made above can still be
+     * undone. On reload the old links are still attached (they are dropped in phase 3), so a
+     * reload that both removes and adds can be refused for a depth it would not really have;
+     * removals only ever lower a depth, so that is a loud refusal, never a silent wrong
+     * number. */
+    {
+        unsigned my_depth = service_record_compute_dep_depth(service);
+        if (my_depth > MAX_DEP_DEPTH) {
+            for (size_t k = undo_n; k > 0; k--) {
+                service_record_rm_dep(undo[k - 1].owner, undo[k - 1].target, undo[k - 1].type);
+            }
+            for (size_t k = added_n; k > 0; k--) {
+                service_record_rm_dep(service, added[k - 1]->to, added[k - 1]->dep_type);
+            }
+            log_fmt_unknown(DLOG_ERROR, "%s: error loading: maximum recursion depth exceeded",
+                    svc_name);
+            if (load_first_error == nullptr) {
+                load_first_error = strdup("maximum recursion depth exceeded");
+            }
+            load_description_errors++;
+            free(old_deps);
+            free(dependents);
+            free(after_list);
+            free(before_list);
+            return false;
+        }
+        service_record_set_dep_depth(service, my_depth);
+    }
+
     free(undo);
     free(added);
 
@@ -3368,6 +3404,36 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
             service_record_rm_dep(d->from, service, DT_BEFORE);
         }
     }
+    /* Phase 3 may have dropped links, so the depth recorded above can be stale; recompute it
+     * and let the change travel to the dependents (a reload that removes a dependency must
+     * lower the depths of everything above it, otherwise the next dynamic add/remove works
+     * from a wrong baseline). Failure here is not fatal: the graph is already updated and the
+     * depths are a hint, so log and carry on rather than refuse a reload that succeeded. */
+    {
+        dep_depth_updater_t updater;
+        dep_depth_updater_init(&updater);
+        bool ok = dep_depth_updater_add_potential_update(&updater, service);
+        service_dep_t **dept;
+        size_t dept_n;
+        service_record_get_dependents(service, &dept, &dept_n);
+        for (size_t i = 0; ok && i < dept_n; i++) {
+            ok = dep_depth_updater_add_potential_update(&updater, dept[i]->from);
+        }
+        free(dept);
+        if (ok) {
+            ok = dep_depth_updater_process_updates(&updater);
+        }
+        if (ok) {
+            dep_depth_updater_commit(&updater);
+        }
+        dep_depth_updater_destroy(&updater);
+        if (!ok) {
+            log_fmt_unknown(DLOG_WARN,
+                    "%s: dependency depth not updated (cycle or maximum depth exceeded)",
+                    svc_name);
+        }
+    }
+
     free(dependents);
     free(old_deps);
     free(after_list);

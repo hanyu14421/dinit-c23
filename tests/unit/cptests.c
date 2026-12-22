@@ -776,6 +776,80 @@ static void cptest_addrmdeps(void)
     ctx_free(&c);
 }
 
+/* Dynamic dependency depth: every add/remove must keep the depths of the whole dependent
+ * chain correct, and an add that would push the graph past MAX_DEP_DEPTH must be refused with
+ * the edge rolled back (it used to be inserted, then the propagation step returned early and
+ * the caller committed anyway, leaving a half-updated graph). */
+static void cptest_dep_depth_limit(void)
+{
+    static const int CHAIN = 32;
+    cpt_t c;
+    ctx_init(&c);
+
+    service_record_t *svc[CHAIN + 2];
+    dinit_handle_t h[CHAIN + 2];
+    char name[32];
+
+    for (int i = 0; i <= CHAIN + 1; i++) {
+        snprintf(name, sizeof(name), "dd%d", i);
+        svc[i] = add_sr(&c.sset, name);
+        h[i] = find_service(&c, name, SS_STOPPED, SS_STOPPED);
+    }
+
+    pkt_t p;
+    rbuf_t r;
+
+    /* Build dd1 -> dd0 -> ... one link at a time; the depth has to grow by one each time. */
+    for (int i = 1; i <= CHAIN; i++) {
+        pkt_start(&p, CP_CMD_ADD_DEP);
+        pkt_byte(&p, DT_REGULAR);
+        pkt_handle(&p, h[i]);
+        pkt_handle(&p, h[i - 1]);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        collect(&c, &r);
+        CHECK(r.len == 1);
+        CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+        CHECK(service_record_get_dep_depth(svc[i]) == (unsigned)i);
+    }
+
+    /* A chain of MAX_DEP_DEPTH links is the limit; one more link is refused, and not added. */
+    CHECK(service_record_get_dep_depth(svc[CHAIN]) == (unsigned)MAX_DEP_DEPTH);
+
+    pkt_start(&p, CP_CMD_ADD_DEP);
+    pkt_byte(&p, DT_REGULAR);
+    pkt_handle(&p, h[CHAIN + 1]);
+    pkt_handle(&p, h[CHAIN]);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NAK);
+
+    service_dep_t **deps = NULL;
+    size_t dep_count = 1;
+    service_record_get_dependencies(svc[CHAIN + 1], &deps, &dep_count);
+    CHECK(dep_count == 0);
+    CHECK(service_record_get_dep_depth(svc[CHAIN + 1]) == 0);
+
+    /* Removing a link in the middle must lower the depth of everything above it. */
+    pkt_start(&p, CP_CMD_REM_DEP);
+    pkt_byte(&p, DT_REGULAR);
+    pkt_handle(&p, h[16]);
+    pkt_handle(&p, h[15]);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+    CHECK(service_record_get_dep_depth(svc[16]) == 0);
+    for (int i = 17; i <= CHAIN; i++) {
+        CHECK(service_record_get_dep_depth(svc[i]) == (unsigned)(i - 16));
+    }
+
+    ctx_free(&c);
+}
+
 static void cptest_enableservice(void)
 {
     cpt_t c;
@@ -1401,6 +1475,7 @@ int main(void)
     RUN_TEST(cptest_queryname);
     RUN_TEST(cptest_unload);
     RUN_TEST(cptest_addrmdeps);
+    RUN_TEST(cptest_dep_depth_limit);
     RUN_TEST(cptest_enableservice);
     RUN_TEST(cptest_restart);
     RUN_TEST(cptest_wake);

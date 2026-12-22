@@ -751,6 +751,29 @@ void service_record_set_dep_depth(service_record_t *svc, unsigned dep_depth)
     svc->dep_depth = dep_depth;
 }
 
+/* Depth of a service = 1 + depth of its deepest dependency, 0 when it has none. Only
+ * "downward" edges count: 'before'/'after' record ordering (a service that merely has to
+ * start later is not nested inside us), and counting them - as upstream does - inflates the
+ * depth and can trip MAX_DEP_DEPTH for a graph whose real nesting is shallow.
+ *
+ * The point of the number is to bound load recursion and dependency-chain walking, so the
+ * *longest* path is what matters. (Upstream's daemon uses std::min here while its own
+ * dinit-check uses std::max; the two disagree, and min lets a graph whose shallowest branch
+ * is short through no matter how deep the rest is.) */
+unsigned service_record_compute_dep_depth(service_record_t *svc)
+{
+    unsigned depth = 0;
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        service_dep_t *dep = svc->depends_on[i];
+        if (dep->dep_type == DT_BEFORE || dep->dep_type == DT_AFTER) {
+            continue;
+        }
+        unsigned candidate = service_record_get_dep_depth(dep->to) + 1;
+        if (candidate > depth) depth = candidate;
+    }
+    return depth;
+}
+
 /* --------------------------------------------------------------------------
  * Listener management
  * -------------------------------------------------------------------------- */
@@ -2216,10 +2239,16 @@ void dep_depth_updater_init(dep_depth_updater_t *updater)
 void dep_depth_updater_destroy(dep_depth_updater_t *updater)
 {
     if (!updater->committed) {
-        /* Roll back changes for entries that were processed. */
-        for (size_t i = 0; i < updater->processed_count; i++) {
-            service_record_set_dep_depth(updater->updates[i].service,
-                    updater->updates[i].orig_depth);
+        /* Roll back every entry this run changed. Tracking it per entry (rather than
+         * "the first processed_count entries") keeps the rollback correct now that an
+         * entry can be revisited: the queue grows while it is being walked, so processing
+         * is not strictly in insertion order. */
+        for (size_t i = 0; i < updater->count; i++) {
+            if (updater->updates[i].modified) {
+                service_record_set_dep_depth(updater->updates[i].service,
+                        updater->updates[i].orig_depth);
+                updater->updates[i].modified = false;
+            }
         }
     }
     free(updater->updates);
@@ -2250,45 +2279,62 @@ bool dep_depth_updater_add_potential_update(dep_depth_updater_t *updater, servic
     }
     updater->updates[updater->count].service = svc;
     updater->updates[updater->count].orig_depth = service_record_get_dep_depth(svc);
+    updater->updates[updater->count].modified = false;
     updater->count++;
     return true;
 }
 
-void dep_depth_updater_process_updates(dep_depth_updater_t *updater)
+bool dep_depth_updater_process_updates(dep_depth_updater_t *updater)
 {
     updater->processed_count = 0;
-    for (size_t i = 0; i < updater->count; i++) {
-        svc_depth_update_t *cur = &updater->updates[i];
-        service_record_t *svc = cur->service;
 
-        unsigned new_depth = 0;
-        service_dep_t **deps = nullptr;
-        size_t dep_count = 0;
-        service_record_get_dependencies(svc, &deps, &dep_count);
-        for (size_t d = 0; d < dep_count; d++) {
-            unsigned candidate = service_record_get_dep_depth(deps[d]->to) + 1;
-            if (candidate > new_depth) new_depth = candidate;
+    /* Processing a service can queue its dependents, and an entry can be queued again after
+     * it was already visited (the queue grows while it is walked), so repeat until a whole
+     * pass changes nothing. Depths only ever grow here, so a dependency cycle never settles:
+     * the pass budget turns that into a reported failure instead of a hang.
+     *
+     * Returns false when the graph is too deep (MAX_DEP_DEPTH) or when a pass budget is
+     * exhausted; the caller must then throw the updates away (destroy without commit) so the
+     * partial changes are rolled back. */
+    size_t budget = (updater->count + 1) * (MAX_DEP_DEPTH + 2);
+    bool changed = true;
+    while (changed) {
+        if (budget-- == 0) {
+            return false;
         }
+        changed = false;
+        for (size_t i = 0; i < updater->count; i++) {
+            service_record_t *svc = updater->updates[i].service;
+            unsigned new_depth = service_record_compute_dep_depth(svc);
 
-        if (new_depth > MAX_DEP_DEPTH) {
-            /* Leave processed_count at current value so rollback occurs. */
-            return;
-        }
+            if (new_depth > MAX_DEP_DEPTH) {
+                return false;
+            }
+            if (new_depth == service_record_get_dep_depth(svc)) {
+                continue;
+            }
 
-        if (new_depth != service_record_get_dep_depth(svc)) {
             service_record_set_dep_depth(svc, new_depth);
-            updater->processed_count = i + 1;
+            updater->updates[i].modified = true;
+            if (i + 1 > updater->processed_count) {
+                updater->processed_count = i + 1;
+            }
+            changed = true;
 
             service_dep_t **dependents = nullptr;
             size_t dependent_count = 0;
             service_record_get_dependents(svc, &dependents, &dependent_count);
             for (size_t d = 0; d < dependent_count; d++) {
-                dep_depth_updater_add_potential_update(updater, dependents[d]->from);
+                service_record_t *dept_from = dependents[d]->from;
+                if (!dep_depth_updater_add_potential_update(updater, dept_from)) {
+                    free(dependents);
+                    return false;
+                }
             }
             free(dependents);
         }
     }
-    updater->committed = false;
+    return true;
 }
 
 void dep_depth_updater_commit(dep_depth_updater_t *updater)

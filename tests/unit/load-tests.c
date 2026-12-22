@@ -641,6 +641,68 @@ static void case_dep_types(void)
     }
 }
 
+/* "extra": dependency depth is computed while loading and the limit is enforced there.
+ *
+ * Neither used to happen: every record kept the 0 from its struct initialiser, so a chain
+ * hundreds deep loaded happily and the dynamic add/remove paths started from a wrong
+ * baseline. */
+static void case_dep_depth(void)
+{
+    current_case = "dep-depth";
+
+    write_service("dd0", "type = internal\n");
+    for (int i = 1; i <= 5; i++) {
+        char name[32];
+        char body[128];
+        snprintf(name, sizeof(name), "dd%d", i);
+        snprintf(body, sizeof(body), "type = internal\ndepends-on = dd%d\n", i - 1);
+        write_service(name, body);
+    }
+
+    service_record_t *r0 = load("dd0");
+    service_record_t *r5 = load("dd5");
+    CHECK(r0 != NULL);
+    CHECK(r5 != NULL);
+    if (r0 != NULL) CHECK(service_record_get_dep_depth(r0) == 0);
+    if (r5 != NULL) CHECK(service_record_get_dep_depth(r5) == 5);
+
+    /* A diamond must be measured by its *deepest* branch: 'dia' depends on a leaf and on a
+     * three-deep chain, so its depth is 4. (Taking the shallowest branch instead - which is
+     * what upstream's daemon does and what this code used to do in the remove path - would
+     * report 1 and let any graph through the limit as long as one branch is short.) */
+    write_service("dia", "type = internal\ndepends-on = dd0\ndepends-on = dd3\n");
+    service_record_t *rd = load("dia");
+    CHECK(rd != NULL);
+    if (rd != NULL) CHECK(service_record_get_dep_depth(rd) == 4);
+
+    /* 'after' is ordering, not nesting: it must not add depth (upstream counts it). */
+    write_service("dd-after", "type = internal\nafter = dd5\n");
+    service_record_t *ra = load("dd-after");
+    CHECK(ra != NULL);
+    if (ra != NULL) CHECK(service_record_get_dep_depth(ra) == 0);
+
+    /* A chain of exactly MAX_DEP_DEPTH links must be refused at load time. */
+    write_service("deep0", "type = internal\n");
+    for (int i = 1; i <= (int)MAX_DEP_DEPTH + 1; i++) {
+        char name[32];
+        char body[128];
+        snprintf(name, sizeof(name), "deep%d", i);
+        snprintf(body, sizeof(body), "type = internal\ndepends-on = deep%d\n", i - 1);
+        write_service(name, body);
+    }
+
+    char deepest[32];
+    snprintf(deepest, sizeof(deepest), "deep%d", (int)MAX_DEP_DEPTH);
+    service_record_t *ok_rec = load(deepest);
+    CHECK(ok_rec != NULL);
+    if (ok_rec != NULL) {
+        CHECK(service_record_get_dep_depth(ok_rec) == (unsigned)MAX_DEP_DEPTH);
+    }
+
+    snprintf(deepest, sizeof(deepest), "deep%d", (int)MAX_DEP_DEPTH + 1);
+    CHECK(load(deepest) == NULL);
+}
+
 /* "extra": a missing service must be reported as "not found", not as a crash. */
 static void case_nonexistent(void)
 {
@@ -1055,6 +1117,7 @@ int main(void)
     case_settings();
     case_extra_settings();
     case_dep_types();
+    case_dep_depth();
     case_nonexistent();
     case_socket_listen();
     case_env_file();

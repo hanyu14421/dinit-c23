@@ -146,6 +146,16 @@ disagreed with), and the remaining known differences.
   enforces it in one place instead of inside each case body. A setting added to
   the table cannot be silently unvalidated; `tests/unit/settings-tests.c`
   asserts the column's contents, and flipping one entry to `SV_NONE` fails it.
+- **Dependency depth is the *longest* chain, counting only nesting edges.**
+  `MAX_DEP_DEPTH` (32) bounds load recursion, so the deepest branch is what
+  matters. Upstream's daemon takes the minimum instead (its own `dinit-check`
+  takes the maximum), which lets "one short branch + one 40-deep branch" through
+  the limit; and it counts `after`/`before`, which are ordering links, so a
+  service that merely has to start late gets an inflated depth. Here: `max`,
+  ordering links excluded, computed at load time (upstream's daemon never
+  initialises it while loading), and a dynamic add/remove that would exceed the
+  limit is refused **and rolled back** instead of silently committing a
+  half-updated graph.
 - **`dinitctl enable svc@arg` writes a *working* link target.** The link entry is
   named `svc@arg` (the dependency name), but its target is `../svc` — the argument
   is not part of the description file name. Upstream appends the full argument

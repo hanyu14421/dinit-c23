@@ -529,6 +529,7 @@ service_dep_t *service_record_add_dep(service_record_t *svc, service_record_t *t
 bool service_record_rm_dep(service_record_t *svc, service_record_t *to, dependency_type_t dep_type);
 void service_record_start_dep(service_record_t *svc, service_dep_t *dep);
 unsigned service_record_get_dep_depth(service_record_t *svc);
+unsigned service_record_compute_dep_depth(service_record_t *svc);
 void service_record_set_dep_depth(service_record_t *svc, unsigned dep_depth);
 
 /* Inline helpers. */
@@ -701,6 +702,7 @@ int dirload_service_set_get_set_type_id(dirload_service_set_t *sset);
 typedef struct svc_depth_update {
     service_record_t *service;
     unsigned orig_depth;
+    bool modified;          /* depth was changed in this run; rolled back unless committed */
 } svc_depth_update_t;
 
 typedef struct dep_depth_updater {
@@ -714,7 +716,7 @@ typedef struct dep_depth_updater {
 void dep_depth_updater_init(dep_depth_updater_t *updater);
 void dep_depth_updater_destroy(dep_depth_updater_t *updater);
 bool dep_depth_updater_add_potential_update(dep_depth_updater_t *updater, service_record_t *svc);
-void dep_depth_updater_process_updates(dep_depth_updater_t *updater);
+bool dep_depth_updater_process_updates(dep_depth_updater_t *updater);
 void dep_depth_updater_commit(dep_depth_updater_t *updater);
 
 #ifdef __cplusplus

@@ -1830,7 +1830,23 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
             service_set_process_queues(conn->services);
             return false;
         }
-        dep_depth_updater_process_updates(&updater);
+        if (!dep_depth_updater_process_updates(&updater)) {
+            /* The new edge would put the graph over MAX_DEP_DEPTH (or the update ran out of
+             * memory). Undo the edge and refuse: committing a half-updated graph would leave
+             * depths that no longer match the links, which is exactly what the limit is
+             * supposed to prevent. */
+            service_record_rm_dep(from_service, to_service, dep_type);
+            dep_depth_updater_destroy(&updater);
+            service_set_process_queues(conn->services);
+            char nak[1] = { (char)CP_RPLY_NAK };
+            if (!queue_packet_copy(conn, nak, 1)) {
+                control_conn_do_oom_close(conn);
+                return false;
+            }
+            cpbuffer_consume(&conn->rbuf, pkt_size);
+            conn->chklen = 0;
+            return true;
+        }
         dep_depth_updater_commit(&updater);
         dep_depth_updater_destroy(&updater);
     }
@@ -1912,6 +1928,12 @@ static bool rm_service_dep(control_conn_t *conn, bool with_status_resp)
     dependency_type_t dep_type = (dependency_type_t)dep_type_int;
 
     unsigned orig_depth = service_record_get_dep_depth(from_service);
+
+    /* Recalculate the depth as if the dependency were already gone. Same rule as
+     * service_record_compute_dep_depth(): the deepest remaining dependency wins, and the
+     * dependency being removed does not count. (This used to take the *minimum* here while
+     * the propagation step took the maximum, so the two steps disagreed about what the
+     * number meant.) */
     unsigned new_depth = 0;
     bool dep_seen = false;
 
@@ -1922,28 +1944,51 @@ static bool rm_service_dep(control_conn_t *conn, bool with_status_resp)
         if (!dep_seen && deps[i]->to == to_service && deps[i]->dep_type == dep_type) {
             dep_seen = true;
         }
-        else {
+        else if (deps[i]->dep_type != DT_BEFORE && deps[i]->dep_type != DT_AFTER) {
             unsigned d = service_record_get_dep_depth(deps[i]->to) + 1;
-            if (d < new_depth) {
+            if (d > new_depth) {
                 new_depth = d;
             }
         }
     }
 
-    if (new_depth != orig_depth) {
+    if (dep_seen && new_depth != orig_depth) {
+        /* The edge is still in place (it is removed at the end of this function), so the
+         * updater must not recompute from_service's depth - it would read the old graph and
+         * put the old number back. Set it here and only let the dependents be recomputed. */
         service_record_set_dep_depth(from_service, new_depth);
         dep_depth_updater_t updater;
         dep_depth_updater_init(&updater);
+
         service_dep_t **dependents;
         size_t dept_count;
         service_record_get_dependents(from_service, &dependents, &dept_count);
-        for (size_t i = 0; i < dept_count; i++) {
-            dep_depth_updater_add_potential_update(&updater, dependents[i]->from);
+        bool ok = true;
+        for (size_t i = 0; ok && i < dept_count; i++) {
+            ok = dep_depth_updater_add_potential_update(&updater, dependents[i]->from);
         }
-        dep_depth_updater_process_updates(&updater);
-        dep_depth_updater_commit(&updater);
-        dep_depth_updater_destroy(&updater);
         free(dependents);
+
+        if (ok) {
+            ok = dep_depth_updater_process_updates(&updater);
+        }
+        if (ok) {
+            dep_depth_updater_commit(&updater);
+        }
+        else {
+            service_record_set_dep_depth(from_service, orig_depth);
+        }
+        dep_depth_updater_destroy(&updater);
+        if (!ok) {
+            char nak[1] = { (char)CP_RPLY_NAK };
+            if (!queue_packet_copy(conn, nak, 1)) {
+                control_conn_do_oom_close(conn);
+                return false;
+            }
+            cpbuffer_consume(&conn->rbuf, pkt_size);
+            conn->chklen = 0;
+            return true;
+        }
     }
 
     bool did_remove = service_record_rm_dep(from_service, to_service, dep_type);

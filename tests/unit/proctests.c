@@ -1070,6 +1070,50 @@ static void case_proc_term_restart_fail(void)
     teardown_loop();
 }
 
+/* The restart limit is counted at the restart itself, not at the check: with
+ * restart-limit-count = 2 exactly two restarts happen inside the interval and the third
+ * unexpected termination stops the service. */
+static void case_proc_restart_limit(void)
+{
+    current_case = "proc_restart_limit";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "testproc", "test-command");
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 100000000 };   /* 0.1s */
+    base_process_service_set_restart_delay(&p.base, &delay);
+    struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_restart_interval(&p.base, &interval, 2);
+
+    start(&sset, &p);
+    STATE(&p.base.base, SS_STARTING);
+    exec_succeeded(&p);
+    STATE(&p.base.base, SS_STARTED);
+
+    for (int i = 0; i < 2; i++) {
+        handle_exit(&p, 0);
+        STATE(&p.base.base, SS_STARTING);
+        CHECK(test_loop_active_timers() == 1);           /* restart delay */
+
+        test_loop_advance(0, 150000000);                  /* restart fires */
+        exec_succeeded(&p);
+        STATE(&p.base.base, SS_STARTED);
+        CHECK(test_loop_active_timers() == 0);
+    }
+
+    /* Third termination inside the interval: the limit is reached, no restart. */
+    handle_exit(&p, 0);
+    STATE(&p.base.base, SS_STOPPED);
+    CHECK(test_loop_active_timers() == 0);
+
+    teardown_loop();
+}
+
 static void case_proc_restart_fail_2(void)
 {
     current_case = "proc_restart_fail_2";
@@ -3250,6 +3294,7 @@ int main(void)
     case_proc_term_restart6();
     case_proc_term_restart7();
     case_proc_term_restart_fail();
+    case_proc_restart_limit();
     case_proc_restart_fail_2();
     case_secondary_proc_fail();
     case_proc_term_via_stop1();

@@ -1172,6 +1172,25 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      - `waiting_for_deps` 可靠化（`d24e6f9`）：`execute_transition()` 两侧都已经是
        `if (!waiting_for_deps || ...)`。
      也就是说这一轮的实质缺口只有第 114 条那一处；其余是"评审提出的疑虑成立、但结论是不存在"。
+117. **`dinitctl disable` 的文件系统侧失败会留下不一致状态**（评审第 4 条，成立）。原顺序是"先告诉
+     守护进程、再删链接"：`unlink` 失败时链接还在盘上，但守护进程里的依赖已经删了——服务当场被停，
+     而用户看到的是一行错误；下一次开机链接又把服务拉起来。上游在这种情况下只补一句
+     "service was disabled for now; persistent disable failed."，状态照样不一致。
+     改成**先做文件系统侧**：`enable` 先建链接、`disable` 先删链接，失败就到此为止（什么都没变，
+     不会为一个没发生的 enable 去启动服务）；文件系统侧成功、守护进程拒绝（循环依赖/状态不对）时，
+     再把链接建/删回去，并说明原因。任何失败路径结束时，运行时图和磁盘描述的是同一件事。
+     两个新用例 `disable-fs-failure` / `enable-fs-failure` 用 `chmod 555` 制造 `unlink`/`symlink`
+     失败：旧顺序下 `disable-fs-failure` 会因为"服务被停掉了"而红。
+     这是**故意偏离上游**的一处（上游选择"部分生效 + 提示"，这里选择"要么全做要么全不做"），
+     已写进 `README.md` 的 Known differences。
+118. **restart limit 的边界此前没有任何自动化用例**（评审"下一轮建议"里点名的第一条）。代码侧核对
+     上游 `34695ad` 的四个 hunk——`handle_unexpected_termination()` 里先 `check_restart()` 再
+     `force_stop`、且重启走 `stopped()` 而不是直接 `initiate_start()`；计数在
+     `base_process_service_restart_ps_process()` 里加、检查时不加；新区间把计数清零；
+     `stopped()` 里 `service_state = STOPPED` 只在"不重启"分支——移植侧**四处都已经是修复后写法**。
+     缺的是"边界"本身没被断言过：补 `proc_restart_limit`（count=2 + 10s 区间，第三次意外退出
+     直接 STOPPED）。变异验证：把 `>=` 改成 `>`，整个 proctests 红 19 条（这条限制在重启、
+     依赖失败、secondary 失败多条路径上都是承重的）。
 
 ## 5. 已知未完成项
 

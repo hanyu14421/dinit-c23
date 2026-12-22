@@ -41,11 +41,15 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 
 ```bash
 meson compile -C meson-glibc proctests && ./meson-glibc/proctests
-# 851 checks, 0 failures
+# 866 checks, 0 failures
 ```
 
 按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted
 的启动、通知、停止、超时、重启、平滑恢复与 stop 命令时序。
+
+`proc_restart_limit` 是新增用例：`restart-limit-count = 2` + `restart-limit-interval = 10s`，
+前两次意外退出各重启一次，**第三次直接停在 STOPPED**（不给第四次机会）。这一条把"计数在真正重启
+时加、在检查时不加"钉死——把比较改成 `>` 差一位，整套 proctests 会红 19 条。
 
 `proc_notify_start` 额外把 readiness 通知**拆成三段喂进去**（`"ok"` → `" started"` → `"\n"`），
 每段之后都断言仍是 `SS_STARTING`，只有换行到达才转 `SS_STARTED`。上游原本一次喂整行
@@ -98,7 +102,7 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
 
 `dinitctl-enable-tests.sh` 覆盖 `enable`/`disable` 这两条**既动文件系统又必须跟守护进程说话**的
 路径：`waits-for.d` 里的链接决定下一次启动读什么，活着的 `service_record` 决定现在有没有这条依赖，
-少任何一半都会出现"命令成功、行为没变"。10 个用例：
+少任何一半都会出现"命令成功、行为没变"。12 个用例：
 
 - `online-propagates`：`boot` 已启动时在线 enable `foo`，再 `start boot`，`foo` 必须真的起来
   （把在线分支禁用后此例失败，其余通过）。
@@ -122,6 +126,11 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
   这条兼容分支**真的被执行到**——把状态包偏移写错一位，只有这个用例会红。
 - `disable-not-stopping`：目标还被别的已启动服务 `waits-for` 时，`disable` 不能让它停，
   必须打印 "disabled service is not stopping"。这条只能靠跟命令一起回来的状态判断。
+- `disable-fs-failure`：把 `waits-for.d` 改成 `chmod 555`，`unlink` 必失败。要求：命令非 0 退出、
+  链接还在、**守护进程里的依赖也还在**（服务继续运行）。旧顺序（先告诉守护进程再删链接）会让
+  服务照样被停掉，这条就会红——正是评审要求的"运行时图与磁盘不一致"场景。
+- `enable-fs-failure`：同样 `chmod 555`，`symlink` 必失败。要求：命令非 0 退出、没有留下条目、
+  之后 `start boot` 也不能把这个服务拉起来（守护进程没被告知）。
 - `parity`：与上游比 `enable`/`disable`/`@arg` 的退出码（需要 `DINIT_REF`）。
 
 ```bash

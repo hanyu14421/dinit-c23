@@ -387,6 +387,79 @@ case_disable_reports_not_stopping() {
     ok disable-not-stopping
 }
 
+# ---------------------------------------------------------------------------
+# 5e. a failed file system side must not leave the daemon and the disk disagreeing
+#
+# The two halves of enable/disable (the waits-for.d entry and the live dependency) must move
+# together. If the entry cannot be written/removed, the command has to fail *without* having
+# touched the daemon - otherwise the user gets "disable failed" while the service is already
+# off, and the next start quietly turns it back on (or vice versa).
+# ---------------------------------------------------------------------------
+case_disable_fs_failure() {
+    local d="$ROOT/disable-fail"
+    local rc out started
+
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
+    : > "$d/svc/wf.d/foo"
+    start_daemon "$d" "$NEW" || { bad disable-fs-failure "daemon did not come up"; return; }
+    "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
+    for _ in $(seq 1 60); do
+        "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1 && break
+        sleep 0.05
+    done
+
+    chmod 555 "$d/svc/wf.d"
+    out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" disable foo 2>&1); rc=$?
+    sleep 0.2
+    "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1; started=$?
+    chmod 755 "$d/svc/wf.d"
+
+    if [ $rc -eq 0 ]; then bad disable-fs-failure "disable succeeded on an unwritable directory"; stop_daemon "$d" "$NEW"; return; fi
+    if [ ! -e "$d/svc/wf.d/foo" ]; then
+        bad disable-fs-failure "the dependency entry is gone after a failed disable"; stop_daemon "$d" "$NEW"; return
+    fi
+    if [ $started -ne 0 ]; then
+        bad disable-fs-failure "the daemon lost the dependency although the entry could not be removed"; stop_daemon "$d" "$NEW"; return
+    fi
+
+    # Once the directory is writable again the same command must work.
+    out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" disable foo 2>&1); rc=$?
+    stop_daemon "$d" "$NEW"
+    if [ $rc -ne 0 ]; then bad disable-fs-failure "retry failed: $out"; return; fi
+    ok disable-fs-failure
+}
+
+case_enable_fs_failure() {
+    local d="$ROOT/enable-fail"
+    local rc out
+
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
+    start_daemon "$d" "$NEW" || { bad enable-fs-failure "daemon did not come up"; return; }
+    "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
+
+    chmod 555 "$d/svc/wf.d"
+    out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" enable foo 2>&1); rc=$?
+    chmod 755 "$d/svc/wf.d"
+    local st=1
+    "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
+    sleep 0.2
+    "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1 && st=0
+    stop_daemon "$d" "$NEW"
+
+    if [ $rc -eq 0 ]; then bad enable-fs-failure "enable succeeded on an unwritable directory"; return; fi
+    if [ -e "$d/svc/wf.d/foo" ] || [ -L "$d/svc/wf.d/foo" ]; then
+        bad enable-fs-failure "an entry was created although the link could not be"; return
+    fi
+    if [ $st -eq 0 ]; then
+        bad enable-fs-failure "the daemon started the service for an enable that failed"; return
+    fi
+    ok enable-fs-failure
+}
+
 case_ref_parity() {
     [ -n "$REF" ] || return 0
     local d="$ROOT/parity"
@@ -422,6 +495,8 @@ case_online_env_expand
 case_disable_stop_semantics
 case_disable_stop_semantics 6   # pre-v7 path: legacy command + separate status query
 case_disable_reports_not_stopping
+case_disable_fs_failure
+case_enable_fs_failure
 case_ref_parity
 
 echo "----"

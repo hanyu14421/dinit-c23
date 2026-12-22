@@ -2737,36 +2737,35 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
             CERR_CSTR(DINITCTL_APPNAME ": service already enabled.\n");
             result = EXIT_FAILURE;
         }
-        else {
-            if (socknum >= 0
-                    && send_dependency_cmd(socknum, &dinit_conn->buffer,
-                            dinit_conn->protocol_version, true, from_handle, to_handle,
-                            &have_status, &to_current, &to_target) != 0) {
-                result = EXIT_FAILURE;
+        else if (symlink(target, link_path) != 0) {
+            /* Do the file system side first: if it fails nothing has been changed anywhere, and
+             * no service has been started on behalf of an enable that did not happen. */
+            CERR_CSTR(DINITCTL_APPNAME ": could not create symlink at ");
+            CERR(link_path);
+            CERR_CSTR(": ");
+            CERR_CSTR(strerror(errno));
+            CERR_CSTR("\n");
+            result = EXIT_FAILURE;
+        }
+        else if (socknum >= 0
+                && send_dependency_cmd(socknum, &dinit_conn->buffer,
+                        dinit_conn->protocol_version, true, from_handle, to_handle,
+                        &have_status, &to_current, &to_target) != 0) {
+            /* The daemon refused (circular dependency / wrong state). Take the entry back:
+             * leaving it would describe a dependency the daemon rejected, and it would be picked
+             * up again at the next start. */
+            if (unlink(link_path) != 0) {
+                CERR_CSTR(DINITCTL_APPNAME ": note: the dependency entry could not be removed "
+                        "again; the next start will still enable this service.\n");
             }
-            else if (symlink(target, link_path) != 0) {
-                CERR_CSTR(DINITCTL_APPNAME ": could not create symlink at ");
-                CERR(link_path);
-                CERR_CSTR(": ");
-                CERR_CSTR(strerror(errno));
-                CERR_CSTR("\n");
-                /* Do not leave the daemon holding a dependency the file system does not show. */
-                if (socknum >= 0) {
-                    bool unused_status = false;
-                    service_state_t unused_cur = SS_STOPPED, unused_tgt = SS_STOPPED;
-                    send_dependency_cmd(socknum, &dinit_conn->buffer,
-                            dinit_conn->protocol_version, false, from_handle, to_handle,
-                            &unused_status, &unused_cur, &unused_tgt);
-                }
-                result = EXIT_FAILURE;
-            }
-            else if (verbose) {
-                COUT_CSTR("Service '");
-                COUT(to);
-                COUT_CSTR("' enabled (dependency of '");
-                COUT(from);
-                COUT_CSTR("').\n");
-            }
+            result = EXIT_FAILURE;
+        }
+        else if (verbose) {
+            COUT_CSTR("Service '");
+            COUT(to);
+            COUT_CSTR("' enabled (dependency of '");
+            COUT(from);
+            COUT_CSTR("').\n");
         }
     }
     else if (result == EXIT_SUCCESS) {
@@ -2774,18 +2773,27 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
             CERR_CSTR(DINITCTL_APPNAME ": service not currently enabled\n");
             result = EXIT_FAILURE;
         }
-        else if (socknum >= 0
-                && send_dependency_cmd(socknum, &dinit_conn->buffer,
-                        dinit_conn->protocol_version, false, from_handle, to_handle,
-                        &have_status, &to_current, &to_target) != 0) {
-            result = EXIT_FAILURE;
-        }
         else if (unlink(link_path) != 0) {
+            /* Same order as enable: the file system side first, so a failure here leaves the
+             * runtime graph and the disk in agreement (nothing changed). */
             CERR_CSTR(DINITCTL_APPNAME ": could not remove dependency link ");
             CERR(link_path);
             CERR_CSTR(": ");
             CERR_CSTR(strerror(errno));
             CERR_CSTR("\n");
+            result = EXIT_FAILURE;
+        }
+        else if (socknum >= 0
+                && send_dependency_cmd(socknum, &dinit_conn->buffer,
+                        dinit_conn->protocol_version, false, from_handle, to_handle,
+                        &have_status, &to_current, &to_target) != 0) {
+            /* Put the entry back, otherwise the daemon has forgotten a dependency that the next
+             * start will still create. */
+            if (symlink(target, link_path) != 0) {
+                CERR_CSTR(DINITCTL_APPNAME ": note: the service is disabled at runtime, but the "
+                        "dependency entry could not be restored; the next start will still "
+                        "enable it.\n");
+            }
             result = EXIT_FAILURE;
         }
         else if (verbose) {

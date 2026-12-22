@@ -184,6 +184,24 @@ disagreed with), and the remaining known differences.
   none either; offline mode always reads `$DINIT_CS_ENV` / the environment
   file), and a holder given as `name@arg` is refused instead of being looked up.
   `tests/dinitctl-enable-tests.sh` pins all of it.
+- **`dinitctl enable/disable` moves the file system side first, and rolls it back
+  if the daemon refuses.** Upstream tells the daemon first: if the link then
+  cannot be written (or removed), it leaves the two halves disagreeing and adds a
+  note ("service was enabled for now; persistent enable failed"). Here the link
+  is written/removed first, so a permission or disk error happens before the
+  daemon is touched - nothing changes at all - and if the daemon rejects the
+  change afterwards the link is put back, with the reason printed. Either way a
+  failed command leaves the running graph and the disk describing the same thing.
+  `disable-fs-failure` / `enable-fs-failure` in `tests/dinitctl-enable-tests.sh`
+  make the directory unwritable and assert both halves.
+- **`dinitctl enable/disable` waits for the outcome.** When enabling, the command
+  returns only once the service has started (non-zero exit if it fails); when
+  disabling, it waits for the stop, or says
+  "disabled service is not stopping; it may have other dependents" when the
+  service is still needed. The status is the one carried by the v7 command reply
+  (`CP_CMD_ENABLE_SERVICE_V7` / `CP_CMD_REM_DEP_V7`); talking to an older daemon
+  falls back to a separate status query, which is racy - that race is the reason
+  v7 exists. `DINITCTL_CP_VERSION_MAX` (test-only) forces the older path.
 
 ## Scope
 

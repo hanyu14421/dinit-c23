@@ -41,10 +41,8 @@ static const uint16_t min_compat_version = 1;
 static const uint16_t cp_version = DINIT_CP_VERSION;
 
 /* Status buffer sizes matching the original protocol. */
-#define SIZEOF_INT_PIDT_UNION ((sizeof(pid_t) > sizeof(int)) ? sizeof(pid_t) : sizeof(int))
-#define STATUS_BUFFER_SIZE    (6 + SIZEOF_INT_PIDT_UNION)
-#define STATUS_BUFFER5_SIZE   (6 + 2 * sizeof(int))
-#define STATUS_BUFFER6_SIZE   (6 + 2 * sizeof(int) + sizeof(struct timespec))
+/* STATUS_BUFFER_SIZE / 5 / 6 now live in control.h: the client reads these layouts off the
+ * socket, so the daemon and dinitctl must not be able to disagree about them. */
 
 /* We reserve handle 0 to mean "no handle" in this implementation. */
 #define BAD_SERVICE_HANDLE ((dinit_handle_t)0)

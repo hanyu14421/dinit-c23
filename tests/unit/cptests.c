@@ -65,10 +65,9 @@ static const char *current_case = "";
     } \
 } while (0)
 
-/* Size of the status buffer carried by an event/status packet:
- * 6 fixed bytes + a union of {int, pid_t} (4 on Linux). */
-#define STATUS_BUFFER_SIZE  (6 + ((sizeof(pid_t) > sizeof(int)) ? sizeof(pid_t) : sizeof(int)))
-#define STATUS_BUFFER5_SIZE (6 + 2 * sizeof(int))
+/* Size of the status buffer carried by an event/status packet. These come from control.h, the
+ * same definitions the daemon and dinitctl compile against: the test's whole point is that the
+ * bytes on the wire match what the client is told to expect. */
 
 /* Event packet size: type(1) + length(1) + handle + event(1) + status buffer. */
 #define EVENT_PKT_SIZE  (3 + sizeof(dinit_handle_t) + STATUS_BUFFER_SIZE)
@@ -1074,6 +1073,123 @@ static void cptest_enableservice(void)
     ctx_free(&c);
 }
 
+/* Protocol version 7: ENABLE_SERVICE_V7 / REM_DEP_V7 answer with the target service's status in
+ * the same packet, so a client does not have to ask again (and cannot sample a state that has
+ * moved in between). The older commands keep the one-byte ACK/NAK reply. Both live in the same
+ * switch, and the only thing telling them apart on the wire is the command byte, so the reply
+ * length and the meaning of byte 1 are asserted here explicitly.
+ *
+ * Byte 1 is not decoration: it says whether the *dependency* already existed (enable) or was
+ * actually removed (disable), which is what makes the command idempotent. Nothing in the daemon
+ * reads it back, so a transposed flag would go unnoticed without this test. */
+static void cptest_enable_v7(void)
+{
+    cpt_t c;
+    ctx_init(&c);
+    service_record_t *from = add_sr(&c.sset, "v7-from");
+    service_record_t *to = add_sr(&c.sset, "v7-to");
+
+    /* 'to' is already started, 'from' stays stopped: adding the dependency must not start
+     * anything, so the reply arrives on its own and the length can be asserted exactly. */
+    service_set_start_service(&c.sset, to);
+    service_set_process_queues(&c.sset);
+
+    dinit_handle_t h_from = find_service(&c, "v7-from", SS_STOPPED, SS_STOPPED);
+    dinit_handle_t h_to = find_service(&c, "v7-to", SS_STARTED, SS_STARTED);
+    CHECK(service_record_get_state(from) == SS_STOPPED);
+    CHECK(service_record_get_state(to) == SS_STARTED);
+
+    pkt_t p;
+    rbuf_t r;
+
+    /* Enable: dependency did not exist yet. */
+    pkt_start(&p, CP_CMD_ENABLE_SERVICE_V7);
+    pkt_byte(&p, DT_WAITS_FOR);
+    pkt_handle(&p, h_from);
+    pkt_handle(&p, h_to);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 2 + STATUS_BUFFER6_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICESTATUS);
+    CHECK(r.buf[1] == 0); /* dep_exists */
+    CHECK((service_state_t)r.buf[2] == SS_STARTED); /* current state of 'to' */
+    CHECK((service_state_t)r.buf[3] == SS_STARTED); /* target state of 'to' */
+
+    /* Enable again: same reply shape, but now the dependency was already there. */
+    pkt_start(&p, CP_CMD_ENABLE_SERVICE_V7);
+    pkt_byte(&p, DT_WAITS_FOR);
+    pkt_handle(&p, h_from);
+    pkt_handle(&p, h_to);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 2 + STATUS_BUFFER6_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICESTATUS);
+    CHECK(r.buf[1] == 1); /* dep_exists */
+
+    /* Disable: removed for real. */
+    pkt_start(&p, CP_CMD_REM_DEP_V7);
+    pkt_byte(&p, DT_WAITS_FOR);
+    pkt_handle(&p, h_from);
+    pkt_handle(&p, h_to);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 2 + STATUS_BUFFER6_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICESTATUS);
+    CHECK(r.buf[1] == 1); /* did_remove */
+    CHECK((service_state_t)r.buf[2] == SS_STARTED);
+
+    /* Disable again: nothing left to remove, and the reply is still a status packet
+     * (did_remove == 0), not a NAK. */
+    pkt_start(&p, CP_CMD_REM_DEP_V7);
+    pkt_byte(&p, DT_WAITS_FOR);
+    pkt_handle(&p, h_from);
+    pkt_handle(&p, h_to);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 2 + STATUS_BUFFER6_SIZE);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_SERVICESTATUS);
+    CHECK(r.buf[1] == 0); /* did_remove */
+
+    /* The pre-v7 commands are still served on the same connection, and their reply stays one
+     * byte: a client that negotiated v6 must not be handed a status buffer it will not read. */
+    pkt_start(&p, CP_CMD_ENABLESERVICE);
+    pkt_byte(&p, DT_WAITS_FOR);
+    pkt_handle(&p, h_from);
+    pkt_handle(&p, h_to);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+
+    pkt_start(&p, CP_CMD_REM_DEP);
+    pkt_byte(&p, DT_WAITS_FOR);
+    pkt_handle(&p, h_from);
+    pkt_handle(&p, h_to);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_ACK);
+
+    /* And removing what is not there is a NAK for the old command, unlike the v7 reply above. */
+    pkt_start(&p, CP_CMD_REM_DEP);
+    pkt_byte(&p, DT_WAITS_FOR);
+    pkt_handle(&p, h_from);
+    pkt_handle(&p, h_to);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    collect(&c, &r);
+    CHECK(r.len == 1);
+    CHECK(r.buf[0] == (unsigned char)CP_RPLY_NAK);
+
+    ctx_free(&c);
+}
+
 static void cptest_restart(void)
 {
     cpt_t c;
@@ -1705,6 +1821,7 @@ int main(void)
     RUN_TEST(cptest_addrmdeps);
     RUN_TEST(cptest_dep_depth_limit);
     RUN_TEST(cptest_enableservice);
+    RUN_TEST(cptest_enable_v7);
     RUN_TEST(cptest_restart);
     RUN_TEST(cptest_wake);
     RUN_TEST(cptest_servicestatus);

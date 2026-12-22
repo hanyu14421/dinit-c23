@@ -1296,6 +1296,48 @@ static void case_reload_fd_census(void)
 
 /* A reload that changes 'before'/'after' must replace the link, not add a second one. The
  * ordering graph is not visible from dinitctl, so it is asserted directly here. */
+/* A description whose '@include' cannot be opened must not load. It used to: the failure was
+ * logged and the parse carried on, so every setting the included file would have supplied was
+ * silently absent (a service with no command, or no dependency, "loaded" fine). The '@include-opt'
+ * form exists so that an optional fragment may be missing -- but only for ENOENT, not for a file
+ * that is there and unreadable.
+ *
+ * These cases go through the record loader (not the dinitctl path), so they cover what happens
+ * at boot and at reload, which is where a half-read description would actually run. */
+static void case_include_failure(void)
+{
+    current_case = "include-failure";
+
+    /* Missing include: no record, and the failure is counted. */
+    write_service("incf-a", "type = process\n@include incf-missing\ncommand = /bin/true\n");
+    CHECK(load("incf-a") == NULL);
+    CHECK(load_service_description_errors() != 0);
+
+    /* The same with '@include-opt': a missing optional fragment is fine. */
+    load_reset_report_state();
+    write_service("incf-b", "type = process\n@include-opt incf-missing\ncommand = /bin/true\n");
+    CHECK(load("incf-b") != NULL);
+    CHECK(load_service_description_errors() == 0);
+
+    /* '@include-opt' pointing at something that exists but cannot be read is still a failure:
+     * "optional" is about absence, not about pretending the directives were not there. */
+    load_reset_report_state();
+    write_service("incf-c", "type = process\n@include-opt incf-dir\ncommand = /bin/true\n");
+    char subdir[1024];
+    snprintf(subdir, sizeof(subdir), "%s/incf-dir", svc_dir);
+    mkdir(subdir, 0755);
+    CHECK(load("incf-c") == NULL);
+    CHECK(load_service_description_errors() != 0);
+
+    /* And a readable include still works: the fix must not turn into "includes never load". */
+    load_reset_report_state();
+    write_service("incf-frag", "command = /bin/true\n");
+    write_service("incf-d", "type = process\n@include incf-frag\n");
+    service_record_t *d = load("incf-d");
+    CHECK(d != NULL);
+    CHECK(load_service_description_errors() == 0);
+}
+
 static void case_ordering_reload(void)
 {
     current_case = "ordering-reload";
@@ -1440,6 +1482,7 @@ int main(void)
     case_path_env_subst();
     case_dir_env_subst();
     case_reload_fd_census();
+    case_include_failure();
     case_ordering_reload();
 
     /* Release the loaded service set so that an ASan run reports leaks in the loader rather than

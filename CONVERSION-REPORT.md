@@ -1505,6 +1505,86 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     `proc_term_restart6` 和 `cptests` 的 `cptest_sendsignal` 开始随机"启动被拒绝"。教训是这类
     "位字段式"新增必须在 init 里显式清零，`-Werror` 不会替你发现。
 
+151. **第 19 轮：把上游 6 个"修过的 bug"逐条对着我们的实现核了一遍**，结论是 0 个继承。
+    记在这里是因为"没中"也是一个结论，而且其中三项值得留证据：
+    - `f719305`（= 上游 HEAD，`dinitctl` offline enable/disable 带 `service@arg` 时缓冲区越界）：
+      上游根因是把一个**长度算错**的 `string_view` 传给 `combine_paths()`。我们的
+      `locate_service_desc()` 先按 `strchr(name,'@')` 把参数从名字里剥掉（带 `n >= sizeof(base_name)`
+      检查），再 `snprintf` 到定长缓冲并查返回值，C 里不存在"临时视图寿命"这类问题。实测
+      `--offline enable 'svc1@hello'` → `disable 'svc1@hello'` 往返正常，链接名带参数、链接目标
+      指向不带参数的描述文件。
+    - `a11fb5ce`（LOADSERVICE 名字长度溢出）：`issue_load_service()` 里名字长度先落 `size_t`、
+      查 `> UINT16_MAX`，再窄化成 `srvname_len_t` 参与 `malloc` 长度计算。结构上就是修好之后的形态。
+    - `4f3a4f6c`（`bad_conn_close` 后仍继续 `process_packet()`）：`control_conn_data_ready()`
+      的循环条件本身带 `!conn->bad_conn_close`，`process_packet()` 之后还二次检查。比上游多一层
+      OOM 处理（`oom_close` / `oom_replied`）。
+    - `9944d48b`（enable/disable 读描述时缺预加载变量展开，Fixes #555）：我们走的是**真加载器**
+      （`load_service_for_enable()` → `process_service_file()`），变量替换与 `@include` 都由它做。
+      实测 `waits-for.d = $WFDIR` 在 `WFDIR=wfvar` 下把链接建到 `wfvar/`，而不是建一个名叫
+      `$WFDIR` 的目录。
+    - `7306910a`（`service_load_exc` 异常要接住，不能让它终止 dinitctl）：C 里没有异常，同一条
+      路径是返回码。补了断言：语法错误、未知设置名、`restart = nonsense`、`@include` 缺失这四类
+      描述都必须让 `dinitctl` 以 1..127 的状态退出（≥128 意味着被信号打死，139 就是段错误），
+      且不留下半份依赖链接。
+    - `d7d843bd`（enable 时的状态竞态，协议 v7）：**这一项我们确实是"实现了但没测"**，见 154。
+      顺带纠正上一轮的一个误判：我曾以为"上游客户端 disable 一律发旧 `REM_DEP`、只有我们发
+      `REM_DEP_V7`"，实际上游 `dinitctl.cc` 的 enable 与 disable 两个分支都是
+      `proto_version >= 7 ? *_V7 : 老命令`，`need_status_query = proto_version < 7`。也就是说
+      disable 也拿状态回复是**上游自己的设计**，不是我们的偏离——差一点就把"与上游一致"写成
+      "我们故意偏离"，这类结论只能逐行读上游代码，不能靠印象。
+
+152. **`@include` 打不开时，半份描述被当成完整描述加载**（第 19 轮新发现，已修）。这是本轮唯一
+    挖到的真缺陷，而且不是从上游继承的，是我们自己的 17 轮那批"读描述失败要能区分"的漏网之鱼：
+    `process_service_file()` 里 `@include` 分支在 `open_with_dir()` 失败时只打一行
+    `log_fmt_unknown(DLOG_ERROR, ...)` 就继续往下读——`report_parse_error()`（唯一会让
+    `load_description_errors` 增长、从而让调用方知道"这次加载不算成功"的地方）没被调用。后果不是
+    "少一行日志"，而是：include 文件里的 `command`、`depends-on`、`waits-for.d` **全部当作不存在**，
+    服务照常"加载成功"并按缺胳膊少腿的配置运行。对照上游：`@include` 打开失败直接
+    `throw service_load_exc`，`dinitctl enable` 退出 1 且不碰文件系统；我们修前退出 0 且写了链接。
+    修法是让这两个失败分支都走 `report_parse_error()`（`@include-opt` 仍然只对 ENOENT 静默，
+    那是这个形式存在的理由；但"文件在、读不了"在 `@include-opt` 下同样是失败）。
+    验证：`dinitctl --offline enable` 现在打印
+    `missing/inc: cannot open: No such file or directory` 并退出 1、不留链接；daemon 启动时
+    同样报 `Error in service description for 'boot'`。回归测试落在两侧：`load-tests` 的
+    `case_include_failure`（记录层面，含 `@include-opt` 的三种情形与"可读的 include 仍要能加载"）、
+    `dinitctl-enable-tests.sh` 的 `case_loader_error_no_crash`。变异验证：把 `report_parse_error`
+    换回 `log_fmt_unknown`，`load-tests` 立刻在 `load("incf-a") == NULL` 上红。
+
+153. **状态缓冲大小原来在三处各写一遍**（`control.c`、`dinitctl.c`、`cptests.c`）。这三个数字是
+    协议的一部分——客户端按它决定读多少字节——却各自由不同的人手写同样的表达式，改一处而忘另一处
+    就是"客户端读串了包"。移到 `control/control.h`（连同 `SIZEOF_INT_PIDT_UNION`），daemon、
+    `dinitctl`、单测都 include 同一个定义。这也是 154 能成立的前提：测试终于可以断言
+    "回复长度 == `2 + STATUS_BUFFER6_SIZE`"，而不是自己再猜一遍这个数。
+
+154. **协议 v7 的 enable/disable 回复有了专项测试**（`cptests` 新增 `cptest_enable_v7`）。之前
+    `ENABLE_SERVICE_V7` / `REM_DEP_V7` 只有服务端代码、没有一条断言，评审也点了这一项。现在钉住：
+    - 回复是 `CP_RPLY_SERVICESTATUS` + `STATUS_BUFFER6_SIZE`，不是单字节 ACK；
+    - 第 2 字节是 `dep_exists`（enable 时"依赖本来就在"）与 `did_remove`（disable 时"真的删掉了"）
+      ——daemon 自己从不读回这个字节，写反了没有任何别的地方会发现；
+    - 第 3、4 字节是目标服务的 current / target 状态；
+    - 同一条连接上，老命令 `ENABLESERVICE` / `REM_DEP` 仍然只回一个字节（`REM_DEP` 在依赖不存在时
+      回 NAK，而 v7 回状态包 + `did_remove == 0`——这两种"失败"在线上长得完全不同，客户端按版本
+      分派，写错就是读串包）。
+    变异验证：把 `pkt[1] = dep_exists ? 1 : 0` 翻成 `!dep_exists`，两条断言立刻红。
+    逐字节对照上游 `control.cc` 的同一段（`pkt_buf[1] = char(dep_exists)`、
+    `pkt_buf[1] = char(did_remove)`），布局与语义一致。
+
+155. **测试脚本的 `HERE` 是相对路径，同一条用例换个调用方式就假红**。`dinitctl-enable-tests.sh` 用
+    `HERE=$(dirname "$0")` 拼出 `$ROOT`，再把 `$ROOT` 塞进服务描述里让服务进程写文件。meson 传的是
+    绝对脚本路径，所以 `meson test` 一直是通过的；手工 `bash tests/dinitctl-enable-tests.sh` 时
+    `$ROOT` 是相对路径，而服务进程的 `working_dir` 默认是**描述文件所在目录**（上游同样如此，
+    `proc-service.cc`：`working_dir_c = service_dsc_dir`），相对路径就落到了另一个目录，于是
+    `inst-name` 这条用例稳定报"参数没被替换"。这类假红比漏测更费时间（会让人去查 `$1` 的替换逻辑）。
+    改成 `HERE=$(cd "$(dirname "$0")" && pwd)`，从此与调用方式无关。
+
+156. **删掉两个编译得到但永远不可达的 stub，以及它们上面那句已经变成假话的注释**。
+    `find_service_desc()`（恒返回 ENOENT）与 `get_enable_via()`（恒返回 NULL）在
+    `load_service_for_enable()` 落地之后就没有调用者了，只挂着 `__attribute__((unused))`；紧挨着
+    它们还留着 `TODO: full service-loader integration not yet converted; stubbed`，而这句话描述的
+    是**它们存在之前**的状态。留着的结果是可读性上的实际损害：读代码的人（以及评审）会得出
+    "enable/disable 的加载器集成只做了一半"的结论。删掉，并在原位留一段说明它们为什么被删、
+    `@meta enable-via` 现在由 `enable_meta_cb()` 读。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1546,6 +1626,14 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
 - **未检查分配结果的剩余部分**：12 处 `load_first_error = strdup(...)` 只丢诊断文本（加载本来就失败），
   不改；工具侧已改为报错退出（第 149 条）。若将来 `dinit-check` 需要"尽量出报告"，这些就要改成
   "带 OOM 标记的可用报告"。
+- **协议 v7 的 enable/disable 没有 OOM 注入**：`cptest_enable_v7`（第 154 条）只覆盖正常布局与
+  `dep_exists` / `did_remove` 语义；v7 分支在 `queue_packet_copy()` 失败时走 `oom_close`，那条路径
+  仍只有代码可读、没有注入器（`cptests` 的层是逐字节协议测试，注入分配失败还要重跑整个连接状态机）。
+- **`@include` 失败的两侧覆盖是"打开失败"，不是"权限失败"**：`case_include_failure` 用不存在的文件
+  （ENOENT）与一个目录（EISDIR）触发；真正的 `EACCES`（文件在、读权限不足）没有单独构造——本机以
+  非 root 跑测试，构造不可读文件需要 `chmod 000`，而 `chmod 000` 在容器里对 root 无效。逻辑上两者
+  走同一个 `fds.file_fd < 0` / `dio_istream_init_fd` 失败分支，但这属于"同一条代码路径、不同 errno"，
+  记下来免得当成已覆盖。
 - ~~两个互不依赖的服务在 shutdown 时的停止顺序~~ **已确认无差异**：此前记录的 `p1` → `boot`
   是在 `p1` 依赖 `boot` 的场景下观察到的（依赖决定顺序），把它推广到"平级服务"是误判。
   平级场景下两侧都是按记录顺序停（`boot` → `p1`），三轮重复一致；该场景现已固定在

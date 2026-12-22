@@ -11,8 +11,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <limits.h>
+#include <time.h>
 
 #include <unistd.h>
+#include <sys/types.h>
 
 #include <daemon/dinit.h>
 #include <core/event-loop.h>
@@ -30,6 +32,16 @@ extern "C" {
 
 /* Output buffer high-water mark. */
 #define OUTBUF_LIMIT 16384
+
+/* Sizes of the service status buffers. These are protocol constants: they are part of what a
+ * client reads off the socket, not an internal detail of the daemon. dinitctl used to carry its
+ * own copies of the same three expressions, so a change here would have silently desynchronised
+ * the two sides (and the unit tests could not assert the reply length at all). Both now include
+ * this header. */
+#define SIZEOF_INT_PIDT_UNION ((sizeof(pid_t) > sizeof(int)) ? sizeof(pid_t) : sizeof(int))
+#define STATUS_BUFFER_SIZE    (6 + SIZEOF_INT_PIDT_UNION)
+#define STATUS_BUFFER5_SIZE   (6 + 2 * sizeof(int))
+#define STATUS_BUFFER6_SIZE   (6 + 2 * sizeof(int) + sizeof(struct timespec))
 
 struct service_record;
 struct service_set;

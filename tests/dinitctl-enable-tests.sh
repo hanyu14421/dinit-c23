@@ -16,7 +16,13 @@
 
 set -u
 
-HERE=$(dirname "$0")
+# Absolute: the cases run service processes, which inherit working_dir = the description
+# directory, but some of them also write files (and compare paths) relative to $ROOT. With a
+# relative $HERE ("sh tests/...") those paths resolve against a different directory than the one
+# the case checks, so the same suite passes when meson runs it (meson passes an absolute script
+# path) and fails when it is run by hand. Anchoring HERE once makes the suite independent of how
+# it was invoked.
+HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT="$HERE/dinitctl-out"
 NEW=${DINIT_NEW:-$HERE/../meson-glibc}
 REF=${DINIT_REF:-}
@@ -574,6 +580,152 @@ case_online_instance_name() {
     ok inst-name
 }
 
+# ---------------------------------------------------------------------------
+# A description the loader rejects must end dinitctl with an error status, not with a signal:
+# enable/disable parse the description in-process, so anything the loader can throw at it (bad
+# setting name, unknown type, missing type, unreadable @include) is reached from the command
+# line. Upstream had to wrap that path in a try/catch (7306910a); here it is a return code, and
+# the property to keep is that a failed parse exits cleanly (rc in 1..127 -- a signal shows up as
+# 128+n, and a crash in particular as 139).
+# ---------------------------------------------------------------------------
+case_loader_error_no_crash() {
+    local d="$ROOT/badparse" rc out variant
+    for variant in 'type = nonsense' 'frobnicate = 1' '= 1' 'restart = nonsense' '@include missing/inc'; do
+        rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+        printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+        printf '%s\n' "$variant" > "$d/svc/foo"
+        out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
+        if [ $rc -eq 0 ]; then
+            bad loader-error-no-crash "'$variant' was accepted: $out"; return
+        fi
+        if [ $rc -ge 128 ]; then
+            bad loader-error-no-crash "'$variant' terminated dinitctl with status $rc: $out"; return
+        fi
+        if [ -n "$(ls -A "$d/svc/wf.d" 2>/dev/null)" ]; then
+            bad loader-error-no-crash "'$variant': a dependency entry was written"; return
+        fi
+    done
+    ok loader-error-no-crash
+}
+
+# ---------------------------------------------------------------------------
+# waits-for.d comes from the description and may be a variable reference, like any other
+# setting. Upstream had to add a pre-load substitution pass for exactly this case (Fixes #555):
+# without it "waits-for.d = $WFDIR" was used literally and the link landed in a directory named
+# "$WFDIR". This reads the description through the loader, so the value must be substituted.
+# ---------------------------------------------------------------------------
+case_waits_for_d_var() {
+    local d="$ROOT/wfvar" rc
+    rm -rf "$d"; mkdir -p "$d/svc/wfvar"
+    printf 'type = internal\nwaits-for.d = $WFDIR\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
+
+    WFDIR=wfvar "$NEW/dinitctl" -d "$d/svc" --offline enable foo > /dev/null 2>&1; rc=$?
+    if [ $rc -ne 0 ]; then bad waits-for-d-var "enable exited $rc"; return; fi
+    if [ ! -L "$d/svc/wfvar/foo" ]; then
+        bad waits-for-d-var "no entry in the substituted directory (waits-for.d = \$WFDIR)"; return
+    fi
+    if [ -e "$d/svc/\$WFDIR" ]; then
+        bad waits-for-d-var "the literal '\$WFDIR' was used as a directory name"; return
+    fi
+    ok waits-for-d-var
+}
+
+# ---------------------------------------------------------------------------
+# A service that cannot execute is a failed start, and enable has to say so: v7 returns the
+# target state with the command reply, and the client then waits for it. Reporting success here
+# would make a broken dependency look enabled (the same "sampled too early" failure the v7
+# status reply exists to avoid).
+# ---------------------------------------------------------------------------
+case_online_enable_failed_start() {
+    local d="$ROOT/badstart" rc
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /nonexistent-dinit-test-cmd\n' > "$d/svc/miss"
+    start_daemon "$d" "$NEW" || { bad enable-failed-start "daemon did not come up"; return; }
+
+    "$NEW/dinitctl" -p "$d/sock" -d "$d/svc" enable miss > /dev/null 2>&1; rc=$?
+    stop_daemon "$d" "$NEW"
+    if [ $rc -eq 0 ]; then
+        bad enable-failed-start "enable of a service that cannot exec exited 0"; return
+    fi
+    # The file side must still have happened: the enable is not rolled back, it is reported.
+    if [ ! -L "$d/svc/wf.d/miss" ]; then
+        bad enable-failed-start "the dependency entry was not written"; return
+    fi
+    ok enable-failed-start
+}
+
+# ---------------------------------------------------------------------------
+# enable/disable with "svc@arg", both directions. The argument is part of the entry name (it is
+# what distinguishes two instances) but never part of the description file name -- getting that
+# backwards is what the upstream buffer-overrun fix (f719305) was about. The round trip also
+# checks that a plain name does not disturb an argumented entry: "svc1" and "svc1@hello" are
+# different dependencies.
+# ---------------------------------------------------------------------------
+case_service_arg_roundtrip() {
+    local d="$ROOT/argrt" rc
+    make_dirs "$d"
+
+    "$NEW/dinitctl" -d "$d/svc" --offline enable 'svc1@hello' > /dev/null 2>&1 || {
+        bad service-arg-roundtrip "enable svc1@hello failed"; return; }
+    "$NEW/dinitctl" -d "$d/svc" --offline disable 'svc1' > /dev/null 2>&1
+    if [ ! -L "$d/svc/wf.d/svc1@hello" ]; then
+        bad service-arg-roundtrip "disabling 'svc1' removed the 'svc1@hello' entry"; return
+    fi
+
+    "$NEW/dinitctl" -d "$d/svc" --offline disable 'svc1@hello' > /dev/null 2>&1; rc=$?
+    if [ $rc -ne 0 ]; then bad service-arg-roundtrip "disable svc1@hello exited $rc"; return; fi
+    if [ -e "$d/svc/wf.d/svc1@hello" ] || [ -L "$d/svc/wf.d/svc1@hello" ]; then
+        bad service-arg-roundtrip "the entry survived disable"; return
+    fi
+
+    # And enabling it again must work: disable must not have removed the description or left a
+    # half-state behind that a second enable trips over.
+    "$NEW/dinitctl" -d "$d/svc" --offline enable 'svc1@hello' > /dev/null 2>&1; rc=$?
+    if [ $rc -ne 0 ] || [ ! -L "$d/svc/wf.d/svc1@hello" ]; then
+        bad service-arg-roundtrip "re-enable after disable failed (rc=$rc)"; return
+    fi
+    ok service-arg-roundtrip
+}
+
+# ---------------------------------------------------------------------------
+# The same round trip online, where the daemon also has to create and drop the live dependency.
+# 'is-started svc1@hello' only succeeds if the v7 status reply was read correctly -- the client
+# waits for the state it was told about, without a second (racy) query.
+# ---------------------------------------------------------------------------
+case_online_service_arg() {
+    local d="$ROOT/argonline" rc
+    make_dirs "$d"
+    start_daemon "$d" "$NEW" || { bad online-service-arg "daemon did not come up"; return; }
+
+    "$NEW/dinitctl" -p "$d/sock" -d "$d/svc" enable 'svc1@hello' > /dev/null 2>&1; rc=$?
+    if [ $rc -ne 0 ]; then
+        bad online-service-arg "online enable svc1@hello exited $rc"; stop_daemon "$d" "$NEW"; return
+    fi
+    if [ ! -L "$d/svc/wf.d/svc1@hello" ]; then
+        bad online-service-arg "no dependency entry"; stop_daemon "$d" "$NEW"; return
+    fi
+    "$NEW/dinitctl" -p "$d/sock" is-started 'svc1@hello' > /dev/null 2>&1; rc=$?
+    if [ $rc -ne 0 ]; then
+        bad online-service-arg "the enabled instance is not running"; stop_daemon "$d" "$NEW"; return
+    fi
+
+    "$NEW/dinitctl" -p "$d/sock" -d "$d/svc" disable 'svc1@hello' > /dev/null 2>&1; rc=$?
+    if [ $rc -ne 0 ]; then
+        bad online-service-arg "online disable svc1@hello exited $rc"; stop_daemon "$d" "$NEW"; return
+    fi
+    if [ -L "$d/svc/wf.d/svc1@hello" ]; then
+        bad online-service-arg "the dependency entry survived disable"; stop_daemon "$d" "$NEW"; return
+    fi
+    "$NEW/dinitctl" -p "$d/sock" is-started 'svc1@hello' > /dev/null 2>&1 && {
+        bad online-service-arg "the instance is still running after disable"
+        stop_daemon "$d" "$NEW"; return
+    }
+    stop_daemon "$d" "$NEW"
+    ok online-service-arg
+}
+
 case_ref_parity() {
     [ -n "$REF" ] || return 0
     local d="$ROOT/parity"
@@ -613,6 +765,11 @@ case_disable_fs_failure
 case_enable_fs_failure
 case_online_uses_daemon_dir
 case_online_instance_name
+case_loader_error_no_crash
+case_waits_for_d_var
+case_online_enable_failed_start
+case_service_arg_roundtrip
+case_online_service_arg
 case_ref_parity
 
 echo "----"

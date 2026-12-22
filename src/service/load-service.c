@@ -1238,8 +1238,16 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                     if (fds.file_fd < 0) {
                         int err = -fds.file_fd;
                         if (!is_include_opt || err != ENOENT) {
-                            log_fmt_unknown(DLOG_ERROR, "Service '%s': %s: cannot open: %s",
-                                    name, include_name, strerror(err));
+                            /* This used to be a log line and nothing else, so a description whose
+                             * '@include' could not be opened was loaded as if the directive were
+                             * not there: every setting the included file would have supplied
+                             * (command, depends-on, waits-for.d, ...) was simply missing, and the
+                             * service started half-configured with only a log message to show for
+                             * it. Upstream throws and fails the load; so does this now. The
+                             * '@include-opt' form still ignores ENOENT, which is its whole point,
+                             * but a permission error or an I/O error there is still a failure. */
+                            report_parse_error(input_pos, name, "%s: cannot open: %s",
+                                    include_name, strerror(err));
                         }
                     }
                     else {
@@ -1258,6 +1266,9 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                             }
                         }
                         else {
+                            /* Same reasoning as above: the file was opened but cannot be read. */
+                            report_parse_error(input_pos, name, "%s: cannot read: %s",
+                                    include_name, strerror(errno));
                             bp_close(fds.file_fd);
                             bp_close(fds.parent_fd);
                         }

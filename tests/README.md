@@ -89,7 +89,7 @@ meson test -C meson-glibc load-tests          # 262 checks（上游 loadtests.cc
 
 ```bash
 meson compile -C meson-glibc cptests && ./meson-glibc/cptests
-# 508 checks, 0 failures（25 个用例）
+# 1220 checks, 0 failures（27 个用例）
 ```
 
 按上游 `src/tests/cptests/cptests.cc` 逐用例搬运。上游用 `bp_sys::allocfd()` 伪造 fd 并手工注入
@@ -105,6 +105,15 @@ meson compile -C meson-glibc cptests && ./meson-glibc/cptests
   第二条的长度字段中间。变异验证：`control.c` 里 `rbuf.length >= chklen` 改成 `>= 1`，这个用例直接挂死。
 - `cptest_instance_names`：`svc@arg` 必须走到加载器（未知服务回 `NOSERVICE`，不是 `BADREQ`），
   尾部 `@`（空参数）同样放行；而 `t/e`、`..`、`.hidden`、`@inst`、`with space` 必须回 `BADREQ` 并断连。
+- `cptest_enable_v7`：协议 v7 的 `ENABLE_SERVICE_V7` / `REM_DEP_V7` 必须回
+  `CP_RPLY_SERVICESTATUS` + `STATUS_BUFFER6_SIZE`，**不是**单字节 ACK；第 2 字节是
+  `dep_exists`（enable："依赖本来就在"）/ `did_remove`（disable："真的删掉了"）——daemon 从不读回
+  这个字节，写反了别处发现不了；第 3、4 字节是目标的 current / target 状态。同一连接上老命令
+  `ENABLESERVICE` / `REM_DEP` 仍只回一个字节（`REM_DEP` 删不掉时回 NAK，而 v7 回状态包 +
+  `did_remove == 0`，两种"失败"在线上长得完全不同）。变异验证：`pkt[1] = dep_exists ? 1 : 0`
+  翻成 `!dep_exists`，两条断言立刻红。
+  这条用例能断言长度，靠的是把 `STATUS_BUFFER_SIZE/5/6` 从三处（`control.c`、`dinitctl.c`、
+  测试自己）统一到 `control/control.h`：协议常量写三遍，改一处忘两处就等于让客户端读串包。
 
 注意：`control_conn_cb()` 在需要关闭连接时会 `control_conn_free(conn)`，测试若把 conn 当作稳定的
 句柄继续使用就会 UAF；所以本套测试不用 `control_conn_cb()` 驱动，直接调 `control_conn_data_ready()`。
@@ -171,7 +180,7 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
 
 `dinitctl-enable-tests.sh` 覆盖 `enable`/`disable` 这两条**既动文件系统又必须跟守护进程说话**的
 路径：`waits-for.d` 里的链接决定下一次启动读什么，活着的 `service_record` 决定现在有没有这条依赖，
-少任何一半都会出现"命令成功、行为没变"。15 个用例：
+少任何一半都会出现"命令成功、行为没变"。20 个用例：
 
 - `online-propagates`：`boot` 已启动时在线 enable `foo`，再 `start boot`，`foo` 必须真的起来
   （把在线分支禁用后此例失败，其余通过）。
@@ -209,11 +218,29 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
   "另一个服务"（找不到），并且被启动的进程真的收到了 `$1`（描述文件把参数写进 `seen.txt`，
   要求内容恰为 `hello`，所以"参数被静默丢掉"过不了关）。
 - `parity`：与上游比 `enable`/`disable`/`@arg` 的退出码（需要 `DINIT_REF`）。
+- `loader-error-no-crash`：语法错误（`type = nonsense`）、未知设置名、`restart = nonsense`、
+  `@include` 指向不存在的文件——四类坏描述都必须以 1..127 退出（≥128 是被信号打死，139 即段错误）
+  且不留下半份依赖链接。上游对应的是一条 `service_load_exc` 的 try/catch（`7306910a`）；
+  这里没有异常，要守的就是"失败的解析干净地退出"。
+- `waits-for-d-var`：`waits-for.d = $WFDIR` 必须展开后再建链接（`WFDIR=wfvar` 时落在 `wfvar/`），
+  并且**不能**出现一个名叫 `$WFDIR` 的目录。上游为此单独加过一遍预加载替换（`9944d48b`，Fixes #555）。
+- `enable-failed-start`：`command` 指向不存在的程序时，enable 必须非 0 退出（不能因为"命令发出去了"
+  就报成功），但链接照留——enable 不回滚，它报错。v7 把目标状态跟命令回包一起带回来，正是为了这个
+  判断不落在竞态窗口里。
+- `service-arg-roundtrip`：`svc1@hello` 的 enable → disable → 再 enable 全程走通；中间插一条
+  `disable svc1`（无参数），**不能**动 `svc1@hello` 那条——它们不是同一条依赖。
+- `online-service-arg`：同一往返放在在线模式下，`is-started svc1@hello` 只有把 v7 状态回包读对了
+  才会成功（客户端按回包里的 target 状态去等，不另发状态查询）；disable 之后服务必须真的不在了。
 
 ```bash
 DINIT_NEW=/path/to/build bash tests/dinitctl-enable-tests.sh
 meson test -C build dinitctl-enable-tests
 ```
+
+脚本开头把 `HERE` 取成**绝对路径**（`cd "$(dirname "$0")" && pwd`）。这不是洁癖：`$ROOT` 会被写进
+服务描述里让服务进程写文件，而服务进程的 `working_dir` 默认是**描述文件所在目录**（上游同样如此），
+相对 `$ROOT` 于是指向另一个目录。meson 传的是绝对脚本路径，所以 `meson test` 一直绿；手工
+`bash tests/dinitctl-enable-tests.sh` 时 `inst-name` 会稳定报"参数没被替换"——查错方向完全错。
 
 之所以要单独立一套，是因为差分套件为了输出稳定都带 `--quiet`，而 `--quiet` 恰好会把
 状态行一起关掉。曾经有一个"console 级别被判了两次"的 bug 让所有 `[  OK  ]` 消失、
@@ -405,7 +432,7 @@ DINIT_BINDIR=/path/to/dinit-c23 IGR_OUTPUT_BASE=/tmp/igr-out ./igr-runner reload
 再断言 `type`/`exec` 参数/依赖/各类设置字段。期望值取自上游 `src/tests/loadtests.cc`。
 
 ```bash
-meson test -C meson-glibc load-tests   # 构建 + 运行；105 项断言
+meson test -C meson-glibc load-tests   # 构建 + 运行；353 项断言
 meson compile -C meson-glibc load-tests   # 只构建，产物 meson-glibc/load-tests
 ./load-tests-bin           # 退出码 0 表示全通过
 ```
@@ -413,6 +440,12 @@ meson compile -C meson-glibc load-tests   # 只构建，产物 meson-glibc/load-
 覆盖：基本解析、`$VAR`/`${VAR}`/`${VAR:-x}`/`${VAR:+x}`/`$/` 分词/`$$`/引号/注释/`+=`/`@include`/
 `env-file`、`restart`/`stop-timeout`/`term-signal`/`nice`/`rlimit-nofile`/`socket-listen`、
 依赖类型映射、缺失服务。
+
+`case_include_failure` 单独覆盖 `@include` 的三种失败形态——它们长期是"半份描述被当成完整描述"的
+入口：`@include` 指向不存在的文件必须让加载**失败**（不是打一行日志继续读），`@include-opt` 对
+ENOENT 静默但对"文件在、读不了"仍然失败，而可读的 include 照旧工作。变异验证：把 `open_with_dir()`
+失败分支的 `report_parse_error()` 换回 `log_fmt_unknown()`，`load("incf-a") == NULL` 立刻红。
+这一条同时是 daemon 启动路径的回归——`dinitctl enable` 也走同一个加载器。
 
 ### 冒烟
 

@@ -33,6 +33,7 @@
 
 #include <mconfig.h>
 #include <control/control-cmds.h>
+#include <control/control.h>
 #include <control/control-datatypes.h>
 #include <core/cpbuffer.h>
 #include <core/dinit-util.h>
@@ -90,9 +91,8 @@ static inline bool mb_append_size(membuf_t *m, size_t v) { return mb_append_data
 static inline bool mb_append_trigger(membuf_t *m, trigger_val_t v) { return mb_append_data(m, &v, sizeof(v)); }
 
 
-#define STATUS_BUFFER_SIZE (6 + (sizeof(pid_t) > sizeof(int) ? sizeof(pid_t) : sizeof(int)))
-#define STATUS_BUFFER5_SIZE (6 + 2 * sizeof(int))
-#define STATUS_BUFFER6_SIZE (6 + 2 * sizeof(int) + sizeof(struct timespec))
+/* The status buffer sizes are protocol constants shared with the daemon; they are defined once
+ * in control/control.h (which this file includes) so the two sides cannot drift apart. */
 
 #define COUT_CSTR(x) fputs((x), stdout)
 /* Character output. In C a character literal has type int, so the _Generic
@@ -2303,38 +2303,16 @@ static const char *strip_service_arg(const char *service_name)
     return at_ptr;
 }
 
-// which it was located.
-// Parameters:
-// Returns:
-//   'service_file_path'.
-__attribute__((unused)) static struct int_pair find_service_desc(const char *svc_name, const dinit_vector_t *paths,
-        ha_string_t *service_file_path)
-{
-    (void)svc_name;
-    (void)paths;
-    ha_string_clear(service_file_path);
-    return (struct int_pair){-1, ENOENT};
-}
-
-// should be enabled "from" another particular service.
-// TODO: service loader dependency not yet converted; stubbed.
-__attribute__((unused)) static char * get_enable_via(const char *service_name, const char *sd_file_name,
-        int sd_fd, int parent_dir_fd, void *resolve_ctx)
-{
-    (void)service_name;
-    (void)sd_file_name;
-    (void)sd_fd;
-    (void)parent_dir_fd;
-    (void)resolve_ctx;
-    return NULL;
-}
-
-// exception for cancelling a service operation
-// (no longer used in C conversion)
-typedef struct service_op_cancel { } service_op_cancel_t;
-
-// Enable/disable a service.
-// TODO: full service-loader integration not yet converted; stubbed.
+/* Two functions that existed here as stubs have been removed rather than left disabled:
+ * find_service_desc() (always returned ENOENT, superseded by locate_service_desc() below) and
+ * get_enable_via() (always returned NULL; '@meta enable-via' is read by the real loader through
+ * enable_meta_cb()). They were compiled but unreachable, and the "TODO: full service-loader
+ * integration not yet converted; stubbed" comment that sat above this point had been true only
+ * before load_service_for_enable() existed -- it now reads the description with
+ * process_service_file(), follows @include, expands variables and reports errors through the
+ * loader's own hooks. Leaving a stub and a stale comment next to the real implementation is how
+ * a reader (or a reviewer) concludes the feature is half-done when it is not.
+ */
 
 /* Reading a service description for enable/disable.
  *

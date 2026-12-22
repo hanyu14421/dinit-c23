@@ -190,10 +190,58 @@ static void case_env_2(void)
     printf("PASSED\n");
 }
 
+/* environment_set_var_join() exists so that values taken from the user database (HOME, SHELL,
+ * pw_name) are not formatted into a fixed buffer: a long home directory must come out whole,
+ * not silently truncated to fit. */
+static void case_set_var_join(void)
+{
+    printf("case_set_var_join...         ");
+
+    environment_t env;
+    environment_init(&env);
+
+    /* 4000 characters: far past any fixed buffer the old implementation could have used. */
+    size_t value_len = 4000;
+    char *value = malloc(value_len + 1);
+    for (size_t i = 0; i < value_len; ++i) value[i] = 'h';
+    value[value_len] = '\0';
+
+    environment_set_var_join(&env, "HOME", value);
+
+    dinit_string_view_t v = environment_get(&env, "HOME");
+    checks_run++;
+    if (v.s == NULL) {
+        checks_failed++;
+        printf("FAIL HOME: expected a value, got undefined\n");
+    }
+    else if (v.len != 5 + value_len || memcmp(v.s, "HOME=", 5) != 0
+            || memcmp(v.s + 5, value, value_len) != 0) {
+        checks_failed++;
+        printf("FAIL HOME: value was truncated or altered (%zu bytes, expected %zu)\n",
+                (size_t)v.len, 5 + value_len);
+    }
+
+    /* The value is copied: reusing the caller's buffer must not change what the environment
+     * holds. */
+    memset(value, 'x', value_len);
+    v = environment_get(&env, "HOME");
+    checks_run++;
+    if (v.s == NULL || v.len != 5 + value_len || memcmp(v.s + 5, value, value_len) == 0) {
+        checks_failed++;
+        printf("FAIL HOME: environment still shares the caller's buffer\n");
+    }
+
+    free(value);
+    environment_free(&env);
+
+    printf("PASSED\n");
+}
+
 int main(void)
 {
     case_env_1();
     case_env_2();
+    case_set_var_join();
 
     printf("\n%d checks, %d failures\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;

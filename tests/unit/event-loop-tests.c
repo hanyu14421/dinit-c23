@@ -12,8 +12,13 @@
  *
  *  2. The signal watcher vector is compacted by swap-with-last, so a callback that removes a
  *     watcher while the loop is walking the vector moves an unvisited watcher into a slot the
- *     loop has already passed. Dispatch now scans by increasing watcher id, which removal
- *     cannot disturb.
+ *     loop has already passed. Dispatch now scans by increasing registration order (a 64-bit
+ *     sequence, not the watcher id - ids wrap), which removal cannot disturb.
+ *
+ *  3. The watcher-id counters were plain `int` incremented with `++`: once one reached INT_MAX
+ *     the increment was signed overflow, i.e. undefined behaviour. They are unsigned now and
+ *     masked to 31 bits, and an id that is still live after the counter wraps is skipped, so a
+ *     wrapped id can neither go negative nor alias an existing watcher.
  *
  * SPDX-License-Identifier: 0BSD
  */
@@ -424,6 +429,65 @@ static void case_timer_reentry(void)
     dinit_event_loop_free(loop);
 }
 
+/* ---- watcher id allocation ---- */
+
+struct taken_set {
+    int ids[8];
+    int count;
+};
+
+static bool taken_lookup(void *ctx, int id)
+{
+    struct taken_set *set = (struct taken_set *)ctx;
+    for (int i = 0; i < set->count; ++i) {
+        if (set->ids[i] == id) return true;
+    }
+    return false;
+}
+
+static void case_id_counter_wrap(void)
+{
+    /* The counter is the unsigned value 0x80000000 here, i.e. what `int_max + 1` looks like.
+     * Masking makes the next id a small positive number instead of a negative one, and the
+     * increment itself is unsigned so it cannot overflow. */
+    unsigned next = 0x7fffffffu;
+    int first = dinit_event_loop_alloc_watcher_id(&next, 0, nullptr, nullptr);
+    CHECK(first == 0x7fffffff, "id before the wrap is %d, expected 2147483647", first);
+
+    int second = dinit_event_loop_alloc_watcher_id(&next, 0, nullptr, nullptr);
+    CHECK(second == 1, "id after the wrap is %d, expected 1 (0 is never handed out)", second);
+
+    /* No negative ids, ever. */
+    unsigned near_max = 0xffffffffu;
+    for (int i = 0; i < 8; ++i) {
+        int id = dinit_event_loop_alloc_watcher_id(&near_max, 0, nullptr, nullptr);
+        CHECK(id > 0, "allocated id %d from counter 0x%x is not positive", id, near_max);
+    }
+
+    /* Ids that are still live are skipped after the wrap: with 1 and 2 live, the wrapped id 1
+     * must not be handed out again. */
+    struct taken_set set = { .ids = { 1, 2 }, .count = 2 };
+    unsigned wrapped = 0x80000000u;
+    int fresh = dinit_event_loop_alloc_watcher_id(&wrapped, 2, taken_lookup, &set);
+    CHECK(fresh == 3, "wrapped allocation returned %d, expected 3 (1 and 2 are live)", fresh);
+
+    /* The counter itself is allowed to grow past INT_MAX (it is unsigned); what must not
+     * happen is a wraparound that is not masked on use. */
+    unsigned big = 0xfffffff0u;
+    for (int i = 0; i < 32; ++i) {
+        int id = dinit_event_loop_alloc_watcher_id(&big, 0, nullptr, nullptr);
+        CHECK(id > 0, "id %d allocated from a counter past 2^31 is not positive", id);
+    }
+
+    /* An inconsistent caller (more taken ids than live watchers) is reported instead of
+     * looping forever. */
+    struct taken_set full = { .ids = { 1, 2, 3 }, .count = 3 };
+    unsigned stuck = 0x80000000u;
+    CHECK(dinit_event_loop_alloc_watcher_id(&stuck, 1, taken_lookup, &full)
+            == DINIT_WATCHER_INVALID,
+            "allocation must report exhaustion instead of spinning");
+}
+
 int main(void)
 {
     struct sigaction sa = {0};
@@ -438,6 +502,7 @@ int main(void)
     case_add_during_dispatch();
     case_repeat();
     case_timer_reentry();
+    case_id_counter_wrap();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

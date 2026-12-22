@@ -489,6 +489,19 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
     return map;
 }
 
+void environment_set_var_join(environment_t *env, const char *name, const char *value)
+{
+    size_t name_len = strlen(name);
+    size_t value_len = strlen(value);
+    char *var_and_val = malloc(name_len + 1 + value_len + 1);
+    if (var_and_val == nullptr) return;
+    memcpy(var_and_val, name, name_len);
+    var_and_val[name_len] = '=';
+    memcpy(var_and_val + name_len + 1, value, value_len + 1);
+    environment_set_var(env, var_and_val, false);
+    free(var_and_val);
+}
+
 void environment_set_var(environment_t *env, const char *var_and_val, bool notify)
 {
     const char *name_end = find_var_name_end(var_and_val);

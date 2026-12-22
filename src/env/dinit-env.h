@@ -127,6 +127,11 @@ static inline env_map_t environment_build(const environment_t *env)
 /* Set a variable (name=value string). The string is copied if necessary. */
 void environment_set_var(environment_t *env, const char *var_and_val, bool notify);
 
+/* Set 'name=value' where the value is of arbitrary length: the "name=value" string is
+ * allocated to fit instead of being formatted into a fixed buffer. Used for values that come
+ * from the user database (HOME, SHELL, ...), which have no length limit worth hard-coding. */
+void environment_set_var_join(environment_t *env, const char *name, const char *value);
+
 /* Copy every variable set in 'src' into 'dst' (used to apply a service's env-file to its
  * process environment, as upstream does with its per-service environment object). */
 void environment_merge_from(environment_t *dst, const environment_t *src);

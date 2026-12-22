@@ -93,6 +93,23 @@ else
   feat_args += '-DSUPPORT_CAPABILITIES=0'
 endif
 
+# The daemon re-executes itself for a soft reboot and execs the shutdown program by absolute
+# path, both fixed at build time (src/daemon/dinit.c: dinit_exec, shutdown_exec). Derive those
+# paths from Meson's own install layout instead of letting mconfig.h's defaults ('/usr/bin',
+# '/usr/sbin') decide them - otherwise `meson install` puts the binary where the runtime path
+# does not look for it (upstream 8fbebd2 is exactly that mismatch: dinit moved to BINDIR while
+# the soft reboot path still said SBINDIR). src/mconfig.h keeps the defaults only as a fallback
+# for builds that do not come through Meson.
+install_bindir = get_option('prefix') / get_option('bindir')
+install_sbindir = get_option('prefix') / get_option('sbindir')
+
+# Generated as a header: passing -DBINDIR="/usr/local/bin" through a shell-style argument
+# leaves the quotes in the macro body, so the string would carry literal quote characters.
+paths_conf = configuration_data()
+paths_conf.set_quoted('BINDIR', install_bindir)
+paths_conf.set_quoted('SBINDIR', install_sbindir)
+paths_header = configure_file(output : 'dinit-paths.h', configuration : paths_conf)
+
 common_args = [
   '-D_GNU_SOURCE',
   '-D_LARGEFILE_SOURCE',
@@ -101,6 +118,10 @@ common_args = [
 ] + feat_args + cap_args
 
 add_project_arguments(common_args, language : 'c')
+
+# Must come before src/mconfig.h is seen: it defines BINDIR/SBINDIR, and mconfig.h only fills in
+# defaults with #ifndef.
+add_project_arguments('-include', paths_header.full_path(), language : 'c')
 
 # The C18 compatibility shim must be force-included everywhere (it maps nullptr,
 # static_assert, alignas, ... when the compiler has no C23).
@@ -208,7 +229,7 @@ test_base_noloop = files(
 # Programs
 # ---------------------------------------------------------------------------
 dinit_exe = executable('dinit', daemon_src, include_directories : inc,
-  dependencies : cap_dep, install : true)
+  dependencies : cap_dep, install : true, install_dir : get_option('bindir'))
 dinitctl_exe = executable('dinitctl', ctl_src, include_directories : inc,
   install : true)
 dinit_check_exe = executable('dinit-check', check_src, include_directories : inc,
@@ -216,12 +237,21 @@ dinit_check_exe = executable('dinit-check', check_src, include_directories : inc
 dinit_monitor_exe = executable('dinit-monitor', monitor_src, include_directories : inc,
   install : true)
 shutdown_exe = executable('shutdown', shutdown_src, include_directories : inc,
-  install : true)
+  install : true, install_dir : get_option('sbindir'))
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 if get_option('tests')
+  # The two absolute paths baked into the daemon must match the install layout above.
+  test('install-path-tests', find_program('bash'),
+    args : [files('tests/install-path-tests.sh')],
+    env : [
+      'DINIT_BIN=' + dinit_exe.full_path(),
+      'EXPECTED_BINDIR=' + install_bindir,
+      'EXPECTED_SBINDIR=' + install_sbindir,
+    ])
+
   test_exes = {
     'load-tests' : [test_base, files('tests/unit/load-tests.c')],
     'settings-tests' : [test_base, files('tests/unit/settings-tests.c')],

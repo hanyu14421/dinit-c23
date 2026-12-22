@@ -1099,6 +1099,47 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      `online-env-expand`），全套 `meson test --no-suite long` 17 过 1 skip，`-Dwerror=true` 与
      ASan/UBSan 下同一套用例全过。
 
+110. **soft reboot 重新 exec 自己的路径与安装布局不一致**（评审对应上游 `8fbebd2`）。`dinit` 用
+     `BINDIR/dinit` 重新 exec 自己、用 `SBINDIR/shutdown` 执行关机程序，这两个宏此前只由
+     `src/mconfig.h` 的默认值决定（`/usr/bin`、`/usr/sbin`），而 `meson install` 装到
+     `<prefix>/bin`、`<prefix>/sbin`。默认前缀 `/usr/local` 下二者不同：装进去的是
+     `/usr/local/bin/dinit`，软重启找的是 `/usr/bin/dinit`。评审说的是"配置与运行时路径不一致"，
+     成立；它没说的是上游那处修复本身（BINDIR/SBINDIR 互换）也没覆盖 Meson 前缀。
+     - 修法：配置阶段用 `prefix / bindir`、`prefix / sbindir` 生成 `dinit-paths.h`
+       （`configure_file` + `-include`，抢在 `mconfig.h` 的 `#ifndef` 之前），`dinit` 显式装进
+       `bindir`、`shutdown` 显式装进 `sbindir`。踩坑：`-DBINDIR="/usr/local/bin"` 这种写法会把
+       引号留进宏体（二进制里变成带引号的字符串），所以改成生成头文件。
+     - 验证：新增 `tests/install-path-tests.sh`（meson `install-path-tests`）比对二进制内的目录
+       字符串；默认前缀与 `-Dprefix=/opt/dinit` 各测一遍，`meson install --destdir` 的落点与
+       二进制里的路径逐字一致（`/opt/dinit/bin/dinit`、`/opt/dinit/sbin/shutdown`）。
+       **未验证**：软重启真正重新 exec 的行为——本机没有 QEMU，属 PID 1 路径。
+111. **`fill_environment_userinfo()` 用 512 字节定长缓冲拼 `USER`/`HOME`/`SHELL`**（评审判"中"，
+     成立，且**是我们自己引入的**，不是上游 `bfff8c8` 那个 UID/GID 位数问题）。`pw_dir`/`pw_shell`
+     来自用户数据库，没有长度上限，`snprintf` 的返回值又没检查，超长时静默截断——`HOME` 被截断
+     会让服务拿到错的家目录，且没有任何告警。上游用 `std::string` 动态构造，不会截断。
+     - 修法：新增 `environment_set_var_join(env, name, value)`（按需分配 `name=value`），`USER`/
+       `LOGNAME`/`HOME`/`SHELL`/`UID`/`GID` 全走它；UID/GID 只在 `char[48]` 里格式化数字。
+     - 验证：`envtests` 新增 `case_set_var_join`——4000 字符的值必须整段出来（长度与内容逐字节比
+       对），且环境持有的是副本（改写调用方缓冲不影响）。评审提到的"UID/GID 数字 512 够用"
+       复核属实：uid 最大 2^32-1 只有 10 位。
+112. **watcher ID 计数器是有符号 `int` 并用 `++` 递增**（评审"另一个值得注意的边界"，成立）。
+     四个计数器（`fd_next_id`、`timer_next_id`、`child_next_id`、`signal_next_id`）到 `INT_MAX`
+     后递增是有符号溢出，属未定义行为；上一轮只解决了 epoll 标签的位宽，没管计数器本身。
+     - 修法：计数器改 `unsigned` 并用统一分配器
+       `dinit_event_loop_alloc_watcher_id()`（`*next & 0x7fffffff`，跳过 0，回绕后被占用的 ID
+       跳过，`live + 2` 次内找不到就返回 `DINIT_WATCHER_INVALID`）。**连带的真缺陷**：信号分发
+       原本用 `id_limit = signal_next_id` 做"信号到达时已注册"的上界、用 ID 递增序做遍历顺序，
+       一旦 ID 回绕，两条都会错——所以 signal entry 增加 64 位 `seq`，遍历顺序与上界都改用 `seq`
+       （ID 仍是对外句柄）。
+     - 验证：`event-loop-tests` 从 35 涨到 79 checks，新增 `case_id_counter_wrap`：从
+       `0x7fffffff` 下一个必须是 1、从 `0x80000000`/`0xffffffff` 出发 32 次全部为正、回绕后
+       跳过已占用 ID、不一致输入报 `DINIT_WATCHER_INVALID`。
+113. **capabilities 配置拼写错误（`SUPPORT_CAPABILITIES`）未继承**（复评属实）。上游配置脚本里
+     `SUPPORT_CAPABILITIES=1` 拼错成 `CAPABILITES`，本移植仓用 Meson 单独探测
+     `sys/capability.h` + `-lcap`，探测通过才定义 `SUPPORT_CAPABILITIES=1`。评审顺带提的
+     "`mconfig.h` 默认 1，将来绕开 Meson 直编可能不一致"——不是缺陷：那种情况下会缺头/缺符号，
+     编译或链接阶段**大声失败**，不会静默跑出错误行为。未改动。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

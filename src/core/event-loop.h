@@ -94,6 +94,13 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
  * id, including values past 65535 (which the original 16/16 split truncated). */
 bool dinit_event_loop_fd_tag_roundtrips(int fd, int id);
 
+/* Test hook (also the allocator used for every watcher kind): hand out the next watcher id from
+ * `*next`, skipping id 0 and any id for which `taken()` returns true. Returns
+ * DINIT_WATCHER_INVALID if every id in reach was taken (inconsistent `live`/`taken`). */
+typedef bool (*dinit_id_taken_fn)(void *ctx, int id);
+int dinit_event_loop_alloc_watcher_id(unsigned *next, size_t live, dinit_id_taken_fn taken,
+        void *ctx);
+
 /* Test hook: reports whether the internal timer heap still satisfies heap order. */
 bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop);
 

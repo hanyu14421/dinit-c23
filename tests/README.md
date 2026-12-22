@@ -121,8 +121,9 @@ meson test -C build dinitctl-enable-tests
 
 ## 事件循环单元测试
 
-`unit/event-loop-tests.c`（meson `event-loop-tests`，35 checks）压两件只会被"写得太自然"的代码
-弄坏的事：epoll 事件标签的位宽，以及 watcher 在回调期间被增删时的遍历安全性。
+`unit/event-loop-tests.c`（meson `event-loop-tests`，79 checks）压三件只会被"写得太自然"的代码
+弄坏的事：epoll 事件标签的位宽、watcher 在回调期间被增删时的遍历安全性、以及 watcher ID
+分配器的溢出与回绕。
 
 - 标签回环：`(0,0)`、`(65535,65535)`、`(65536,65536)`、`(70000,100000)`、`(524288,INT_MAX)`
   必须还原成原值，且 `(1,2)` 与 `(2,1)` 不能碰撞。
@@ -134,6 +135,11 @@ meson test -C build dinitctl-enable-tests
   各收一次。注销用的是 `SIGUSR1` 的真实投递（`raise` + signalfd），不是模拟调用。
 - timer：10 ms 的 timer 在回调里注销 400 ms 的那个、新加一个 20 ms 的，断言被注销的永不触发、
   新加的按时触发、堆序仍然合法。
+- ID 分配器：计数器原本是 `int` 并用 `++` 递增，越过 `INT_MAX` 就是有符号溢出的未定义行为。
+  现在直接测 `dinit_event_loop_alloc_watcher_id()`：从 `0x7fffffff` 出发下一个 ID 必须是 1
+  （0 永不发放）、从 `0x80000000`/`0xffffffff` 出发连续 32 次分配的 ID 全部为正、回绕后仍被占用
+  的 ID 必须跳过、以及"被占用的 ID 比存活 watcher 还多"这种不一致输入必须报
+  `DINIT_WATCHER_INVALID` 而不是死循环。
 
 每个阶段都挂 `alarm()` 看门狗：这类回归的表现是"事件永远不来"，没有看门狗就是挂住测试套件。
 
@@ -141,6 +147,22 @@ meson test -C build dinitctl-enable-tests
 meson test -C build event-loop-tests
 ./build/event-loop-tests        # 直接跑，输出 N checks, M failures
 ```
+
+## 安装路径一致性
+
+`install-path-tests.sh`（meson `install-path-tests`）检查**软重启路径**：`dinit` 里烧进去的两个
+绝对路径（`BINDIR/dinit` 用于 soft reboot 重新 exec 自己，`SBINDIR/shutdown` 用于关机）必须与
+Meson 的安装布局一致。
+
+起因：`BINDIR`/`SBINDIR` 原先只由 `src/mconfig.h` 的默认值决定（`/usr/bin`、`/usr/sbin`），而
+`meson install` 把程序装到 `<prefix>/bin`、`<prefix>/sbin`；默认前缀 `/usr/local` 下两者不一致，
+soft reboot 会去 `/usr/bin/dinit` 找自己。现在路径在配置阶段由 `prefix` + `bindir`/`sbindir`
+生成 `dinit-paths.h`（用 `-include` 抢在 `mconfig.h` 的 `#ifndef` 之前），`shutdown` 也显式装进
+`sbindir`。
+
+测试用 `strings` 比对二进制里的目录字符串：配置值必须在、`mconfig.h` 的默认值（在两者不同的
+情况下）必须不在。`-Dprefix=/opt/dinit` 这种自定义安装也能测，`meson install --destdir` 的落点
+与二进制里的路径逐字一致。
 
 ## 环境文件读取失败
 

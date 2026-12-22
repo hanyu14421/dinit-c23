@@ -536,20 +536,19 @@ void fill_environment_userinfo(uid_t uid, const char *service_name, environment_
         return;
     }
 
-    char buf[512];
-    snprintf(buf, sizeof(buf), "USER=%s", pw->pw_name);
-    environment_set_var(env, buf, false);
-    snprintf(buf, sizeof(buf), "LOGNAME=%s", pw->pw_name);
-    environment_set_var(env, buf, false);
-    snprintf(buf, sizeof(buf), "HOME=%s", pw->pw_dir);
-    environment_set_var(env, buf, false);
-    snprintf(buf, sizeof(buf), "SHELL=%s", pw->pw_shell);
-    environment_set_var(env, buf, false);
+    /* 'name=value' is allocated to fit: a home directory or shell path has no length limit
+     * worth hard-coding, and a truncated HOME would silently point the service at the wrong
+     * directory. */
+    environment_set_var_join(env, "USER", pw->pw_name);
+    environment_set_var_join(env, "LOGNAME", pw->pw_name);
+    environment_set_var_join(env, "HOME", pw->pw_dir);
+    environment_set_var_join(env, "SHELL", pw->pw_shell);
     /* UID/GID are non-standard but useful, and are exported by upstream. */
-    snprintf(buf, sizeof(buf), "UID=%lu", (unsigned long)pw->pw_uid);
-    environment_set_var(env, buf, false);
-    snprintf(buf, sizeof(buf), "GID=%lu", (unsigned long)pw->pw_gid);
-    environment_set_var(env, buf, false);
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%lu", (unsigned long)pw->pw_uid);
+    environment_set_var_join(env, "UID", buf);
+    snprintf(buf, sizeof(buf), "%lu", (unsigned long)pw->pw_gid);
+    environment_set_var_join(env, "GID", buf);
 }
 
 /* --------------------------------------------------------------------------

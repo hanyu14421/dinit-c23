@@ -58,7 +58,7 @@ struct dinit_event_loop {
 
     timer_queue_t timers_mono;   /* CLOCK_MONOTONIC: every deadline the daemon uses */
     timer_queue_t timers_sys;    /* CLOCK_REALTIME: wall-clock deadlines */
-    int timer_next_id;
+    unsigned timer_next_id;
     dinit_fd_watcher_t timer_fd_watcher;
     dinit_fd_watcher_t sys_timer_fd_watcher;
 
@@ -74,7 +74,7 @@ struct dinit_event_loop {
     } *fds;
     size_t fd_count;
     size_t fd_capacity;
-    int fd_next_id;
+    unsigned fd_next_id;
 
     /* Child watchers. */
     struct child_entry {
@@ -85,18 +85,24 @@ struct dinit_event_loop {
     } *children;
     size_t child_count;
     size_t child_capacity;
-    int child_next_id;
+    unsigned child_next_id;
 
     /* Signal watchers. */
     struct signal_entry {
         int id;
+        /* Delivery order and the "was this watcher registered when the signal arrived" bound
+         * are taken from this counter, not from `id`: ids wrap (see next_watcher_id()) and a
+         * wrapped id would otherwise compare as "older" than the watchers live at the time.
+         * 64 bits never wraps in practice. */
+        unsigned long long seq;
         int signo;
         dinit_signal_cb_t cb;
         void *user;
     } *signals;
     size_t signal_count;
     size_t signal_capacity;
-    int signal_next_id;
+    unsigned signal_next_id;
+    unsigned long long signal_next_seq;
     int signalfd_fd;
     dinit_fd_watcher_t signalfd_watcher;
     sigset_t signal_mask;
@@ -147,6 +153,32 @@ static inline int fd_event_tag_id(uint64_t tag)
     return (int)(uint32_t)(tag & 0xffffffffu);
 }
 
+/* ---------- watcher ids ---------- */
+
+/* Watcher ids are handed out by a per-kind counter. Two properties matter:
+ *
+ *   - the counter is unsigned and masked, so handing out ids never overflows a signed int
+ *     (which would be undefined behaviour) no matter how long the loop runs;
+ *   - an id that is still in use after the counter wraps is skipped, so a wrapped id cannot
+ *     alias an existing watcher. Id 0 is skipped too, so the window covers the live ids plus
+ *     the skipped zero; returning DINIT_WATCHER_INVALID means the input was inconsistent
+ *     (more ids marked taken than `live` watchers exist) and every id in reach was taken.
+ *
+ * Id 0 is never handed out (it is what a zeroed entry holds), and the counter starts at 1.
+ */
+#define DINIT_WATCHER_ID_MASK 0x7fffffffu
+
+int dinit_event_loop_alloc_watcher_id(unsigned *next, size_t live, dinit_id_taken_fn taken,
+        void *ctx)
+{
+    for (size_t tries = 0; tries < live + 2; ++tries) {
+        int id = (int)((*next)++ & DINIT_WATCHER_ID_MASK);
+        if (id == 0) continue;
+        if (taken == nullptr || !taken(ctx, id)) return id;
+    }
+    return DINIT_WATCHER_INVALID;
+}
+
 /* ---------- fd watcher vector ---------- */
 
 static struct fd_entry *fd_entry_by_id(dinit_event_loop_t *loop, int id)
@@ -155,6 +187,11 @@ static struct fd_entry *fd_entry_by_id(dinit_event_loop_t *loop, int id)
         if (loop->fds[i].id == id) return &loop->fds[i];
     }
     return nullptr;
+}
+
+static bool fd_id_taken(void *ctx, int id)
+{
+    return fd_entry_by_id((dinit_event_loop_t *)ctx, id) != nullptr;
 }
 
 static int fd_entry_alloc(dinit_event_loop_t *loop)
@@ -166,8 +203,9 @@ static int fd_entry_alloc(dinit_event_loop_t *loop)
         loop->fds = new_fds;
         loop->fd_capacity = new_cap;
     }
-    int id = loop->fd_next_id++;
-    if (id == DINIT_WATCHER_INVALID) id = loop->fd_next_id++; /* skip sentinel */
+    int id = dinit_event_loop_alloc_watcher_id(&loop->fd_next_id, loop->fd_count,
+            fd_id_taken, loop);
+    if (id == DINIT_WATCHER_INVALID) return -1;
     struct fd_entry *e = &loop->fds[loop->fd_count++];
     memset(e, 0, sizeof(*e));
     e->id = id;
@@ -240,11 +278,22 @@ bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop)
     return true;
 }
 
+static bool timer_id_taken(void *ctx, int id)
+{
+    dinit_event_loop_t *loop = (dinit_event_loop_t *)ctx;
+    timer_queue_t *queues[2] = { &loop->timers_mono, &loop->timers_sys };
+    for (int q = 0; q < 2; ++q) {
+        for (size_t i = 0; i < queues[q]->count; ++i) {
+            if (queues[q]->entries[i].id == id) return true;
+        }
+    }
+    return false;
+}
+
 static int timer_entry_next_id(dinit_event_loop_t *loop)
 {
-    int id = loop->timer_next_id++;
-    if (id == DINIT_WATCHER_INVALID) id = loop->timer_next_id++;
-    return id;
+    size_t live = loop->timers_mono.count + loop->timers_sys.count;
+    return dinit_event_loop_alloc_watcher_id(&loop->timer_next_id, live, timer_id_taken, loop);
 }
 
 static bool timer_queue_reserve(timer_queue_t *q)
@@ -346,22 +395,22 @@ static dinit_rearm_t sys_timer_fd_callback(int fd, unsigned revents, void *user)
  * Removal, add and realloc are all safe here because nothing is held across the call. */
 static void signal_dispatch(dinit_event_loop_t *loop, int signo)
 {
-    const int id_limit = loop->signal_next_id;
-    int last_id = INT_MIN;
+    const unsigned long long seq_limit = loop->signal_next_seq;
+    unsigned long long last_seq = 0;
 
     for (;;) {
         struct signal_entry *next = nullptr;
         for (size_t i = 0; i < loop->signal_count; ++i) {
             struct signal_entry *c = &loop->signals[i];
             if (c->signo != signo || !c->cb) continue;
-            if (c->id <= last_id || c->id >= id_limit) continue;
-            if (!next || c->id < next->id) next = c;
+            if (c->seq <= last_seq || c->seq >= seq_limit) continue;
+            if (!next || c->seq < next->seq) next = c;
         }
         if (!next) break;
 
         /* Copy out before calling: the callback may realloc loop->signals or remove entries,
          * which invalidates `next`. */
-        last_id = next->id;
+        last_seq = next->seq;
         dinit_signal_cb_t cb = next->cb;
         void *cb_user = next->user;
         cb(signo, cb_user);
@@ -466,6 +515,7 @@ dinit_event_loop_t *dinit_event_loop_new(void)
     loop->timer_next_id = 1;
     loop->child_next_id = 1;
     loop->signal_next_id = 1;
+    loop->signal_next_seq = 1;
 
     loop->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (loop->epoll_fd < 0) goto fail;
@@ -757,6 +807,15 @@ void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher
     timer_queue_remove(&loop->timers_sys, watcher);
 }
 
+static bool child_id_taken(void *ctx, int id)
+{
+    dinit_event_loop_t *loop = (dinit_event_loop_t *)ctx;
+    for (size_t i = 0; i < loop->child_count; ++i) {
+        if (loop->children[i].id == id) return true;
+    }
+    return false;
+}
+
 dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t pid,
         dinit_child_cb_t cb, void *user)
 {
@@ -771,8 +830,9 @@ dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t
         loop->child_capacity = new_cap;
     }
 
-    int id = loop->child_next_id++;
-    if (id == DINIT_WATCHER_INVALID) id = loop->child_next_id++;
+    int id = dinit_event_loop_alloc_watcher_id(&loop->child_next_id, loop->child_count,
+            child_id_taken, loop);
+    if (id == DINIT_WATCHER_INVALID) return DINIT_WATCHER_INVALID;
 
     struct child_entry *e = &loop->children[loop->child_count++];
     e->id = id;
@@ -814,6 +874,15 @@ void dinit_event_loop_remove_child(dinit_event_loop_t *loop, dinit_child_watcher
     }
 }
 
+static bool signal_id_taken(void *ctx, int id)
+{
+    dinit_event_loop_t *loop = (dinit_event_loop_t *)ctx;
+    for (size_t i = 0; i < loop->signal_count; ++i) {
+        if (loop->signals[i].id == id) return true;
+    }
+    return false;
+}
+
 dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int signo,
         dinit_signal_cb_t cb, void *user)
 {
@@ -828,11 +897,13 @@ dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int
         loop->signal_capacity = new_cap;
     }
 
-    int id = loop->signal_next_id++;
-    if (id == DINIT_WATCHER_INVALID) id = loop->signal_next_id++;
+    int id = dinit_event_loop_alloc_watcher_id(&loop->signal_next_id, loop->signal_count,
+            signal_id_taken, loop);
+    if (id == DINIT_WATCHER_INVALID) return DINIT_WATCHER_INVALID;
 
     struct signal_entry *e = &loop->signals[loop->signal_count++];
     e->id = id;
+    e->seq = loop->signal_next_seq++;
     e->signo = signo;
     e->cb = cb;
     e->user = user;

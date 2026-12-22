@@ -194,47 +194,112 @@ case_refusals() {
 }
 
 # ---------------------------------------------------------------------------
-# 5b. text scanning that cannot be trusted must be refused, not guessed
+# 5b. the description is read by the loader: @include is followed, variables are
+#     expanded, '@meta enable-via' is honoured, and broken descriptions block the edit
 # ---------------------------------------------------------------------------
-case_unscannable_refused() {
-    local d="$ROOT/unscannable"
+case_loader_parse() {
+    local d="$ROOT/parse"
     local rc out
 
-    # '@include' can set or override waits-for.d/via, so the scan cannot know where the
-    # dependency belongs. Refusing keeps us from quietly writing it in the wrong place.
-    rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/inc"
-    printf 'type = internal\n@include inc/boot-extra\nwaits-for.d = wf.d\n' > "$d/svc/boot"
-    printf 'waits-for.d = other.d\n' > "$d/svc/inc/boot-extra"
+    # '@include' supplies waits-for.d (the including file does not set it). A text scan would
+    # report "no waits-for.d directory specified"; the loader finds it and the link must land
+    # in the included directory.
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/inc" "$d/svc/other.d"
+    printf 'type = internal\n@include inc/extra\n' > "$d/svc/boot"
+    printf 'waits-for.d = other.d\n' > "$d/svc/inc/extra"
     printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
     out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
-    if [ $rc -eq 0 ]; then bad refuse-include "enable with @include exited 0 ($out)"; return; fi
-    if [ ! -L "$d/svc/wf.d/foo" ] && [ -n "$(ls -A "$d/svc/wf.d" 2>/dev/null)" ]; then
-        bad refuse-include "an entry was written despite the refusal"; return
+    if [ $rc -ne 0 ]; then bad include-waits-for-d "enable exited $rc: $out"; return; fi
+    if [ ! -L "$d/svc/other.d/foo" ]; then
+        bad include-waits-for-d "link was not created in the included waits-for.d (other.d)"; return
     fi
-    case $out in
-        *"@include"*) ;;
-        *) bad refuse-include "refusal did not mention @include: $out"; return ;;
-    esac
+    if [ -n "$(ls -A "$d/svc/wf.d")" ]; then
+        bad include-waits-for-d "an entry leaked into wf.d, which the description does not name"; return
+    fi
 
-    # A variable reference in the value cannot be expanded here either.
-    rm -rf "$d"; mkdir -p "$d/svc/wf.d"
-    printf 'type = internal\nwaits-for.d = $WFD\n' > "$d/svc/boot"
+    # A broken description must stop the edit: the loader reports the error and nothing is
+    # written. (The old scanner never noticed, and would have built the link anyway.)
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/inc"
+    printf 'type = internal\nwaits-for.d = wf.d\n@include inc/extra\n' > "$d/svc/boot"
+    printf 'type = nonsense\n' > "$d/svc/inc/extra"
     printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
     out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
-    if [ $rc -eq 0 ]; then bad refuse-variable "enable with a variable value exited 0 ($out)"; return; fi
+    if [ $rc -eq 0 ]; then bad broken-description "enable with a broken include exited 0: $out"; return; fi
     case $out in
-        *"variable reference"*) ;;
-        *) bad refuse-variable "refusal did not mention the variable: $out"; return ;;
+        *"error in service description"*) ;;
+        *) bad broken-description "no description error reported: $out"; return ;;
+    esac
+    if [ -n "$(ls -A "$d/svc/wf.d")" ]; then
+        bad broken-description "a dependency entry was written despite the error"; return
+    fi
+
+    # '@meta enable-via <service>' picks the default holder instead of "boot".
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/bar.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    printf 'type = internal\nwaits-for.d = bar.d\n' > "$d/svc/bar"
+    printf 'type = process\ncommand = /bin/sleep 30\n@meta enable-via bar\n' > "$d/svc/foo"
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
+    if [ $rc -ne 0 ]; then bad meta-enable-via "enable exited $rc: $out"; return; fi
+    if [ ! -L "$d/svc/bar.d/foo" ]; then
+        bad meta-enable-via "the dependency did not go to the '@meta enable-via' service"; return
+    fi
+    if [ -n "$(ls -A "$d/svc/wf.d")" ]; then
+        bad meta-enable-via "the dependency also went to boot"; return
+    fi
+
+    # Malformed '@meta enable-via' is an error, not a silent fallback to boot.
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n@meta enable-via\n' > "$d/svc/foo"
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
+    if [ $rc -eq 0 ]; then bad meta-malformed "malformed '@meta enable-via' was accepted: $out"; return; fi
+    case $out in
+        *"enable-via"*) ;;
+        *) bad meta-malformed "the error does not mention enable-via: $out"; return ;;
     esac
 
-    # A plain description must still work (the refusals must not over-reach).
+    # Two waits-for.d values: upstream refuses to guess which one to use.
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/wf2.d"
+    printf 'type = internal\nwaits-for.d = wf.d\nwaits-for.d = wf2.d\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline enable foo 2>&1); rc=$?
+    if [ $rc -eq 0 ]; then bad multiple-waits-for-d "two waits-for.d values were accepted: $out"; return; fi
+    case $out in
+        *"multiple waits-for.d"*) ;;
+        *) bad multiple-waits-for-d "error does not mention multiple waits-for.d: $out"; return ;;
+    esac
+
+    # A plain description still works (the loader path must not over-reject).
     make_dirs "$d"
     "$NEW/dinitctl" -d "$d/svc" --offline enable foo > /dev/null 2>&1 || {
-        bad refuse-include "plain description was refused"; return; }
-    if [ ! -L "$d/svc/wf.d/foo" ]; then bad refuse-include "plain description wrote no entry"; return; fi
-    ok unscannable-refused
+        bad loader-plain "plain description was refused"; return; }
+    if [ ! -L "$d/svc/wf.d/foo" ]; then bad loader-plain "plain description wrote no entry"; return; fi
+
+    ok loader-parse
 }
 
+# ---------------------------------------------------------------------------
+# 5c. online variable expansion: $WFD resolves against the *daemon's* environment
+# ---------------------------------------------------------------------------
+case_online_env_expand() {
+    local d="$ROOT/online-env"
+    local rc out
+
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d" "$d/svc/wfd_from_daemon"
+    printf 'type = internal\nwaits-for.d = $WFD\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
+    start_daemon "$d" "$NEW" || { bad online-env-expand "daemon did not come up"; return; }
+
+    "$NEW/dinitctl" -p "$d/sock" setenv WFD=wfd_from_daemon > /dev/null 2>&1
+    out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" enable foo 2>&1); rc=$?
+    stop_daemon "$d" "$NEW"
+
+    if [ $rc -ne 0 ]; then bad online-env-expand "enable exited $rc: $out"; return; fi
+    if [ ! -L "$d/svc/wfd_from_daemon/foo" ]; then
+        bad online-env-expand "the link did not go to the daemon's \$WFD directory"; return
+    fi
+    ok online-env-expand
+}
 
 case_ref_parity() {
     [ -n "$REF" ] || return 0
@@ -266,7 +331,8 @@ case_offline_does_not_propagate
 case_disable
 case_service_arg
 case_refusals
-case_unscannable_refused
+case_loader_parse
+case_online_env_expand
 case_ref_parity
 
 echo "----"

@@ -991,6 +991,8 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       `waits-for.d = $WFD` 必须非 0 退出且消息含 `variable reference`；纯文本描述必须照旧成功建链。
       变异（让 `refuse_unscannable()` 恒返回 false）→ 该用例失败，且失败输出正好暴露原来那个静默错位：
       它按 `wf.d` 建了链、报 `enabled`，而描述里的 include 说的是 `other.d`。
+      **本条已被第 109 条取代**：拒绝合法描述不是正确的取舍，现在改成调用真加载器解析
+      `@include` 与变量；`refuse_unscannable()` 与那条 `--env-file` 警告都是死代码，已删除。
 103. **环境文件读到一半失败被当成读完**。`read_env_file_with_loggers()` 的循环是
      `while ((r = bp_read(...)) > 0)`：`r == 0`（EOF）与 `r == -1`（读错误）走同一个出口，
      `success` 保持 true 返回，调用方以为文件完整读到了。打开失败早有处理（缺省文件 ENOENT
@@ -1073,6 +1075,29 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      `signalfd_callback()` 里 SIGCHLD 排水循环是 `for (i = 0; i < child_count; )`，命中退出时
      **先**把尾元素挪进当前下标、**再**调回调、**不**递增 `i`，因此搬下来的元素还会被检查，
      回调里重新注册同一个 pid 也不会让它留在数组里重复触发。未改动，这不属于缺陷。
+
+109. **`dinitctl enable/disable` 改为加载器级解析**（用户指令："enable/disable 的加载器级解析，
+     这个必须有"，直接否掉了上一轮"宁可显式拒绝"的取舍）。上一轮把 `@include` 与含 `$` 的值
+     一律拒绝，理由是"文本扫描看不穿 include，指标值写进错目录还报成功"。这会拒掉完全合法的
+     描述，和管理器本身的语义不一致。现在改成调用真加载器：
+     `src/service/load-service.c` 新增 `load_service_for_enable()`（`load-service.h` 同时导出
+     `enable_lookup_info_t`），它用 daemon 自己的 `process_service_line()` 解析——因此
+     `type = nonsense` 这类只有 daemon 会发现的错误也在这里被发现——并在同一条 line 回调上
+     收集 `waits-for.d`（第二个即报 multiple）、`depends-on`/`depends-ms`/`waits-for` 里等于
+     目标名的值（报固定依赖），`@meta enable-via` 走 meta 回调。变量解析用调用方给的环境：
+     在线取守护进程环境（`get_remote_env()`），离线读环境文件；include 用
+     `open_parent_dir_fd()` 的相对目录解析，和 daemon 一致。
+     同时删掉了上一轮的死代码：`--env-file` 的"被忽略"警告（该选项**在 dinitctl 里根本不存在**，
+     上游也没有）、`find_setting_in_text()`/`text_has_include()`/`refuse_unscannable()`。
+     `dinitctl.c` 里那份与共享头同名的 `service_dir_opt_t` 也删了——它的
+     `service_dir_opt_build_paths()` 是空实现，导致不带 `-d` 时 enable/disable 永远
+     "could not locate service file"；改用 `src/daemon/options-processing.c` 的真实实现。
+     踩坑：`enable_lookup_info_t` 的 `waits_for_d`/`enable_via` 所有权在调用方（`to_scan.enable_via`
+     移交给 `from_alloc` 后忘了置 NULL），造成 double free，测试表现为 exit 134 且链接路径是垃圾
+     字符串；`from_scan.waits_for_d` 同样问题，已改为一并置 NULL 后再 free。
+     验证：`tests/dinitctl-enable-tests.sh` 8 个用例全过（含新增 `loader-parse` 六子场景与
+     `online-env-expand`），全套 `meson test --no-suite long` 17 过 1 skip，`-Dwerror=true` 与
+     ASan/UBSan 下同一套用例全过。
 
 ## 5. 已知未完成项
 

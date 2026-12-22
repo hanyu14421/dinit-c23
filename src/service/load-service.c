@@ -4139,6 +4139,175 @@ void check_service_info_free(check_service_info_t *info)
     memset(info, 0, sizeof(*info));
 }
 
+/* --------------------------------------------------------------------------
+ * Service description lookup for 'dinitctl enable/disable'
+ * -------------------------------------------------------------------------- */
+
+struct enable_line_ctx {
+    daemon_settings_t *settings;
+    enable_lookup_info_t *out;
+    const char *target;           /* NULL when scanning the service being enabled */
+    resolve_var_fn resolve_var;
+    void *resolve_ctx;
+    unsigned waits_for_d_count;
+};
+
+/* The line callback delegates to the daemon's own process_service_line(), so a description that
+ * the daemon would refuse to load (bad service type, bad value, unknown setting...) is refused
+ * here too - enable/disable must never take dependency information from a description that
+ * cannot be loaded. On top of that it looks for the settings enable/disable acts on. */
+static void enable_line_cb(void *ctx, const char *line, file_pos_ref_t position,
+        const char *setting, setting_op_t op, char *i, const char *end)
+{
+    struct enable_line_ctx *c = (struct enable_line_ctx *)ctx;
+    const setting_details_t *details = lookup_setting(setting);
+
+    if (details != nullptr) {
+        bool want_value = false;
+        switch (details->setting_id) {
+        case SETTING_WAITS_FOR_D:
+            want_value = true;
+            break;
+        case SETTING_DEPENDS_ON:
+        case SETTING_DEPENDS_MS:
+        case SETTING_WAITS_FOR:
+            want_value = (c->target != nullptr);
+            break;
+        default:
+            break;
+        }
+
+        if (want_value) {
+            /* Work on a private copy of the iterator: process_service_line() below must see the
+             * value unconsumed. */
+            char *j = i;
+            ha_string_t val;
+            ha_string_init(&val);
+            setting_part_position_t *parts = nullptr;
+            bool ok = read_setting_value(&val, op, position, &j, end, &parts, ' ');
+            if (ok) {
+                if (c->resolve_var != nullptr) {
+                    value_var_subst(setting, &val, &parts, c->resolve_var, c->resolve_ctx,
+                            nullptr);
+                }
+                if (details->setting_id == SETTING_WAITS_FOR_D) {
+                    if (ha_string_length(&val) != 0) c->waits_for_d_count++;
+                }
+                else if (c->target != nullptr && strcmp(ha_string_cstr(&val), c->target) == 0) {
+                    c->out->has_fixed_dep = true;
+                }
+            }
+            ha_string_free(&val);
+            part_positions_clear(&parts);
+        }
+    }
+
+    process_service_line(c->settings, line, position, setting, op, i, end);
+}
+
+/* '@meta enable-via <service>' - only meaningful in the description of the service being
+ * enabled (it says which service this one is enabled under by default). */
+static void enable_meta_cb(void *ctx, char *begin, char *end)
+{
+    struct enable_line_ctx *c = (struct enable_line_ctx *)ctx;
+    if (c->target != nullptr) return;
+
+    char *p = begin;
+    char *q = end;
+    while (p < q && (*p == ' ' || *p == '\t')) p++;
+    while (q > p && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '\r' || q[-1] == '\n')) q--;
+
+    char *name_end = p;
+    while (name_end < q && *name_end != ' ' && *name_end != '\t') name_end++;
+    if ((size_t)(name_end - p) != strlen("enable-via")
+            || strncmp(p, "enable-via", strlen("enable-via")) != 0) {
+        return;
+    }
+
+    char *val = name_end;
+    while (val < q && (*val == ' ' || *val == '\t')) val++;
+    if (val == q) {
+        free(c->out->meta_error);
+        c->out->meta_error = strdup("invalid '@meta enable-via' setting: service name expected");
+        return;
+    }
+
+    char *svc = strndup(val, (size_t)(q - val));
+    if (c->out->enable_via != nullptr && strcmp(c->out->enable_via, svc) != 0) {
+        free(svc);
+        free(c->out->meta_error);
+        c->out->meta_error = strdup("conflicting '@meta enable-via' settings");
+        return;
+    }
+    free(c->out->enable_via);
+    c->out->enable_via = svc;
+}
+
+int load_service_for_enable(const char *fullname, const char *full_path, const char *target,
+        void *res_ctx, resolve_var_fn res_fn, enable_lookup_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+
+    /* Service arguments ("name@arg") are not supported here: 'dinitctl enable' refuses them
+     * before it gets this far, and interpreting '$1' would require the argument anyway. */
+    const char *argval = nullptr;
+
+    daemon_settings_t settings;
+    daemon_settings_init(&settings, fullname);
+    settings.argval = argval;
+    settings.res_ctx = res_ctx;
+    settings.res_fn = res_fn;
+
+    struct enable_line_ctx line_ctx = {
+        .settings = &settings,
+        .out = out,
+        .target = target,
+        .resolve_var = res_fn,
+        .resolve_ctx = res_ctx,
+        .waits_for_d_count = 0,
+    };
+
+    int svc_dir_fd = open_parent_dir_fd(full_path);
+    settings.env_file_dir_fd = (svc_dir_fd >= 0) ? dup(svc_dir_fd) : -1;
+
+    dio_istream_t stream;
+    dio_istream_init(&stream);
+    int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || !dio_istream_init_fd(&stream, fd)) {
+        if (fd >= 0) bp_close(fd);
+        if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
+        daemon_settings_free(&settings);
+        return ENABLE_LOOKUP_READ_ERROR;
+    }
+
+    file_input_stack_t stack;
+    file_input_stack_init(&stack);
+    file_input_stack_push(&stack, full_path, &stream, svc_dir_fd);
+
+    process_service_file(fullname, &stack, enable_line_cb, &line_ctx, argval,
+            res_fn != nullptr ? res_fn : resolve_env_var,
+            res_fn != nullptr ? res_ctx : (void *)&settings.settings_envmap,
+            enable_meta_cb, &line_ctx);
+    file_input_stack_destroy(&stack);
+
+    out->waits_for_d = dup_cstr(settings.waits_for_d);
+    out->multiple_waits_for_d = (line_ctx.waits_for_d_count > 1);
+
+    daemon_settings_free(&settings);
+    return ENABLE_LOOKUP_OK;
+}
+
+void enable_lookup_info_free(enable_lookup_info_t *info)
+{
+    if (info == nullptr) return;
+    free(info->waits_for_d);
+    free(info->enable_via);
+    free(info->meta_error);
+    info->waits_for_d = nullptr;
+    info->enable_via = nullptr;
+    info->meta_error = nullptr;
+}
+
 int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *fullname,
         const char *service_arg, void *res_ctx, const char *(*res_fn)(void *, const char *),
         check_service_info_t *out)

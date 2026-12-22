@@ -167,51 +167,16 @@ disagreed with), and the remaining known differences.
   (`ENABLESERVICE`/`REM_DEP` with the two service handles) in addition to the
   link being written; with `--offline` only the link is written. Both directions
   are pinned by `tests/dinitctl-enable-tests.sh`.
-- **`dinitctl enable/disable` refuses descriptions it cannot resolve.**
-  Both read `via` / `waits-for.d` / fixed-dependency settings out of the
-  description as plain text. Upstream instead runs the full loader (following
-  `@include`, expanding variables against the daemon's environment and
-  `--env-file`). A text scan cannot see a setting that an included file sets or
-  overrides, and cannot expand `$VAR`, so rather than writing the dependency
-  entry into the wrong directory and reporting success, we refuse with an
-  explanation when the description uses `@include` or when a value we need
-  contains a variable reference. `--env-file` is accepted but warns that it has
-  no effect. `tests/dinitctl-enable-tests.sh` pins both refusals and checks that
-  a plain description still works.
-- **`known-divergences.txt` is the only list of intentional differences.**
-  `tests/diff/settings-matrix.py` (meson test `settings-matrix`) runs every
-  setting in the table against 19 edge-case values on both binaries and compares
-  three things separately: exit status, message content (as a multiset, so order
-  cannot mask it) and message order. A whitelist entry declares which of those
-  may differ; anything undeclared fails, and a declared dimension that never
-  differs fails as over-broad -- so `both` cannot be used as "either may differ",
-  and a `text` entry still asserts the exit status. Both streams are captured
-  merged, because capturing them apart invents an ordering neither binary
-  produced, and each line is compared verbatim (only genuinely empty lines are
-  dropped, so a moved leading space is a difference).
-  The matrix runs in two phases: 1121 single-setting pairs (59 settings x 19
-  values) plus 29 whole-file scenarios, because one setting per file cannot see
-  `depends-on` + `after`, a repeated setting, or substitution interacting with
-  dependency resolution -- which is exactly where `command += ...` was silently
-  replacing the command instead of extending it. `--only settings|scenarios`
-  runs one phase, and the whitelist checks only police the phases that ran.
-  Currently 1150 cases, no unexpected differences.
-- Settings that differ from upstream on purpose, beyond those above: an empty
-  `start-timeout` is refused for the same reason as `stop-timeout`; an empty
-  `X.d` setting means "no directory" (upstream concatenates the service's own
-  directory with nothing and then treats every neighbour as a dependency, which
-  usually reports a dependency cycle against the service itself); `chain-to` is
-  checked by `dinit-check` (upstream's checker drops it before looking, because
-  its record type never copies the value).
-- Two upstream message bugs are not reproduced: the reference prints just the
-  setting name for a malformed `socket-permissions`/`logfile-permissions` (its
-  message has no format specifier), and it reports an unreadable `X.d` directory
-  with a comma where every other description-level error uses a colon. Both are
-  message text only; the verdicts match. Substitution errors carry the file and
-  line here (`Service 'x' (<dir>/x:3): depends-on: invalid/missing variable name
-  after '$'`); upstream drops the position and writes `setting 'depends-on'`.
-- The `shutdown` binary is compared as far as exec, arguments and exit path; the
-  scripts it then runs belong to the host system and are out of scope.
+- **`dinitctl enable/disable` reads the description through the loader.**
+  Both run the same parser the daemon runs (`load_service_for_enable()`), so
+  `@include` is followed, variables are expanded against the editor's
+  environment (the daemon's environment when online, the environment file when
+  offline), and anything the daemon would refuse to load is refused here too -
+  with dinit's own diagnostics. `@meta enable-via` picks the default holder.
+  Two deliberate narrowings: `dinitctl` has no `--env-file` option (upstream has
+  none either; offline mode always reads `$DINIT_CS_ENV` / the environment
+  file), and a holder given as `name@arg` is refused instead of being looked up.
+  `tests/dinitctl-enable-tests.sh` pins all of it.
 
 ## Scope
 

@@ -438,6 +438,40 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *n
 
 void check_service_info_free(check_service_info_t *info);
 
+/* --------------------------------------------------------------------------
+ * Service description lookup for 'dinitctl enable/disable'
+ * -------------------------------------------------------------------------- */
+
+/* What enable/disable needs from a description: where its dependency links live, whether it
+ * already depends on the target in a fixed way, and (from the target's description) which
+ * service it should be enabled under by default. */
+typedef struct enable_lookup_info {
+    char *waits_for_d;          /* first 'waits-for.d' value, or NULL */
+    bool multiple_waits_for_d;  /* a second 'waits-for.d' appeared */
+    bool has_fixed_dep;         /* depends-on / depends-ms / waits-for naming `target` */
+    char *enable_via;           /* '@meta enable-via <service>' value, or NULL */
+    char *meta_error;           /* why '@meta enable-via' was rejected, or NULL */
+} enable_lookup_info_t;
+
+/* Result codes for load_service_for_enable(). */
+#define ENABLE_LOOKUP_OK 0
+#define ENABLE_LOOKUP_READ_ERROR 2
+
+/* Parse a description for enable/disable.
+ *
+ * This runs the real loader: '@include' is followed, variables are resolved with res_fn/res_ctx
+ * (the daemon's environment when dinitctl is online, the environment file when it is offline),
+ * and every problem in the description is reported through the report hook as dinit would
+ * report it - so a description that cannot load is a description enable/disable refuses to
+ * touch. `target` is the service name being enabled (pass NULL when scanning the target
+ * itself); `service_arg` is not supported: enable/disable refuses "name@arg" holders.
+ *
+ * out->waits_for_d / out->enable_via / out->meta_error are heap strings owned by the caller. */
+int load_service_for_enable(const char *fullname, const char *full_path, const char *target,
+        void *res_ctx, resolve_var_fn res_fn, enable_lookup_info_t *out);
+
+void enable_lookup_info_free(enable_lookup_info_t *info);
+
 /* Set the file/line used to report substitution errors found by value_var_subst(). */
 void load_set_value_pos(file_pos_ref_t pos);
 

@@ -154,12 +154,15 @@ daemon_src = core_src + env_src + service_src + control_src + files(
   src / 'daemon' / 'options-processing.c',
 )
 
+# dinitctl parses service descriptions itself (enable/disable reads 'waits-for.d' and
+# '@meta enable-via' the way the daemon would, following @include and expanding variables), so
+# it links the real loader rather than a reimplementation of it. dinit-check-stubs.c supplies
+# the daemon-only symbols the loader references but never calls.
 ctl_src = files(
   src / 'tools' / 'dinitctl.c',
-) + client_src + core_base + env_src + files(
+  src / 'tools' / 'dinit-check-stubs.c',
+) + client_src + core_src + env_src + service_src + files(
   src / 'daemon' / 'options-processing.c',
-  src / 'service' / 'settings.c',
-  src / 'service' / 'baseproc-sys.c',
 )
 
 # Everything the loader needs, including the daemon-side symbols it touches.

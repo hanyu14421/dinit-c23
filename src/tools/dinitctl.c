@@ -41,6 +41,7 @@
 #include <service/load-service.h>
 #include <service/service-constants.h>
 #include <env/dinit-env.h>
+#include <daemon/options-processing.h>
 
 #ifndef DINIT_VERSION
 #define DINIT_VERSION "(unknown)"
@@ -189,26 +190,6 @@ typedef enum ctl_cmd {
 
 struct dinit_conn { int fd; cpbuffer_t buffer; uint16_t protocol_version; };
 typedef struct dinit_conn dinit_conn_t;
-
-typedef struct service_dir_opt {
-    char **dirs;
-    size_t count, cap;
-} service_dir_opt_t;
-static inline void service_dir_opt_init(service_dir_opt_t *o) { o->dirs = NULL; o->count = o->cap = 0; }
-static inline void service_dir_opt_free(service_dir_opt_t *o)
-{
-    for (size_t i = 0; i < o->count; i++) free(o->dirs[i]);
-    free(o->dirs); o->dirs = NULL; o->count = o->cap = 0;
-}
-static void service_dir_opt_add(service_dir_opt_t *o, const char *dir);
-static void service_dir_opt_build_paths(service_dir_opt_t *o, bool system);
-static inline size_t service_dir_opt_get_count(const service_dir_opt_t *o) { return o->count; }
-static inline const char *service_dir_opt_get_dir(const service_dir_opt_t *o, size_t i)
-{ return (i < o->count) ? o->dirs[i] : NULL; }
-
-extern char *read_value_resolved(const char *setting_name, struct file_input_stack *input_stack,
-        char **i, const char *end, const char *argval,
-        resolve_var_fn resolve_var, void *resolve_ctx);
 
 static bool write_all_x(int fd, const void *buf, size_t count);
 static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength);
@@ -390,7 +371,7 @@ int dinitctl_main(int argc, char **argv)
             }
             else if (strcmp(argv[i], "--services-dir") == 0 || strcmp(argv[i], "-d") == 0) {
                 if (++i < argc && argv[i][0] != '\0') {
-                    service_dir_opt_add(&service_dir_opts, argv[i]);
+                    service_dir_opt_add_specified_service_dir(&service_dir_opts, argv[i]);
                 }
                 else {
                     CERR_CSTR(DINITCTL_APPNAME ": '--services-dir' (-d) requires an argument\n");
@@ -692,6 +673,11 @@ int dinitctl_main(int argc, char **argv)
     dinit_conn_t dinit_conn_storage;
     dinit_conn_t *dinit_conn = &dinit_conn_storage;
 
+    /* Service directories: the explicit '--services-dir' list when given, otherwise the
+     * built-in user (or system) search path. enable/disable needs them in both modes: online
+     * it reads the description file from disk even though it also talks to the daemon. */
+    service_dir_opt_build_paths(&service_dir_opts, !user_dinit);
+
     if (offline) {
         if (command != CTL_CMD_ENABLE_SERVICE && command != CTL_CMD_DISABLE_SERVICE) {
             CERR_CSTR(DINITCTL_APPNAME ": offline mode (--offline/-o) not supported for this command\n");
@@ -699,7 +685,6 @@ int dinitctl_main(int argc, char **argv)
             return 1;
         }
 
-        service_dir_opt_build_paths(&service_dir_opts, !user_dinit);
         if (env_file == NULL && !user_dinit) {
             env_file = "/etc/dinit/environment";
         }
@@ -2323,136 +2308,86 @@ typedef struct service_op_cancel { } service_op_cancel_t;
 
 // Enable/disable a service.
 // TODO: full service-loader integration not yet converted; stubbed.
-/* Read a whole (small) file into memory; returns NULL on error. */
-static char *read_text_file(const char *path)
+
+/* Reading a service description for enable/disable.
+ *
+ * enable/disable has to know two things from the description of the service that will hold the
+ * dependency: 'waits-for.d' (which directory the link goes in) and whether that service already
+ * depends on the target in a fixed way (in which case enabling is meaningless). It also needs
+ * '@meta enable-via' from the target's description to pick the default holder.
+ *
+ * Both are read with the real loader (process_service_file): '@include' is followed, variable
+ * references are expanded against the same environment the daemon would use, and malformed
+ * descriptions are reported exactly as dinit would report them. A line scanner cannot do any of
+ * that - an included file can set or override waits-for.d, so a scan silently builds the link in
+ * a directory the daemon never reads.
+ */
+
+/* Diagnostics for a bad environment file: same wording as dinit-check, dinitctl prefix. */
+static void enable_env_invalid_setting(void *ctx, int line_num)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return NULL;
-    }
-
-    ha_string_t buf;
-    ha_string_init(&buf);
-
-    char chunk[4096];
-    ssize_t r;
-    while ((r = read(fd, chunk, sizeof(chunk))) > 0) {
-        ha_string_append_parts(&buf, chunk, (size_t)r);
-    }
-    close(fd);
-
-    if (r < 0) {
-        ha_string_free(&buf);
-        return NULL;
-    }
-
-    char *result = strdup(ha_string_cstr(&buf));
-    ha_string_free(&buf);
-    return result;
+    CERR_CSTR(DINITCTL_APPNAME ": warning: invalid environment variable setting in environment "
+            "file ");
+    CERR((const char *)ctx);
+    { char buf[32]; snprintf(buf, sizeof(buf), " (line %d)\n", line_num); CERR_CSTR(buf); }
 }
 
-/* Look up a setting in a service description: returns the trimmed value of the first
- * matching "setting = value" line, or NULL.  Only used by offline enable/disable, so a
- * minimal line scanner is sufficient (includes are not followed). */
-static char *find_setting_in_text(const char *text, const char *setting)
+static void enable_env_bad_command(void *ctx, int line_num)
 {
-    size_t slen = strlen(setting);
-    const char *p = text;
+    CERR_CSTR(DINITCTL_APPNAME ": warning: bad command in environment file ");
+    CERR((const char *)ctx);
+    { char buf[32]; snprintf(buf, sizeof(buf), " (line %d)\n", line_num); CERR_CSTR(buf); }
+}
 
-    while (*p != '\0') {
-        const char *line_end = strchr(p, '\n');
-        size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
-
-        size_t i = 0;
-        while (i < line_len && (p[i] == ' ' || p[i] == '\t')) i++;
-
-        if (i + slen < line_len && strncmp(p + i, setting, slen) == 0) {
-            size_t j = i + slen;
-            while (j < line_len && (p[j] == ' ' || p[j] == '\t')) j++;
-            if (j < line_len && p[j] == '=') {
-                j++;
-                while (j < line_len && (p[j] == ' ' || p[j] == '\t')) j++;
-                size_t vstart = j;
-                while (j < line_len && p[j] != '\r') j++;
-                size_t vend = j;
-                while (vend > vstart && (p[vend - 1] == ' ' || p[vend - 1] == '\t')) vend--;
-                if (vend > vstart) {
-                    if (vend - vstart >= 2 && (p[vstart] == '"' || p[vstart] == '\'')
-                            && p[vend - 1] == p[vstart]) {
-                        vstart++;
-                        vend--;
-                    }
-                    size_t n = vend - vstart;
-                    char *val = malloc(n + 1);
-                    if (val == NULL) return NULL;
-                    memcpy(val, p + vstart, n);
-                    val[n] = '\0';
-                    return val;
-                }
-                return strdup("");
-            }
+/* Problems found while parsing are printed here, in dinitctl's own voice. */
+static void enable_report(const char *service_name, const char *file, unsigned line,
+        const char *msg, bool warning, void *ctx)
+{
+    (void)ctx;
+    CERR_CSTR(warning ? DINITCTL_APPNAME ": warning: " : DINITCTL_APPNAME ": ");
+    CERR_CSTR("error in service description for '");
+    CERR(service_name);
+    CERR_CSTR("'");
+    if (file != nullptr && file[0] != '\0') {
+        CERR_CSTR(" (file ");
+        CERR(file);
+        if (line > 0) {
+            char buf[24];
+            snprintf(buf, sizeof(buf), ", line %u", line);
+            CERR_CSTR(buf);
         }
-
-        if (!line_end) break;
-        p = line_end + 1;
+        CERR_CSTR(")");
     }
-
-    return NULL;
+    CERR_CSTR(": ");
+    CERR(msg);
+    CERR_CSTR("\n");
 }
 
-/* Does the description text contain an '@include' / '@include-opt' directive? */
-static bool text_has_include(const char *text)
+/* Parse one description through the real loader (load_service_for_enable()): '@include' is
+ * followed, variables are resolved with the daemon's environment, and anything the daemon
+ * would reject is rejected here too. Returns false (after reporting why) if the description
+ * cannot be loaded - in that case the caller must not touch the file system, because the
+ * settings read from it are not trustworthy.
+ *
+ * `target` is the service being enabled (NULL when scanning the target's own description);
+ * dinitctl always passes an environment map because it always has one. */
+static bool enable_scan_file(const char *name, const char *path, const char *target,
+        resolve_var_fn resolve_var, void *resolve_ctx, enable_lookup_info_t *info)
 {
-    const char *p = text;
+    load_reset_report_state();
+    load_set_report_hook(enable_report, nullptr);
+    int r = load_service_for_enable(name, path, target, resolve_ctx, resolve_var, info);
+    load_set_report_hook(nullptr, nullptr);
 
-    while (*p != '\0') {
-        const char *line_end = strchr(p, '\n');
-        size_t line_len = line_end ? (size_t)(line_end - p) : strlen(p);
-
-        size_t i = 0;
-        while (i < line_len && (p[i] == ' ' || p[i] == '\t')) i++;
-
-        if (i + 8 <= line_len && p[i] == '@' && strncmp(p + i + 1, "include", 7) == 0) {
-            /* Match the directive name exactly: "include" and "include-opt" are both includes
-             * (a following '-' is part of the name, a following space/tab/EOL is the end). */
-            size_t after = i + 8;
-            if (after == line_len || p[after] == ' ' || p[after] == '\t' || p[after] == '\r'
-                    || p[after] == '\n' || p[after] == '-') {
-                return true;
-            }
-        }
-
-        if (!line_end) break;
-        p = line_end + 1;
-    }
-    return false;
-}
-
-/* enable/disable works out the target of the dependency ('via') and the directory it goes in
- * ('waits-for.d') by scanning the service description as text. A text scan cannot follow
- * '@include' (the included file is spliced in at that point, so it can set or override those
- * settings) and cannot expand variables. Guessing anyway would put the dependency entry
- * somewhere the daemon never reads, so those cases are refused with an explanation. */
-static bool refuse_unscannable(const char *text, const char *path, const char *setting,
-        const char *value)
-{
-    if (text != NULL && text_has_include(text)) {
-        CERR_CSTR(DINITCTL_APPNAME ": service description '");
+    if (r == ENABLE_LOOKUP_READ_ERROR) {
+        CERR_CSTR(DINITCTL_APPNAME ": could not read service description file '");
         CERR(path);
-        CERR_CSTR("' uses '@include', which enable/disable cannot resolve; add the dependency "
-                "by hand or flatten the description\n");
-        return true;
+        CERR_CSTR("': ");
+        CERR_CSTR(strerror(errno));
+        CERR_CSTR("\n");
+        return false;
     }
-    if (value != NULL && strchr(value, '$') != NULL) {
-        CERR_CSTR(DINITCTL_APPNAME ": '");
-        CERR(setting);
-        CERR_CSTR("' in '");
-        CERR(path);
-        CERR_CSTR("' contains a variable reference, which enable/disable cannot expand; add the "
-                "dependency by hand\n");
-        return true;
-    }
-    return false;
+    return load_service_description_errors() == 0;
 }
 
 /* Locate a service description file within the configured service directories. */
@@ -2470,8 +2405,9 @@ static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char 
         name = base_name;
     }
 
-    for (size_t i = 0; i < service_dir_opt_get_count(service_dir_opts); i++) {
-        const char *dir = service_dir_opt_get_dir(service_dir_opts, i);
+    service_dir_pathlist_t *paths = service_dir_opt_get_paths(service_dir_opts);
+    for (size_t i = 0; i < paths->count; i++) {
+        const char *dir = paths->entries[i].dir;
         open_with_dir_result_t fds = open_with_dir(dir, name, AT_FDCWD);
         if (fds.file_fd >= 0) {
             close(fds.file_fd);
@@ -2519,46 +2455,73 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
 {
     /* dinit_conn is NULL in --offline mode: only the waits-for.d directory is touched and the
      * running daemon (if any) is not told about the change. */
-    if (environment_file != NULL) {
-        /* Upstream resolves the description's variables against this file. We cannot expand
-         * variables at all (see refuse_unscannable), so the option can have no effect; say so
-         * rather than accepting it silently. */
-        CERR_CSTR(DINITCTL_APPNAME ": warning: '--env-file' is ignored by enable/disable "
-                "(variable expansion is not supported)\n");
-    }
-
     if (to == NULL) {
         CERR_CSTR(DINITCTL_APPNAME ": enable/disable requires a service name\n");
         return EXIT_FAILURE;
     }
+    if (from != NULL && strchr(from, '@') != NULL) {
+        CERR_CSTR(DINITCTL_APPNAME ": cannot enable/disable from a service with argument "
+                "(service@arg).\n");
+        return EXIT_FAILURE;
+    }
+
+    /* Variable references in the descriptions are resolved against dinit's environment, not
+     * against dinitctl's: online that is whatever the daemon reports, offline it is the
+     * environment file (defaulted to /etc/dinit/environment in system mode by the caller). */
+    environment_t ctl_env;
+    environment_init(&ctl_env);
+    if (dinit_conn != NULL) {
+        environment_clear_no_inherit(&ctl_env);
+        get_remote_env(dinit_conn->fd, &dinit_conn->buffer, &ctl_env);
+    }
+    else if (environment_file != NULL && environment_file[0] != '\0') {
+        if (!read_env_file_with_loggers(environment_file, AT_FDCWD, true, &ctl_env, false,
+                (void *)environment_file, enable_env_invalid_setting, enable_env_bad_command)) {
+            CERR_CSTR(DINITCTL_APPNAME ": cannot read environment file '");
+            CERR(environment_file);
+            CERR_CSTR("': ");
+            CERR_CSTR(strerror(errno));
+            CERR_CSTR("\n");
+            environment_free(&ctl_env);
+            return EXIT_FAILURE;
+        }
+    }
+    env_map_t ctl_envmap = environment_build(&ctl_env);
 
     char to_path[PATH_MAX];
     if (!locate_service_desc(service_dir_opts, to, to_path, sizeof(to_path))) {
         CERR_CSTR(DINITCTL_APPNAME ": could not locate service file for target service '");
         CERR(to);
         CERR_CSTR("'\n");
+        env_map_free(&ctl_envmap);
+        environment_free(&ctl_env);
         return EXIT_FAILURE;
     }
 
-    /* Which service should the dependency be added to?  Unless given explicitly, this is
-     * the value of the target's 'via' setting, defaulting to "boot". */
+    /* Which service should the dependency be added to? Unless given explicitly, this is the
+     * target's '@meta enable-via' (a hint dinit itself ignores), defaulting to "boot". */
     char *from_alloc = NULL;
     if (from == NULL) {
-        char *to_text = read_text_file(to_path);
-        if (to_text != NULL) {
-            if (refuse_unscannable(to_text, to_path, "via", NULL)) {
-                free(to_text);
-                return EXIT_FAILURE;
+        enable_lookup_info_t to_scan;
+        memset(&to_scan, 0, sizeof(to_scan));
+        bool ok = enable_scan_file(to, to_path, NULL, resolve_env_var, &ctl_envmap, &to_scan);
+        if (!ok || to_scan.meta_error != NULL) {
+            if (to_scan.meta_error != NULL) {
+                CERR_CSTR(DINITCTL_APPNAME ": error loading ");
+                CERR(to);
+                CERR_CSTR(": ");
+                CERR_CSTR(to_scan.meta_error);
+                CERR_CSTR("\n");
             }
-            from_alloc = find_setting_in_text(to_text, "via");
-            free(to_text);
-        }
-        if (from_alloc != NULL && refuse_unscannable(NULL, to_path, "via", from_alloc)) {
-            free(from_alloc);
+            enable_lookup_info_free(&to_scan);
+            env_map_free(&ctl_envmap);
+            environment_free(&ctl_env);
             return EXIT_FAILURE;
         }
-        if (from_alloc == NULL || from_alloc[0] == '\0') {
-            free(from_alloc);
+        from_alloc = to_scan.enable_via;   /* ownership moves to from_alloc */
+        to_scan.enable_via = NULL;
+        enable_lookup_info_free(&to_scan);
+        if (from_alloc == NULL) {
             from_alloc = strdup("boot");
         }
         from = from_alloc;
@@ -2570,65 +2533,71 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         CERR(from);
         CERR_CSTR("'\n");
         free(from_alloc);
+        env_map_free(&ctl_envmap);
+        environment_free(&ctl_env);
         return EXIT_FAILURE;
     }
 
-    char *from_text = read_text_file(from_path);
-    if (from_text == NULL) {
-        CERR_CSTR(DINITCTL_APPNAME ": could not read service description file '");
-        CERR(from_path);
-        CERR_CSTR("'\n");
+    enable_lookup_info_t from_scan;
+    memset(&from_scan, 0, sizeof(from_scan));
+    bool from_ok = enable_scan_file(from, from_path, to, resolve_env_var, &ctl_envmap,
+            &from_scan);
+    env_map_free(&ctl_envmap);
+    environment_free(&ctl_env);
+
+    if (!from_ok) {
+        enable_lookup_info_free(&from_scan);
         free(from_alloc);
         return EXIT_FAILURE;
     }
 
-    if (refuse_unscannable(from_text, from_path, NULL, NULL)) {
-        free(from_text);
+    /* The link target is the service name without its argument: "name@arg" is a service
+     * instance, but the description file (and therefore the dependency entry) is "name". */
+    char to_base[PATH_MAX];
+    {
+        const char *at = strchr(to, '@');
+        size_t n = (at != NULL) ? (size_t)(at - to) : strlen(to);
+        if (n >= sizeof(to_base)) {
+            CERR_CSTR(DINITCTL_APPNAME ": service name too long\n");
+            enable_lookup_info_free(&from_scan);
+            free(from_alloc);
+            return EXIT_FAILURE;
+        }
+        memcpy(to_base, to, n);
+        to_base[n] = '\0';
+    }
+
+    if (from_scan.has_fixed_dep) {
+        CERR_CSTR(DINITCTL_APPNAME ": there is a fixed dependency to service '");
+        CERR(to);
+        CERR_CSTR("' in the service description of '");
+        CERR(from);
+        CERR_CSTR("'.\n");
+        enable_lookup_info_free(&from_scan);
         free(from_alloc);
         return EXIT_FAILURE;
     }
 
-    /* A fixed dependency on the target means the enable/disable is meaningless. */
-    static const char *fixed_dep_settings[] = { "depends-on", "waits-for", "depends-ms" };
-    for (size_t i = 0; i < sizeof(fixed_dep_settings) / sizeof(fixed_dep_settings[0]); i++) {
-        char *val = find_setting_in_text(from_text, fixed_dep_settings[i]);
-        if (val != NULL && refuse_unscannable(NULL, from_path, fixed_dep_settings[i], val)) {
-            free(val);
-            free(from_text);
-            free(from_alloc);
-            return EXIT_FAILURE;
-        }
-        if (val != NULL && strcmp(val, to) == 0) {
-            CERR_CSTR(DINITCTL_APPNAME ": there is a fixed dependency to service '");
-            CERR(to);
-            CERR_CSTR("' in the service description of '");
-            CERR(from);
-            CERR_CSTR("'.\n");
-            free(val);
-            free(from_text);
-            free(from_alloc);
-            return EXIT_FAILURE;
-        }
-        free(val);
+    if (from_scan.multiple_waits_for_d) {
+        CERR_CSTR(DINITCTL_APPNAME ": service '");
+        CERR(from);
+        CERR_CSTR("' has multiple waits-for.d directories specified in service description\n");
+        enable_lookup_info_free(&from_scan);
+        free(from_alloc);
+        return EXIT_FAILURE;
     }
 
-    char *waits_for_d = find_setting_in_text(from_text, "waits-for.d");
+    char *waits_for_d = from_scan.waits_for_d;
+    from_scan.waits_for_d = NULL;   /* ownership moves to waits_for_d */
+    enable_lookup_info_free(&from_scan);
     if (waits_for_d == NULL || waits_for_d[0] == '\0') {
         CERR_CSTR(DINITCTL_APPNAME ": service '");
         CERR(from);
         CERR_CSTR("' has no waits-for.d directory specified\n");
         free(waits_for_d);
-        free(from_text);
         free(from_alloc);
         return EXIT_FAILURE;
     }
-    if (refuse_unscannable(NULL, from_path, "waits-for.d", waits_for_d)) {
-        free(waits_for_d);
-        free(from_text);
-        free(from_alloc);
-        return EXIT_FAILURE;
-    }
-    free(from_text);
 
     char from_dir[PATH_MAX];
     snprintf(from_dir, sizeof(from_dir), "%s", from_path);
@@ -3316,19 +3285,3 @@ static void get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
     ha_string_free(&env_var);
 }
 
-static void service_dir_opt_add(service_dir_opt_t *o, const char *dir)
-{
-    if (o->count == o->cap) {
-        size_t new_cap = o->cap ? o->cap * 2 : 4;
-        char **n = (char **)realloc(o->dirs, new_cap * sizeof(char *));
-        if (n == NULL) return;
-        o->dirs = n; o->cap = new_cap;
-    }
-    o->dirs[o->count++] = strdup(dir);
-}
-
-static void service_dir_opt_build_paths(service_dir_opt_t *o, bool system)
-{
-    /* TODO: replicate original system/user service directory search paths. */
-    (void)o; (void)system;
-}

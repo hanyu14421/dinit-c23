@@ -93,7 +93,7 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
 
 `dinitctl-enable-tests.sh` 覆盖 `enable`/`disable` 这两条**既动文件系统又必须跟守护进程说话**的
 路径：`waits-for.d` 里的链接决定下一次启动读什么，活着的 `service_record` 决定现在有没有这条依赖，
-少任何一半都会出现"命令成功、行为没变"。6 个用例：
+少任何一半都会出现"命令成功、行为没变"。8 个用例：
 
 - `online-propagates`：`boot` 已启动时在线 enable `foo`，再 `start boot`，`foo` 必须真的起来
   （把在线分支禁用后此例失败，其余通过）。
@@ -101,10 +101,13 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
 - `disable`：删链接，且重复 disable 必须报错。
 - `service-arg`：`svc1@hello` 的条目名带参数、目标必须是 `../svc1` 且能解析到描述文件。
 - `refusals`：固定依赖、缺 `waits-for.d`、超长服务名三种情况都要**拒绝**且不留垃圾条目。
+- `loader-parse`：描述必须由**真加载器**读，六个子场景：`@include` 里的 `waits-for.d` 生效且
+  链接落在被包含文件指定的目录；include 里的 `type = nonsense` 让命令失败且**不写**条目；
+  `@meta enable-via bar` 改变默认持有者；`@meta enable-via` 缺参数报错而不是退回 `boot`；
+  两个 `waits-for.d` 报 "multiple waits-for.d"；纯文本描述照旧成功。
+- `online-env-expand`：在线模式下 `waits-for.d = $WFD` 要用**守护进程**的环境展开（测试里给
+  守护进程 `setenv WFD=...`，dinitctl 自己的环境里不设），链接要落在展开后的目录。
 - `parity`：与上游比 `enable`/`disable`/`@arg` 的退出码（需要 `DINIT_REF`）。
-- `unscannable-refused`：描述里用了 `@include`、或 `waits-for.d`/`via` 的值里带 `$` 时必须
-  **拒绝**（文本扫描看不穿 include，会把链接写进错目录还报成功）；纯文本描述必须照旧成功，
-  防止拒绝范围过宽。
 
 ```bash
 DINIT_NEW=/path/to/build bash tests/dinitctl-enable-tests.sh

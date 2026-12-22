@@ -4022,6 +4022,17 @@ static void case_baseproc_wrappers(void)
         if (fd >= 0) bp_close(fd);
         (void) unlink(path);
     }
+
+    {
+        /* BP_WANTS_MODE: the predicate behind the two-argument forms' assertion. Checked
+         * directly so the O_TMPFILE arm stays covered even though no production call site
+         * uses it (and provoking the assertion would abort the test). */
+        CHECK(!BP_WANTS_MODE(O_RDONLY | O_CLOEXEC));
+        CHECK(BP_WANTS_MODE(O_RDONLY | O_CREAT));
+#ifdef O_TMPFILE
+        CHECK(BP_WANTS_MODE(O_TMPFILE));
+#endif
+    }
 }
 
 /* case_cloexec_fail_start: if the daemon cannot mark its own end of the control socket /

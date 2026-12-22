@@ -1,0 +1,17 @@
+# Baselines for tests/analyzer-check.sh -- one "file -Wanalyzer-category" per line.
+#
+# A line here means: "this diagnostic is a known false positive (or a deliberately injected
+# failure in tests/unit/failalloc.c), with the reason recorded in CONVERSION-REPORT.md item
+# 176". Anything the analyser reports that is NOT listed here fails the check, so the check
+# stays useful instead of being a global -Wno-error category switch.
+#
+# The list is per file and per category, not per line number: line numbers move whenever a
+# file is edited, and a baseline that has to be re-pinned on every edit stops being read.
+#
+# Remove a line when the diagnostic is genuinely fixed; add one only after the reason is
+# written down. Diagnostics that were fixed by changing the code (path_buf, the ha_string
+# buffer, notify_fd == -1) are deliberately absent: if they come back, the check must fail.
+control.c          -Wanalyzer-null-dereference
+dinit-monitor.c    -Wanalyzer-malloc-leak
+failalloc.c        -Wanalyzer-malloc-leak
+proc-service.c     -Wanalyzer-fd-leak

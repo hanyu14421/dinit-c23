@@ -98,9 +98,17 @@ static inline bool bp_set_cloexec(int fd)
  * mode "optionally" dropped it (see bp_open_mode). Keeping the split means a call that needs
  * a mode cannot compile against this one without a deliberate edit -- and in a debug build
  * this assertion catches it at the call site instead of at the syscall. */
+/* O_TMPFILE is a flags *combination* on Linux (__O_TMPFILE | O_DIRECTORY), so the test is
+ * "all its bits present", not a single-bit mask. */
+#ifdef O_TMPFILE
+# define BP_WANTS_MODE(f) (((f) & O_CREAT) != 0 || ((f) & O_TMPFILE) == O_TMPFILE)
+#else
+# define BP_WANTS_MODE(f) (((f) & O_CREAT) != 0)
+#endif
+
 static inline int bp_open(const char *pathname, int flags)
 {
-    assert((flags & O_CREAT) == 0);
+    assert(!BP_WANTS_MODE(flags));
     return bp_sys.open(pathname, flags);
 }
 
@@ -112,7 +120,7 @@ static inline int bp_open_mode(const char *pathname, int flags, mode_t mode)
 
 static inline int bp_openat(int dirfd, const char *pathname, int flags)
 {
-    assert((flags & O_CREAT) == 0);
+    assert(!BP_WANTS_MODE(flags));
     return bp_sys.openat(dirfd, pathname, flags);
 }
 

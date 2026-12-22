@@ -2265,6 +2265,78 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       `last_sig_pid` 断言 59 处），`cptests` 1221、`oom-tests` 763 + `error-class` 176 +
       `absorb` 103、`env-oom-tests` 224/375、`bstrict` 15/15 均不变。
 
+176. **同类改动只改了一处（`cptests` 的 `last_sig_pid`）、`O_TMPFILE` 也吃 mode、三处分析器
+    诊断改成显式写法、以及"按类别降级"这个门禁漏洞的补法**。第 31 轮。
+    - **`last_sig_pid` 在 `cptests.c` 里漏了。** 第 30 轮只修了 `proctests.c` 的同名变量，
+      aarch64 上 clang C2y 立刻在 `tests/unit/cptests.c:1388` 报同一条
+      `-Wunused-but-set-global`。**根因不是遗漏一处，而是我按报错位置改、没有扫同类。**
+      这次先把全仓扫了一遍：脚本按"文件作用域 `static`（非 `const`）+ 标识符出现位置全部是
+      写/自增/取址"筛出 20 个候选，逐个看上下文，真的只有一个：
+
+      | 候选 | 结论 |
+      |---|---|
+      | `cptests.c:1388 last_sig_pid` | **真的只写不读**（声明 + 2 处赋值，0 次读） |
+      | `dinit.c did_log_boot` | 读（`if (!did_log_boot)` 失败重试） |
+      | `dinit.c log_flush_timer_expired` | 读（`while (... && !log_flush_timer_expired)`） |
+      | `load-service.c load_quiet` | 读（日志宏 `if (!load_quiet)`） |
+      | `oom-inject.c armed` | 读（`if (!armed)`） |
+      | `dinit-log.c log_armed` | 取址后由回调读 |
+      | `checks_run` / `*_next_id` / `dir_opts` / `service_dirs` | 报告与分配器里读 |
+
+      修法与 `proctests.c` 一致：`test_kill` 里补 `CHECK(last_sig_pid != 0 && last_sig_pid != -1)`。
+      **为什么要扫而不是只改一处**：本机 gcc 11 没有 `-Wunused-but-set-global`（那是 clang
+      的检查），CI 上没有 clang，所以这类问题永远只在用户的 aarch64 + clang 实测里出现；
+      再按"报错在哪改哪"处理，等于把编译器当唯一测试。
+    - **`O_TMPFILE` 也需要 mode，而 `assert` 只挡了 `O_CREAT`。** 评审第 2 条：两参版本的契约
+      应当把 `O_TMPFILE` 一起固定下来。Linux 上 `O_TMPFILE` 是 `__O_TMPFILE | O_DIRECTORY`
+      的**组合**，所以判据是"这些位全在"，不是单 bit 掩码：
+
+      ```c
+      #ifdef O_TMPFILE
+      # define BP_WANTS_MODE(f) (((f) & O_CREAT) != 0 || ((f) & O_TMPFILE) == O_TMPFILE)
+      #else
+      # define BP_WANTS_MODE(f) (((f) & O_CREAT) != 0)
+      #endif
+      ```
+
+      两处 `assert` 改用 `assert(!BP_WANTS_MODE(flags))`；`case_baseproc_wrappers()` 里直接测这个
+      谓词（`O_RDONLY|O_CLOEXEC` 假、`O_CREAT` 真、`O_TMPFILE` 真），不去真的触发断言。
+    - **`open_with_dir()` 的 `path_buf`：把"首轮必然分配"写成显式条件。** gcc 13+
+      `-Wanalyzer-null-argument` 报 `dinit-util.c:217` 的 `memcpy(path_buf, ...)` 可能是
+      NULL。逻辑上是假阳性（`needed = link_len + 1 >= 2 > path_buf_size == 0`，首轮必走
+      realloc），但分析器推不出 `needed > path_buf_size`。改成 `if (path_buf == nullptr ||
+      needed > path_buf_size)`：语义完全等价，同时把不变量写在读代码的人能看见的地方。
+    - **`ha_string_append_parts()` 的 `str->str_data`：同一类，同样改显式。** 分析器看
+      `ha_string_reserve()` 里 `if (cap <= str->str_len) return true;` 这条提前返回，认为
+      可能"reserve 成功但 buffer 仍是 NULL"。实际上此处 `n >= 1` ⇒ `new_len > str_len` ⇒
+      reserve 必走 realloc 分支，成功即非 NULL。改成
+      `if (!ha_string_reserve(str, new_len) || str->str_data == nullptr) return false;`。
+    - **`notify_fd == -1` 但要求固定编号：说清楚，不靠 `dup2` 报 EBADF。** 原来
+      `dup2(-1, force_notify_fd)` 返回 -1 后 `goto failure_out`，行为是对的，但读起来像是
+      "dup2 顺带失败了"。加一行显式 `if (notify_fd == -1) goto failure_out;`（gcc 14+
+      `-Wanalyzer-fd-use-without-check` 报的就是这一点）。
+    - **"按类别降级"会掩盖同类真问题——用基线补上（评审第 3 条的意见成立）。**
+      `-Wno-error=analyzer-null-dereference` 是按**诊断类别**降级，不是按位置，所以将来同类别
+      的真问题也只留 warning。两条路：要么不降级（构建被已知误报卡死），要么降级 + 单独比对。
+      选后者，新增 `tests/analyzer-check.sh <build-dir>` 与 `tests/analyzer-baseline.txt`：
+
+      - 基线按 `文件 + 类别` 记录（不记行号，行号会漂移，一漂就得重新钉，钉几次就没人看了）；
+      - 脚本 touch 全部 `.c` → 跑 `ninja` → 从日志里抽 `file -Wanalyzer-xxx` → 与基线做
+        `comm -23`，**任何不在基线里的诊断都让脚本 exit 1**；
+      - 反过来基线里有、这次没报的，只打一行 note（可能是修好了，也可能是这个 gcc 版本根本
+        没有该检查）；
+      - 修复过的那三处（`path_buf`、`ha_string` buffer、`notify_fd`）**故意不进基线**：它们
+        要是回来了，脚本必须红。
+      脚本是手工跑的，不进 `meson test`：一次全量 `-fanalyzer` 是分钟级，不是秒级。
+    - **版本差异，说清楚哪些是本机验证过的。** 用户日志里的三条诊断来自新 gcc，本机 gcc 11.4
+      复现不了：`-Wanalyzer-fd-leak` 是 gcc 12+、`-Wanalyzer-null-argument` 是 gcc 13+、
+      `-Wanalyzer-fd-use-without-check` 是 gcc 14+。所以这三处的修法是**按语义论证的**
+      （首轮必分配 / `n >= 1` ⇒ 必分配 / `-1` 必失败），本机能验证的是：改完 `proctests`
+      1217、`cptests` 1224、`b1` 22 过 1 skip、`oom-tests` 763、`bstrict` 15/15 全绿，
+      且 `banalyzer` 在 gcc 11 下只剩基线里那 4 条（`control.c` / `dinit-monitor.c` /
+      `failalloc.c` ×2）。**真正消没消掉新类别的那三条，要等下一次在有新 gcc 的机器上跑
+      `tests/analyzer-check.sh`**——这也是把它做成脚本而不是一次性手工核对的原因。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2379,9 +2451,9 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 30 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 31 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
-> `state-tests` 670、`proctests` **1214**、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
+> `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /
 > `case_record_config_oom()` / `case_reload_type_change()` 不在主扫描内）、
 > `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` **224 个注入点 / 375 checks**。

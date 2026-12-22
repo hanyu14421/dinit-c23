@@ -202,7 +202,10 @@ begin:
                 free(path_buf);
                 return result;
             }
-            if (needed > path_buf_size) {
+            /* path_buf is NULL on the first symlink, with path_buf_size == 0 and needed >= 2,
+             * so this always allocates then; stating it explicitly keeps the invariant local
+             * (and the analyser can see it: `needed > 0` is not something it derives). */
+            if (path_buf == nullptr || needed > path_buf_size) {
                 path_buf_size = needed;
                 char *new_path_buf = (char *)realloc(path_buf, path_buf_size);
                 if (new_path_buf == nullptr) {

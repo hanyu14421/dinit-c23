@@ -47,6 +47,10 @@ ninja -C banalyzer            # 慢很多：每个文件都跑一遍 -fanalyzer
 `-fanalyzer` 是体检工具，不是正确性模式：`-Wanalyzer-too-complex`（"分析到此为止"）与三类
 已裁定误报（fd-leak / null-dereference / malloc-leak，依据见 `CONVERSION-REPORT.md` 第 175 条）
 在这个选项下只降级为 warning，不关闭检查，也不会因为 `-Dwerror=true` 把构建打挂。
+新增诊断都要过基线：`tests/analyzer-check.sh <builddir>` 会把分析器输出和
+`tests/analyzer-baseline.txt`（按"文件 + 类别"记录）比对，**基线外出现一条就 exit 1**。
+基线不记行号（行号会漂移），也不收"改代码修好的"诊断——那些要是回来了，脚本必须红。
+
 **不要用 `-fsyntax-only` 去跑 analyzer**：那条路径不生成 CFG，analysis pass 根本不运行，
 得到的"0 条诊断"是假的（第 174 条踩过）。
 
@@ -69,7 +73,7 @@ ninja -C banalyzer            # 慢很多：每个文件都跑一遍 -fanalyzer
 
 ```bash
 meson compile -C meson-glibc proctests && ./meson-glibc/proctests
-# 1214 checks, 0 failures
+# 1217 checks, 0 failures
 ```
 
 按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted

@@ -172,13 +172,17 @@ if get_option('analyzer')
   #                             return (control.c add_service_dep).
   #   -Wanalyzer-malloc-leak    strdup'd array elements freed in a second loop over the same
   #                             count: the analyser is not index-sensitive there.
+  # The downgrade is per category, not per location, so a real bug in one of these categories
+  # would only produce a warning too. tests/analyzer-check.sh closes that hole: it diffs the
+  # analyser output against tests/analyzer-baseline.txt and fails on any (file, category) pair
+  # that is not in it. Diagnostics fixed by changing the code are deliberately NOT baselined.
   foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak']
     if cc.has_argument('-Wno-error=' + w)
       analyzer_args += '-Wno-error=' + w
     endif
   endforeach
   add_project_arguments(analyzer_args, language : 'c')
-  message('static analysis: -fanalyzer on (expect a much slower build)')
+  message('static analysis: -fanalyzer on (expect a much slower build); run tests/analyzer-check.sh <builddir> to gate new diagnostics')
 endif
 
 # Headers live next to their implementation, grouped by function, and are

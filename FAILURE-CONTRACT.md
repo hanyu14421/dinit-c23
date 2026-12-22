@@ -174,7 +174,11 @@
 - clang static analyzer 未执行（本机无 clang）；GCC `-fanalyzer` 用 `-Danalyzer=true` 跑过
   （第 175 条）。**注意方法**：必须真实编译（`-c`），`-fsyntax-only` 下 analysis pass 不会运行
   —— 第 174 条曾因此得出"0 条诊断"的假阴性。
-- 静态分析里三处**已裁定误报**（不是未修，是分析器精度所限，依据见第 175 条）：
+- 静态分析的**门禁**是 `tests/analyzer-check.sh <builddir>` + `tests/analyzer-baseline.txt`
+  （按"文件 + 诊断类别"比对，新增即失败）。`-Danalyzer=true` 里的 `-Wno-error=` 只是让已知
+  误报不打断构建，不能当成门禁——按类别降级会连同类真问题一起放过（第 176 条）。
+- 静态分析里四处**已裁定误报**（不是未修，是分析器精度所限，依据见第 175 条）：
   `move_fd()` 的 `dup2`（`-Wanalyzer-fd-leak`）、`add_service_dep()` 的 NULL 检查
   （`-Wanalyzer-null-dereference`）、`dinit-monitor` 的 `cargv` 双循环释放
-  （`-Wanalyzer-malloc-leak`）。`-Danalyzer=true` 下这三类只降级为 warning，不关闭检查。
+  （`-Wanalyzer-malloc-leak`）。`-Danalyzer=true` 下这三类只降级为 warning，不关闭检查；
+  由 `tests/analyzer-baseline.txt` 逐条登记。

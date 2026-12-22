@@ -1864,6 +1864,10 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
             if (move_reserved_fd(&bps->socket_fd, 0) == -1) goto failure_out;
         }
 
+        /* -1 used to fall through to dup2(-1, force_notify_fd), which fails with EBADF and
+         * ends up in the same place; say it here so "no notification pipe but a required fd
+         * number" reads as the configuration error it is. */
+        if (notify_fd == -1) goto failure_out;
         if (notify_fd != force_notify_fd) {
             if (dup2(notify_fd, force_notify_fd) == -1) goto failure_out;
             close(notify_fd);

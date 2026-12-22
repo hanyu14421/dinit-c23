@@ -876,7 +876,10 @@ static inline bool ha_string_append_parts(ha_string_t *str, const char *s, size_
     }
     size_t new_len;
     if (!dinit_checked_add(str->str_len, n, &new_len)) return false;
-    if (!ha_string_reserve(str, new_len)) return false;
+    /* n >= 1 here, so new_len > str_len and ha_string_reserve() must have gone through the
+     * realloc branch: a successful reserve means the buffer exists. Asserting it keeps that
+     * link explicit instead of relying on the caller to reason about it. */
+    if (!ha_string_reserve(str, new_len) || str->str_data == nullptr) return false;
     memcpy(str->str_data + str->str_len, s, n);
     str->str_data[new_len] = '\0';
     str->str_len = new_len;

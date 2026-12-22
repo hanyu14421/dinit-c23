@@ -1397,6 +1397,9 @@ static int test_kill(pid_t pid, int sig)
 {
     last_sig_pid = pid;
     last_sig_sent = sig;
+    /* A specific child or its process group (-pgid), never 0 (our own process group) and
+     * never -1 (everything). */
+    CHECK(last_sig_pid != 0 && last_sig_pid != -1);
     return 0;
 }
 

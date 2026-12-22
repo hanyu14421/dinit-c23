@@ -432,9 +432,6 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *n
         const char *service_arg, void *res_ctx, check_resolve_env_fn res_fn,
         check_service_info_t *out);
 
-int load_service_for_check(const service_dir_pathlist_t *dirs, const char *name,
-        const char *service_arg, check_service_info_t *out);
-
 void check_service_info_free(check_service_info_t *info);
 
 /* Set the file/line used to report substitution errors found by value_var_subst(). */

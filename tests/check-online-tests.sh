@@ -199,6 +199,26 @@ mkdir -p "$ROOT/rlimit"
 printf 'type = process\ncommand = /bin/true\nrlimit-addrspace = 100M\nrlimit-bogus = 1\nrlimit-stack = 2\nrlimit-nofile = 100\nrlimit-core = 0\nrlimit-data = 200000000\n' > "$ROOT/rlimit/boot"
 run_cli_case rlimit-names -d "$ROOT/rlimit"
 
+# Values that must be refused. Every one of these used to be either accepted silently or
+# fatal: an unknown `type` fell through to a default lifetime model, an unknown `log-type`
+# left `log_type` untouched, and an empty value (`type =`, `depends-on =`) handed a NULL to
+# the first strcmp/strdup, taking the loader down with it -- in PID 1, that is init dying on
+# a malformed service file. Caught by comparing malformed input against the reference, which
+# these cases now pin.
+mkdir -p "$ROOT/validation"
+printf 'type = bogus\ncommand = /bin/true\n' > "$ROOT/validation/badtype"
+printf 'type =\ncommand = /bin/true\n' > "$ROOT/validation/emptytype"
+printf 'type = process\ncommand = /bin/true\nlog-type = bogus\n' > "$ROOT/validation/badlogtype"
+printf 'type = process\ncommand = /bin/true\ndepends-on =\n' > "$ROOT/validation/emptydep"
+printf 'type = process\ncommand = /bin/true\nstop-timeout = abc\n' > "$ROOT/validation/badtmo"
+printf 'type = process\ncommand = /bin/true\nstop-timeout = 1,5\n' > "$ROOT/validation/commatmo"
+run_cli_case bad-service-type -d "$ROOT/validation" badtype
+run_cli_case empty-service-type -d "$ROOT/validation" emptytype
+run_cli_case bad-log-type -d "$ROOT/validation" badlogtype
+run_cli_case empty-dep-name -d "$ROOT/validation" emptydep
+run_cli_case bad-stop-timeout -d "$ROOT/validation" badtmo
+run_cli_case comma-stop-timeout -d "$ROOT/validation" commatmo
+
 # env file: one variable from the file is used for substitution, offline only.
 printf 'ENVFILE_VAR=/tmp\n' > "$ROOT/tree/check.env"
 printf 'type = process\ncommand = $ENVFILE_VAR/bin/true\n' > "$ROOT/tree/cmdenv"

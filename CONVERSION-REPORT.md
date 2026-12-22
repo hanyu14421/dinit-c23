@@ -749,6 +749,42 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     `tests/unit/system-timer-tests.c` 覆盖：两个描述符的存在与数量、realtime 定时器
     按时触发且不早触发、跨队列互不干扰、删除生效、100 次增删后描述符数量不变。
 
+70. **空值把 `NULL` 交给 `strcmp`/`strdup`，加载器直接段错误**：`ha_string_cstr()` 返回 `str_data`，
+    而一个"已清空但从未分配"的字符串 `str_data == NULL`。于是服务描述里写 `type =`（空值）或
+    `depends-on =`，`strcmp(NULL, "process")` 与 `strdup(NULL)` 直接崩溃——`dinit-check` 报
+    `rc=139`，daemon 走同一条解析路径，**在 PID 1 里就是一份写坏的服务文件把 init 打死**。
+    改为访问器永不返回 `NULL`（空串返回 `""`），这与第 28 条给行读取建立的不变量是同一条：
+    `""` 和"没有缓冲区"是两件事，只允许后者在内部是 `NULL`。
+    修完后两侧输出逐字一致：`invalid dependency name ''`、`service type must be one of: …`。
+71. **`type` / `log-type` 取到不认识的值时只告警，不报错**（上游是 `throw`）：`type = prosess`
+    静默落到零值默认类型，服务的生命周期模型就不是你写的那个了，而这件事从外部看不出来，
+    要等到 stop 行为不对才会被发现。改为按上游文案报 `report_parse_error`：
+    `service type must be one of: "scripted", "process", "bgprocess", "internal" or "triggered"`、
+    `log type must be one of: "file", "buffer", "pipe", or "none"`，并拒绝该服务描述。
+72. **`parse_timespec()` 与上游有四处偏离**（`stop-timeout`/`start-timeout`/`restart-delay` 等共用）：
+    上游接受 `,` 作小数点（`1,5` 合法），拒绝前导 `+`/`-`，秒数上限取 `INT64_MAX/10` 而不是回绕，
+    空值解析为 0；本移植只认 `.`、用 `strtoull`（因此 `+5` 被接受）、溢出报 `invalid value`、
+    空值直接报错。改为逐字符按上游语义解析，文案对齐 `bad value for X` / `too-large value for X`。
+    **唯一保留的偏离**：空值仍然拒绝——上游把空 `stop-timeout` 当 0，而 0 的含义是"永远等"，
+    一行被编辑器截断的配置会变成永不结束的 stop，日志里没有任何线索。该偏离记在 README 的
+    Known differences 里，不混进"待修"。
+73. **差分测试把"超时"当成了"稳定"**：`console-tests.sh` 的静默检测循环跑满 100×50ms 后无论
+    是否稳定都继续 shutdown，于是"5 秒后仍在输出"和"已经稳定"走同一条路。改为显式记录
+    `settled`，未稳定就计为该用例失败并打印 `console output did not settle within 5s`——
+    否则一个真的卡住的实现会以"两侧输出相同"的形式通过。
+74. **`all_settings[]` 的一致性没有测试**：`_Static_assert` 只校验元素个数与 `SETTING_LAST`，
+    管不住"两个设置用同一个 id""某个 id 没有条目""名字重复"。新增
+    `tests/unit/settings-tests.c`（1997 项断言）：id 与下标一一对应、id 唯一且稠密、
+    名字唯一非空、哨兵唯一且在末尾、`lookup_setting()` 对每个名字返回同一条目且对
+    未知/空/大小写变体/前缀返回 `NULL`、`+=` 白名单恰好四个且蕴含 `supp_assign`、
+    以及六个本移植独有设置确实在表里。变异验证过：把 `stop-command` 的 id 改成 `SETTING_COMMAND`
+    后该测试报 `id 1 used twice (second at entry 8 'stop-command')` 与 `id 8 has no entry`，三个失败。
+
+    同时把 `supp_colon` / `supp_assign` 的真相写进测试：**上游也从不读这两列**（全树只有
+    `supp_plus_assign` 在 `process_service_line` 里被检查），它们目前是描述性的。若在这里
+    补上强制检查，会开始拒绝上游接受的 `depends-on = x`——这是"为了看起来一致而发明行为"，
+    所以测试钉住的是"依赖类设置是 colon-only"这个形状，而不是一条不存在的规则。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

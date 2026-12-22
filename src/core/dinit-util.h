@@ -726,14 +726,23 @@ static inline void ha_string_free(ha_string_t *str)
     str->str_len = 0;
 }
 
+/* A cleared string owns no buffer. Callers treat the result as a C string
+ * (strdup, strcmp, printf), and upstream's std::string is never null, so the
+ * empty case is reported as "" rather than NULL. This is the same invariant the
+ * line reader needed: "" and "no buffer" are different things, and only the
+ * second one may be NULL internally.
+ *
+ * It is not cosmetic. `type =` or `depends-on =` (an empty value) used to leave
+ * a NULL here, and the first strcmp()/strdup() on it killed the loader -- in
+ * PID 1, a malformed service file took the init down. */
 static inline char *ha_string_cstr(ha_string_t *str)
 {
-    return str->str_data;
+    return str->str_data != nullptr ? str->str_data : (char *)"";
 }
 
 static inline const char *ha_string_cstr_const(const ha_string_t *str)
 {
-    return str->str_data;
+    return str->str_data != nullptr ? str->str_data : "";
 }
 
 static inline bool ha_string_empty(const ha_string_t *str)

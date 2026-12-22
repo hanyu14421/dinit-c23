@@ -656,44 +656,50 @@ void parse_timespec(file_pos_ref_t input_pos, const char *paramval, const char *
     const char *p = paramval;
     while (*p == ' ' || *p == '\t') p++;
     if (*p == '\0') {
-        report_parse_error(input_pos, servicename, "%s: empty value", paramname);
+        /* Upstream reads an empty value as 0, and 0 for stop-timeout means "wait
+         * forever". A line truncated by an editor then turns into a stop that
+         * never completes, with nothing in the log to explain it. Divergence,
+         * deliberate: refuse the value instead of accepting it. */
+        report_parse_error(input_pos, servicename, "empty value for %s", paramname);
         return;
     }
 
-    char *endptr;
-    errno = 0;
-    unsigned long long secs = strtoull(p, &endptr, 10);
-    if (errno != 0) {
-        report_parse_error(input_pos, servicename, "%s: invalid value", paramname);
-        return;
-    }
+    /* Digit by digit rather than strtoull, because the accepted inputs differ:
+     * upstream also takes ',' as the decimal separator, rejects a leading '+'
+     * or '-', and caps the seconds at INT64_MAX/10 instead of wrapping. */
+    const long long max_secs = LLONG_MAX / 10;
+    long long isec = 0;
 
-    if (*endptr == '.') {
-        const char *dp = endptr + 1;
-        unsigned long long frac = 0;
-        unsigned digits = 0;
-        while (isdigit((unsigned char)*dp) && digits < 9) {
-            frac = frac * 10 + (unsigned)(*dp - '0');
-            dp++;
-            digits++;
-        }
-        while (digits < 9) {
-            frac *= 10;
-            digits++;
-        }
-        while (isdigit((unsigned char)*dp)) dp++;
-        if (*dp != '\0') {
-            report_parse_error(input_pos, servicename, "%s: invalid value", paramname);
+    while (*p != '\0' && *p != '.' && *p != ',') {
+        if (*p < '0' || *p > '9') {
+            report_parse_error(input_pos, servicename, "bad value for %s", paramname);
             return;
         }
-        ts->tv_nsec = (long)frac;
-    }
-    else if (*endptr != '\0') {
-        report_parse_error(input_pos, servicename, "%s: invalid value", paramname);
-        return;
+        if (isec >= max_secs) {
+            report_parse_error(input_pos, servicename, "too-large value for %s", paramname);
+            return;
+        }
+        isec = isec * 10 + (*p - '0');
+        p++;
     }
 
-    ts->tv_sec = (time_t)secs;
+    long insec = 0;
+    if (*p == '.' || *p == ',') {
+        p++;
+        long insec_m = 100000000; /* 10^8 */
+        while (*p != '\0') {
+            if (*p < '0' || *p > '9') {
+                report_parse_error(input_pos, servicename, "bad value for %s", paramname);
+                return;
+            }
+            insec += (*p - '0') * insec_m;
+            insec_m /= 10; /* past the ninth digit the multiplier is 0 */
+            p++;
+        }
+    }
+
+    ts->tv_sec = (time_t)isec;
+    ts->tv_nsec = insec;
 }
 
 unsigned long long parse_unum_param(file_pos_ref_t input_pos, const char *param,
@@ -1670,24 +1676,31 @@ static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency
  * process_service_line - parses one line of a service description.
  * -------------------------------------------------------------------------- */
 
-static void handle_log_type(daemon_settings_t *s, const char *val)
+/* An unrecognised value here is a hard error, not a warning: upstream throws and
+ * the service is not loaded. Warning and carrying on means `type = prosess`
+ * silently becomes whatever the zeroed default happened to be, and the service
+ * starts with the wrong lifetime model -- which is not a thing you can see from
+ * the outside until a stop goes wrong. */
+static void handle_log_type(daemon_settings_t *s, const char *val, file_pos_ref_t position)
 {
     s->log_type_set = true;
     if (strcmp(val, "none") == 0) s->log_type = LT_NONE;
     else if (strcmp(val, "buffer") == 0) s->log_type = LT_BUFFER;
     else if (strcmp(val, "file") == 0) s->log_type = LT_LOGFILE;
     else if (strcmp(val, "pipe") == 0) s->log_type = LT_PIPE;
-    else log_fmt_unknown(DLOG_WARN, "Service '%s': unknown log type '%s'", s->name, val);
+    else report_parse_error(position, s->name, "log type must be one of: \"file\", \"buffer\","
+            " \"pipe\", or \"none\"");
 }
 
-static void handle_service_type(daemon_settings_t *s, const char *val)
+static void handle_service_type(daemon_settings_t *s, const char *val, file_pos_ref_t position)
 {
     if (strcmp(val, "process") == 0) s->service_type = ST_PROCESS;
     else if (strcmp(val, "bgprocess") == 0) s->service_type = ST_BGPROCESS;
     else if (strcmp(val, "scripted") == 0) s->service_type = ST_SCRIPTED;
     else if (strcmp(val, "internal") == 0) s->service_type = ST_INTERNAL;
     else if (strcmp(val, "triggered") == 0) s->service_type = ST_TRIGGERED;
-    else log_fmt_unknown(DLOG_WARN, "Service '%s': unknown service type '%s'", s->name, val);
+    else report_parse_error(position, s->name, "service type must be one of: \"scripted\","
+            " \"process\", \"bgprocess\", \"internal\" or \"triggered\"");
 }
 
 static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_op_t op)
@@ -1784,7 +1797,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
 
     switch (sid) {
     case SETTING_TYPE: {
-        handle_service_type(s, ha_string_cstr(&val));
+        handle_service_type(s, ha_string_cstr(&val), position);
     } break;
     case SETTING_COMMAND: {
         if (op != SO_PLUSASSIGN) {
@@ -1939,13 +1952,17 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             goto cleanup;
         }
     } break;
-    case SETTING_WAITS_FOR_D:
-    case SETTING_DEPENDS_ON_D:
+    case SETTING_WAITS_FOR_D: {
+        free(s->waits_for_d);
+        s->waits_for_d = strdup(ha_string_cstr(&val));
+    } break;
+    case SETTING_DEPENDS_ON_D: {
+        free(s->depends_on_d);
+        s->depends_on_d = strdup(ha_string_cstr(&val));
+    } break;
     case SETTING_DEPENDS_MS_D: {
-        char **slot = strcmp(setting, "waits-for.d") == 0 ? &s->waits_for_d
-                : strcmp(setting, "depends-on.d") == 0 ? &s->depends_on_d : &s->depends_ms_d;
-        free(*slot);
-        *slot = strdup(ha_string_cstr(&val));
+        free(s->depends_ms_d);
+        s->depends_ms_d = strdup(ha_string_cstr(&val));
     } break;
     case SETTING_BEFORE: {
         /* Same rule as the dependency settings: the whole value is one name. */
@@ -1977,7 +1994,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         s->consumer_of_name = strdup(ha_string_cstr(&val));
     } break;
     case SETTING_LOG_TYPE: {
-        handle_log_type(s, ha_string_cstr(&val));
+        handle_log_type(s, ha_string_cstr(&val), position);
     } break;
     case SETTING_LOGFILE: {
         free(s->logfile);
@@ -3827,12 +3844,6 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
 
 
-int load_service_for_check(const service_dir_pathlist_t *dirs, const char *fullname,
-        const char *service_arg, check_service_info_t *out)
-{
-    /* Default variable resolution: the service's own environment (including inherited values). */
-    return load_service_for_check_res(dirs, fullname, service_arg, NULL, NULL, out);
-}
     free(argval);
     return CHECK_LOAD_OK;
 }

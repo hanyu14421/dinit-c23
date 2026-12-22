@@ -990,13 +990,15 @@ int main(int argc, char **argv)
             unsigned char pkt_type = (unsigned char)cpbuffer_get_char(&rbuffer, 0);
             if (pkt_type < 100) {
                 fprintf(stderr, "dinit-monitor: protocol error\n");
-                return 1;
+                rc = 1;
+                goto finished;
             }
 
             int pktlen = (unsigned char)cpbuffer_get_char(&rbuffer, 1);
             if (pktlen < 2) {
                 fprintf(stderr, "dinit-monitor: protocol error\n");
-                return 1;
+                rc = 1;
+                goto finished;
             }
             fill_buffer_to(&rbuffer, socknum, (unsigned)pktlen);
 
@@ -1005,7 +1007,8 @@ int main(int argc, char **argv)
                 /* layout: type(1) len(1) overridden(1) envlen(sizeof) data... */
                 if (pktlen < 3 + (int)sizeof(envln)) {
                     fprintf(stderr, "dinit-monitor: protocol error\n");
-                    return 1;
+                    rc = 1;
+                    goto finished;
                 }
                 cpbuffer_extract(&rbuffer, &envln, 3, sizeof(envln));
                 cpbuffer_consume(&rbuffer, pktlen);
@@ -1017,7 +1020,8 @@ int main(int argc, char **argv)
             } else if (!use_environ && pkt_type == CP_INFO_SERVICEEVENT) {
                 if (pktlen < 3 + (int)sizeof(dinit_handle_t)) {
                     fprintf(stderr, "dinit-monitor: protocol error\n");
-                    return 1;
+                    rc = 1;
+                    goto finished;
                 }
                 dinit_handle_t ev_handle;
                 cpbuffer_extract(&rbuffer, &ev_handle, 2, sizeof(ev_handle));

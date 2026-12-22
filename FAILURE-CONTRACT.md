@@ -68,6 +68,9 @@
 | `dvec_resize()` | 上述 helper | 返回 false | 向量长度不变 | `event-loop-tests`、`oom-tests` |
 | 取服务名（`dinitctl` 的 `get_service_name()`） | 名字为空 | 返回 `strdup("")`；绝不把 `ha_string_cstr()` 的字面量交出去 | 调用点无条件 `free()` 返回值，字面量会 abort | 返回值恒为自有堆指针或 NULL | 端到端 `dinitctl` 脚本；clang 的 bad free 消失 |
 | 客户端工具早退（`dinitctl` / `dinit-monitor`） | 任意失败分支 | `rc = 1; goto finished;` | 容器由单点释放，不在每个 `return` 前复制 | 返回 `rc`，不返回硬编码的 0 | `meson test` 22 项 |
+| `dinitctl -p` 的控制套接字参数 | 未指定（默认路径） | 不复制到堆，`control_socket_arg` 直接指向 `argv` | **不拥有**，因此任何出口都不需要释放 | 第 181 条：消除资源比管理资源便宜 | `dinitctl` 脚本测试；clang `unix.Malloc` 的 317 / 750 消失 |
+| 控制套接字路径（`control_socket_path`） | 用户用 `-p` 指定时它指向 `argv` | 连接成功后立即 `free` 并置 NULL（仅在非用户指定时） | 两处 `free` 全在 `if (!user_specified_cs_path)` 内 | 连接之后的 30 多个 `return` 都不再涉及该指针 | 端到端连接测试；clang 750 消失 |
+| 客户端工具中的 `ha_string_t`（`sd_dir` / `name` / `sdf_path`） | 块内多个 `return` 绕过块末 | 块末释放 + 块内每个出口逐个释放；最后一次使用后立即释放 | 按**资源**找全出口，不按报告行号打补丁 | 同一资源的所有路径都释放 | clang 1237 / 1261 / 1830 / 2017 消失 |
 | 卸载时搬运 `DT_BEFORE` 依赖（`service.c`） | `n_before == 0` | 仍分配 1 个元素的指针数组 | 不依赖 `calloc(0)` 的返回值 | `new_deps` 在任何路径下都非空 | `oom-tests` 764 个注入点全过 |
 | 向量扩容（`dvec_reserve()` / `dvec_push_back()`） | `elem_size == 0` 或 `new_cap * elem_size` 溢出 | 返回 `false`，调用者按 OOM 处理 | 不产生"零字节分配"的槽位，不写 `realloc(p, 0)` | `proctests` / `load-tests` / `oom-tests` 全绿；clang `unix.Malloc` 的 9 条由这一处解释 |
 | 设置客户端的 `FD_CLOEXEC`（`bp_set_cloexec()`） | `F_GETFD` 或 `F_SETFD` 返回 -1 | 报错并**放弃启动**（control socket 手动清理 / notify pipe `goto out_cs_h`） | 服务停在 `SS_STOPPED`，不 fork | `proctests` `case_cloexec_fail_start()`（F_SETFD 注入失败） |

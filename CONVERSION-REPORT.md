@@ -2543,6 +2543,46 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       `bstrict` 15/15 零 warning；`banalyzer` 增量只剩 `dinit-monitor.c:473`（`exit()` 前的
       `strdup`，第 33 轮已裁定的已知项）。
 
+181. **第 36 轮：又是全新建目录 + 全量 `scan-build`，24 → 13 份报告、16 → 8 类唯一；剩下的全是
+     "一个资源、多个出口"，改法是按资源找全而不是按行号打补丁**。第 36 轮。
+     - **这轮暴露的是方法论错误，不是新 bug**。前两轮的改法都是"照着报告的行号，一处一处加 `free`"，
+       结果同一个 `ha_string_t` 有三、四个 `return`，clang 每次只报它这条路径走到的那一个，修掉一个
+       下一轮再冒一个（`dinitctl.c` 的 `control_socket_str` 从 317 冒到 750，`sd_dir` 从 1237 冒到
+       1261，`sdf_path` 从 1945 冒到 2017）。**按行号修 = 让分析器决定修几轮**。这轮改成先列资源的
+       全部持有者与全部出口，再一次改完。
+     - **`control_socket_str` 不是补 `free`，是把整个堆分配消掉**：
+
+       ```c
+       const char *control_socket_arg = NULL;   /* 之前是 ha_string_t + ha_string_init */
+       ...
+       control_socket_arg = argv[i];            /* 之前是 ha_string_assign_cstr */
+       ...
+       if (control_socket_arg != NULL) { control_socket_path = (char *)control_socket_arg; ... }
+       ```
+
+       `-p` 的取值在 `argv` 里本来就活到进程结束，复制一份到堆上唯一的产出就是"多出一组必须
+       记得释放的出口"（317 的 `-p` 缺参数、289 的 `--version`、745 的连接失败）。**能不拥有就不拥有**：
+       消除资源比管理资源便宜。
+     - **`control_socket_path` 的所有权跟着 `user_specified_cs_path` 走**，两处 `free` 全在
+       `if (!user_specified_cs_path)` 保护下（用户指定时它指向 `argv`，free 即崩）。连接成功后立刻
+       `free` 并置 NULL：后面 `dinitctl_main` 还有 30 多个 `return`，与其逐个想起来，不如让这个指针
+       在第一个分支点就消失。
+     - **`sd_dir`（`start_stop_service`）**：声明在一个 `{` 块里，块内只有一个 `return`（已释放），
+       但块末的正常出口从来没释放过 —— 只在块末补一条，覆盖 14 个 return 中落在块内的全部路径。
+     - **`name`（`list_services`）**：`stream_ha_string(stdout, &name)` 是它最后一次被使用，
+       紧接着释放，后续 60 行输出与 3 个 `return` 都不用再管。
+     - **`sdf_path`（`service_status`）**：4 个出口（`IS_STARTED` 的 `return current != SS_STARTED`、
+       `IS_FAILED` 的 `return 0` / `return 1`、`status` 正常路径的 `stream_ha_string` 之后）逐个补齐。
+       前两个是**把判断结果直接当代码返回**的写法，泄漏点最容易被忽略 —— 返回值越短，越像"没有副作用"。
+     - **`dinit-monitor` 的 4 处协议错误**（`pkt_type < 100`、`pktlen < 2`、`pktlen` 短于
+       `envln` / `dinit_handle_t`）统一 `rc = 1; goto finished;`，`goto finished` 累计 12 处。
+       另两处 `return 1`（907 / 917，`cpbuffer_init` 与 socket 创建失败）**保持不动**：它们在容器
+       初始化之前，`goto finished` 会 free 未初始化的指针。
+     - **剩下 1 条基线**：`env/dinit-env.c:144`（`env_map_init` 重复调用），理由见第 178 条。
+     - 数字：`proctests` 1217、`cptests` 1224、`load-tests` 353、`envtests` 22；`b1` 22 过 1 skip；
+       `oom-tests` 764 + `absorb` 103；`env-oom-tests` 224/375；`bstrict` 15/15 零 warning；
+       `cloexec-check` `with=2 without=0`；`banalyzer` 重建零新增。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2657,15 +2697,15 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 35 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 36 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
-> `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /
+> `system-timer-tests` 116、`oom-tests` **764** 个注入点（另有 `case_add_service_oom()` /
 > `case_record_config_oom()` / `case_reload_type_change()` 不在主扫描内）、
 > `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` **224 个注入点 / 375 checks**。
 > 第 27 轮另在 `oom-tests` 里加了两段独立扫描：`error-class` **176 个注入点**（无依赖服务的加载失败
 > 必须归类为描述错误）和 `absorb` **103 个注入点**（卸载/重载占位记录后不得留下悬垂的
-> `log_consumer`），两者的注入点各自 fork，不与主扫描的 763 混算。
+> `log_consumer`），两者的注入点各自 fork，不与主扫描的 764 混算。
 > `bstrict`（`-Dwerror=true`）15 项全过。C2y 相关的三处构建问题（`dinitctl` 缺 `cap_dep`、
 > `File.full_path()` 与最低 Meson 版本不符、clang 的 `-Wunused-but-set-global` /
 > `-Wdeprecated-octal-literals`）已在源码层修掉，见第 172 条；同一台 aarch64 机器随后暴露的
@@ -2683,8 +2723,12 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 > 第 25 轮 `env-oom-tests` 的注入点从 232 降到 224：删掉了"undefine 事后删除 + 每次删除重建索引"
 > 那段代码，可失败的分配点本身就少了；断言从"304 checks"增到"375 checks"（新增 undefine 泄漏
 > 断言与 `probe_build_direct()`）。
-> 注入点数从第 20 轮的 809 降到 763，不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次
+> 注入点数从第 20 轮的 809 降到 764（第 35 轮为 763，第 34 轮那次结构性修正加回一点），不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次
 > `strdup()`（第 161 条），每个服务描述少一个可失败的分配点。
+> 第 36 轮：`scan-build` 全量从 16 类降到 **8 类**（13 份报告），其中 7 类是同一批"资源 + 多出口"
+> 缺陷的余尾，按资源一次修完（`control_socket_str` 整体消除、`sd_dir` 块末、`name` 用完即释、
+> `sdf_path` 四出口、`dinit-monitor` 4 处协议错误改 `goto finished`），只剩
+> `env/dinit-env.c:144` 一条基线。见第 181 条。
 > 注意：`console-` / `monitor-` / `env-file-` / `dinitctl-enable-` 四个脚本测试共用
 > `tests/*-out` 目录，**必须 `-j 4` 或更低**跑；默认并发下它们会互相踩到 300 s 超时
 > （不是产品问题，单独跑都是秒级）。

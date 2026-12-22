@@ -248,8 +248,9 @@ int dinitctl_main(int argc, char **argv)
     // general options
     bool cmdline_error = false;
     bool show_help = argc < 2; // show help if no arguments
-    ha_string_t control_socket_str;
-    ha_string_init(&control_socket_str);
+    /* Points straight at the argv string: argv outlives every use, so a heap copy only
+     * created exit paths that forgot to free it. */
+    const char *control_socket_arg = NULL;
     char *control_socket_path = NULL;
     bool verbose = true;
     bool user_dinit = (getuid() != 0);  // communicate with user daemon
@@ -290,7 +291,6 @@ int dinitctl_main(int argc, char **argv)
                 COUT_CSTR(DINIT_VERSION);
                 COUT_CSTR(".\n");
 
-                ha_string_free(&control_socket_str);
                 return 0;
             }
             else if (strcmp(argv[i], "--no-wait") == 0) {
@@ -318,7 +318,7 @@ int dinitctl_main(int argc, char **argv)
 
                     return 1;
                 }
-                ha_string_assign_cstr(&control_socket_str, argv[i]);
+                control_socket_arg = argv[i];
             }
             else if (strcmp(argv[i], "--use-passed-cfd") == 0) {
                 use_passed_cfd = true;
@@ -709,8 +709,8 @@ int dinitctl_main(int argc, char **argv)
 
     if (!use_passed_cfd) {
         // Locate control socket
-        if (!ha_string_empty(&control_socket_str)) {
-            control_socket_path = ha_string_cstr(&control_socket_str);
+        if (control_socket_arg != NULL) {
+            control_socket_path = (char *)control_socket_arg;
             user_specified_cs_path = true;
         }
         else {
@@ -742,8 +742,13 @@ int dinitctl_main(int argc, char **argv)
             if (!user_specified_cs_path) {
                 free(control_socket_path);
             }
-            ha_string_free(&control_socket_str);
             return 1;
+        }
+        /* The path is no longer needed once connected; releasing it here keeps every later
+         * exit out of the picture instead of adding a free to each one. */
+        if (!user_specified_cs_path) {
+            free(control_socket_path);
+            control_socket_path = NULL;
         }
     }
 
@@ -1256,6 +1261,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
 
             cpbuffer_consume(rbuffer, STATUS_BUFFER6_SIZE);
         }
+        ha_string_free(&sd_dir);
     }
 
     observed_states_t seen_states;
@@ -1825,6 +1831,7 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
 
         COUT_CSTR("] ");
         stream_ha_string(stdout, &name);
+        ha_string_free(&name);
 
 
         if (current != SS_STOPPED && has_pid) {
@@ -2035,6 +2042,7 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
             }
             if (command == CTL_CMD_IS_STARTED) {
                 // return 0 (success) for started
+                ha_string_free(&sdf_path);
                 return current != SS_STARTED;
             }
             // IS_FAILED:
@@ -2045,11 +2053,13 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
                 case SRD_FAILED:
                 case SRD_EXECFAILED:
                 case SRD_TIMEDOUT:
+                    ha_string_free(&sdf_path);
                     return 0;
                 default:
                     break;
                 }
             }
+            ha_string_free(&sdf_path);
             return 1;
         default:
             /* status */
@@ -2061,6 +2071,7 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         COUT("\n"
                 "    File: ");
         stream_ha_string(stdout, &sdf_path);
+        ha_string_free(&sdf_path);
 
         if (sdf_has_changed) COUT_CSTR(" (modified since loaded)");
         COUT_CSTR("\n    State: ");

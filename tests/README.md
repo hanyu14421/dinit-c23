@@ -102,6 +102,9 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
 - `service-arg`：`svc1@hello` 的条目名带参数、目标必须是 `../svc1` 且能解析到描述文件。
 - `refusals`：固定依赖、缺 `waits-for.d`、超长服务名三种情况都要**拒绝**且不留垃圾条目。
 - `parity`：与上游比 `enable`/`disable`/`@arg` 的退出码（需要 `DINIT_REF`）。
+- `unscannable-refused`：描述里用了 `@include`、或 `waits-for.d`/`via` 的值里带 `$` 时必须
+  **拒绝**（文本扫描看不穿 include，会把链接写进错目录还报成功）；纯文本描述必须照旧成功，
+  防止拒绝范围过宽。
 
 ```bash
 DINIT_NEW=/path/to/build bash tests/dinitctl-enable-tests.sh
@@ -112,6 +115,26 @@ meson test -C build dinitctl-enable-tests
 状态行一起关掉。曾经有一个"console 级别被判了两次"的 bug 让所有 `[  OK  ]` 消失、
 只留 `[FAILED]`，全部 40 个差分用例和 1,938 项单测断言都没发现它。同理，状态行漏进主日志
 （每个事件在 `-l` 文件里出现两遍）也只有 `logfile` 用例能抓到。
+
+## 环境文件读取失败
+
+`env-file-tests.sh`（meson `env-file-tests`）只做一件事：把"环境文件读到一半失败"这条分支真的
+走到。普通文件要么一次读完、要么一个字节都读不到，这个分支只能靠注入——`tests/read-inject.c`
+是 `LD_PRELOAD` 的 `read()` 垫片，按 `/proc/self/fd` 的目标路径匹配一个文件，读到第 N 字节后
+返回 `-1/EIO`。4 个用例：
+
+- `check-clean`：干净的环境文件，`dinit-check` 不报读错误。
+- `check-read-error`：注入后 `dinit-check` 必须非 0 退出并打印 `error reading environment file`。
+- `daemon-read-error`：注入后守护进程必须非 0 退出、打印 `Cannot read environment file` 与
+  `Input/output error`，并且**不能**把服务启动起来（旧行为会照常启动、一句错都不报）。
+- `daemon-clean`：干净文件下变量照常传到服务进程。
+
+垫片在测试里用 `cc` 现场编译；没有编译器时整个套件 `exit 77`（SKIP）而不是假装通过。
+
+```bash
+DINIT_NEW=/path/to/build bash tests/env-file-tests.sh
+meson test -C build env-file-tests
+```
 
 ## dinit-monitor 差分
 

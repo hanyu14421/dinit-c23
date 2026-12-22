@@ -8,6 +8,7 @@ tests/check-out/
 tests/console-out/
 tests/monitor-out/
 tests/dinitctl-out/
+tests/env-file-out/
 tests/pid1-out/
 tests/run*/
 *.o

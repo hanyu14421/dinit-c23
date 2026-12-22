@@ -991,6 +991,39 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       `waits-for.d = $WFD` 必须非 0 退出且消息含 `variable reference`；纯文本描述必须照旧成功建链。
       变异（让 `refuse_unscannable()` 恒返回 false）→ 该用例失败，且失败输出正好暴露原来那个静默错位：
       它按 `wf.d` 建了链、报 `enabled`，而描述里的 include 说的是 `other.d`。
+103. **环境文件读到一半失败被当成读完**。`read_env_file_with_loggers()` 的循环是
+     `while ((r = bp_read(...)) > 0)`：`r == 0`（EOF）与 `r == -1`（读错误）走同一个出口，
+     `success` 保持 true 返回，调用方以为文件完整读到了。打开失败早有处理（缺省文件 ENOENT
+     豁免、指定文件报错），只有"中途读失败"这一条漏了——部分变量已写进环境、其余静默丢失。
+     上游 `fa3f407` 修的正是这一段（C++ 原版这里会抛异常终止，修完改成记一条错误）。
+    - 修法：`r < 0` 时 `EINTR` 重试，其余记 `read_errno`、`success = false`、跳出循环；`close()`
+      之后把 `errno` 恢复回去，让调用方能打 `strerror(errno)`。守护进程与 `dinit-check` 两处
+      调用方本来就会在返回 false 时报错，所以它们不用改。
+    - 验证：新测试 `tests/env-file-tests.sh`（meson `env-file-tests`）+ 新注错 shim
+      `tests/read-inject.c`（`LD_PRELOAD`，按路径匹配 fd，读到第 N 字节后返回 `-1/EIO`——
+      普通文件要么一次读完要么一个字节都读不到，这个分支只能靠注入到达）。四个用例：干净的
+      环境文件 `dinit-check` 不报错；注入后 `dinit-check` 非 0 退出且含 `error reading
+      environment file`；注入后守护进程非 0 退出、含 `Cannot read environment file` 与
+      `Input/output error`、且服务**没有**被启动；干净文件下变量照样传到服务进程。
+      变异（把读错误当成 EOF，即恢复旧行为）→ 后两个用例失败，失败输出正是旧行为的样子：
+      `FAIL envfile/daemon-read-error: no 'Cannot read environment file' message: [  OK  ] app`
+      ——服务照常启动，一句错误都没有。
+104. **`before`/`after` 排序链接在 unload + reload 之后的存续没有专项测试**（评审第 2 项只说
+     "没确认到同构的专项测试"，没说有错）。链接由**对方**的描述拥有：`pm-b: before = pm-a` 与
+     `pm-c: after = pm-a` 在 `pm-a` 卸载时必须存续，而 `pm-a` 自己的文件只有 `type = internal`，
+     重新加载不可能把它们造回来。本移植用 placeholder 承接（卸载时预分配、把 `DT_BEFORE` 依赖
+     复制进去并把对方的 `dependents` 项改指向副本；`service_record_absorb_placeholder()` 在重新
+     加载时接管两侧），结构上避开了上游那个"移动链表节点时迭代器越界"的错误，但一直没有测试压它。
+    - 新增 `load-tests` 的 `placeholder-migration`（234 checks）：加载三者 → 卸载 `pm-a` →
+      断言 placeholder 存在、`pm-b` 与 `pm-c` 的链接都改指向 placeholder 且各自只有一条 →
+      重新加载 → 断言 `pm-b` 的链接指向新记录、`pm-a` 新记录拿回 `DT_BEFORE` 依赖与 `pm-c` 的
+      `DT_AFTER` 依赖、`pm-c` 的链接指向新记录、集合里查 `pm-a` 得到的是新记录。
+    - 写这个测试时踩了两个坑，都记在这里：`service_record_get_dependencies()` 返回**记录自己的
+      数组**（不要 free），`service_record_get_dependents()` 才返回副本；卸载后 `load()` 新建的
+      记录可能正好复用被释放的地址，所以"指针必须不同"不是可靠断言（ASan 先报了 use-after-free，
+      改掉之后删掉那条地址比较）。
+    - 变异：让 `service_record_absorb_placeholder()` 只搬依赖、不搬 dependents → 新记录
+      `dependents` 为空、`pm-c` 仍指着 placeholder，2 条断言失败。
 
 ## 5. 已知未完成项
 

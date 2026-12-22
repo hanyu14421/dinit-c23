@@ -641,6 +641,113 @@ static void case_dep_types(void)
     }
 }
 
+/* "extra": ordering links survive unload + reload.
+ *
+ * "before"/"after" links are owned by the *other* service's description, so unloading a
+ * service must not drop them: upstream's unload migrates list nodes while iterating and had
+ * a bug where the iterator advanced past the moved node. This port copies the DT_BEFORE
+ * dependencies into a placeholder instead. Nothing exercised that path, so here it is:
+ * unload 'pm-a' (which 'pm-b' must run after and which must run before 'pm-b') and load it
+ * again, then check both directions point at the *new* record and nothing is duplicated. */
+static void case_placeholder_migration(void)
+{
+    current_case = "placeholder-migration";
+
+    /* The links that must outlive the unload are the ones *other* services' descriptions own:
+     * "pm-b: before = pm-a" and "pm-c: after = pm-a". pm-a itself only says "type = internal",
+     * so a reload from its file cannot recreate either link. */
+    write_service("pm-a", "type = internal\n");
+    write_service("pm-b", "type = internal\nbefore = pm-a\n");
+    write_service("pm-c", "type = internal\nafter = pm-a\n");
+
+    service_record_t *a = load("pm-a");
+    service_record_t *b = load("pm-b");
+    service_record_t *c = load("pm-c");
+    CHECK(a != NULL);
+    CHECK(b != NULL);
+    CHECK(c != NULL);
+    if (a == NULL || b == NULL || c == NULL) return;
+
+    size_t count = 0;
+    service_dep_t **deps = NULL;
+
+    /* pm-b's ordering link lives in pm-a's dependency list, with pm-b pointing back at it. */
+    service_record_get_dependents(b, &deps, &count);
+    CHECK(count == 1);
+    if (count == 1) {
+        CHECK(deps[0]->from == a);
+        CHECK(deps[0]->to == b);
+        CHECK(deps[0]->dep_type == DT_BEFORE);
+    }
+    free(deps);
+
+    /* PM-A must be inactive: unloading a started service is refused. */
+    CHECK(service_set_unload_service(&sset->base, a));
+
+    service_record_t *ph = service_set_find_service(&sset->base, "pm-a", true);
+    CHECK(ph != NULL);
+    CHECK(ph != a);
+    if (ph != NULL) {
+        CHECK(service_record_get_type(ph) == ST_PLACEHOLDER);
+    }
+
+    /* Both other services now point at the placeholder, and the links still exist. */
+    service_record_get_dependents(b, &deps, &count);
+    CHECK(count == 1);
+    if (count == 1) {
+        CHECK(deps[0]->from == ph);
+        CHECK(deps[0]->to == b);
+        CHECK(deps[0]->dep_type == DT_BEFORE);
+    }
+    free(deps);
+
+    /* get_dependencies() hands back the record's own array: never free it. */
+    service_record_get_dependencies(c, &deps, &count);
+    CHECK(count == 1);
+    if (count == 1) {
+        CHECK(deps[0]->to == ph);
+        CHECK(deps[0]->dep_type == DT_AFTER);
+    }
+
+    /* Reload: the fresh record takes the placeholder's links over instead of starting empty. */
+    service_record_t *a2 = load("pm-a");
+    CHECK(a2 != NULL);
+    if (a2 == NULL) return;
+
+    CHECK(service_set_find_service(&sset->base, "pm-a", false) == a2);
+
+    service_record_get_dependents(b, &deps, &count);
+    CHECK(count == 1);
+    if (count == 1) {
+        CHECK(deps[0]->from == a2);
+        CHECK(deps[0]->to == b);
+        CHECK(deps[0]->dep_type == DT_BEFORE);
+    }
+    free(deps);
+
+    service_record_get_dependencies(a2, &deps, &count);
+    CHECK(count == 1);
+    if (count == 1) {
+        CHECK(deps[0]->to == b);
+        CHECK(deps[0]->dep_type == DT_BEFORE);
+    }
+
+    service_record_get_dependents(a2, &deps, &count);
+    CHECK(count == 1);
+    if (count == 1) {
+        CHECK(deps[0]->from == c);
+        CHECK(deps[0]->dep_type == DT_AFTER);
+    }
+    free(deps);
+
+    service_record_get_dependencies(c, &deps, &count);
+    CHECK(count == 1);
+    if (count == 1) {
+        CHECK(deps[0]->to == a2);
+        CHECK(deps[0]->dep_type == DT_AFTER);
+    }
+}
+
 /* "extra": dependency depth is computed while loading and the limit is enforced there.
  *
  * Neither used to happen: every record kept the 0 from its struct initialiser, so a chain
@@ -1117,6 +1224,7 @@ int main(void)
     case_settings();
     case_extra_settings();
     case_dep_types();
+    case_placeholder_migration();
     case_dep_depth();
     case_nonexistent();
     case_socket_listen();

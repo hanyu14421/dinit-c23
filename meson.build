@@ -277,6 +277,17 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe],
       timeout : 300)
 
+    # Environment-file read failures. A failed read can only be produced with an LD_PRELOAD
+    # shim (an ordinary file either reads cleanly or fails before returning any byte), so the
+    # case builds tests/read-inject.c itself and skips when no C compiler is available.
+    test('env-file-tests', find_program('bash'),
+      args : [files('tests/env-file-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+      },
+      depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
+      timeout : 300)
+
     # dinit-check: offline and --online differential cases. Needs a daemon per
     # implementation, so it starts its own throwaway instances.
     test('check-tests', find_program('bash'),

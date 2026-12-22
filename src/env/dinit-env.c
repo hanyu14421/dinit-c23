@@ -683,8 +683,22 @@ bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool 
     ssize_t r;
     int line_num = 0;
     bool success = true;
+    int read_errno = 0;
 
-    while ((r = bp_read(fd, read_buf, sizeof(read_buf))) > 0) {
+    for (;;) {
+        r = bp_read(fd, read_buf, sizeof(read_buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            /* A failed read is not an end of file. Reporting success here would leave the
+             * environment half-applied with nobody the wiser: the caller would treat the file
+             * as fully read. (Upstream fa3f407: the C++ original let the exception escape and
+             * terminate; the fix logs it. Either way it is a failure, not EOF.) */
+            read_errno = errno;
+            success = false;
+            break;
+        }
+        if (r == 0) break;
+
         for (ssize_t i = 0; i < r; i++) {
             char c = read_buf[i];
             if (c == '\n') {
@@ -736,6 +750,10 @@ bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool 
 done:
     free(buf);
     bp_close(fd);
+    if (read_errno != 0) {
+        /* close() may have changed errno; the caller reports strerror(errno). */
+        errno = read_errno;
+    }
     return success;
 }
 

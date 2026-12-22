@@ -66,6 +66,7 @@
 | `proc_timer_arm_rel()` | `timerfd_create` / 定时器注册 | 返回 false；stop 超时场景下**直接 SIGKILL** | 不留"等一个永远不来的定时器" | `proctests`、`system-timer-tests` |
 | `dinit_grow_capacity()` / `_to()` / `dinit_checked_add()` | 扩容或加法溢出 | 返回 false，**不写输出参数** | 容器与容量原样 | `oom-tests`（32 处统一后） |
 | `dvec_resize()` | 上述 helper | 返回 false | 向量长度不变 | `event-loop-tests`、`oom-tests` |
+| 向量扩容（`dvec_reserve()` / `dvec_push_back()`） | `elem_size == 0` 或 `new_cap * elem_size` 溢出 | 返回 `false`，调用者按 OOM 处理 | 不产生"零字节分配"的槽位，不写 `realloc(p, 0)` | `proctests` / `load-tests` / `oom-tests` 全绿；clang `unix.Malloc` 的 9 条由这一处解释 |
 | 设置客户端的 `FD_CLOEXEC`（`bp_set_cloexec()`） | `F_GETFD` 或 `F_SETFD` 返回 -1 | 报错并**放弃启动**（control socket 手动清理 / notify pipe `goto out_cs_h`） | 服务停在 `SS_STOPPED`，不 fork | `proctests` `case_cloexec_fail_start()`（F_SETFD 注入失败） |
 | `dinit_event_loop_add_timer()` 的**每一个**调用点 | 返回 `DINIT_WATCHER_INVALID`（分配失败 / id 耗尽 / 参数为空） | 见下 | 见下 | 除 daemon/shutdown 两处外均有覆盖 |
 

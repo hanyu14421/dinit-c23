@@ -2371,6 +2371,86 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       脚本自身的语法（`bash -n`）、失败汇总与退出码（用替身行），以及 `analyzer-check.sh`
       在 `banalyzer` 上的 rc=0；四行编译矩阵的真实结果来自用户环境。
 
+178. **clang `scan-build` 首次全量：26 条去重诊断，其中 12 处是真缺陷/真缺口，其余 14 处是
+    同一根因或误报**。第 33 轮。
+    - 背景：`scan-build` 在 aarch64 上跑完报 `49 bugs found`（同一源文件被 `dinit.p` /
+      `dinitctl.p` / `tests.p` 各编一遍，所以按 `file:line` 去重后是 **26 条**）。clang 的
+      checker 集合与 gcc `-fanalyzer` 不同，之前 26 轮只做过 gcc 那一侧。
+    - **根因只有一个，占了 9 条**：`dvec_reserve()` 允许 `elem_size == 0`。
+
+      ```c
+      void *new_data = realloc(vec->data, new_cap * vec->elem_size);
+      ```
+
+      `elem_size == 0` 时字节数是 0，`realloc(p, 0)` 在 glibc 上等价于 `free(p)` 并返回
+      NULL（或一个不可用的唯一指针）。于是：
+      - `dvec_push_back()` 的 `slot = data + count * 0` 拿到一个"零字节分配"的指针，
+        调用者 `*slot = dn;` 写进去就是堆溢出（clang: `Use of memory allocated with size
+        zero`，7 处：`load-service.c` 1963 / 2467 / 2485 / 3283 / 3374 / 3425 / 3685）；
+      - 同一个 `vec->data` 在第二次 `realloc(p, 0)` 时可能已经被释放
+        （clang: `Attempt to release already released memory`，`dinit-util.h:220`）；
+      - `service_rlimits_init()` 写到 `dvec_get()` 返回的槽位（`load-service.h:113`）。
+
+      修法是让这个组合直接失败，而不是"分配 0 字节然后当成成功"：
+
+      ```c
+      if (vec->elem_size == 0) return false;
+      if (new_cap > SIZE_MAX / vec->elem_size) return false;
+      ```
+
+      这 9 条实际调用点的 `elem_size` 都是 `sizeof(T) > 0`（`dvec_init` 的调用点全是
+      `sizeof(...)`），所以**缺陷没有在生产路径上被触发过** —— 但它是一个随时会被踩的接口
+      缺口，而且 clang 的那 9 条报告全部由它解释。
+    - **4 处真泄漏**（`unix.Malloc`）：
+      - `options-processing.c:87/110`：`service_dir_pathlist_add()` 返回 `bool`，**失败时不
+        接管字符串**，而调用点忽略了返回值，同时把 `home_service_dir_set` 置真 —— 字符串泄漏
+        且后续逻辑以为目录已加。改成检查返回值、失败则 `free()` 且不置标志。
+      - `load-service.c:4618`：同一模式，`dirload_service_set_init_with_dir()` 里 strdup 的
+        `owned` 在 add 失败时泄漏（void 函数没有错误通道，至少不泄漏）。
+      - `load-service.c:3740/3743`：依赖深度超限的提前返回里 free 了 `old_deps` /
+        `dependents` / `after_list` / `before_list`，**漏了 `undo` 和 `added`**，而成功路径
+        末尾是 free 的。补两行。
+      - `dinit-env.c:144`（`env_map_init` 里重复 init 会覆盖旧表）**判定误报**：唯一能走到
+        "已有表再 init" 的路径是 `env_map_ensure_table()`，它先判空；`env_map_fail()`
+        先 `env_map_free()`（会把指针置 NULL）再 init。而且不能反过来"init 里先 free"——
+        调用者常在未初始化的栈变量上调用它，那会 free 随机指针。**进 clang 基线**。
+    - **2 处死存储**（`deadcode.DeadStores`）：`dinit-util.c:159` 的
+      `close_parent_dir_fd = false;`（`begin:` 之后两个分支都会重新赋值）直接删掉；
+      `load-tests.c:1352` 的 `service_record_t *e = ...` 在 1364 行被覆盖，改成只声明。
+    - **2 处 `errno` 读两次**（`unix.Errno`，`dinit-iostream.c:173/456`）：原写法
+      `os->io_error = (errno != 0 ? errno : ENOMEM);` 既读两次又依赖 errno 的初值。拆成
+      malloc 失败（直接 `ENOMEM`，此时没有 errno 可读）与 `cpbuffer_init` 失败
+      （`int saved_errno = errno;` 读一次）两条路。行为等价，语义明确。
+    - **1 处空指针运算**（`core.NullPointerArithm`，`load-service.c:1630`）：空视图可能带
+      NULL 指针，`wsp - r_vw_beg` 即使循环不执行也是 UB。改成
+      `r_vw_beg = (resolved_vw.s != nullptr) ? resolved_vw.s : "";`。
+    - **4 处"clang 推不出不变量"**：加了断言把不变式写进代码，而不是改逻辑：
+      - `service.c:2072/2073`：`new_deps` 只在 `n_before > 0` 时 `calloc`，循环次数不超过
+        `n_before`（每条 `DT_BEFORE` 依赖恰好消费一个拷贝）→ `assert(n_before == 0 ||
+        new_deps != nullptr);`
+      - `dinit-env.c:434/525`：表与 `env_list` 同步追加，命中必有槽位 →
+        `assert((size_t)idx < map.env_list_count);`
+      - `dinit-utmp.h:83`：`clear_utmp_entry()` 的两个参数下面都无条件使用（`strnlen`、
+        `*utmp_id`），NULL 是调用者 bug → 两条 `assert`。
+      - `tests/unit/envtests.c:163`：`mapping.env_list[j]` 在测试里可能读到未写的槽位 →
+        `vv != NULL &&` 前置。
+    - **clang 侧的门禁**：gcc 那一侧已有 `tests/analyzer-baseline.txt` +
+      `analyzer-check.sh`，但 clang 的 checker 名（`[unix.Malloc]`）与 gcc 的
+      `[-Wanalyzer-...]` 不是一回事，输出格式也不同。新增：
+
+      ```bash
+      scan-build -o scan-reports ninja -C build-clang-c2y 2>&1 | tee clang.log
+      tests/analyzer-clang-check.sh clang.log
+      ```
+
+      基线与 gcc 那份同样按 `文件 + 检查器` 计数（`dinit-env.c unix.Malloc 1`，只留上面那条
+      已裁定误报），**改代码修掉的 25 条一条都不在基线里**：回来了就红。脚本只比对、不构建
+      （构建由 `scan-build` 负责），本机没有 clang，解析与比对逻辑用样本日志双向验证过
+      （26 条全红 / 只剩 1 条通过）。
+    - 数字：`proctests` 1217、`cptests` 1224、`load-tests` 353、`envtests` 22 不变；`b1`
+      22 过 1 skip；`oom-tests` 763 + 176 + 103；`env-oom-tests` 224/375；`bstrict` 15/15；
+      `banalyzer` 增量构建只剩已知 2 条。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2485,7 +2565,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 32 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 33 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /

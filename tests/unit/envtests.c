@@ -160,7 +160,8 @@ static void case_env_2(void)
         const char *found = NULL;
         for (size_t j = 0; j < mapping.env_list_count; j++) {
             const char *vv = mapping.env_list[j];
-            if (strncmp(vv, expectations[i].name, name_len) == 0 && vv[name_len] == '=') {
+            if (vv != NULL && strncmp(vv, expectations[i].name, name_len) == 0
+                    && vv[name_len] == '=') {
                 found = vv + name_len + 1;
                 break;
             }

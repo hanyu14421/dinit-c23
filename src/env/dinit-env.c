@@ -431,6 +431,8 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
         }
         ssize_t idx = env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name_z);
         if (idx >= 0) {
+            /* The table and the list are appended in step, so a hit always names a slot. */
+            assert((size_t)idx < map.env_list_count);
             map.env_list[idx] = var;
             free(name_z);
         }
@@ -522,6 +524,8 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
         }
         ssize_t idx = env_map_table_lookup((env_map_table_t *)map.var_map_opaque, name_z);
         if (idx >= 0) {
+            /* The table and the list are appended in step, so a hit always names a slot. */
+            assert((size_t)idx < map.env_list_count);
             map.env_list[idx] = var;
             free(name_z);
         }

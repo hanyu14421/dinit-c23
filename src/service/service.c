@@ -2063,6 +2063,9 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
     }
 
     /* Move BEFORE dependencies to the placeholder, consuming the pre-allocated copies. */
+    /* new_deps is only allocated when n_before > 0, and the loop below runs at most once per
+     * DT_BEFORE dependency (each of which produced exactly one copy). */
+    assert(n_before == 0 || new_deps != nullptr);
     size_t next_new_dep = 0;
     for (size_t i = 0; i < svc->depends_on_count; ) {
         service_dep_t *dep = svc->depends_on[i];

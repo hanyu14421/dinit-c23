@@ -167,10 +167,20 @@ bool dio_ostream_open(dio_ostream_t *os, const char *path)
 
     if (os->buf == NULL) {
         dio_streambuf_t *b = (dio_streambuf_t *)malloc(sizeof(dio_streambuf_t));
-        if (b == NULL || !cpbuffer_init(b, IOSTREAM_BUFSIZE)) {
+        if (b == NULL) {
+            /* No errno to read here: malloc failed, and the previous value belongs to an
+             * unrelated call. */
+            close(newfd);
+            os->io_error = ENOMEM;
+            return false;
+        }
+        if (!cpbuffer_init(b, IOSTREAM_BUFSIZE)) {
+            /* Read errno once, immediately after the failure, instead of evaluating an
+             * expression that reads it twice and depends on its prior value. */
+            int saved_errno = errno;
             free(b);
             close(newfd);
-            os->io_error = (errno != 0 ? errno : ENOMEM);
+            os->io_error = (saved_errno != 0 ? saved_errno : ENOMEM);
             return false;
         }
         os->buf = b;
@@ -450,10 +460,16 @@ bool dio_istream_open(dio_istream_t *is, const char *path)
 
     if (is->buf == NULL) {
         dio_streambuf_t *b = (dio_streambuf_t *)malloc(sizeof(dio_streambuf_t));
-        if (b == NULL || !cpbuffer_init(b, IOSTREAM_BUFSIZE)) {
+        if (b == NULL) {
+            close(newfd);
+            is->io_error = ENOMEM;
+            return false;
+        }
+        if (!cpbuffer_init(b, IOSTREAM_BUFSIZE)) {
+            int saved_errno = errno;
             free(b);
             close(newfd);
-            is->io_error = (errno != 0 ? errno : ENOMEM);
+            is->io_error = (saved_errno != 0 ? saved_errno : ENOMEM);
             return false;
         }
         is->buf = b;

@@ -1349,7 +1349,7 @@ static void case_ordering_reload(void)
     CHECK(b != NULL);
     if (b == NULL) return;
     service_record_t *a = service_set_find_service(&sset->base, "ord-a", false);
-    service_record_t *e = service_set_find_service(&sset->base, "ord-e", false);
+    service_record_t *e;
     CHECK(a != NULL);
     CHECK(count_before_dependents(b, a) == 1);
 

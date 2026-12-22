@@ -69,6 +69,17 @@ ninja -C banalyzer            # 慢很多：每个文件都跑一遍 -fanalyzer
 **不要用 `-fsyntax-only` 去跑 analyzer**：那条路径不生成 CFG，analysis pass 根本不运行，
 得到的"0 条诊断"是假的（第 174 条踩过）。
 
+### clang 静态分析（手工，需要 clang / scan-build）
+
+```bash
+scan-build -o scan-reports ninja -C build-clang-c2y 2>&1 | tee clang-analyzer.log
+tests/analyzer-clang-check.sh clang-analyzer.log
+```
+
+clang 的 checker 集合与 gcc `-fanalyzer` 不同，门禁也分开：`tests/analyzer-clang-baseline.txt`
+按 `文件 + 检查器 + 允许条数` 记录，超出或出现新组合即 exit 1。脚本只比对不构建。
+改代码修掉的诊断**不要**写进基线 —— 回来了必须红。
+
 ### `cloexec-check.sh`（手工，端到端）
 
 ```bash

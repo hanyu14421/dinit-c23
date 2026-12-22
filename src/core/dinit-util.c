@@ -156,7 +156,6 @@ open_with_dir_result_t open_with_dir(const char *dirname, const char *basename, 
     const char *cur_basename = basename;
 
 begin:
-    close_parent_dir_fd = false;
     int parent_dir_fd;
     if (cur_dirname == nullptr || cur_dirname[0] == '\0') {
         parent_dir_fd = resolve_fd;

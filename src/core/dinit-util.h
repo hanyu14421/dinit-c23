@@ -214,9 +214,15 @@ static inline void dvec_init(dinit_vector_t *vec, size_t elem_size)
 static inline bool dvec_reserve(dinit_vector_t *vec, size_t new_cap)
 {
     if (new_cap <= vec->capacity) return true;
+    /* elem_size == 0 is a broken vector, not a request for an empty one: the byte count below
+     * would be 0 and realloc(data, 0) is free() in disguise -- it can release the buffer and
+     * still hand back a non-null pointer that the caller then writes through. Growing such a
+     * vector cannot produce a usable slot, so refuse it here (clang's "use of memory allocated
+     * with size zero" at every dvec_push_back call site comes from exactly this path). */
+    if (vec->elem_size == 0) return false;
     /* Same overflow rule as dinit_grow_capacity(): an oversized request must fail cleanly rather
      * than wrap into a small allocation. */
-    if (vec->elem_size != 0 && new_cap > SIZE_MAX / vec->elem_size) return false;
+    if (new_cap > SIZE_MAX / vec->elem_size) return false;
     void *new_data = realloc(vec->data, new_cap * vec->elem_size);
     if (new_data == nullptr) return false;
     vec->data = new_data;

@@ -83,8 +83,14 @@ void service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
                     memcpy(service_dir_w, xdg_config_home, xdg_config_home_len);
                     memcpy(service_dir_w + xdg_config_home_len, suffix, dinit_d_len);
                     service_dir_w[full_len - 1] = '\0';
-                    service_dir_pathlist_add(&opt->service_dir_paths, service_dir_w, true);
-                    home_service_dir_set = true;
+                    /* pathlist_add does not take ownership when it fails, so a failed add
+                     * would leak the string and still mark the home directory as set. */
+                    if (service_dir_pathlist_add(&opt->service_dir_paths, service_dir_w, true)) {
+                        home_service_dir_set = true;
+                    }
+                    else {
+                        free(service_dir_w);
+                    }
                 }
             }
 

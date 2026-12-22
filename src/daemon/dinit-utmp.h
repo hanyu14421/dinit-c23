@@ -72,6 +72,11 @@ static inline bool create_utmp_entry(const char *utmp_id, const char *utmp_line,
 
 static inline void clear_utmp_entry(const char *utmp_id, const char *utmp_line)
 {
+    /* Both are used unconditionally below (strnlen and the *utmp_id test), so a null here is a
+     * caller bug, not a "no id" case. */
+    assert(utmp_id != nullptr);
+    assert(utmp_line != nullptr);
+
     struct utmpx record;
     memset(&record, 0, sizeof(record));
 

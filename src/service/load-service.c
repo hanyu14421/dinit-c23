@@ -1622,8 +1622,10 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 }
             }
             else {
-                const char *r_vw_beg = resolved_vw.s;
-                const char *r_vw_end = resolved_vw.s + resolved_vw.len;
+                /* An empty view may carry a null pointer; subtracting one null from another
+                 * is undefined even when the loop never runs. */
+                const char *r_vw_beg = (resolved_vw.s != nullptr) ? resolved_vw.s : "";
+                const char *r_vw_end = r_vw_beg + resolved_vw.len;
                 const char *wsp = find_ws_local(r_vw_beg, r_vw_end);
                 while (wsp != r_vw_end) {
                     if (wsp != r_vw_beg) {
@@ -3750,6 +3752,10 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
             free(dependents);
             free(after_list);
             free(before_list);
+            /* The scratch arrays are freed on the success path below; this early return used
+             * to leave both of them allocated. */
+            free(undo);
+            free(added);
             return false;
         }
         service_record_set_dep_depth(service, my_depth);
@@ -4613,7 +4619,11 @@ void dirload_service_set_init_with_dir(dirload_service_set_t *sset, const char *
     service_dir_pathlist_init(&sset->service_dirs);
     if (path != nullptr) {
         char *owned = dyn_alloc ? strdup(path) : nullptr;
-        service_dir_pathlist_add(&sset->service_dirs, owned ? owned : path, owned != nullptr);
+        /* On failure pathlist_add leaves the string with the caller; there is no error channel
+         * here (void function), so at least do not leak the copy. */
+        if (!service_dir_pathlist_add(&sset->service_dirs, owned ? owned : path, owned != nullptr)) {
+            free(owned);
+        }
     }
 }
 

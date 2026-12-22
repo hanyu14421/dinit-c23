@@ -755,9 +755,26 @@ int dinitctl_main(int argc, char **argv)
     dinit_conn->fd = socknum;
         cpbuffer_init(&dinit_conn->buffer, CPBUFFER_SIZE);
 
-        // Start by querying protocol version:
-        uint16_t daemon_protocol_ver = check_protocol_version(MIN_CP_VERSION, MAX_CP_VERSION,
+        // Start by querying protocol version. DINITCTL_CP_VERSION_MAX lowers our ceiling so the
+        // daemon negotiates an older protocol; it exists so the tests can exercise the pre-v7
+        // code paths against a current daemon (they are otherwise unreachable).
+        int max_cp_version = MAX_CP_VERSION;
+        const char *forced_max = getenv("DINITCTL_CP_VERSION_MAX");
+        if (forced_max != NULL) {
+            char *endp = NULL;
+            long v = strtol(forced_max, &endp, 10);
+            if (endp != forced_max && *endp == '\0' && v >= MIN_CP_VERSION && v <= MAX_CP_VERSION) {
+                max_cp_version = (int)v;
+            }
+        }
+        uint16_t daemon_protocol_ver = check_protocol_version(MIN_CP_VERSION, max_cp_version,
                 &dinit_conn->buffer, dinit_conn->fd);
+        if (daemon_protocol_ver > max_cp_version) {
+            /* The client cannot negotiate *down* (the protocol only reports the daemon's
+             * version), so this is a pretence: talk to the daemon with older commands. Our
+             * daemon still accepts them; this is only how the pre-v7 branches get tested. */
+            daemon_protocol_ver = (uint16_t)max_cp_version;
+        }
         dinit_conn->protocol_version = daemon_protocol_ver;
 
         if (command == CTL_CMD_UNPIN_SERVICE) {
@@ -2421,14 +2438,25 @@ static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char 
 }
 
 /* Tell the running daemon to add (or remove) a waits-for dependency between two already
- * loaded services. Mirrors upstream's ENABLESERVICE / REM_DEP exchange: the reply is a bare
- * ACK/NAK byte. */
-static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, bool enable,
-        handle_t from_handle, handle_t to_handle)
+ * loaded services. Protocol v7 answers with the target service's status in the same reply
+ * (CP_RPLY_SERVICESTATUS: one byte "dependency existed/removed", then a v6 status buffer), so
+ * the caller can decide whether to wait for the service without a separate status request -
+ * which would be racy, because the service may already have moved between the two packets.
+ * Older daemons answer with a bare ACK/NAK byte; *have_status stays false then. */
+static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, uint16_t proto_version,
+        bool enable, handle_t from_handle, handle_t to_handle,
+        bool *have_status, service_state_t *current, service_state_t *target)
 {
+    *have_status = false;
+
     membuf_t m;
     mb_init(&m);
-    mb_append_char(&m, enable ? (char)CP_CMD_ENABLESERVICE : (char)CP_CMD_REM_DEP);
+    if (proto_version >= 7) {
+        mb_append_char(&m, enable ? (char)CP_CMD_ENABLE_SERVICE_V7 : (char)CP_CMD_REM_DEP_V7);
+    }
+    else {
+        mb_append_char(&m, enable ? (char)CP_CMD_ENABLESERVICE : (char)CP_CMD_REM_DEP);
+    }
     mb_append_char(&m, (char)DT_WAITS_FOR);
     mb_append_handle(&m, from_handle);
     mb_append_handle(&m, to_handle);
@@ -2443,10 +2471,50 @@ static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, bool enable,
         CERR_CSTR(" service: circular dependency or wrong service state\n");
         return 1;
     }
+    if (reply == (char)CP_RPLY_SERVICESTATUS && proto_version >= 7) {
+        fill_buffer_to(rbuffer, socknum, 2 + STATUS_BUFFER6_SIZE);
+        *current = (service_state_t)cpbuffer_get_char(rbuffer, 2);
+        *target = (service_state_t)cpbuffer_get_char(rbuffer, 3);
+        *have_status = true;
+        cpbuffer_consume(rbuffer, 2 + STATUS_BUFFER6_SIZE);
+        return 0;
+    }
     if (reply != (char)CP_RPLY_ACK) {
         CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
         return 1;
     }
+    cpbuffer_consume(rbuffer, 1);
+    return 0;
+}
+
+/* Ask the daemon for a loaded service's current and target state (the pre-v7 fallback for
+ * enable/disable, which need the status but cannot get it piggy-backed on the command). */
+static int query_service_state(int socknum, cpbuffer_t *rbuffer, uint16_t proto_version,
+        handle_t handle, service_state_t *current, service_state_t *target)
+{
+    char cmd = proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
+            : (proto_version == 5 ? (char)CP_CMD_SERVICESTATUS5
+            : (char)CP_CMD_SERVICESTATUS);
+    unsigned status_buf_size = proto_version >= 6 ? STATUS_BUFFER6_SIZE
+            : (proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
+
+    membuf_t m;
+    mb_init(&m);
+    mb_append_char(&m, cmd);
+    mb_append_handle(&m, handle);
+    write_all_x(socknum, m.data, m.len);
+
+    wait_for_reply(rbuffer, socknum);
+    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+        CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
+        return 1;
+    }
+    /* Reply layout is the same in every protocol version: reply type, one reserved byte, then
+     * the status buffer (whose first two bytes are current and target state). */
+    fill_buffer_to(rbuffer, socknum, 2 + status_buf_size);
+    *current = (service_state_t)cpbuffer_get_char(rbuffer, 2);
+    *target = (service_state_t)cpbuffer_get_char(rbuffer, 3);
+    cpbuffer_consume(rbuffer, 2 + status_buf_size);
     return 0;
 }
 
@@ -2625,6 +2693,11 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     int socknum = (dinit_conn != NULL) ? dinit_conn->fd : -1;
     handle_t from_handle = 0;
     handle_t to_handle = 0;
+    /* Status of the target service as of the moment the dependency was changed (protocol v7
+     * returns it in the same reply; see the fallback below for older daemons). */
+    bool have_status = false;
+    service_state_t to_current = SS_STOPPED;
+    service_state_t to_target = SS_STOPPED;
     if (socknum >= 0) {
         service_state_t from_state = SS_STARTED;
         if (!load_service(dinit_conn, from, &from_handle, &from_state, true)
@@ -2666,8 +2739,9 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         }
         else {
             if (socknum >= 0
-                    && send_dependency_cmd(socknum, &dinit_conn->buffer, true,
-                            from_handle, to_handle) != 0) {
+                    && send_dependency_cmd(socknum, &dinit_conn->buffer,
+                            dinit_conn->protocol_version, true, from_handle, to_handle,
+                            &have_status, &to_current, &to_target) != 0) {
                 result = EXIT_FAILURE;
             }
             else if (symlink(target, link_path) != 0) {
@@ -2678,7 +2752,11 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
                 CERR_CSTR("\n");
                 /* Do not leave the daemon holding a dependency the file system does not show. */
                 if (socknum >= 0) {
-                    send_dependency_cmd(socknum, &dinit_conn->buffer, false, from_handle, to_handle);
+                    bool unused_status = false;
+                    service_state_t unused_cur = SS_STOPPED, unused_tgt = SS_STOPPED;
+                    send_dependency_cmd(socknum, &dinit_conn->buffer,
+                            dinit_conn->protocol_version, false, from_handle, to_handle,
+                            &unused_status, &unused_cur, &unused_tgt);
                 }
                 result = EXIT_FAILURE;
             }
@@ -2697,8 +2775,9 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
             result = EXIT_FAILURE;
         }
         else if (socknum >= 0
-                && send_dependency_cmd(socknum, &dinit_conn->buffer, false,
-                        from_handle, to_handle) != 0) {
+                && send_dependency_cmd(socknum, &dinit_conn->buffer,
+                        dinit_conn->protocol_version, false, from_handle, to_handle,
+                        &have_status, &to_current, &to_target) != 0) {
             result = EXIT_FAILURE;
         }
         else if (unlink(link_path) != 0) {
@@ -2713,6 +2792,40 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
             COUT_CSTR("Service '");
             COUT(to);
             COUT_CSTR("' disabled.\n");
+        }
+    }
+
+    /* enable/disable changes the target service's target state; report what actually happens
+     * next, as upstream does, so "dinitctl disable foo" does not return before foo is gone (and
+     * so a failed start is reported instead of looking like a successful enable).
+     *
+     * The status we act on must be the one from the moment the dependency changed: asking for
+     * it separately could interleave with a service event and mis-read the state. v7 returns it
+     * with the command reply; older daemons need the extra (racy) query. */
+    if (result == EXIT_SUCCESS && socknum >= 0) {
+        if (!have_status) {
+            if (query_service_state(socknum, &dinit_conn->buffer,
+                    dinit_conn->protocol_version, to_handle, &to_current, &to_target) != 0) {
+                result = EXIT_FAILURE;
+            }
+        }
+        if (result == EXIT_SUCCESS) {
+            if (enable) {
+                if (to_target == SS_STARTED && to_current != SS_STARTED
+                        && wait_service_state(dinit_conn, to_handle, to, false, verbose) != 0) {
+                    result = EXIT_FAILURE;
+                }
+            }
+            else {
+                if (to_target != SS_STOPPED) {
+                    CERR_CSTR(DINITCTL_APPNAME ": note: disabled service is not stopping; it may "
+                            "have other dependents.\n");
+                }
+                else if (to_current != SS_STOPPED
+                        && wait_service_state(dinit_conn, to_handle, to, true, verbose) != 0) {
+                    result = EXIT_FAILURE;
+                }
+            }
         }
     }
 

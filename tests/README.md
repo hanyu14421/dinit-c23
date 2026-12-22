@@ -41,20 +41,25 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 
 ```bash
 meson compile -C meson-glibc proctests && ./meson-glibc/proctests
-# 837 checks, 0 failures
+# 851 checks, 0 failures
 ```
 
 按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted
-的启动、通知、停止、超时、重启、平滑恢复与 stop 命令时序。依赖 `tests/unit/test-loop.c`
+的启动、通知、停止、超时、重启、平滑恢复与 stop 命令时序。
+
+`proc_notify_start` 额外把 readiness 通知**拆成三段喂进去**（`"ok"` → `" started"` → `"\n"`），
+每段之后都断言仍是 `SS_STARTING`，只有换行到达才转 `SS_STARTED`。上游原本一次喂整行
+`"ok started\n"`，那种写法对"有没有等换行"是不敏感的：把 `memchr(buf, '\n', r)` 换成
+`r > 0` 上游也照样过，我们会红 2 条。依赖 `tests/unit/test-loop.c`
 提供的假事件循环（可注入 fd 事件、子进程退出、推进时钟），以及 `bp_sys` 函数表上的
 `fork`/`kill`/`read`/`close`/`open`/`waitid` 伪造实现。
 
 ## 环境变量 / 输入流 / 加载器单元测试
 
 ```bash
-meson test -C meson-glibc envtests            # 17 checks（上游 envtests.cc，2 用例）
+meson test -C meson-glibc envtests            # 19 checks（上游 envtests.cc，2 用例）
 meson test -C meson-glibc iostreamtests       # 67 checks（上游 iostreamtests.cc，7 用例）
-meson test -C meson-glibc load-tests          # 140 checks（上游 loadtests.cc，15 用例）
+meson test -C meson-glibc load-tests          # 234 checks（上游 loadtests.cc，15 用例）
 ```
 
 `envtests.cc` / `iostreamtests.cc` 上游依赖 `bp_sys` 的假 fd（`allocfd` / `supply_read_data` /
@@ -65,7 +70,7 @@ meson test -C meson-glibc load-tests          # 140 checks（上游 loadtests.cc
 
 ```bash
 meson compile -C meson-glibc cptests && ./meson-glibc/cptests
-# 241 checks, 0 failures（21 个用例）
+# 463 checks, 0 failures（24 个用例）
 ```
 
 按上游 `src/tests/cptests/cptests.cc` 逐用例搬运。上游用 `bp_sys::allocfd()` 伪造 fd 并手工注入
@@ -93,7 +98,7 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
 
 `dinitctl-enable-tests.sh` 覆盖 `enable`/`disable` 这两条**既动文件系统又必须跟守护进程说话**的
 路径：`waits-for.d` 里的链接决定下一次启动读什么，活着的 `service_record` 决定现在有没有这条依赖，
-少任何一半都会出现"命令成功、行为没变"。8 个用例：
+少任何一半都会出现"命令成功、行为没变"。10 个用例：
 
 - `online-propagates`：`boot` 已启动时在线 enable `foo`，再 `start boot`，`foo` 必须真的起来
   （把在线分支禁用后此例失败，其余通过）。
@@ -107,6 +112,16 @@ meson test -C meson-glibc console-tests                # 需 -Dreference_bindir=
   两个 `waits-for.d` 报 "multiple waits-for.d"；纯文本描述照旧成功。
 - `online-env-expand`：在线模式下 `waits-for.d = $WFD` 要用**守护进程**的环境展开（测试里给
   守护进程 `setenv WFD=...`，dinitctl 自己的环境里不设），链接要落在展开后的目录。
+- `disable-waits-stop`：`disable` 必须等到目标真的停下才返回。目标是一个 `stop-command` 里
+  `sleep 0.5` 的 scripted 服务，所以"没等"是可测的：去掉等待后此例在 16 ms 内返回并失败。
+  这正是上游 `2b25539` 的行为，靠 `CP_CMD_REM_DEP_V7` 把目标状态跟命令回包一起带回来，
+  避免"命令返回后再单独查状态"中间被服务事件插队的竞态。
+- `disable-waits-stop-v6`：同一场景用 `DINITCTL_CP_VERSION_MAX=6` 强制走旧协议分支
+  （旧 `REM_DEP` + 单独的 `SERVICESTATUS` 查询）。协议本身没有"客户端报版本"的字段，
+  所以这个环境变量是在客户端侧把协商结果压低、改用旧命令说话；它存在的唯一目的就是让
+  这条兼容分支**真的被执行到**——把状态包偏移写错一位，只有这个用例会红。
+- `disable-not-stopping`：目标还被别的已启动服务 `waits-for` 时，`disable` 不能让它停，
+  必须打印 "disabled service is not stopping"。这条只能靠跟命令一起回来的状态判断。
 - `parity`：与上游比 `enable`/`disable`/`@arg` 的退出码（需要 `DINIT_REF`）。
 
 ```bash

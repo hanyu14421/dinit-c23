@@ -581,8 +581,17 @@ static void case_proc_notify_start(void)
     CHECK(p.base.notification_fd > 0);
 
     int nfd = p.base.notification_fd;
-    char ok[] = "ok started\n";
-    supply_read_data(nfd, ok, sizeof(ok) - 1);
+    /* Readiness needs the newline: whatever the service writes before it (even something that
+     * looks like a complete token) must not complete the start. */
+    supply_read_data(nfd, "ok", 2);
+    test_loop_fire_fd(nfd, DINIT_EV_READ);
+    STATE(&p.base.base, SS_STARTING);
+
+    supply_read_data(nfd, " started", 8);
+    test_loop_fire_fd(nfd, DINIT_EV_READ);
+    STATE(&p.base.base, SS_STARTING);
+
+    supply_read_data(nfd, "\n", 1);
     test_loop_fire_fd(nfd, DINIT_EV_READ);
 
     STATE(&p.base.base, SS_STARTED);

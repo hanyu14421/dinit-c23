@@ -1139,6 +1139,39 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      `sys/capability.h` + `-lcap`，探测通过才定义 `SUPPORT_CAPABILITIES=1`。评审顺带提的
      "`mconfig.h` 默认 1，将来绕开 Meson 直编可能不一致"——不是缺陷：那种情况下会缺头/缺符号，
      编译或链接阶段**大声失败**，不会静默跑出错误行为。未改动。
+114. **`dinitctl enable/disable` 只把依赖塞给守护进程、不看结果**（评审第 5 项，成立，第 9 轮遗留）。
+     守护进程侧的 `CP_CMD_ENABLE_SERVICE_V7` / `CP_CMD_REM_DEP_V7` 早就实现了（回包是"依赖是否
+     存在/删除"一个字节 + 完整 v6 状态包），但 `dinitctl` 仍然发旧的 `ENABLESERVICE`/`REM_DEP`、
+     收到 `ACK` 就返回：于是 `disable` 在目标还停着的时候就打印"已禁用"，`enable` 也不报启动失败。
+     现在按协议版本选命令，把回包里的 `current`/`target` 状态取出来：`enable` 时若目标是
+     `STARTED` 且尚未到达，就等到启动完成（失败则退出码非 0）；`disable` 时若目标不再是
+     `STOPPED`（还有别的依赖者）就明确提示 "disabled service is not stopping"，否则等到真正停下。
+     旧协议（<7）没有这个回包，退化成单独发一次 `SERVICESTATUS` —— 这条兼容分支不能靠"我们的守护
+     进程永远是 v7"蒙过去，所以加了一个**仅测试用**的 `DINITCTL_CP_VERSION_MAX`：协议本身没有
+     "客户端报版本"的字段，这个变量在客户端侧把协商结果压低、改用旧命令说话，让分支真的被执行。
+     两个新用例（`disable-waits-stop`、`disable-waits-stop-v6`）+ 一个（`disable-not-stopping`）；
+     去掉等待 → 前者 16 ms 返回并红；把状态包偏移写错一位 → 只有 v6 用例红。
+115. **S6 readiness 通知的换行判定，测试对它不敏感**（评审第 4 项，代码本就正确，缺的是断言）。
+     `proc-service.c` 里已经是 `memchr(buf, '\n', r)`，但上游的 `proc_notify_start` 一次喂
+     `"ok started\n"`，换行判定被换掉也照样过。改成三段喂（`"ok"` → `" started"` → `"\n"`），
+     每段后断言仍是 `SS_STARTING`：把判定换成 `r > 0` 会红 2 条。proctests 849 → 851 checks。
+116. **上游 0.23.0 的五条"疑似继承"逐条复核，结论是都没继承**（评审第 1、2、3、6 项）。
+     不是靠"看起来像"，而是靠（a）对着 `dbc69d7`/`5409175`+`6c13ff4`/`9dd8343`/`d24e6f9` 的 diff
+     逐行读代码，(b) 上游为这些修复加的测试**早已在移植侧存在**：
+     - 重复启动（`dbc69d7`，slist 实现 bug）：`dinit-ll.h` 里空表自指、`is_queued` 用
+       `next != nullptr`、`pop` 判单元素，都是修复后语义；上游同一条提交加的 `test_sll`
+       （三元素后进先出 + `is_queued`）在 `state-tests` 里逐条对应。
+     - 停止服务时依赖被忽略（`5409175`）：`service_record_stop_check_dependents()` 判的是
+       `from->service_state != SS_STOPPED && !waiting_on`，不是 `holding_acq`。
+     - 用户强制停止时 dependent 的 stop reason（`9dd8343`）：`service_record_stop_dependents()`
+       取 `stop_reason == NORMAL ? NORMAL : DEPFAILED` 并置 `desired_state = SS_STOPPED` 后
+       `forced_stop()`；上游给 `basic_test3` / `test_release_from_failed` 加的停止原因断言
+       （NORMAL/NORMAL/NORMAL 与 FAILED/NORMAL/DEPFAILED）在 `state-tests` 里也有。
+     - soft+hard 依赖的停止顺序（`6c13ff4` / #591）：上游新加的 `test_order4` 已在 `state-tests`
+       的 `order4` 里。
+     - `waiting_for_deps` 可靠化（`d24e6f9`）：`execute_transition()` 两侧都已经是
+       `if (!waiting_for_deps || ...)`。
+     也就是说这一轮的实质缺口只有第 114 条那一处；其余是"评审提出的疑虑成立、但结论是不存在"。
 
 ## 5. 已知未完成项
 
@@ -1164,9 +1197,11 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
 - **`reload` 深度更新的 OOM 路径仍无故障注入**：重新载入后重算/传播深度失败时只记 `DLOG_WARN`
   （见第 100 条）。要真正验证这条路径，需要给分配器加一个测试用的失败注入点（当前全树直接用
   `malloc`/`strdup`，没有包装函数），这属于测试基建改动，尚未做。
-- ~~`enable/disable` 不跟 `@include`、不展开变量~~ **已改为显式拒绝**（第 102 条）：不确定就不写。
-  完整的加载器级解析（跟 include、按守护进程环境/`--env-file` 展开）仍是未实现的功能差异，
-  但目前不会静默写错。
+- ~~`enable/disable` 不跟 `@include`、不展开变量~~ **已实现加载器级解析**（第 109 条）：描述文件由
+  真加载器读，`@include`、`$VAR`（在线时按守护进程环境展开）、`@meta enable-via` 都生效。
+  与上游仍存一处差异：在线 enable/disable 仍按本地 `service_dir_opts` 找描述文件，没有向守护进程
+  发 `QUERYSERVICEDSCDIR` 问目录（上游在线路径是问守护进程要）；两边目录通常一致，不一致时
+  会报 "could not locate service file" 而不是猜。
 - ~~两个互不依赖的服务在 shutdown 时的停止顺序~~ **已确认无差异**：此前记录的 `p1` → `boot`
   是在 `p1` 依赖 `boot` 的场景下观察到的（依赖决定顺序），把它推广到"平级服务"是误判。
   平级场景下两侧都是按记录顺序停（`boot` → `p1`），三轮重复一致；该场景现已固定在

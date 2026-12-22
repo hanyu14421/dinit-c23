@@ -301,6 +301,92 @@ case_online_env_expand() {
     ok online-env-expand
 }
 
+# ---------------------------------------------------------------------------
+# 5d. disable acts on the status that came back with the command
+#
+# Two things have to happen that the bare ACK cannot show: the stop has to be waited for, and a
+# service that is not stopping (still needed elsewhere) has to be reported as such. Both need
+# the target status *as of the dependency change*, which protocol v7 returns in the same reply.
+# ---------------------------------------------------------------------------
+# $1 is an optional protocol ceiling for dinitctl (empty = current protocol).
+case_disable_stop_semantics() {
+    local proto=${1:-}
+    local d="$ROOT/disable-stop${proto:+-v$proto}"
+    local rc out t0 t1 started
+
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    # Scripted so the stop takes a measurable 0.5s: without the wait, "disable" returns while
+    # foo is still stopping and is-started would still succeed.
+    # The daemon may run with a different working directory, so the script paths must be absolute.
+    local abst
+    abst=$(cd "$d" && pwd)
+    printf '#!/bin/sh\nexit 0\n' > "$d/start.sh"
+    printf '#!/bin/sh\nsleep 0.5\nexit 0\n' > "$d/stop.sh"
+    chmod +x "$d/start.sh" "$d/stop.sh"
+    printf 'type = scripted\ncommand = %s\nstop-command = %s\n' "$abst/start.sh" "$abst/stop.sh" \
+        > "$d/svc/foo"
+    : > "$d/svc/wf.d/foo"
+
+    start_daemon "$d" "$NEW" || { bad disable-waits-stop "daemon did not come up"; return; }
+    "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
+    for _ in $(seq 1 60); do
+        "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1 && break
+        sleep 0.05
+    done
+    if ! "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1; then
+        bad disable-waits-stop "foo did not start"; stop_daemon "$d" "$NEW"; return
+    fi
+
+    t0=$(date +%s%N)
+    out=$(DINITCTL_CP_VERSION_MAX=$proto "$NEW/dinitctl" -p "$d/sock" -d "$d/svc" disable foo 2>&1)
+    rc=$?
+    t1=$(date +%s%N)
+    "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1; started=$?
+    local elapsed_ms=$(( (t1 - t0) / 1000000 ))
+
+    stop_daemon "$d" "$NEW"
+    local label=disable-waits-stop${proto:+-v$proto}
+    if [ $rc -ne 0 ]; then bad $label "disable exited $rc: $out"; return; fi
+    if [ $started -eq 0 ]; then
+        bad $label "disable returned while foo was still started"; return
+    fi
+    if [ $elapsed_ms -lt 300 ]; then
+        bad $label "disable returned in ${elapsed_ms}ms, before foo's stop completed"; return
+    fi
+    ok $label
+}
+
+# A service that another started service still waits for must not be stopped by disabling one
+# of its links; dinitctl says so instead of waiting for a stop that will not happen.
+case_disable_reports_not_stopping() {
+    local d="$ROOT/disable-note"
+    local rc out
+
+    rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+    printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/foo"
+    printf 'type = process\ncommand = /bin/sleep 30\nwaits-for = foo\n' > "$d/svc/holder"
+    : > "$d/svc/wf.d/foo"
+
+    start_daemon "$d" "$NEW" || { bad disable-not-stopping "daemon did not come up"; return; }
+    "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
+    "$NEW/dinitctl" -p "$d/sock" start holder > /dev/null 2>&1
+
+    out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" disable foo 2>&1); rc=$?
+    local still=1
+    "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1 && still=0
+    stop_daemon "$d" "$NEW"
+
+    if [ $rc -ne 0 ]; then bad disable-not-stopping "disable exited $rc: $out"; return; fi
+    case "$out" in
+        *"not stopping"*) ;;
+        *) bad disable-not-stopping "no note about the service still being needed: $out"; return ;;
+    esac
+    if [ $still -ne 0 ]; then bad disable-not-stopping "foo was stopped despite holder waiting for it"; return; fi
+    ok disable-not-stopping
+}
+
 case_ref_parity() {
     [ -n "$REF" ] || return 0
     local d="$ROOT/parity"
@@ -333,6 +419,9 @@ case_service_arg
 case_refusals
 case_loader_parse
 case_online_env_expand
+case_disable_stop_semantics
+case_disable_stop_semantics 6   # pre-v7 path: legacy command + separate status query
+case_disable_reports_not_stopping
 case_ref_parity
 
 echo "----"

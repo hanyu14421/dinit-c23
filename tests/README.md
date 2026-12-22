@@ -116,6 +116,29 @@ meson test -C build dinitctl-enable-tests
 只留 `[FAILED]`，全部 40 个差分用例和 1,938 项单测断言都没发现它。同理，状态行漏进主日志
 （每个事件在 `-l` 文件里出现两遍）也只有 `logfile` 用例能抓到。
 
+## 事件循环单元测试
+
+`unit/event-loop-tests.c`（meson `event-loop-tests`，35 checks）压两件只会被"写得太自然"的代码
+弄坏的事：epoll 事件标签的位宽，以及 watcher 在回调期间被增删时的遍历安全性。
+
+- 标签回环：`(0,0)`、`(65535,65535)`、`(65536,65536)`、`(70000,100000)`、`(524288,INT_MAX)`
+  必须还原成原值，且 `(1,2)` 与 `(2,1)` 不能碰撞。
+- 真实高号描述符：`setrlimit` 抬 `RLIMIT_NOFILE`、`dup2` 把管道读端挪到 70000，注册 watcher
+  后必须收到事件，回调里看到的号码必须还是 70000。抬不动上限时打印 SKIP（不是假装通过），
+  上面的回环用例仍然生效。fd 0 + id 0 单独一例——旧实现用"标签等于 0"当已处理的墓碑。
+- 信号：两个 watcher 监听同一信号、第一个注销自己，第二个仍须收到；中间那个注销后面那个，
+  后面那个不得收到；回调里新增的 watcher 本轮不得收到、下一轮必须收到；同一信号连续两轮
+  各收一次。注销用的是 `SIGUSR1` 的真实投递（`raise` + signalfd），不是模拟调用。
+- timer：10 ms 的 timer 在回调里注销 400 ms 的那个、新加一个 20 ms 的，断言被注销的永不触发、
+  新加的按时触发、堆序仍然合法。
+
+每个阶段都挂 `alarm()` 看门狗：这类回归的表现是"事件永远不来"，没有看门狗就是挂住测试套件。
+
+```bash
+meson test -C build event-loop-tests
+./build/event-loop-tests        # 直接跑，输出 N checks, M failures
+```
+
 ## 环境文件读取失败
 
 `env-file-tests.sh`（meson `env-file-tests`）只做一件事：把"环境文件读到一半失败"这条分支真的

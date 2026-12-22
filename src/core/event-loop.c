@@ -9,6 +9,7 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -122,6 +123,30 @@ static void dinit_timeval_from_timespec(dinit_timeval_t *tv, const struct timesp
     tv->nsec = (int32_t)ts->tv_nsec;
 }
 
+/* ---------- epoll event tagging ---------- */
+
+/* epoll hands back one 64-bit data word per event. Keep the descriptor and the watcher id
+ * in separate 32-bit halves: descriptors are only limited by RLIMIT_NOFILE (1065536 on a
+ * default Linux box, and systemd raises it to 524288), and fd watcher ids come from a
+ * monotonic counter that wraps at 2^31, so neither fits a 16-bit field. The previous
+ * 16/16 split truncated both; an event whose descriptor came back wrong was then dropped
+ * by the "entry->fd != fd" check in fd_dispatch_id(), which loses it entirely - the
+ * watcher simply never fires again. */
+static inline uint64_t fd_event_tag(int fd, int id)
+{
+    return ((uint64_t)(uint32_t)fd << 32) | (uint64_t)(uint32_t)id;
+}
+
+static inline int fd_event_tag_fd(uint64_t tag)
+{
+    return (int)(uint32_t)(tag >> 32);
+}
+
+static inline int fd_event_tag_id(uint64_t tag)
+{
+    return (int)(uint32_t)(tag & 0xffffffffu);
+}
+
 /* ---------- fd watcher vector ---------- */
 
 static struct fd_entry *fd_entry_by_id(dinit_event_loop_t *loop, int id)
@@ -189,6 +214,14 @@ static void timer_sift_down(struct timer_entry *heap, size_t count, size_t idx)
         timer_heap_swap(&heap[idx], &heap[smallest]);
         idx = smallest;
     }
+}
+
+/* Verification hook: the epoll tag must reproduce both halves exactly. The 16/16 split it
+ * replaced passed every test that never used a descriptor or watcher id past 65535. */
+bool dinit_event_loop_fd_tag_roundtrips(int fd, int id)
+{
+    uint64_t tag = fd_event_tag(fd, id);
+    return fd_event_tag_fd(tag) == fd && fd_event_tag_id(tag) == id;
 }
 
 /* Verification hook: true when every node in the monotonic timer heap is no later than its
@@ -301,6 +334,40 @@ static dinit_rearm_t sys_timer_fd_callback(int fd, unsigned revents, void *user)
 
 /* ---------- signal handling ---------- */
 
+/* Deliver `signo` to every watcher that was registered when the signal arrived.
+ *
+ * The watcher vector is compacted by swap-with-last on removal, so walking it with a plain
+ * "for (i = 0; i < count; i++)" while callbacks run lets a callback that removes itself (or
+ * an earlier watcher) pull an unvisited watcher down into the slot the loop already passed:
+ * that watcher is then silently skipped for this delivery. Scanning by increasing watcher id
+ * instead makes removal harmless - ids are never reused, so the cursor simply goes on to the
+ * next surviving watcher - and bounding the scan at the id counter captured on entry keeps a
+ * watcher added from inside a callback from seeing a signal that arrived before it existed.
+ * Removal, add and realloc are all safe here because nothing is held across the call. */
+static void signal_dispatch(dinit_event_loop_t *loop, int signo)
+{
+    const int id_limit = loop->signal_next_id;
+    int last_id = INT_MIN;
+
+    for (;;) {
+        struct signal_entry *next = nullptr;
+        for (size_t i = 0; i < loop->signal_count; ++i) {
+            struct signal_entry *c = &loop->signals[i];
+            if (c->signo != signo || !c->cb) continue;
+            if (c->id <= last_id || c->id >= id_limit) continue;
+            if (!next || c->id < next->id) next = c;
+        }
+        if (!next) break;
+
+        /* Copy out before calling: the callback may realloc loop->signals or remove entries,
+         * which invalidates `next`. */
+        last_id = next->id;
+        dinit_signal_cb_t cb = next->cb;
+        void *cb_user = next->user;
+        cb(signo, cb_user);
+    }
+}
+
 static dinit_rearm_t signalfd_callback(int fd, unsigned revents, void *user)
 {
     (void)fd;
@@ -319,11 +386,7 @@ static dinit_rearm_t signalfd_callback(int fd, unsigned revents, void *user)
         }
         if ((size_t)n != sizeof(fdsi)) break;
         int signo = (int)fdsi.ssi_signo;
-        for (size_t i = 0; i < loop->signal_count; ++i) {
-            if (loop->signals[i].signo == signo && loop->signals[i].cb) {
-                loop->signals[i].cb(signo, loop->signals[i].user);
-            }
-        }
+        signal_dispatch(loop, signo);
         if (signo == SIGCHLD) {
             /* drain child statuses for watched pids */
             for (size_t i = 0; i < loop->child_count; ) {
@@ -487,21 +550,25 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
      * first, dinit would report "failed to start" before the exit status was reaped,
      * and the SERVICEEVENT would carry an empty si_code/si_status - upstream dispatches
      * SIGCHLD (dasynq) ahead of the readiness fd, so its event always carries the status.
-     * Marking the entry as handled keeps the loop below from dispatching it twice. */
+     * Marking the entry as handled keeps the loop below from dispatching it twice.
+     * (Was a "data.u32 = 0" tombstone; with the 32/32 tag, fd 0 + id 0 also encodes to
+     * zero - a watcher on stdin would have been swallowed as "already handled".) */
+    bool handled[EVENT_LOOP_MAX_EVENTS];
+    memset(handled, 0, sizeof(handled));
     if (loop->signalfd_fd >= 0) {
         for (int i = 0; i < n; ++i) {
-            if ((int)(events[i].data.u32 >> 16) == loop->signalfd_fd) {
-                fd_dispatch_id(loop, (int)(events[i].data.u32 & 0xffff),
+            if (fd_event_tag_fd(events[i].data.u64) == loop->signalfd_fd) {
+                fd_dispatch_id(loop, fd_event_tag_id(events[i].data.u64),
                         loop->signalfd_fd, DINIT_EV_READ);
-                events[i].data.u32 = 0;
+                handled[i] = true;
             }
         }
     }
 
     for (int i = 0; i < n; ++i) {
-        if (events[i].data.u32 == 0) continue;
-        int fd = (int)(events[i].data.u32 >> 16);
-        int ev_id = (int)(events[i].data.u32 & 0xffff);
+        if (handled[i]) continue;
+        int fd = fd_event_tag_fd(events[i].data.u64);
+        int ev_id = fd_event_tag_id(events[i].data.u64);
         unsigned revents = 0;
         if (events[i].events & EPOLLIN) revents |= DINIT_EV_READ;
         if (events[i].events & EPOLLOUT) revents |= DINIT_EV_WRITE;
@@ -561,7 +628,7 @@ dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, uns
     ev.events = 0;
     if (events & DINIT_EV_READ) ev.events |= EPOLLIN;
     if (events & DINIT_EV_WRITE) ev.events |= EPOLLOUT;
-    ev.data.u32 = ((unsigned)fd << 16) | ((unsigned)id & 0xffffu);
+    ev.data.u64 = fd_event_tag(fd, id);
 
     if (epoll_ctl(loop->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
         e->active = false;
@@ -593,7 +660,7 @@ void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wa
     if (!e || !e->active) return;
     struct epoll_event ev = {0};
     ev.events = 0; /* disabled */
-    ev.data.u32 = ((unsigned)e->fd << 16) | ((unsigned)e->id & 0xffffu);
+    ev.data.u64 = fd_event_tag(e->fd, e->id);
     if (epoll_ctl(loop->epoll_fd, EPOLL_CTL_MOD, e->fd, &ev) == 0) {
         e->active = false;
     }
@@ -609,7 +676,7 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
     ev.events = 0;
     if (events & DINIT_EV_READ) ev.events |= EPOLLIN;
     if (events & DINIT_EV_WRITE) ev.events |= EPOLLOUT;
-    ev.data.u32 = ((unsigned)e->fd << 16) | ((unsigned)e->id & 0xffffu);
+    ev.data.u64 = fd_event_tag(e->fd, e->id);
 
     int op = e->active ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
     int rc = epoll_ctl(loop->epoll_fd, op, e->fd, &ev);

@@ -1025,6 +1025,55 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     - 变异：让 `service_record_absorb_placeholder()` 只搬依赖、不搬 dependents → 新记录
       `dependents` 为空、`pm-c` 仍指着 placeholder，2 条断言失败。
 
+105. **epoll 事件标签 16/16 切分，FD 与 watcher id 都会被截断**（评审第 10 项，成立）。这一条
+     **不是继承上游**：上游 dasynq 把 watcher 对象指针塞进 `epoll_event.data.ptr`，没有打包问题；
+     16/16 切分是这次纯 C 重写自己引入的。
+     - 缺陷：注册时 `ev.data.u32 = ((unsigned)fd << 16) | ((unsigned)id & 0xffff)`，分发时再
+       `>> 16` 与 `& 0xffff` 拆回来。两个字段都只有一个 16 位空间，而 FD 只受 `RLIMIT_NOFILE`
+       限制（本机硬上限 1048576），fd watcher id 是单调计数器、到 65536 就回绕。FD ≥ 65536 时拆
+       回来的是错的号码，`fd_dispatch_id()` 的 `e->fd != fd` 检查随即把整个事件丢掉——**不报错、
+       不重试，watcher 从此再也不响**。id 回绕更隐蔽：截断后的 id 可能撞上一个仍然存活的条目，
+       若该条目的 fd 号恰好相同（fd 号本来就会被复用），就会**派发到别人的回调上**。
+     - 可达性：`add_fd` 每次调用消耗一个 id，一次服务启动要注册就绪管道、exec-status 管道、
+       日志管道等若干个，长期运行、反复重启的 PID 1 累计到 65536 次注册并不难。
+     - 修法：标签改用 `epoll_event.data.u64` 的完整 64 位，高 32 位放 FD、低 32 位放 id
+       （`fd_event_tag()` / `fd_event_tag_fd()` / `fd_event_tag_id()`），注册、`MOD`（disable）、
+       `enable` 三处统一。评审建议"存完整 token 再查表取 FD"没采纳：两个值都本来就是 32 位
+       `int`，64 位字刚好装下，查表会给热路径添一次分配与失败分支。另有一个顺带发现的坑：
+       原来用 `events[i].data.u32 = 0` 做"已按 signalfd 处理"的墓碑，而 fd 0 + id 0 编码出来正好
+       也是 0——**stdin 上的 watcher 会被当成已处理吞掉**。改成局部的 `bool handled[]` 数组。
+     - 验证：新单元测试 `tests/unit/event-loop-tests.c`（meson `event-loop-tests`，35 checks）：
+       标签回环覆盖 (0,0)/(65535,65535)/(65536,65536)/(70000,100000)/(524288,INT_MAX) 并断言
+       两对不碰撞；真实 fd 70000（`setrlimit` 抬软上限 + `dup2` 挪管道）必须收到事件、回调看到
+       的号码必须还是 70000；fd 0 + id 0 也必须收到。跑不起来时（抬不动 `RLIMIT_NOFILE`）打印
+       SKIP 而不是假装通过，标签回环那组仍然生效。变异（改回 16/16）→ 5 条失败，其中
+       `high-fd: callback fired 0 times for fd 70000` 正是"事件被静默丢弃"。
+106. **信号 watcher 在回调期间被注销，同信号的其它 watcher 被跳过**（评审第 9、11 项，成立）。
+     分发是 `for (i = 0; i < signal_count; ++i) if (signals[i].signo == signo) cb(...)`，而
+     `remove_signal()` 用"尾元素覆盖删除位"压缩数组：回调注销自己（或注销更早的 watcher）时，
+     尾部 watcher 被挪到一个循环已经走过的下标，`i++` 之后永远看不到它——**这次投递它被静默丢掉**。
+     三个 watcher 中间那个注销前面的同理。
+     - 现状说明（不夸大）：守护进程目前只注册 SIGTERM/SIGINT/SIGQUIT/SIGUSR1，每个信号一个
+       watcher、启动期注册一次、从不注销，所以**今天没有触发路径**；这条是下次谁往回调里加
+       "按需加/撤信号 watcher"就会踩的陷阱，和上游无关（dasynq 有自己的链表遍历保护）。
+     - 修法：分发改成按 watcher id 递增扫描（id 单调不复用，注销不会移动别人的 id），并用进入
+       时抓的 `signal_next_id` 上界把"回调期间新加的 watcher"排除在本次投递之外——新 watcher 从
+       下一次信号开始收。回调返回后不持有任何指向数组的指针，`realloc`/注销都安全。
+     - 验证：同一测试文件里五个用例：自注销时后面的 watcher 仍收到；中间 watcher 注销后面的
+       （后面的不得收到、前面的不得被重复投递）；回调里新增 watcher 本次不得收到、下一轮必须
+       收到；同一信号连续两轮各收一次。变异（改回按下标遍历）→ 4 条失败，其中
+       `watcher behind a self-removing one fired 0 times` 与 `watcher added during dispatch
+       fired early` 正是评审预测的两个症状。
+107. **timer 回调期间注销/新增 timer 的时序**（评审"下一步"提到的 timer heap 方向，复查结论是
+     已经正确，补测试锁住）。`timer_queue_dispatch()` 先把到期条目从堆里摘掉、修好堆序、重新
+     arm 定时器，然后才调回调，所以回调里注销别的 timer 或新加 timer 都不会破坏排水循环。
+     新增 `case_timer_reentry`：10 ms 的 timer 在回调里注销 400 ms 的那个并新加一个 20 ms 的，
+     断言被注销的永不触发、新加的按时触发、堆序仍然合法（`dinit_event_loop_timer_heap_is_valid()`）。
+108. **子进程 watcher 的删除与遍历组合**（评审第 12 项，评的是"这里反而做对了"，复核属实）。
+     `signalfd_callback()` 里 SIGCHLD 排水循环是 `for (i = 0; i < child_count; )`，命中退出时
+     **先**把尾元素挪进当前下标、**再**调回调、**不**递增 `i`，因此搬下来的元素还会被检查，
+     回调里重新注册同一个 pid 也不会让它留在数组里重复触发。未改动，这不属于缺陷。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

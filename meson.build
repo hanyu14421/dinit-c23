@@ -226,6 +226,7 @@ if get_option('tests')
     'envtests' : [test_base, files('tests/unit/envtests.c')],
     'iostreamtests' : [test_base, files('tests/unit/iostreamtests.c')],
     'timer-heap-tests' : [test_base, files('tests/unit/timer-heap-tests.c')],
+    'event-loop-tests' : [test_base, files('tests/unit/event-loop-tests.c')],
     'system-timer-tests' : [test_base, files('tests/unit/system-timer-tests.c')],
     'subproc-buffer-tests' : [test_base, files('tests/unit/subproc-buffer-tests.c', 'src/daemon/subproc-buffer.c')],
     'proctests' : [test_base_noloop,

@@ -1,0 +1,444 @@
+/* event-loop-tests.c - epoll event tagging and watcher lifetime during dispatch.
+ *
+ * Two things the loop gets wrong if it is written the obvious way:
+ *
+ *  1. The epoll data word. The tag carries both the descriptor and the watcher id, and the
+ *     first version split them 16/16. A descriptor is only bounded by RLIMIT_NOFILE and a
+ *     watcher id is a wrapping counter, so both fields overflow; the descriptor then comes
+ *     back wrong and fd_dispatch_id()'s "entry->fd != fd" check drops the event. The watcher
+ *     is not told, it simply never fires again. The tag now uses the full 64 bits, 32 per
+ *     field, and a tag of literally zero (fd 0, id 0) is no longer confused with the
+ *     "already dispatched as signalfd" tombstone.
+ *
+ *  2. The signal watcher vector is compacted by swap-with-last, so a callback that removes a
+ *     watcher while the loop is walking the vector moves an unvisited watcher into a slot the
+ *     loop has already passed. Dispatch now scans by increasing watcher id, which removal
+ *     cannot disturb.
+ *
+ * SPDX-License-Identifier: 0BSD
+ */
+
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "core/event-loop.h"
+
+static int checks = 0;
+static int failures = 0;
+
+#define CHECK(cond, ...) do { \
+    checks++; \
+    if (!(cond)) { \
+        failures++; \
+        printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+        printf(__VA_ARGS__); \
+        printf("\n"); \
+    } \
+} while (0)
+
+/* A regression here means the loop never comes back (the event it waits for is dropped), so
+ * every phase runs under a watchdog instead of hanging the test suite. */
+static void watchdog_expired(int signo)
+{
+    (void)signo;
+    static const char msg[] = "FAIL: event never delivered, watchdog expired\n";
+    (void)!write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    _exit(2);
+}
+
+static void watchdog(unsigned seconds)
+{
+    alarm(seconds);
+}
+
+static void watchdog_off(void)
+{
+    alarm(0);
+}
+
+static int drain_pending_signal(int signo)
+{
+    /* A signal left pending by an earlier phase would otherwise be read from the next phase's
+     * signalfd and show up as a delivery that phase never asked for. */
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, signo);
+    if (sigprocmask(SIG_BLOCK, &set, &old) < 0) return -1;
+    struct timespec zero = {0, 0};
+    int drained = 0;
+    while (sigtimedwait(&set, nullptr, &zero) >= 0) drained++;
+    sigprocmask(SIG_SETMASK, &old, nullptr);
+    return drained;
+}
+
+static int raise_nofile(int want)
+{
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) < 0) return -1;
+    if (rl.rlim_cur >= (rlim_t)want) return 0;
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < (rlim_t)want) return -1;
+    rl.rlim_cur = (rlim_t)want;
+    return setrlimit(RLIMIT_NOFILE, &rl);
+}
+
+/* ------------------------------------------------------------------ */
+/* 1. epoll tag covers descriptors and ids past 65535                 */
+/* ------------------------------------------------------------------ */
+
+static void case_tag_roundtrip(void)
+{
+    CHECK(dinit_event_loop_fd_tag_roundtrips(0, 0),
+            "tag (fd 0, id 0) must round-trip");
+    CHECK(dinit_event_loop_fd_tag_roundtrips(65535, 65535),
+            "tag (fd 65535, id 65535) must round-trip");
+    CHECK(dinit_event_loop_fd_tag_roundtrips(65536, 65536),
+            "tag (fd 65536, id 65536) must round-trip");
+    CHECK(dinit_event_loop_fd_tag_roundtrips(70000, 100000),
+            "tag (fd 70000, id 100000) must round-trip");
+    CHECK(dinit_event_loop_fd_tag_roundtrips(524288, 2147483647),
+            "tag (fd 524288, id INT_MAX) must round-trip");
+    /* Distinct pairs must not collide - that is what a narrower field would allow. */
+    CHECK(dinit_event_loop_fd_tag_roundtrips(1, 2) &&
+          dinit_event_loop_fd_tag_roundtrips(2, 1),
+            "tag (1,2) and (2,1) must be distinct");
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. a watcher on a descriptor above 65535 actually receives events  */
+/* ------------------------------------------------------------------ */
+
+struct fd_state {
+    dinit_event_loop_t *loop;
+    int fired;
+    int seen_fd;
+};
+
+static dinit_rearm_t fd_count_cb(int fd, unsigned revents, void *user)
+{
+    struct fd_state *st = (struct fd_state *)user;
+    (void)revents;
+    st->fired++;
+    st->seen_fd = fd;
+    return DINIT_REARM_REARM;
+}
+
+static void run_high_fd_case(int fd_number, const char *what)
+{
+    int p[2];
+    if (pipe(p) < 0) {
+        CHECK(false, "%s: pipe: %s", what, strerror(errno));
+        return;
+    }
+    if (fd_number != p[0]) {
+        if (dup2(p[0], fd_number) < 0) {
+            printf("SKIP %s: cannot move a descriptor to %d: %s\n",
+                    what, fd_number, strerror(errno));
+            close(p[0]);
+            close(p[1]);
+            return;
+        }
+        close(p[0]);
+    }
+
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    struct fd_state st = {loop, 0, -1};
+    dinit_fd_watcher_t w = dinit_event_loop_add_fd(loop, fd_number, DINIT_EV_READ,
+            fd_count_cb, &st);
+    CHECK(w != DINIT_WATCHER_INVALID, "%s: add_fd on %d failed", what, fd_number);
+
+    ssize_t wr = write(p[1], "x", 1);
+    CHECK(wr == 1, "%s: write to pipe failed", what);
+
+    watchdog(5);
+    dinit_event_loop_run(loop);
+    watchdog_off();
+
+    CHECK(st.fired == 1, "%s: callback fired %d times for fd %d, expected 1",
+            what, st.fired, fd_number);
+    CHECK(st.seen_fd == fd_number, "%s: callback saw fd %d, expected %d",
+            what, st.seen_fd, fd_number);
+
+    dinit_event_loop_free(loop);
+    close(fd_number);
+    close(p[1]);
+}
+
+static void case_high_fd(void)
+{
+    const int high = 70000; /* above the old 16-bit field, below the usual hard limit */
+    if (raise_nofile(high + 16) < 0) {
+        printf("SKIP high-fd: cannot raise RLIMIT_NOFILE to %d: %s\n", high + 16,
+                strerror(errno));
+        /* The tag itself is still covered by case_tag_roundtrip(). */
+        return;
+    }
+    run_high_fd_case(high, "high-fd");
+
+    /* fd 0 with watcher id 0 used to encode to the zero tombstone and be swallowed. */
+    run_high_fd_case(0, "fd-zero");
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. signal dispatch while watchers are removed                      */
+/* ------------------------------------------------------------------ */
+
+enum { SIG_TEST = SIGUSR1 };
+
+struct sig_state {
+    int fired;
+    dinit_event_loop_t *loop;
+    dinit_signal_watcher_t self;
+    dinit_signal_watcher_t victim;
+    dinit_signal_watcher_t added;
+    bool remove_self;
+    bool remove_victim;
+    bool add_new;
+};
+
+static void sig_count_cb(int signo, void *user)
+{
+    struct sig_state *st = (struct sig_state *)user;
+    (void)signo;
+    st->fired++;
+    if (st->remove_self) {
+        st->remove_self = false;
+        dinit_event_loop_remove_signal(st->loop, st->self);
+    }
+    if (st->remove_victim) {
+        st->remove_victim = false;
+        dinit_event_loop_remove_signal(st->loop, st->victim);
+    }
+    if (st->add_new) {
+        st->add_new = false;
+        st->added = dinit_event_loop_add_signal(st->loop, SIG_TEST, sig_count_cb, st);
+    }
+}
+
+static void deliver(int signo)
+{
+    watchdog(5);
+    raise(signo);
+}
+
+/* First watcher removes itself: the second must still be told about the signal. */
+static void case_self_removal(void)
+{
+    drain_pending_signal(SIG_TEST);
+
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    struct sig_state a = {0}, b = {0};
+    a.loop = b.loop = loop;
+
+    a.self = dinit_event_loop_add_signal(loop, SIG_TEST, sig_count_cb, &a);
+    b.self = dinit_event_loop_add_signal(loop, SIG_TEST, sig_count_cb, &b);
+    CHECK(a.self != DINIT_WATCHER_INVALID && b.self != DINIT_WATCHER_INVALID,
+            "signal watchers must register");
+    a.remove_self = true;
+
+    deliver(SIG_TEST);
+    dinit_event_loop_run(loop);
+    watchdog_off();
+
+    CHECK(a.fired == 1, "removing watcher fired %d times, expected 1", a.fired);
+    CHECK(b.fired == 1,
+            "watcher behind a self-removing one fired %d times, expected 1 "
+            "(swap-with-last moved it into the visited slot)", b.fired);
+
+    dinit_event_loop_free(loop);
+    drain_pending_signal(SIG_TEST);
+}
+
+/* Middle watcher removes a later one: the third must not be told (and the first, already
+ * delivered by the time the removal happens, must not be re-delivered or lost). */
+static void case_middle_removes_later(void)
+{
+    drain_pending_signal(SIG_TEST);
+
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    struct sig_state a = {0}, b = {0}, c = {0};
+    a.loop = b.loop = c.loop = loop;
+
+    a.self = dinit_event_loop_add_signal(loop, SIG_TEST, sig_count_cb, &a);
+    b.self = dinit_event_loop_add_signal(loop, SIG_TEST, sig_count_cb, &b);
+    c.self = dinit_event_loop_add_signal(loop, SIG_TEST, sig_count_cb, &c);
+    CHECK(a.self != DINIT_WATCHER_INVALID && b.self != DINIT_WATCHER_INVALID &&
+          c.self != DINIT_WATCHER_INVALID, "signal watchers must register");
+    b.remove_victim = true;
+    b.victim = c.self;
+
+    deliver(SIG_TEST);
+    dinit_event_loop_run(loop);
+    watchdog_off();
+
+    CHECK(a.fired == 1, "watcher ahead of the remover fired %d times, expected 1", a.fired);
+    CHECK(b.fired == 1, "removing watcher fired %d times, expected 1", b.fired);
+    CHECK(c.fired == 0,
+            "watcher removed before delivery fired %d times, expected 0", c.fired);
+
+    dinit_event_loop_free(loop);
+    drain_pending_signal(SIG_TEST);
+}
+
+/* A watcher added from inside a callback must not see the delivery that is in progress, but
+ * must see the next one. */
+static void case_add_during_dispatch(void)
+{
+    drain_pending_signal(SIG_TEST);
+
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    struct sig_state a = {0}, later = {0};
+    a.loop = later.loop = loop;
+
+    a.self = dinit_event_loop_add_signal(loop, SIG_TEST, sig_count_cb, &a);
+    CHECK(a.self != DINIT_WATCHER_INVALID, "signal watcher must register");
+    a.add_new = true;
+
+    deliver(SIG_TEST);
+    dinit_event_loop_run(loop);
+    watchdog_off();
+
+    CHECK(a.fired == 1, "adding watcher fired %d times, expected 1", a.fired);
+    CHECK(a.added != DINIT_WATCHER_INVALID, "watcher added from a callback must register");
+    /* sig_count_cb is the same function for the new watcher, but its `user` is the same
+     * struct only because the new watcher is the one that was added - count via a.fired. */
+    CHECK(a.fired == 1,
+            "watcher added during dispatch fired early (%d deliveries in one round)", a.fired);
+
+    /* Second delivery: now both should fire. */
+    deliver(SIG_TEST);
+    dinit_event_loop_run(loop);
+    watchdog_off();
+
+    CHECK(a.fired == 3, "after the second signal the two watchers saw %d deliveries, expected 3",
+            a.fired);
+
+    dinit_event_loop_free(loop);
+    drain_pending_signal(SIG_TEST);
+}
+
+/* The same signal twice, one round each: every watcher sees it twice. */
+static void case_repeat(void)
+{
+    drain_pending_signal(SIG_TEST);
+
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    struct sig_state a = {0};
+    a.loop = loop;
+    a.self = dinit_event_loop_add_signal(loop, SIG_TEST, sig_count_cb, &a);
+    CHECK(a.self != DINIT_WATCHER_INVALID, "signal watcher must register");
+
+    for (int round = 0; round < 2; round++) {
+        deliver(SIG_TEST);
+        dinit_event_loop_run(loop);
+        watchdog_off();
+        CHECK(a.fired == round + 1, "after %d deliveries watcher fired %d times",
+                round + 1, a.fired);
+    }
+
+    dinit_event_loop_free(loop);
+    drain_pending_signal(SIG_TEST);
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. timer callbacks: remove another timer, add a new one            */
+/* ------------------------------------------------------------------ */
+
+struct timer_state {
+    dinit_event_loop_t *loop;
+    dinit_timer_watcher_t victim;
+    int victim_fired;
+    int removed_cb_fired;
+    int added_fired;
+    int added_watcher;
+};
+
+static void timer_victim_cb(void *user)
+{
+    struct timer_state *st = (struct timer_state *)user;
+    st->victim_fired++;
+}
+
+static void timer_added_cb(void *user)
+{
+    struct timer_state *st = (struct timer_state *)user;
+    st->added_fired++;
+}
+
+static void timer_reenter_cb(void *user)
+{
+    struct timer_state *st = (struct timer_state *)user;
+    st->removed_cb_fired++;
+
+    dinit_event_loop_remove_timer(st->loop, st->victim);
+
+    dinit_timeval_t now;
+    dinit_event_loop_get_time(st->loop, &now);
+    now.nsec += 20000000; /* 20 ms */
+    if (now.nsec >= 1000000000) { now.nsec -= 1000000000; now.sec++; }
+    st->added_watcher = dinit_event_loop_add_timer(st->loop, &now, timer_added_cb, st);
+}
+
+static void case_timer_reentry(void)
+{
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    struct timer_state st = {0};
+    st.loop = loop;
+
+    dinit_timeval_t now;
+    dinit_event_loop_get_time(loop, &now);
+
+    dinit_timeval_t victim_dl = now;
+    victim_dl.nsec += 400000000; /* 400 ms: must be gone before it comes due */
+    st.victim = dinit_event_loop_add_timer(loop, &victim_dl, timer_victim_cb, &st);
+
+    dinit_timeval_t reenter_dl = now;
+    reenter_dl.nsec += 10000000; /* 10 ms */
+    dinit_timer_watcher_t reenter = dinit_event_loop_add_timer(loop, &reenter_dl,
+            timer_reenter_cb, &st);
+    CHECK(st.victim != DINIT_WATCHER_INVALID && reenter != DINIT_WATCHER_INVALID,
+            "timers must register");
+
+    watchdog(5);
+    dinit_event_loop_run(loop); /* fires the 10 ms callback */
+    watchdog(1);
+    dinit_event_loop_run(loop); /* fires the timer added from that callback */
+    watchdog_off();
+
+    CHECK(st.removed_cb_fired == 1, "re-entrant timer fired %d times, expected 1",
+            st.removed_cb_fired);
+    CHECK(st.victim_fired == 0,
+            "timer removed from another timer's callback fired %d times, expected 0",
+            st.victim_fired);
+    CHECK(st.added_watcher != DINIT_WATCHER_INVALID,
+            "timer added from a callback must register");
+    CHECK(st.added_fired == 1, "timer added from a callback fired %d times, expected 1",
+            st.added_fired);
+    CHECK(dinit_event_loop_timer_heap_is_valid(loop), "timer heap must stay ordered");
+
+    dinit_event_loop_free(loop);
+}
+
+int main(void)
+{
+    struct sigaction sa = {0};
+    sa.sa_handler = watchdog_expired;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGALRM, &sa, nullptr);
+
+    case_tag_roundtrip();
+    case_high_fd();
+    case_self_removal();
+    case_middle_removes_later();
+    case_add_during_dispatch();
+    case_repeat();
+    case_timer_reentry();
+
+    printf("%d checks, %d failures\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

@@ -90,6 +90,10 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
         unsigned events);
 
 /* Timer watcher (one-shot). */
+/* Test hook: the epoll data word must survive a round trip for any descriptor and watcher
+ * id, including values past 65535 (which the original 16/16 split truncated). */
+bool dinit_event_loop_fd_tag_roundtrips(int fd, int id);
+
 /* Test hook: reports whether the internal timer heap still satisfies heap order. */
 bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop);
 

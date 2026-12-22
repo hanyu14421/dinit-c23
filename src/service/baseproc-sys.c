@@ -33,5 +33,4 @@ bp_sys_t bp_sys = {
     .readlinkat = readlinkat,
     .dup = dup,
     .getenv = getenv,
-    .environ_ptr = &environ,
 };

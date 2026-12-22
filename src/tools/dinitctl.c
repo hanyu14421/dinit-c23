@@ -540,7 +540,7 @@ int dinitctl_main(int argc, char **argv)
         cmdline_error |= (to_service_name == NULL);
     }
     else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
-        if ((cmd_args.count == 0)) {
+        if (cmd_args.count == 0) {
             cmdline_error = true;
         }
     }
@@ -594,7 +594,7 @@ int dinitctl_main(int argc, char **argv)
                     cmdline_error = true;
                 }
             }
-            else if ((cmd_args.count == 0)) {
+            else if (cmd_args.count == 0) {
                 cmdline_error = true;
             }
             else {

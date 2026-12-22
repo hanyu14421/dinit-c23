@@ -2005,6 +2005,67 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       把 absorb 拒绝路径改回旧销毁方式 → `absorb` 红 103 条 + 确定性 case 红 1 条
       （`p names a consumer that is no longer in the service set`）。
 
+173. **aarch64 链接 `environ@@GLIBC_2.17` 失败，以及 C2y 下的两处 clang 警告**。第 172 条修完后，
+    同一台 aarch64 机器（gcc 16.1.1 / clang 23.1.7，`-Dc_std=c2y -Dwerror=true`）又走到下一层，
+    暴露的是**与架构相关的真实缺陷**，不是 lint 噪声。
+    - **`unresolvable R_AARCH64_ABS64 relocation against symbol 'environ@@GLIBC_2.17'`**
+      （`settings-tests` / `load-tests` / `state-tests` 三个可执行文件链接失败，报错位置都是
+      `baseproc-sys.c.o(.data.rel+0x90)`）。根因在 `src/service/baseproc-sys.c`：
+
+      ```c
+      bp_sys_t bp_sys = {
+          ...
+          .environ_ptr = &environ,
+      };
+      ```
+
+      `bp_sys` 是文件作用域数据，`.environ_ptr = &environ` 会在 `.data.rel` 里生成一个**指向
+      版本化 glibc 数据符号的绝对重定位**。x86_64 上链接器能把它解析成动态重定位，所以本机一直
+      没暴露；aarch64 的 `ABS64` 对这类符号无法解析，直接报错。也就是说这不是"aarch64 才有 bug"，
+      而是"x86_64 恰好容忍了这段不可移植的写法"。
+      修法：不再把 `&environ` 放进静态初始化的表里。删掉 `bp_sys_t` 的 `environ_ptr` 字段与
+      初始化项，`bp_environ_ptr()` 改成在函数里取地址：
+
+      ```c
+      static inline char ***bp_environ_ptr(void)
+      {
+          return &environ;      /* 运行期取址：PC 相对，不产生 .data.rel 绝对重定位 */
+      }
+      ```
+
+      `dinit-env.c` 里唯一直接使用该字段的地方（`char ***envpp = bp_sys.environ_ptr;`）改用
+      `bp_environ_ptr()`。验证：`objdump -r b1/cptests.p/src_service_baseproc-sys.c.o` 里
+      **不再有** `environ` 的条目（修前 `.data.rel` 里有一项），`.data.rel` 只剩函数指针表；
+      `.data.rel` 段本身仍存在（`bp_sys` 里都是函数指针），但不再引用任何外部数据符号。
+      顺带扫了全仓"文件作用域静态初始化里取地址"的写法，只剩
+      `load-service.c` 的 `.settings = &settings`（局部复合字面量，不产生外部重定位），
+      同类隐患目前只有这一处。
+    - **`shutdown_watch_watcher` set but not used（`dinit.c:528`，clang C2y 的
+      `-Wunused-but-set-global`）**。这个警告指向一个真实缺陷而不是死变量：它是"关机卡住"
+      定时器的句柄，在启动时武装（`dinit.c:824`）、在回调里重新武装（`:565`）、回调进入时置
+      `DINIT_WATCHER_INVALID`，**但从没有任何地方取消它**。服务全部停止、事件循环结束后，
+      定时器仍挂在 loop 上，句柄也没人再需要。C2y 之前 GCC 不检查"文件作用域的 set-but-unused"，
+      所以一直没人发现。
+      修法：在事件循环真正结束的位置（`SDT_REMAIN` 的 `goto run_event_loop` 之后、
+      `if (am_system_mgr)` 之前）取消它：
+
+      ```c
+      if (shutdown_watch_watcher != DINIT_WATCHER_INVALID) {
+          dinit_event_loop_remove_timer(dinit_event_loop, shutdown_watch_watcher);
+          shutdown_watch_watcher = DINIT_WATCHER_INVALID;
+      }
+      ```
+
+      改完之后变量被真正读取，警告随之消失；语义上"关机已经完成，不再需要卡住报告"也更正确。
+      这条没有可独立观察的测试面（取消一个即将随进程消失的定时器），由
+      `console-tests` / `monitor-tests` 的真实 dinit 退出流程覆盖。
+    - **`-Wparentheses-equality`（`dinitctl.c:543`、`:597`）**：`if ((cmd_args.count == 0))`
+      外层括号是多余的，去掉即可。`if (!(cmd_args.count == 0))`（`:587`）不动 —— 那里的括号是
+      取反所必需的，clang 也不报。
+    数字不变：`b1` 23 项 22 过 1 skip；`oom-tests` 763 + `error-class` 176 + `absorb` 103；
+    `env-oom-tests` 224/375；`bstrict` 15/15。这一轮没有新增失败分支，只改了三处"能编过但
+    不可移植/不干净"的代码。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2130,7 +2191,9 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 > `log_consumer`），两者的注入点各自 fork，不与主扫描的 763 混算。
 > `bstrict`（`-Dwerror=true`）15 项全过。C2y 相关的三处构建问题（`dinitctl` 缺 `cap_dep`、
 > `File.full_path()` 与最低 Meson 版本不符、clang 的 `-Wunused-but-set-global` /
-> `-Wdeprecated-octal-literals`）已在源码层修掉，见第 172 条。
+> `-Wdeprecated-octal-literals`）已在源码层修掉，见第 172 条；同一台 aarch64 机器随后暴露的
+> `environ@@GLIBC_2.17` 链接失败（`bp_sys` 里 `&environ` 的静态绝对重定位）与另外两处 clang
+> 警告见第 173 条。
 > 第 25 轮 `env-oom-tests` 的注入点从 232 降到 224：删掉了"undefine 事后删除 + 每次删除重建索引"
 > 那段代码，可失败的分配点本身就少了；断言从"304 checks"增到"375 checks"（新增 undefine 泄漏
 > 断言与 `probe_build_direct()`）。

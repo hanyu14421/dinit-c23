@@ -370,7 +370,7 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
     env_map_t map;
     env_map_init(&map);
 
-    char ***envpp = bp_sys.environ_ptr;
+    char ***envpp = bp_environ_ptr();
     if (envpp == nullptr || *envpp == nullptr) {
         return map;
     }

@@ -53,7 +53,6 @@ typedef struct bp_sys {
     ssize_t (*readlinkat)(int dirfd, const char *pathname, char *buf, size_t bufsiz);
     int (*dup)(int oldfd);
     char *(*getenv)(const char *name);
-    char ***environ_ptr;
 } bp_sys_t;
 
 extern bp_sys_t bp_sys;
@@ -152,9 +151,13 @@ static inline char *bp_getenv(const char *name)
     return bp_sys.getenv(name);
 }
 
+/* 'environ' is taken at run time, not stored in the bp_sys table: a static initialiser
+ * puts a relocation against the versioned glibc symbol (environ@@GLIBC_2.17) into
+ * .data.rel, and the aarch64 linker cannot resolve it as R_AARCH64_ABS64
+ * ("unresolvable R_AARCH64_ABS64 relocation against symbol `environ@@GLIBC_2.17'"). */
 static inline char ***bp_environ_ptr(void)
 {
-    return bp_sys.environ_ptr;
+    return &environ;
 }
 
 #define bp_environ (*bp_environ_ptr())

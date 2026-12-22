@@ -841,6 +841,14 @@ run_event_loop:
         goto run_event_loop;
     }
 
+    /* Every service has stopped, so there is nothing left to report on; leaving the stall
+     * timer armed would keep a watcher alive past the end of the event loop (and this is the
+     * only place its handle is needed at all). */
+    if (shutdown_watch_watcher != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_timer(dinit_event_loop, shutdown_watch_watcher);
+        shutdown_watch_watcher = DINIT_WATCHER_INVALID;
+    }
+
     if (am_system_mgr) {
         log_msg_begin(DLOG_NOTICE, "No more active services.");
 

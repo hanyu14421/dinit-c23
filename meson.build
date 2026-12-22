@@ -221,6 +221,7 @@ shutdown_exe = executable('shutdown', shutdown_src, include_directories : inc,
 if get_option('tests')
   test_exes = {
     'load-tests' : [test_base, files('tests/unit/load-tests.c')],
+    'settings-tests' : [test_base, files('tests/unit/settings-tests.c')],
     'state-tests' : [test_base, files('tests/unit/state-tests.c')],
     'envtests' : [test_base, files('tests/unit/envtests.c')],
     'iostreamtests' : [test_base, files('tests/unit/iostreamtests.c')],

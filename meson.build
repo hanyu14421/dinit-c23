@@ -154,6 +154,33 @@ if get_option('static_link')
   add_project_link_arguments('-static', language : 'c')
 endif
 
+# Static analysis as a build mode, so it does not have to be smuggled in through -Dc_args
+# where -Dwerror=true then turns "analysis gave up here" into a build failure.
+if get_option('analyzer')
+  analyzer_args = ['-fanalyzer']
+  # -Wanalyzer-too-complex says "the analysis stopped at this point", which is a property of
+  # the tool's budget, not of the code. It must never fail the build.
+  if cc.has_argument('-Wno-error=analyzer-too-complex')
+    analyzer_args += '-Wno-error=analyzer-too-complex'
+  endif
+  # Known false positives, listed in CONVERSION-REPORT.md item 175 and not promoted to
+  # errors. None of them is silenced: each stays visible as a warning in the build log.
+  #   -Wanalyzer-fd-leak        dup2(fd, dest) in move_fd() -- POSIX closes `dest` atomically,
+  #                             and `dest` is 0/1/2, deliberately open when the child execs.
+  #   -Wanalyzer-null-dereference  a NULL-checked pointer whose check the analyser loses across
+  #                             two calls (console queue pop) or across an `||` chain plus early
+  #                             return (control.c add_service_dep).
+  #   -Wanalyzer-malloc-leak    strdup'd array elements freed in a second loop over the same
+  #                             count: the analyser is not index-sensitive there.
+  foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak']
+    if cc.has_argument('-Wno-error=' + w)
+      analyzer_args += '-Wno-error=' + w
+    endif
+  endforeach
+  add_project_arguments(analyzer_args, language : 'c')
+  message('static analysis: -fanalyzer on (expect a much slower build)')
+endif
+
 # Headers live next to their implementation, grouped by function, and are
 # included with their group prefix ("service/service.h"). The root include
 # directory is what makes that prefix resolvable.

@@ -37,6 +37,19 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 ./meson-glibc/state-tests                # 直接跑，退出码 0 表示全通过
 ```
 
+### 静态分析构建（`-Danalyzer=true`）
+
+```bash
+meson setup banalyzer . -Danalyzer=true -Dwerror=true
+ninja -C banalyzer            # 慢很多：每个文件都跑一遍 -fanalyzer
+```
+
+`-fanalyzer` 是体检工具，不是正确性模式：`-Wanalyzer-too-complex`（"分析到此为止"）与三类
+已裁定误报（fd-leak / null-dereference / malloc-leak，依据见 `CONVERSION-REPORT.md` 第 175 条）
+在这个选项下只降级为 warning，不关闭检查，也不会因为 `-Dwerror=true` 把构建打挂。
+**不要用 `-fsyntax-only` 去跑 analyzer**：那条路径不生成 CFG，analysis pass 根本不运行，
+得到的"0 条诊断"是假的（第 174 条踩过）。
+
 ### `cloexec-check.sh`（手工，端到端）
 
 ```bash
@@ -56,7 +69,7 @@ meson test -C meson-glibc state-tests    # 47 用例 / 621 项断言
 
 ```bash
 meson compile -C meson-glibc proctests && ./meson-glibc/proctests
-# 1151 checks, 0 failures
+# 1214 checks, 0 failures
 ```
 
 按上游 `src/tests/proctests.cc` 逐用例搬运的 61 个用例，覆盖 process / bgprocess / scripted
@@ -71,6 +84,11 @@ inline 系统调用包装**是否真的把参数转发了**：`F_SETFD` 必须�
 `O_CREAT` 必须以 `0600` / `0640` 落盘（两个不同权限值，防止写死）；两参 `bp_open()` 仍然能打开
 前者创建的文件。修前这三个包装是单个 `...` 函数、只转发前两个参数，`FD_CLOEXEC` 从未设上、
 `mode` 从未到达 `open()`，这些断言会直接红。端到端由下面的 `cloexec-check.sh` 再校一次。
+
+`case_cloexec_fail_start()`（第 30 轮）是 `case_baseproc_wrappers()` 的续：包装转发正确还不够，
+**转发失败时调用者必须停手**。替身让 `F_SETFD` 返回 `-1`（`F_GETFD` 仍走真实实现），两段分别
+覆盖 notification pipe 与 `pass-cs-fd` 的 control socket，断言服务停在 `SS_STOPPED`、`next_fake_pid`
+没有变化（没有 fork 出子进程）。把调用点改回 `(void) bp_set_cloexec(...)` 会红 2 条。
 
 `proc_restart_limit_while_stopping` 补的是另一条更容易漏的路径：服务在**重启过程中**
 （`SS_STOPPING` + `waiting_for_deps`，目标仍是 `SS_STARTED`）进程自己先退出。修复前这里直接

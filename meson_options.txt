@@ -18,3 +18,5 @@ option('tests', type : 'boolean', value : true,
   description : 'Build and register the unit tests')
 option('reference_bindir', type : 'string', value : '',
   description : 'Directory holding the reference dinit binaries, enables console-tests')
+option('analyzer', type : 'boolean', value : false,
+  description : 'Compile with GCC -fanalyzer (much slower; too-complex and known-false-positive fd-leak reports are not errors)')

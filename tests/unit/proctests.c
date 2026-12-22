@@ -119,6 +119,7 @@ __attribute__((unused)) static void check_reason_at(service_record_t *svc, stopp
  * -------------------------------------------------------------------------- */
 
 static pid_t next_fake_pid = 1000;
+static int (*real_fcntl_fn)(int, int, ...);
 static pid_t last_forked_pid;
 static int last_sig_sent;
 static pid_t last_sig_pid;
@@ -182,6 +183,17 @@ static void supply_file_content(const char *path, const char *content, size_t le
     supply_file_data = supply_file_pool;
     memcpy(supply_file_data, content, len);
     supply_file_data_len = len;
+}
+
+/* F_SETFD fails; everything else (F_GETFD) goes through, so a caller that ignores the
+ * result is testable in isolation. */
+static int test_fcntl_fail_setfd(int fd, int cmd, ...)
+{
+    if (cmd == F_SETFD) {
+        errno = EBADF;
+        return -1;
+    }
+    return fcntl(fd, cmd);
 }
 
 static int test_open(const char *pathname, int flags, ...)
@@ -265,6 +277,9 @@ static int test_kill(pid_t pid, int sig)
     if (sig_recording) sig_record_count++;
     last_sig_pid = pid;
     last_sig_sent = sig;
+    /* A specific child or its process group (-pgid), never 0 (our own process group) and
+     * never -1 (everything). */
+    CHECK(last_sig_pid != 0 && last_sig_pid != -1);
     return 0;
 }
 
@@ -3975,11 +3990,12 @@ static void case_baseproc_wrappers(void)
         snprintf(path, sizeof path, "/tmp/dinit-wrappers-%d", (int) getpid());
         (void) unlink(path);
 
-        int fd = bp_open_mode(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        int fd = bp_open_mode(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                S_IRUSR | S_IWUSR);
         CHECK(fd >= 0);
         struct stat st;
         CHECK(fd >= 0 && fstat(fd, &st) == 0);
-        CHECK((st.st_mode & 0777) == 0600);
+        CHECK((st.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)) == (S_IRUSR | S_IWUSR));
         CHECK((bp_fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
         if (fd >= 0) bp_close(fd);
 
@@ -3989,11 +4005,13 @@ static void case_baseproc_wrappers(void)
         char base[64];
         snprintf(base, sizeof base, "dinit-wrappers-at-%d", (int) getpid());
         (void) unlinkat(dfd, base, 0);
-        int fd2 = bp_openat_mode(dfd, base, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0640);
+        int fd2 = bp_openat_mode(dfd, base, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                S_IRUSR | S_IWUSR | S_IRGRP);
         CHECK(fd2 >= 0);
         struct stat st2;
         CHECK(fd2 >= 0 && fstat(fd2, &st2) == 0);
-        CHECK((st2.st_mode & 0777) == 0640);
+        CHECK((st2.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO))
+            == (S_IRUSR | S_IWUSR | S_IRGRP));
         if (fd2 >= 0) bp_close(fd2);
         (void) unlinkat(dfd, base, 0);
         if (dfd >= 0) bp_close(dfd);
@@ -4006,9 +4024,58 @@ static void case_baseproc_wrappers(void)
     }
 }
 
+/* case_cloexec_fail_start: if the daemon cannot mark its own end of the control socket /
+ * notification pipe close-on-exec, the start must fail. Starting anyway is exactly the
+ * inheritance bug FD_CLOEXEC exists to prevent, just with a different trigger. */
+static void case_cloexec_fail_start(void)
+{
+    current_case = "cloexec_fail_start";
+
+    /* notification pipe */
+    {
+        setup_loop();
+        service_set_t sset;
+        service_set_init(&sset);
+        process_service_t p;
+        make_process_service(&p, &sset, "testproc", "test-command");
+        base_process_service_set_notification_fd(&p.base, 3);
+
+        real_fcntl_fn = bp_sys.fcntl;
+        bp_sys.fcntl = test_fcntl_fail_setfd;
+        pid_t pre_pid = next_fake_pid;
+        start(&sset, &p);
+        bp_sys.fcntl = real_fcntl_fn;
+
+        STATE(&p.base.base, SS_STOPPED);
+        CHECK(next_fake_pid == pre_pid);   /* no child was forked */
+        teardown_loop();
+    }
+
+    /* control socket (options = pass-cs-fd) */
+    {
+        setup_loop();
+        service_set_t sset;
+        service_set_init(&sset);
+        process_service_t p;
+        make_process_service(&p, &sset, "testproc", "test-command");
+        p.base.base.onstart_flags.pass_cs_fd = true;
+
+        real_fcntl_fn = bp_sys.fcntl;
+        bp_sys.fcntl = test_fcntl_fail_setfd;
+        pid_t pre_pid = next_fake_pid;
+        start(&sset, &p);
+        bp_sys.fcntl = real_fcntl_fn;
+
+        STATE(&p.base.base, SS_STOPPED);
+        CHECK(next_fake_pid == pre_pid);
+        teardown_loop();
+    }
+}
+
 int main(int argc, char **argv)
 {
     case_baseproc_wrappers();
+    case_cloexec_fail_start();
 
     if (argc > 1 && strcmp(argv[1], "--oom") == 0) {
         if (argc > 3 && strcmp(argv[2], "--arm") == 0) oom_single_arm = atol(argv[3]);

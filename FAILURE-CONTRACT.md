@@ -66,6 +66,7 @@
 | `proc_timer_arm_rel()` | `timerfd_create` / 定时器注册 | 返回 false；stop 超时场景下**直接 SIGKILL** | 不留"等一个永远不来的定时器" | `proctests`、`system-timer-tests` |
 | `dinit_grow_capacity()` / `_to()` / `dinit_checked_add()` | 扩容或加法溢出 | 返回 false，**不写输出参数** | 容器与容量原样 | `oom-tests`（32 处统一后） |
 | `dvec_resize()` | 上述 helper | 返回 false | 向量长度不变 | `event-loop-tests`、`oom-tests` |
+| 设置客户端的 `FD_CLOEXEC`（`bp_set_cloexec()`） | `F_GETFD` 或 `F_SETFD` 返回 -1 | 报错并**放弃启动**（control socket 手动清理 / notify pipe `goto out_cs_h`） | 服务停在 `SS_STOPPED`，不 fork | `proctests` `case_cloexec_fail_start()`（F_SETFD 注入失败） |
 | `dinit_event_loop_add_timer()` 的**每一个**调用点 | 返回 `DINIT_WATCHER_INVALID`（分配失败 / id 耗尽 / 参数为空） | 见下 | 见下 | 除 daemon/shutdown 两处外均有覆盖 |
 
 **定时器注册失败的统一规则**（第 29 轮收口，5 个调用点逐个核对）：
@@ -170,5 +171,10 @@
 - `bp_open_mode()` / `bp_openat_mode()` 目前没有调用点（全部 `bp_open`/`bp_openat` 调用都不带
   `O_CREAT`），只有 `proctests` 的 `case_baseproc_wrappers()` 在用；真正要走 mode 的调用必须
   改用它，不能退回两参版本。
-- clang static analyzer 未执行（本机无 clang）；GCC `-fanalyzer` 已对 23 个 `src/**.c` 跑过，
-  0 条诊断（第 174 条）。
+- clang static analyzer 未执行（本机无 clang）；GCC `-fanalyzer` 用 `-Danalyzer=true` 跑过
+  （第 175 条）。**注意方法**：必须真实编译（`-c`），`-fsyntax-only` 下 analysis pass 不会运行
+  —— 第 174 条曾因此得出"0 条诊断"的假阴性。
+- 静态分析里三处**已裁定误报**（不是未修，是分析器精度所限，依据见第 175 条）：
+  `move_fd()` 的 `dup2`（`-Wanalyzer-fd-leak`）、`add_service_dep()` 的 NULL 检查
+  （`-Wanalyzer-null-dereference`）、`dinit-monitor` 的 `cargv` 双循环释放
+  （`-Wanalyzer-malloc-leak`）。`-Danalyzer=true` 下这三类只降级为 warning，不关闭检查。

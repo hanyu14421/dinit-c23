@@ -19,6 +19,8 @@
  * Copyright (c) 2026 hanyu14421.
  */
 
+#include <assert.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -83,8 +85,22 @@ static inline int bp_fcntl_arg(int fd, int cmd, int arg)
     return bp_sys.fcntl(fd, cmd, arg);
 }
 
+/* Set FD_CLOEXEC. Returns false if either call fails: a descriptor that may survive exec is a
+ * correctness problem for the caller, not a detail it can ignore. */
+static inline bool bp_set_cloexec(int fd)
+{
+    int flags = bp_fcntl(fd, F_GETFD);
+    if (flags == -1) return false;
+    return bp_fcntl_arg(fd, F_SETFD, flags | FD_CLOEXEC) != -1;
+}
+
+/* Two arguments only: creating a file needs a mode, and the wrapper that used to accept a
+ * mode "optionally" dropped it (see bp_open_mode). Keeping the split means a call that needs
+ * a mode cannot compile against this one without a deliberate edit -- and in a debug build
+ * this assertion catches it at the call site instead of at the syscall. */
 static inline int bp_open(const char *pathname, int flags)
 {
+    assert((flags & O_CREAT) == 0);
     return bp_sys.open(pathname, flags);
 }
 
@@ -96,6 +112,7 @@ static inline int bp_open_mode(const char *pathname, int flags, mode_t mode)
 
 static inline int bp_openat(int dirfd, const char *pathname, int flags)
 {
+    assert((flags & O_CREAT) == 0);
     return bp_sys.openat(dirfd, pathname, flags);
 }
 

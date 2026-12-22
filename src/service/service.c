@@ -2174,7 +2174,12 @@ void service_set_pull_console_queue(service_set_t *sset)
     else {
         service_record_t *front = dlist_pop_front(&sset->console_queue,
                 offsetof(service_record_t, console_queue_node));
-        service_record_acquired_console(front);
+        /* pop_front() returns NULL only when the list is empty, which the branch above has
+         * just ruled out -- but nothing in the code says so to a reader or to an analyser.
+         * Checking keeps the invariant local instead of spread across two calls. */
+        if (front != nullptr) {
+            service_record_acquired_console(front);
+        }
     }
 }
 

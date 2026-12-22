@@ -2163,6 +2163,108 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     `cptests` 1221、`load-tests` 353、`state-tests` 670、`oom-tests` 763 + `error-class` 176 +
     `absorb` 103、`env-oom-tests` 224/375、`b1` 23 项 22 过 1 skip、`bstrict` 15/15 均不变。
 
+175. **第 29 轮引入的 C2y 回归、`F_SETFD` 返回值、"没触发"的证据，以及第 174 条那条静态分析
+    结论的方法错误**。第 30 轮。
+    - **我自己又写回了 C2y 弃用的八进制字面量。** 第 27 轮刚把 11 处 `0600`/`0666` 改成 `S_I*`
+      位或，第 29 轮新增的 `case_baseproc_wrappers()` 里又出现了 `0600` / `0640` / `0777`
+      （clang C2y `-Wdeprecated-octal-literals`，`-Dwerror=true` 下 6 条 error）。改法同第 27 轮：
+      `S_IRUSR | S_IWUSR`、`S_IRUSR | S_IWUSR | S_IRGRP`、`S_IRWXU | S_IRWXG | S_IRWXO`。
+      现在全仓（`src/`、`tests/`）不含八进制整数字面量（`load-tests.c` 里的 `"0640"` 是配置
+      文件内容，不是 C 字面量）。
+    - **`last_sig_pid` set but not used**（clang C2y `-Wunused-but-set-global`，`proctests.c:124`）。
+      不是死变量，而是**缺一条断言**。补成 `CHECK(last_sig_pid != 0 && last_sig_pid != -1)`：
+      允许 `-pgid`（杀整个进程组，`proc-service.c:1212/2540` 就是这么用的），禁止 `0`（自己的
+      进程组）与 `-1`（全系统）。
+      过程记录：第一版写成 `CHECK(last_sig_pid > 0)`，**57 条用例立即红** —— 说明 `-pgid` 是
+      真实存在的调用形态。这条误报本身把"信号目标不变量"钉清楚了。
+    - **`F_SETFD` 的返回值没有检查**（评审第 2 点）。新增 helper：
+
+      ```c
+      static inline bool bp_set_cloexec(int fd)
+      {
+          int flags = bp_fcntl(fd, F_GETFD);
+          if (flags == -1) return false;
+          return bp_fcntl_arg(fd, F_SETFD, flags | FD_CLOEXEC) != -1;
+      }
+      ```
+
+      两处调用点改成 **fail closed**：设不上 CLOEXEC 就不启动服务（宁可启动失败，也不把描述符
+      交给子进程）。
+      - control socket：报错 + 手动关闭四个 fd + `return false`；
+      - notification pipe：报错 + `goto out_cs_h`（该标签清 control socket、pipe、log fd）。
+      新增 `case_cloexec_fail_start()`：让 `F_SETFD` 返回 `-1`（`F_GETFD` 仍走真实实现），
+      两段分别覆盖 notify pipe 与 `pass-cs-fd` 的 control socket，断言服务停在 `SS_STOPPED`
+      且 `next_fake_pid` 未变（**没有 fork**）。
+      变异（把 `!bp_set_cloexec(...)` 改回 `(void) bp_set_cloexec(...)`）→ 红 2 条：
+      `testproc state is STARTING, expected STOPPED` + `next_fake_pid == pre_pid`。
+    - **`bp_open` / `bp_openat` 的 `O_CREAT`：核对结论是"未触发"，并给出证据。** 评审要求
+      "不能仅凭接口缺陷认定已触发"。HEAD 上两参版本共 15 个调用点，flags 全部列在这里：
+
+      ```
+      dinit-util.c:166   bp_openat(resolve_fd, cur_dirname, dir_search_flag | O_DIRECTORY)
+      dinit-util.c:176   bp_openat(parent_dir_fd, cur_basename, O_RDONLY | O_NOFOLLOW)
+      dinit-util.c:263   bp_open(".", dir_search_flag | O_DIRECTORY)
+      dinit-env.c:769    bp_openat(resolve_fd, env_file_path, O_RDONLY | O_CLOEXEC)
+      dinit-env.c:772    bp_open(env_file_path, O_RDONLY | O_CLOEXEC)
+      load-service.c:2833/2843/2857/4141/4208/4860/4932/4966/4997   O_RDONLY [+O_DIRECTORY] [+O_CLOEXEC]
+      proc-service.c:2854 bp_open(pid_file_c, O_CLOEXEC)
+      ```
+
+      没有一处 `O_CREAT`；`O_TMPFILE` 全仓 0 处；真正需要 `O_CREAT` 的两处（`dinit.c:1346`
+      的 log 文件、`proc-service.c:1941` 的 logfile）用的是真实 `open()`，mode 没丢。
+      **结论：缺陷从未被触发**，但它是个随时会踩的坑，所以在两参版本里加了
+      `assert((flags & O_CREAT) == 0)`：debug 构建下误用会在调用点直接炸，而不是在
+      `open()` 里拿到一个垃圾 mode。
+    - **关机定时器 OOM 降级（评审第 4 点）：`subproc_buffer_append()` 不分配，所以不影响 SIGKILL。**
+      该函数只做三件事：`dinit_event_loop_enable_fd()`（`link` 准备写事件）、`strlen`、环形缓冲区
+      的逐字节 `memcpy`（`subproc-buffer.c:173-202`），**没有任何内存分配，也不可能失败**（`void`）。
+      失败分支的执行顺序因此是：`kill(-1, SIGTERM)` → arm 超时定时器（失败则写一行提示）→
+      **跳过等待**（`while (!timeout_reached && timer != INVALID)`）→ `kill(-1, SIGKILL)`。
+      日志能力降级不会挡在 SIGKILL 前面。
+      关机流程后续仍有两处等待，本轮**不改**，记录在案：`run_process()` 等 hook / swap / unmount
+      子进程（与上游同构，子进程卡住则关机卡住）；`reboot()` 失败后的
+      `while (true) dinit_event_loop_run(loop)`（"关机已无路可走"的故意行为）。
+    - **第 174 条的 `-fanalyzer` 结论是假阴性，方法错了。** 那一轮我用的是
+      `gcc -fanalyzer -fsyntax-only`，得到"23 个文件 0 条诊断"。`-fsyntax-only` 不生成 CFG，
+      **analyzer 根本没有运行**。改成真实编译（`-c -o /dev/null -fanalyzer`）后同一批文件立刻
+      出 8 条诊断：
+      - `service.c` 6 条 `-Wanalyzer-null-dereference`：源头是
+        `service_set_pull_console_queue()` 里"`dlist_is_empty()` 判空" 与 "`dlist_pop_front()`
+        返回 NULL"两次调用的关联，分析器推不出来。修法是把不变量本地化：
+
+        ```c
+        service_record_t *front = dlist_pop_front(...);
+        if (front != nullptr) {
+            service_record_acquired_console(front);
+        }
+        ```
+
+        6 条全部消失（`cptests` 1221、`proctests` 1214 不变）。
+      - 全仓剩 2 条，**判定为误报并给出依据**：
+        `control.c:862`（`add_service_dep` 在 1797 行已经 `if (from_service == nullptr ||
+        to_service == nullptr ...) return`，analyzer 跨 `||` 链 + 早返回丢了状态）、
+        `dinit-monitor.c:473`（`cargv[i]` 在第一个循环分配、第二个循环按同一上界 free，analyzer
+        不做下标敏感分析）。
+      - aarch64 上 gcc 16 的 `-Wanalyzer-fd-leak`：`move_fd()` 的 `dup2(fd, dest)` 被判
+        "泄漏 dest"。POSIX 规定 `dup2` 原子关闭 `dest`，`move_fd()` 也 `close(fd)` 了源 fd，
+        `dest` 是 0/1/2 且**必须在 exec 时保持打开**——误报。
+    - **新增 `-Danalyzer=true` 构建选项。** 与其让 `-fanalyzer` 通过 `-Dc_args` 塞进去、再被
+      `-Dwerror=true` 把"分析器放弃"变成构建失败，不如做成正式开关：
+
+      ```bash
+      meson setup banalyzer -Danalyzer=true -Dwerror=true
+      ```
+
+      选项固定加上 `-Wno-error=analyzer-too-complex`（"分析到此为止"是工具预算，不是代码属性）
+      与三类**已裁定误报**的降级（`analyzer-fd-leak` / `analyzer-null-dereference` /
+      `analyzer-malloc-leak`）——只降级、不关闭，warning 仍然出现在构建日志里。每个
+      `-Wno-error=` 都用 `cc.has_argument()` 探测，老 gcc 不认识的参数不会传进去。
+      本机（gcc 11.4）实测：`banalyzer` 全量构建 **rc=0**，`dinit` / `dinitctl` / `proctests`
+      都产出，日志里只剩上面那 2 条误报与 `tests/unit/failalloc.c` 的两条（注入器故意泄漏）。
+    - 数字：`proctests` 1151 → **1214**（`case_cloexec_fail_start()` 4 条 + `test_kill` 里的
+      `last_sig_pid` 断言 59 处），`cptests` 1221、`oom-tests` 763 + `error-class` 176 +
+      `absorb` 103、`env-oom-tests` 224/375、`bstrict` 15/15 均不变。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2277,9 +2379,9 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 29 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 30 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
-> `state-tests` 670、`proctests` **1151**、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
+> `state-tests` 670、`proctests` **1214**、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /
 > `case_record_config_oom()` / `case_reload_type_change()` 不在主扫描内）、
 > `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` **224 个注入点 / 375 checks**。
@@ -2296,7 +2398,10 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 > 以及 `dinitctl.c` 四个未使用的 `static inline`；`proctests` 因此从 1136 增到 1151，
 > 新增手工端到端脚本 `tests/cloexec-check.sh`（daemon 侧 socket fd 的 `FD_CLOEXEC` 实测：
 > 修复前 1 个无 CLOEXEC，修复后 0 个）。另按 `compile_commands.json` 对 23 个 `src/**.c`
-> 跑了 GCC `-fanalyzer`，0 条诊断；clang static analyzer 需在有 clang 的机器上补跑。
+> 跑了 GCC `-fanalyzer`——**那条结论当时是错的**（用了 `-fsyntax-only`，analysis pass 没运行），
+> 第 30 轮（第 175 条）用真实编译重跑，修掉 6 处 `null-dereference` 源头，剩 2 条已裁定误报，
+> 并把 `-fanalyzer` 做成 `-Danalyzer=true` 选项（`-Dwerror=true` 下也能构建成功）。
+> clang static analyzer 需在有 clang 的机器上补跑。
 > 第 25 轮 `env-oom-tests` 的注入点从 232 降到 224：删掉了"undefine 事后删除 + 每次删除重建索引"
 > 那段代码，可失败的分配点本身就少了；断言从"304 checks"增到"375 checks"（新增 undefine 泄漏
 > 断言与 `probe_build_direct()`）。

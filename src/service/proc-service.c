@@ -1324,8 +1324,17 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
             return false;
         }
 
-        int fdflags = bp_fcntl(control_socket[0], F_GETFD);
-        bp_fcntl_arg(control_socket[0], F_SETFD, fdflags | FD_CLOEXEC);
+        if (!bp_set_cloexec(control_socket[0])) {
+            /* Do not start the service with a descriptor that would survive exec: the child
+             * inheriting the daemon's end of the control socket is worse than not starting. */
+            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                    ": can't set close-on-exec on the control socket: ", strerror(errno), nullptr);
+            bp_close(control_socket[0]);
+            bp_close(control_socket[1]);
+            bp_close(pipefd[0]);
+            bp_close(pipefd[1]);
+            return false;
+        }
 
         control_conn = control_conn_create(dinit_event_loop, bps->base.services, control_socket[0]);
         if (control_conn == nullptr) {
@@ -1346,8 +1355,11 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
             goto out_cs_h;
         }
 
-        int fdflags = bp_fcntl(notify_pipe[0], F_GETFD);
-        bp_fcntl_arg(notify_pipe[0], F_SETFD, fdflags | FD_CLOEXEC);
+        if (!bp_set_cloexec(notify_pipe[0])) {
+            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                    ": can't set close-on-exec on the notification pipe: ", strerror(errno), nullptr);
+            goto out_cs_h;
+        }
 
         if (bps->base.record_type == ST_PROCESS) {
             process_service_t *ps = (process_service_t *)bps;

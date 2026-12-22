@@ -752,8 +752,6 @@ int dinit_main(int argc, char **argv)
     }
     dirload_service_set_init_with_paths(services, service_dir_opt_get_paths(&opts.service_dir_opts));
 
-    setup_log_console_handoff(&services->base);
-
     if (am_system_mgr) {
         dinit_log(DLOG_NOTICE, "Starting system");
     }
@@ -1337,7 +1335,8 @@ void setup_external_log(void)
         }
         else {
             /* log to file: */
-            int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_CLOEXEC, 0644);
+            int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_CLOEXEC,
+                             S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
             if (log_fd >= 0) {
                 setup_main_log(log_fd);
                 external_log_open = true;

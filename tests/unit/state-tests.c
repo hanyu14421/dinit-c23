@@ -1606,7 +1606,6 @@ static void test_log1(void)
     service_set_t sset; service_set_init(&sset);
 
     init_log(true /* syslog format */);
-    setup_log_console_handoff(&sset);
     enable_console_log(false);          /* keep the test output clean */
 
     int fds[2];
@@ -1638,7 +1637,6 @@ static void test_log2(void)
     service_set_t sset; service_set_init(&sset);
 
     init_log(true);
-    setup_log_console_handoff(&sset);
     enable_console_log(false);
 
     int logfd = open("/dev/full", O_WRONLY | O_CLOEXEC);

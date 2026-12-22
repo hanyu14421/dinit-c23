@@ -137,8 +137,14 @@ LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279 --
 `oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 763），再对每个分配点各起一个子进程
 逐一注入，场景是加载 → 重载被消费的服务 → 卸载生产者（生成 placeholder）→ 重新加载 → 动态增删依赖；
 每个子进程结束时检查：记录非 NULL、记录有名字、每个依赖的 `from`/`to` 与持有者一致、
-**消费者链接双向一致**（`b` 消费 `a` 当且仅当 `a` 的 `log_consumer` 是 `b`）。
+**消费者链接双向一致**（`b` 消费 `a` 当且仅当 `a` 的 `log_consumer` 是 `b`）、以及
+**没有任何记录指向集合外的消费者**（只比较指针、不解引用，所以记录已经被销毁时也能抓着）。
 崩溃由 `SIGSEGV` 处理器打栈后重抛，父进程报 `died from signal`。
+
+另外两段扫描各自独立 fork，不计入 763：`error-class`（176 点）对一个没有任何依赖的服务逐个注入，
+要求"加载失败时 `load_error_was_dep == false`"（它自己的配置存不下来，控制协议应回
+`CP_RPLY_SERVICE_DESC_ERR`）；`absorb`（103 点）用 `p` ← `c` ← `d` 的消费链卸载 `c` 再加载，
+要求失败后没有人留着指向已销毁记录的 `log_consumer`。
 
 `case_add_service_oom()` 单独测一条不变量，不参与上面的 arm 扫描：把 `service_set_t` 灌到容量
 边界（`records_count == records_capacity`，初始 4），只让下一次扩容的 `realloc` 失败，要求
@@ -372,6 +378,11 @@ LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests
 （`service_record_prepare_for_unload()` → `service_set_remove_service()` →
 `service_record_destroy_record()`），并且会失败的配置提交要发生在建立 consumer-of 链接与
 吸收占位记录**之前**。破坏任一条都会让 `oom-tests` 在依赖深度更新或 `check_graph()` 里崩。
+
+同上但**不靠注入**的一条：`case_reload_type_change()` 让占位记录还持有管道时把描述改成
+`log-type = none`，重载必须被拒绝，且生产者不得留着指向已销毁记录的消费者；改回 `pipe` 后必须
+能正常加载。变异（把拒绝路径的销毁改回 `service_record_destroy()`）→ 这一步和 `absorb` 的 103 个点
+一起红。
 
 ## 安装路径一致性
 

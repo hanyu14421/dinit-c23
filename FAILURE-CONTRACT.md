@@ -75,6 +75,22 @@
 | SETENV 修改全局环境 | 五个 env 函数之一失败 | 回 `CERR_OOM` 之类的失败包，**不改** `main_env` | 守护进程环境原样 | `cptests`、`probe_atomic()` |
 | `dinitctl` 协议读取 | 字符串追加失败 | `CERR_CSTR` + `EXIT_FAILURE` | 进程退出，不打印半行结果 | `dinitctl-enable-tests`、`oom-tests` |
 | `dinit-check` 环境构建 | 同上 | 打印错误、返回 1 | 不产出"看似完整"的报告 | `check-tests` |
+| LOADSERVICE 失败原因 | 加载失败且 `load_description_errors` 增加过 | `load_error_was_dep` 选 `CP_RPLY_SERVICE_DESC_ERR`（自身描述）或 `CP_RPLY_SERVICE_LOAD_ERR`（依赖/系统读取/循环依赖） | 两处都行，但**码必须对** | `oom-tests`（`error-class` 176 点） |
+
+**加载失败的原因归类**（`load_error_was_dep`，唯一用途是选协议错误码）：
+
+| 失败的来源 | 取值 | 协议码 | 覆盖 |
+|---|---|---|---|
+| 服务自身描述或配置存不下来（解析错误、`settings` 初始化、socket / chain-to / 描述目录复制、passwd 变量导出、export-service-name、环境合并、吸收占位记录、reload 时 log consumer 冲突） | `false` | `SERVICE_DESC_ERR` | `oom-tests` `error-class` |
+| 依赖加载失败（`couldn't load dependency`） | `true` | `SERVICE_LOAD_ERR` | `oom-tests` |
+| 循环依赖（加载栈重名、`dep_graph_reaches_self`） | `true` | `SERVICE_LOAD_ERR` | `oom-tests`、`load-tests` |
+| 描述文件存在但读不了（`open` 失败；对应上游 `service_load_error`） | `true` | `SERVICE_LOAD_ERR` | 代码路径，未单独注入 |
+| 描述文件不存在（`find_service_file` 失败，不增加 `load_description_errors`） | — | `NOSERVICE` | `cptests` |
+
+上游判据是异常类型（`src/control.cc:182-204`：`service_description_exc` → DESC_ERR，
+`service_not_found` → NOSERVICE，其余 `service_load_exc` → LOAD_ERR），本移植用同一条件。
+注意：`control.c` 只在 `load_service_description_errors()` 变化时才回 DESC_ERR/LOAD_ERR，
+所以"失败但不计数"的路径会被报成 `NOSERVICE` —— 新增失败分支时必须同时计入。
 
 ### 6. 服务记录配置提交（`src/service/service.c`、`load-service.c`）
 

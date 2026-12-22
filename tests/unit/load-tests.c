@@ -76,7 +76,7 @@ static void write_service(const char *name, const char *fmt, ...)
     for (char *p = path + 1; *p != '\0'; p++) {
         if (*p == '/') {
             *p = '\0';
-            mkdir(path, 0755);
+            mkdir(path, S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
             *p = '/';
         }
     }
@@ -687,7 +687,7 @@ static void case_extra_settings(void)
     if (bps != NULL) {
         /* Naming a log file selects file logging. */
         CHECK(bps->log_type == LT_LOGFILE);
-        CHECK(bps->logfile_perms == 0640);
+        CHECK(bps->logfile_perms == (S_IRUSR | S_IWUSR | S_IRGRP));
         CHECK(bps->log_buf_max == 2048);
         CHECK(bps->base.failure_conditions == FC_PROCESS_TERMINATES);
         CHECK(bps->base.auto_restart == ARM_ON_FAILURE);
@@ -1325,7 +1325,7 @@ static void case_include_failure(void)
     write_service("incf-c", "type = process\n@include-opt incf-dir\ncommand = /bin/true\n");
     char subdir[1024];
     snprintf(subdir, sizeof(subdir), "%s/incf-dir", svc_dir);
-    mkdir(subdir, 0755);
+    mkdir(subdir, S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
     CHECK(load("incf-c") == NULL);
     CHECK(load_service_description_errors() != 0);
 

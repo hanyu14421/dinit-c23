@@ -1927,6 +1927,84 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     - 变异：把 `set_chain_to()` 改回"先 free 再 strdup 且永远返回 true" → 两条红
       （`a committed chain-to is "(null)"`）；恢复后全绿。
 
+172. **C2y 实测构建的三处硬失败，以及控制协议失败原因的归类**。这一轮输入是别人的 aarch64
+    Arch Linux 实测日志（gcc 16.1.1 + clang 23.1.7，`-Dc_std=c2y -Dwerror=true`，带 libcap）：
+    构建在两类地方直接失败，另外评审从代码里指出第 171 条留下的 `load_error_was_dep` 用错了。
+    - **`dinitctl` 链接缺 `-lcap`**（日志里 8 个 `undefined reference to cap_*`，`collect2: error: ld
+      返回 1`）。`meson.build` 里 `dinit_exe` / `dinit_check_exe` / 各 `test_exes` / `oom_exe` 都写了
+      `dependencies : cap_dep`，唯独 `dinitctl_exe` 漏了；而 `ctl_src` 含 `service_src`
+      （`proc-service.c` 里有 `cap_setuid` / `cap_iab_set_proc` / `cap_set_secrets` 等
+      `SUPPORT_CAPABILITIES` 分支），capabilities 打开时必然链接失败。这不是"只有 aarch64 才有"的
+      问题，任何 `-Dcapabilities=enabled` 的构建都会踩到。
+      修法：补 `dependencies : cap_dep`。验证方式（本机没有 libcap 头，不能真编）：造一个只含
+      `usr/include/sys/capability.h`（空）和 `usr/lib/x86_64-linux-gnu/libcap.a`（空归档）的假
+      sysroot，`meson setup -Dcapabilities=enabled -Dcap_root=<fake>`，然后看 `build.ninja`：
+      修前 `build dinitctl:` 的输入只有 `.o`，修后末尾是 `| .../libcap.a`，与 `dinit` 一致。
+    - **`meson_version : '>=0.60.0'` 与 `File.full_path()` 不一致**（Meson 警告：用了 1.4.0 才有的
+      `file.full_path`）。`paths_header` 是 `configure_file()` 的产物，`add_project_arguments('-include',
+      ...)` 只需要一个字符串路径：改成 `meson.current_build_dir() / 'dinit-paths.h'`
+      （`/` 路径运算符 0.49 起，`meson.current_build_dir()` 0.56 起），不去抬最低版本。
+      试过直接传 File 对象，Meson 1.12 明确报 `argument 2 was of type "File" but should have been
+      "str"`，所以不是可行解。
+    - **clang 的 `-Wunused-but-set-global`（`dinit-log.c:39`）**：`static struct service_set
+      *log_services` 全仓只有 `setup_log_console_handoff()` 一处写入，从不读取。对照上游：
+      `dinit-log.cc` 的同名 `services` 在 `buffered_log_stream::release_console()` 里被用来
+      `pull_console_queue()` + `process_queues()`；本移植这条路径已经由
+      `service_record_release_console()`（`service.c`）→ `service_set_pull_console_queue(svc->services)`
+      承担，所以 `log_services` 是移植时留下的死变量，不是"少写了一半"。删除变量、删除
+      `setup_log_console_handoff()` 本身、以及三个调用点（`daemon/dinit.c`、`state-tests.c` 两处）。
+      同时按同一类问题扫了全仓"文件作用域 static 变量只出现两次"的情况，剩下 5 个（`min_compat_version`、
+      `env_file_path`、三个 vtable）都是"定义 + 一次读取"，不会触发该警告。
+    - **`-Wdeprecated-octal-literals`（`load-service.c:1864/1868`）**：`0600` / `0666` 是上游默认值，
+      但 C2y 起八进制字面量要求 `0o` 前缀，而本机的基线构建是 `-std=c18`（gcc 11 不认识 `0o`），
+      写成 `0o600` 会破坏现有环境。全仓扫出代码里的 11 处八进制字面量，统一换成 `S_I*` 位或：
+      `dinit.c` 的 `0644`，`load-service.c` 的 `0600` / `0666`，`load-tests.c` 的 `0755` ×2 / `0640`，
+      `oom-tests.c` 的 `0600` ×2 / `0640` / `0644`。注释里的 `010` / `077` / `07777`（解释上游解析
+      语义的文字）保留原样，它们不是字面量。
+    - **`load_error_was_dep` 的语义与上游不一致**（评审新发现，也是第 171 条自己写错的地方）。
+      这个标志只用来回答一个问题：这次加载失败该报 `CP_RPLY_SERVICE_LOAD_ERR` 还是
+      `CP_RPLY_SERVICE_DESC_ERR`（`control.c` 里 `load_service_last_error_was_dependency()`）。
+      上游的判据是异常类型（`src/control.cc:182-204`）：`service_description_exc` → `SERVICE_DESC_ERR`，
+      `service_not_found` → `NOSERVICE`，**其余** `service_load_exc`（`service_load_error` 读文件系统失败、
+      `service_cyclic_dependency`、依赖加载抛上来的）→ `SERVICE_LOAD_ERR`。
+      第 26 轮把 socket / chain-to / 描述目录三处新增失败路径都写成 `true`，等于把"服务自己的配置
+      存不下来"报成"依赖加载失败"，客户端拿到的错误码是错的。按上游判据逐点核对后，12 处
+      `true` → `false`：`create_service_from_settings()` 的 socket 复制、chain-to 复制；
+      `load_reload_inner()` 的 passwd 变量导出、记录无名、export-service-name、merge 环境、
+      `daemon_settings_init`、读描述 OOM、描述目录两处、reload 时的 log consumer 冲突、
+      吸收占位记录失败。保留 4 处 `true`：依赖加载失败两处（`couldn't load dependency`）、
+      循环依赖两处（加载栈重名、`dep_graph_reaches_self`）。
+      顺带把这条判据补到那些"失败但不报"的路径上，否则控制协议根本走不到错误码分支
+      （`control.c` 只在 `load_service_description_errors() != errs_before` 时才回
+      DESC_ERR/LOAD_ERR，否则一律 NOSERVICE）：`argval` 复制失败、打开描述文件失败（按上游
+      `service_load_error` 归 `true` = LOAD_ERR）、`dio_istream_init_fd()` 失败、
+      `service_set_add_service()` 失败、`update_depenencies()` 失败，现在都记
+      `load_description_errors++` + 首条错误 + 正确分类；reload 被拒绝（`check_settings_for_reload()`
+      或 `update_*` 失败）原先只有一份 NAK、日志里什么都没有，现在按 `service_load_error_type_t`
+      写出原因。
+    - **`load_reload_inner()` 的两条 absorb 失败路径回滚不完整**（评审要求重查）。占位记录吸收
+      失败、或"改了类型/日志类型但还有 log consumer"被拒绝时，代码是
+      `service_set_remove_service()` + `service_record_destroy()`：既不解除已经建立的依赖链接，
+      也不清消费方 `log_consumer` 反链（`service_record_destroy()` 只释放自己的数组，不调 vtable），
+      消费方会留着指向已释放记录的指针。改为与描述目录失败路径一致：撤销 consumer 反链 →
+      `service_record_prepare_for_unload()` → `service_set_remove_service()` →
+      `service_record_destroy_record()`。
+    测试（`oom-tests`）：
+    - `error-class`：新增一个没有任何依赖的服务（`socket-listen` + `chain-to`），`main` 里对它的
+      每个分配点 fork 一次，断言"加载失败时 `was_dependency == false`"以及撤销注入后必须能加载。
+      **176 个注入点**，全部判为描述错误。
+    - `absorb`：`p` ← `c` ← `d` 的消费链，卸载 `c` 得到占位记录，再加载 `c`，每个分配点 fork
+      一次并检查没有任何记录指向集合外的消费者（**103 个注入点**）。
+    - `case_reload_type_change()`（确定性，不注入）：占位记录还持有管道时把描述改成
+      `log-type = none`，重载必须被拒绝、且 `p` 不得悬垂；改回 `pipe` 后必须能加载。
+    - `check_graph()` 增加一条只比较指针的悬垂检查（原先的双向检查要解引用另一端，只有两端都活着
+      时才能发现问题）。
+    - `oom-tests` 主扫描仍是 **763 个注入点 / 0 不一致 / 0 崩溃**；`env-oom-tests` 224 / 375 不变；
+      `b1` 23 项 22 过 1 skip；`bstrict`（`-Dwerror=true`）15/15。
+    - 变异：把 chain-to 复制失败改回 `true` → `error-class` 红 2 条（arm=169/170）；
+      把 absorb 拒绝路径改回旧销毁方式 → `absorb` 红 103 条 + 确定性 case 红 1 条
+      （`p names a consumer that is no longer in the service set`）。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2041,14 +2119,18 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 25 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 27 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` 1136、`cptests` 1221、`event-loop-tests` **120**、`envtests` 22、
-> `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` 不在扫描内）、
+> `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /
+> `case_record_config_oom()` / `case_reload_type_change()` 不在主扫描内）、
 > `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` **224 个注入点 / 375 checks**。
-> 第 26 轮另加 `oom-tests` 的 `case_record_config_oom()`（服务记录三个 setter + `init_loading`
-> 的失败契约，不占扫描点）。
-> `bstrict`（`-Dwerror=true`）15 项全过。
+> 第 27 轮另在 `oom-tests` 里加了两段独立扫描：`error-class` **176 个注入点**（无依赖服务的加载失败
+> 必须归类为描述错误）和 `absorb` **103 个注入点**（卸载/重载占位记录后不得留下悬垂的
+> `log_consumer`），两者的注入点各自 fork，不与主扫描的 763 混算。
+> `bstrict`（`-Dwerror=true`）15 项全过。C2y 相关的三处构建问题（`dinitctl` 缺 `cap_dep`、
+> `File.full_path()` 与最低 Meson 版本不符、clang 的 `-Wunused-but-set-global` /
+> `-Wdeprecated-octal-literals`）已在源码层修掉，见第 172 条。
 > 第 25 轮 `env-oom-tests` 的注入点从 232 降到 224：删掉了"undefine 事后删除 + 每次删除重建索引"
 > 那段代码，可失败的分配点本身就少了；断言从"304 checks"增到"375 checks"（新增 undefine 泄漏
 > 断言与 `probe_build_direct()`）。

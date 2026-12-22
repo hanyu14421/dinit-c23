@@ -35,9 +35,6 @@ static bool log_format_syslog[DLOG_NUM] = { true, false };
 static bool log_current_line[DLOG_NUM];
 static bool console_enabled = true;
 
-/* service_set reference for console handoff (TODO: integrate when service_set is converted). */
-static struct service_set *log_services = nullptr;
-
 bool external_log_open = false;  /* default until external log is configured */
 
 #define LOG_BUFFER_SIZE 4096
@@ -209,11 +206,6 @@ void init_log(bool syslog_format)
     log_stream[DLOG_MAIN].len = 0;
     log_stream[DLOG_MAIN].released = false;
     console_enabled = true;
-}
-
-void setup_log_console_handoff(struct service_set *sset)
-{
-    log_services = sset;
 }
 
 void close_log(void)

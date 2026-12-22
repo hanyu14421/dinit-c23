@@ -79,6 +79,14 @@ static char *load_first_error;
 
 /* Whether the error being reported is caused by a dependency failing to load (as opposed
  * to a problem in the description itself). dinitctl reports the two cases differently. */
+/* Set when the failure came from something *outside* this service description: a dependency that
+ * could not be loaded, a cyclic dependency, or a system error reading the file. Those map to
+ * CP_RPLY_SERVICE_LOAD_ERR. A failure of the service's own description or configuration (every
+ * allocation that applies a setting, a failed copy of socket/chain-to/description-directory,
+ * a rejected setting) maps to CP_RPLY_SERVICE_DESC_ERR, which is `false`.
+ *
+ * Upstream draws the same line: `service_description_exc` -> SERVICE_DESC_ERR, every other
+ * `service_load_exc` (dependency, cyclic, io) -> SERVICE_LOAD_ERR. */
 static bool load_error_was_dep;
 
 /* Number of service-description errors reported so far (monotonic). Lets callers
@@ -583,7 +591,7 @@ bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_
         log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory exporting passwd variables",
                 service_name);
         load_description_errors++;
-        load_error_was_dep = true;
+        load_error_was_dep = false;
     }
     return ok;
 }
@@ -1861,11 +1869,11 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     s->run_as_uid = (uid_t)-1;
     s->run_as_uid_gid = (gid_t)-1;
     s->run_as_gid = (gid_t)-1;
-    s->logfile_perms = 0600;   /* upstream default: -rw------- (settings, not proc-service) */
+    s->logfile_perms = S_IRUSR | S_IWUSR;  /* 0600: upstream default, -rw------- */
     s->logfile_uid = (uid_t)-1;
     s->logfile_uid_gid = (gid_t)-1;
     s->logfile_gid = (gid_t)-1;
-    s->socket_perms = 0666;    /* upstream default: world-connectable listening socket */
+    s->socket_perms = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH;
     s->socket_uid = (uid_t)-1;
     s->socket_uid_gid = (gid_t)-1;
     s->socket_gid = (gid_t)-1;
@@ -3127,7 +3135,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", settings->name);
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         load_description_errors++;
-        load_error_was_dep = true;
+        load_error_was_dep = false;
         return nullptr;
     }
 
@@ -3162,7 +3170,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
                     "%s: error loading: out of memory exporting the service name",
                     settings->name);
             load_description_errors++;
-            load_error_was_dep = true;
+            load_error_was_dep = false;
             service_record_destroy(rval);
             return nullptr;
         }
@@ -3175,7 +3183,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory merging the environment",
                 settings->name);
         load_description_errors++;
-        load_error_was_dep = true;
+        load_error_was_dep = false;
         service_record_destroy(rval);
         return nullptr;
     }
@@ -3195,7 +3203,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             log_fmt_unknown(DLOG_ERROR,
                     "%s: error loading: out of memory copying the socket path", settings->name);
             load_description_errors++;
-            load_error_was_dep = true;
+            load_error_was_dep = false;
             service_record_destroy(rval);
             return nullptr;
         }
@@ -3207,7 +3215,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
                     "%s: error loading: out of memory copying the chain-to service name",
                     settings->name);
             load_description_errors++;
-            load_error_was_dep = true;
+            load_error_was_dep = false;
             service_record_destroy(rval);
             return nullptr;
         }
@@ -3882,6 +3890,18 @@ static bool nullable_str_equal(const char *a, const char *b)
     return strcmp(a, b) == 0;
 }
 
+/* A refusal to reload is not a description syntax error; it still needs a reason in the log,
+ * because the client only sees a NAK. service_load_error_t carries no message of its own. */
+static const char *load_error_reason(const service_load_error_t *err)
+{
+    switch (err->type) {
+    case SERVICE_LOAD_ERROR_NOT_FOUND: return "service description not found";
+    case SERVICE_LOAD_ERROR_CYCLIC: return "has cyclic dependency";
+    case SERVICE_LOAD_ERROR_DESCRIPTION: return "description is not suitable for a reload";
+    default: return "could not be reloaded";
+    }
+}
+
 static bool check_settings_for_reload(service_record_t *service, daemon_settings_t *settings,
         service_load_error_t *err)
 {
@@ -4025,6 +4045,17 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
     return rval;
 }
 
+/* Undo the 'consumer-of' link a failed load had already made: the consumed service keeps a
+ * back pointer to the record about to be destroyed, and the record points back at it. */
+static void load_service_undo_consumer_link(service_record_t *rval, service_record_t *consumed)
+{
+    if (consumed == nullptr || rval->record_type != ST_PROCESS) return;
+    if ((service_record_t *)service_record_get_log_consumer(consumed) == rval) {
+        service_record_set_log_consumer(consumed, nullptr);
+    }
+    process_service_set_consumer_for((process_service_t *)rval, nullptr);
+}
+
 static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         const char *fullname, service_record_t *reload_svc, const char *service_arg)
 {
@@ -4049,11 +4080,26 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         name_buf[nlen] = '\0';
         name = name_buf;
         argval = strdup(argsep + 1);
-        if (argval == nullptr) return nullptr;
+        if (argval == nullptr) {
+            /* The argument is part of this service's own description; a failure to keep it
+             * must fail the load and be reported as a description error, not fall through
+             * to 'service not found'. */
+            log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", fullname);
+            load_description_errors++;
+            load_error_was_dep = false;
+            if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+            return nullptr;
+        }
     }
     else if (service_arg != nullptr) {
         argval = strdup(service_arg);
-        if (argval == nullptr) return nullptr;
+        if (argval == nullptr) {
+            log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", fullname);
+            load_description_errors++;
+            load_error_was_dep = false;
+            if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+            return nullptr;
+        }
     }
 
     /* If the previous instance of this service was unloaded, a placeholder record may
@@ -4084,7 +4130,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", fullname);
         free(argval);
         load_description_errors++;
-        load_error_was_dep = true;
+        load_error_was_dep = false;
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         return nullptr;
     }
@@ -4096,6 +4142,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     if (fd < 0) {
         log_fmt_unknown(DLOG_ERROR, "Service '%s': cannot open '%s': %s",
                 name, full_path, strerror(errno));
+        /* The file exists but cannot be read: upstream raises service_load_error, which the
+         * control protocol reports as SERVICE_LOAD_ERR rather than as a description error. */
+        load_description_errors++;
+        load_error_was_dep = true;
+        if (load_first_error == nullptr) load_first_error = strdup("cannot read service description");
         daemon_settings_free(&settings);
         free(argval);
         return nullptr;
@@ -4103,6 +4154,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
     if (!dio_istream_init_fd(&stream, fd)) {
         bp_close(fd);
+        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory reading description", name);
+        load_description_errors++;
+        load_error_was_dep = false;
+        if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         daemon_settings_free(&settings);
         free(argval);
         return nullptr;
@@ -4122,7 +4177,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
         log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory reading description", name);
         load_description_errors++;
-        load_error_was_dep = true;
+        load_error_was_dep = false;
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         daemon_settings_free(&settings);
         free(argval);
@@ -4241,12 +4296,18 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 /* The dependency update rolled itself back and the command update runs after
                  * it, so nothing has been applied: the live record is exactly as it was and
                  * the reload is simply refused. */
+                log_fmt_unknown(DLOG_ERROR, "%s: could not be reloaded: %s", name,
+                        load_error_reason(&err));
                 daemon_settings_free(&settings);
                 free(argval);
                 service_load_error_free(&err);
                 return nullptr;
             }
             rval = reload_svc;
+        }
+        else {
+            log_fmt_unknown(DLOG_ERROR, "%s: could not be reloaded: %s", name,
+                    load_error_reason(&err));
         }
         service_load_error_free(&err);
     }
@@ -4258,12 +4319,20 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * destroyed here and the load fails instead of returning a record the set
                  * does not track (it would be unfindable, unfreeable and un-startable). */
                 log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory", name);
+                load_description_errors++;
+                load_error_was_dep = false;
+                if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 service_record_destroy(rval);
                 daemon_settings_free(&settings);
                 free(argval);
                 return nullptr;
             }
             if (!update_depenencies(rval, &settings, nullptr)) {
+                log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory adding dependencies",
+                        name);
+                load_description_errors++;
+                load_error_was_dep = false;
+                if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 service_set_remove_service(&sset->base, rval);
                 service_record_destroy(rval);
                 daemon_settings_free(&settings);
@@ -4331,7 +4400,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 service_set_remove_service(&sset->base, rval);
                 service_record_destroy_record(rval);
                 load_description_errors++;
-                load_error_was_dep = true;
+                load_error_was_dep = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 daemon_settings_free(&settings);
                 free(argval);
@@ -4349,7 +4418,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     service_set_remove_service(&sset->base, rval);
                     service_record_destroy_record(rval);
                     load_description_errors++;
-                    load_error_was_dep = true;
+                    load_error_was_dep = false;
                     if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                     daemon_settings_free(&settings);
                     free(argval);
@@ -4362,6 +4431,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             /* Connect the "consumer-of" relationship (a process service reads its stdin from
              * the output pipe of the service it consumes). This is not a dependency: the
              * consumed service can be started and stopped independently. */
+            service_record_t *consumer_of_svc = nullptr;
             if (settings.consumer_of_name != nullptr && rval->record_type == ST_PROCESS) {
                 service_record_t *consumed = dirload_service_set_load_service(sset,
                         settings.consumer_of_name, nullptr, 0);
@@ -4372,6 +4442,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     /* Record the back reference, so that unloading the consumed service can
                      * hand its output pipe to a placeholder. */
                     service_record_set_log_consumer(consumed, (process_service_t *)rval);
+                    consumer_of_svc = consumed;
                 }
             }
 
@@ -4391,10 +4462,12 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     log_fmt_unknown(DLOG_ERROR,
                             "%s: cannot reload: service type or log type changed while it has "
                             "a log consumer", name);
+                    load_service_undo_consumer_link(rval, consumer_of_svc);
+                    service_record_prepare_for_unload(rval);
                     service_set_remove_service(&sset->base, rval);
-                    service_record_destroy(rval);
+                    service_record_destroy_record(rval);
                     load_description_errors++;
-                    load_error_was_dep = true;
+                    load_error_was_dep = false;
                     if (load_first_error == nullptr) {
                         load_first_error = strdup("service type changed while it has a log consumer");
                     }
@@ -4407,10 +4480,12 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                      * it is kept in place rather than destroyed under the links it holds. */
                     log_fmt_unknown(DLOG_ERROR,
                             "%s: out of memory absorbing the unloaded record", name);
+                    load_service_undo_consumer_link(rval, consumer_of_svc);
+                    service_record_prepare_for_unload(rval);
                     service_set_remove_service(&sset->base, rval);
-                    service_record_destroy(rval);
+                    service_record_destroy_record(rval);
                     load_description_errors++;
-                    load_error_was_dep = true;
+                    load_error_was_dep = false;
                     if (load_first_error == nullptr) {
                         load_first_error = strdup("out of memory");
                     }

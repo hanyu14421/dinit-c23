@@ -49,7 +49,6 @@ void enable_console_log(bool do_enable);
 extern bool external_log_open;
 
 void init_log(bool syslog_format);
-void setup_log_console_handoff(struct service_set *sset);
 void close_log(void);
 void setup_main_log(int fd);
 bool is_log_flushed(void);

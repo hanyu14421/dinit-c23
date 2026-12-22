@@ -121,7 +121,9 @@ add_project_arguments(common_args, language : 'c')
 
 # Must come before src/mconfig.h is seen: it defines BINDIR/SBINDIR, and mconfig.h only fills in
 # defaults with #ifndef.
-add_project_arguments('-include', paths_header.full_path(), language : 'c')
+# Build the path from the build directory instead of File.full_path(), which only exists
+# from Meson 1.4 while the declared minimum is 0.60.
+add_project_arguments('-include', meson.current_build_dir() / 'dinit-paths.h', language : 'c')
 
 # The C18 compatibility shim must be force-included everywhere (it maps nullptr,
 # static_assert, alignas, ... when the compiler has no C23).
@@ -230,8 +232,11 @@ test_base_noloop = files(
 # ---------------------------------------------------------------------------
 dinit_exe = executable('dinit', daemon_src, include_directories : inc,
   dependencies : cap_dep, install : true, install_dir : get_option('bindir'))
+# dinitctl links the service sources (proc-service.c among them), which call into libcap
+# when capabilities are enabled; without the dependency the link fails with undefined
+# references to cap_free/cap_setuid/cap_iab_set_proc/...
 dinitctl_exe = executable('dinitctl', ctl_src, include_directories : inc,
-  install : true)
+  dependencies : cap_dep, install : true)
 dinit_check_exe = executable('dinit-check', check_src, include_directories : inc,
   dependencies : cap_dep, install : true)
 dinit_monitor_exe = executable('dinit-monitor', monitor_src, include_directories : inc,

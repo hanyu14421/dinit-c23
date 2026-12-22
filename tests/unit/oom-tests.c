@@ -197,6 +197,8 @@ static bool loader_init(void)
  * without a name, and every dependency's back pointer must agree with whoever holds
  * it. A half-applied add/remove shows up here as a mismatch rather than as a crash
  * during a later start. */
+static void check_dangling_consumers(const char *where);
+
 static void check_graph(const char *where)
 {
     service_set_t *set = &sset->base;
@@ -266,6 +268,10 @@ static void check_graph(const char *where)
         }
     }
 
+    /* The bidirectional check above dereferences the other end, so it can only see a
+     * mismatch while both records are alive. This one compares pointers only and catches
+     * a record that names a consumer which has already been destroyed. */
+    check_dangling_consumers(where);
 }
 
 /* Number of links of one type between two records, in both directions (a mismatch
@@ -470,6 +476,134 @@ static int run_sequence(void)
  * Driver
  * -------------------------------------------------------------------------- */
 
+/* --------------------------------------------------------------------------
+ * Reloading a service that left a placeholder behind
+ * -------------------------------------------------------------------------- */
+
+/* No record may keep a pointer to a record that has been destroyed: every 'log_consumer'
+ * must name a record that is still in the set. Comparing pointers only (never dereferencing
+ * the candidate) is what makes this safe to run after a dangling pointer was created. */
+static void check_dangling_consumers(const char *where)
+{
+    service_set_t *set = &sset->base;
+    for (size_t i = 0; i < set->records_count; i++) {
+        service_record_t *r = set->records[i];
+        if (r == NULL) continue;
+        process_service_t *consumer = service_record_get_log_consumer(r);
+        if (consumer == NULL) continue;
+        bool in_set = false;
+        for (size_t j = 0; j < set->records_count; j++) {
+            if (set->records[j] == (service_record_t *)consumer) { in_set = true; break; }
+        }
+        if (!in_set) {
+            const char *name = service_record_get_name(r);
+            problem("%s: %s names a consumer that is no longer in the service set", where,
+                    name != NULL ? name : "(noname)");
+        }
+    }
+}
+
+/* 'p' is the producer; 'c' consumes it and is itself consumed by 'd', so unloading 'c'
+ * leaves a placeholder that owns the pipe. Loading 'c' again has to absorb that
+ * placeholder, and a failure part way through must leave no pointer behind: 'p' still
+ * names 'c' as its consumer at that point. */
+static int absorb_probe_one(long arm_at)
+{
+    if (!loader_init()) {
+        printf("FATAL: cannot initialise the loader\n");
+        return 2;
+    }
+    write_service("p", "type = process\ncommand = /bin/true\nlog-type = pipe\n");
+    write_service("c", "type = process\ncommand = /bin/true\nconsumer-of = p\nlog-type = pipe\n");
+    write_service("d", "type = process\ncommand = /bin/true\nconsumer-of = c\nlog-type = pipe\n");
+
+    service_record_t *p = dirload_service_set_load_service(sset, "p", NULL, 0);
+    service_record_t *c = dirload_service_set_load_service(sset, "c", NULL, 0);
+    service_record_t *d = dirload_service_set_load_service(sset, "d", NULL, 0);
+    if (p == NULL || c == NULL || d == NULL) {
+        problem("baseline load of p/c/d failed");
+        return 1;
+    }
+    if (!service_set_unload_service(&sset->base, c)) {
+        problem("unloading 'c' was refused");
+        return 1;
+    }
+    check_dangling_consumers("after unloading c");
+
+    if (shim_arm != NULL) shim_arm(arm_at);
+    service_record_t *c2 = dirload_service_set_load_service(sset, "c", NULL, 0);
+    if (shim_disarm != NULL) shim_disarm();
+
+    check_dangling_consumers("after reloading c");
+    if (c2 == NULL) {
+        c2 = dirload_service_set_load_service(sset, "c", NULL, 0);
+        if (c2 == NULL) problem("arm=%ld: 'c' cannot be loaded after the injection", arm_at);
+    }
+    return problems == 0 ? 0 : 1;
+}
+
+/* A reload that would drop the output pipe cannot be carried out while another service
+ * still consumes it. That refusal happens without any injection, and the record built for
+ * the attempt has already been linked into the graph: destroying it must not leave the
+ * producer naming a record that no longer exists. */
+static void case_reload_type_change(void)
+{
+    if (!loader_init()) {
+        problem("cannot initialise the loader for the type-change case");
+        return;
+    }
+    write_service("p", "type = process\ncommand = /bin/true\nlog-type = pipe\n");
+    write_service("c", "type = process\ncommand = /bin/true\nconsumer-of = p\nlog-type = pipe\n");
+    write_service("d", "type = process\ncommand = /bin/true\nconsumer-of = c\nlog-type = pipe\n");
+
+    service_record_t *p = dirload_service_set_load_service(sset, "p", NULL, 0);
+    service_record_t *c = dirload_service_set_load_service(sset, "c", NULL, 0);
+    service_record_t *d = dirload_service_set_load_service(sset, "d", NULL, 0);
+    if (p == NULL || c == NULL || d == NULL) {
+        problem("baseline load of p/c/d failed in the type-change case");
+        return;
+    }
+    if (!service_set_unload_service(&sset->base, c)) {
+        problem("unloading 'c' was refused in the type-change case");
+        return;
+    }
+
+    /* Same service, same dependency, but no pipe to hand over. */
+    write_service("c", "type = process\ncommand = /bin/true\nconsumer-of = p\nlog-type = none\n");
+    service_record_t *c2 = dirload_service_set_load_service(sset, "c", NULL, 0);
+    if (c2 != NULL) {
+        problem("a reload that drops the log pipe was accepted");
+    }
+    check_dangling_consumers("after a refused reload");
+
+    /* The description is fixed again: the service has to load normally. */
+    write_service("c", "type = process\ncommand = /bin/true\nconsumer-of = p\nlog-type = pipe\n");
+    c2 = dirload_service_set_load_service(sset, "c", NULL, 0);
+    if (c2 == NULL) {
+        problem("'c' cannot be loaded once its description is fixed");
+    }
+    check_dangling_consumers("after the corrected reload");
+}
+
+/* Number of allocations made by the reload of 'c'. */
+static long absorb_baseline(void)
+{
+    if (!loader_init()) return -1;
+    write_service("p", "type = process\ncommand = /bin/true\nlog-type = pipe\n");
+    write_service("c", "type = process\ncommand = /bin/true\nconsumer-of = p\nlog-type = pipe\n");
+    write_service("d", "type = process\ncommand = /bin/true\nconsumer-of = c\nlog-type = pipe\n");
+    service_record_t *p = dirload_service_set_load_service(sset, "p", NULL, 0);
+    service_record_t *c = dirload_service_set_load_service(sset, "c", NULL, 0);
+    service_record_t *d = dirload_service_set_load_service(sset, "d", NULL, 0);
+    if (p == NULL || c == NULL || d == NULL) return -1;
+    if (!service_set_unload_service(&sset->base, c)) return -1;
+    if (shim_arm != NULL) shim_arm(0x7fffffffL);
+    service_record_t *c2 = dirload_service_set_load_service(sset, "c", NULL, 0);
+    long n = shim_count != NULL ? shim_count() : 0;
+    if (shim_disarm != NULL) shim_disarm();
+    return c2 != NULL ? n : -1;
+}
+
 static int run_one(long arm_at)
 {
     if (!loader_init()) {
@@ -500,6 +634,63 @@ static int run_one(long arm_at)
  * live record the set did not track (unfindable, unfreeable, still linked to dependencies).
  * This drives the exact state -- `records_count == records_capacity` -- and lets only the
  * growing realloc fail. */
+/* --------------------------------------------------------------------------
+ * Error classification
+ * -------------------------------------------------------------------------- */
+
+/* 'cls' has no dependencies, so every failure while loading it is a failure of its own
+ * description or of applying its own settings (the socket path, chain-to, the settings
+ * environment). The control protocol reports those as CP_RPLY_SERVICE_DESC_ERR; only a
+ * dependency that cannot be loaded, a cyclic dependency, or a system error reading the
+ * file is CP_RPLY_SERVICE_LOAD_ERR. The flag the two are derived from must therefore stay
+ * false for this service at every injection point. */
+static void write_class_service(void)
+{
+    write_service("cls", "type = process\ncommand = /bin/true\n"
+            "socket-listen = %s/cls.sock\nchain-to = cls-target\n", svc_dir);
+}
+
+/* One attempt with the allocator failing at `arm_at`; the load must either succeed or be
+ * reported as a description error, and it must be possible to load the service afterwards. */
+static int class_probe_one(long arm_at)
+{
+    if (!loader_init()) {
+        printf("FATAL: cannot initialise the loader\n");
+        return 2;
+    }
+    write_class_service();
+
+    if (shim_arm != NULL) shim_arm(arm_at);
+    service_record_t *r = dirload_service_set_load_service(sset, "cls", NULL, 0);
+    bool dep = load_service_last_error_was_dependency();
+    if (shim_disarm != NULL) shim_disarm();
+
+    if (r == NULL) {
+        if (dep) {
+            problem("arm=%ld: a failed load of a service without dependencies was reported "
+                    "as a dependency load error", arm_at);
+        }
+        r = dirload_service_set_load_service(sset, "cls", NULL, 0);
+        if (r == NULL) {
+            problem("arm=%ld: 'cls' cannot be loaded once the injection is withdrawn", arm_at);
+        }
+    }
+    return problems == 0 ? 0 : 1;
+}
+
+/* Number of allocations a clean load of 'cls' makes; each one is an injection point. */
+static long class_baseline(void)
+{
+    if (!loader_init()) return -1;
+    write_class_service();
+    if (shim_arm != NULL) shim_arm(0x7fffffffL);
+    service_record_t *r = dirload_service_set_load_service(sset, "cls", NULL, 0);
+    long n = shim_count != NULL ? shim_count() : 0;
+    if (shim_disarm != NULL) shim_disarm();
+    if (r == NULL) return -1;
+    return n;
+}
+
 static void case_add_service_oom(void)
 {
     service_set_t set;
@@ -564,11 +755,11 @@ static void case_record_config_oom(void)
     memset(&svc, 0, sizeof(svc));
 
     /* socket-listen: the path and its permissions are committed together. */
-    if (!service_record_set_socket_details(&svc, "old.sock", 0600, (uid_t)11, (gid_t)12)) {
+    if (!service_record_set_socket_details(&svc, "old.sock", S_IRUSR | S_IWUSR, (uid_t)11, (gid_t)12)) {
         problem("socket details were refused before any injection");
     }
     if (shim_arm != NULL) shim_arm(1);
-    bool ok = service_record_set_socket_details(&svc, "new.sock", 0640, (uid_t)21, (gid_t)22);
+    bool ok = service_record_set_socket_details(&svc, "new.sock", S_IRUSR | S_IWUSR | S_IRGRP, (uid_t)21, (gid_t)22);
     if (shim_disarm != NULL) shim_disarm();
     if (ok) {
         if (svc.socket_path == NULL || strcmp(svc.socket_path, "new.sock") != 0) {
@@ -581,11 +772,11 @@ static void case_record_config_oom(void)
             problem("a failed socket copy destroyed the old path (\"%s\")",
                     svc.socket_path != NULL ? svc.socket_path : "(null)");
         }
-        if (svc.socket_perms != 0600 || svc.socket_uid != (uid_t)11
+        if (svc.socket_perms != (S_IRUSR | S_IWUSR) || svc.socket_uid != (uid_t)11
                 || svc.socket_gid != (gid_t)12) {
             problem("a failed socket copy changed permissions or ownership");
         }
-        if (!service_record_set_socket_details(&svc, "retry.sock", 0644, 1, 2)) {
+        if (!service_record_set_socket_details(&svc, "retry.sock", S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, 1, 2)) {
             problem("socket details still failed after the injection was withdrawn");
         }
     }
@@ -705,6 +896,64 @@ int main(int argc, char **argv)
         printf("FATAL: implausible allocation count in the baseline run (%ld)\n", total);
         return 2;
     }
+
+    /* Error classification, one process per injection point so that a crash is attributed. */
+    long class_total = class_baseline();
+    if (class_total <= 0) {
+        printf("FATAL: cannot measure the baseline load of the classification service\n");
+        return 2;
+    }
+    int class_bad = 0;
+    for (long k = 1; k <= class_total; k++) {
+        pid_t pid = fork();
+        if (pid == 0) _exit(class_probe_one(k));
+        if (pid < 0) { printf("FATAL: fork: %s\n", strerror(errno)); return 2; }
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) {
+            printf("FATAL: waitpid: %s\n", strerror(errno));
+            return 2;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("FAIL: error-class arm=%ld%s\n", k,
+                    WIFSIGNALED(status) ? " (crashed)" : "");
+            class_bad++;
+        }
+    }
+    if (class_bad != 0) {
+        printf("error-class: %d of %ld injection points misclassified\n", class_bad, class_total);
+        return 1;
+    }
+    printf("error-class: %ld injection points, all description errors\n", class_total);
+
+    case_reload_type_change();
+
+    /* Reload-with-placeholder: a failed absorption must not leave the producer pointing at
+     * the destroyed record. */
+    long absorb_total = absorb_baseline();
+    if (absorb_total <= 0) {
+        printf("FATAL: cannot measure the baseline reload of 'c'\n");
+        return 2;
+    }
+    int absorb_bad = 0;
+    for (long k = 1; k <= absorb_total; k++) {
+        pid_t pid = fork();
+        if (pid == 0) _exit(absorb_probe_one(k));
+        if (pid < 0) { printf("FATAL: fork: %s\n", strerror(errno)); return 2; }
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) {
+            printf("FATAL: waitpid: %s\n", strerror(errno));
+            return 2;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("FAIL: absorb arm=%ld%s\n", k, WIFSIGNALED(status) ? " (crashed)" : "");
+            absorb_bad++;
+        }
+    }
+    if (absorb_bad != 0) {
+        printf("absorb: %d of %ld injection points left a dangling link\n", absorb_bad, absorb_total);
+        return 1;
+    }
+    printf("absorb: %ld injection points, no dangling link\n", absorb_total);
 
     char self[512];
     ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);

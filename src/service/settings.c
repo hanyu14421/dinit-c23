@@ -5,6 +5,7 @@
  */
 
 #include <stddef.h>
+#include <string.h>
 #include "service/dinit-settings.h"
 
 setting_details_t all_settings[] = {
@@ -69,8 +70,30 @@ setting_details_t all_settings[] = {
 #if SUPPORT_OOM_ADJ
     { DINIT_SETTING_OOM_SCORE_ADJ,        SETTING_OOM_SCORE_ADJ,        false, true,  false },
 #endif
+    /* This port's own setting, with no upstream equivalent. It is in the table rather
+     * than only in the dispatch code, so '+=' is rejected for it the same way it is for
+     * every other non-accumulating setting (upstream reports "unknown setting: 'run-once'"
+     * here, because upstream has no such setting at all). */
+    { DINIT_SETTING_RUN_ONCE,             SETTING_RUN_ONCE,             false, true,  false },
+    { DINIT_SETTING_RESTART_INTERVAL,     SETTING_RESTART_INTERVAL,     false, true,  false },
+    { DINIT_SETTING_MAX_RESTARTS,         SETTING_MAX_RESTARTS,         false, true,  false },
+    { DINIT_SETTING_RUN_AS_GROUP,         SETTING_RUN_AS_GROUP,         false, true,  false },
+    { DINIT_SETTING_READY_NOTIFICATION_FD, SETTING_READY_NOTIFICATION_FD, false, true, false },
+    { DINIT_SETTING_READY_NOTIFICATION_VAR, SETTING_READY_NOTIFICATION_VAR, false, true, false },
     { nullptr,                            SETTING_LAST,                 false, false, false }
 };
 
 _Static_assert((sizeof(all_settings) / sizeof(all_settings[0])) == (size_t)SETTING_LAST + 1,
         "SETTING_LAST doesn't match the size of all_settings[]");
+
+/* Linear scan: the table is ~60 entries and a service description is parsed once at
+ * load time, so this is not worth a hash. It is the only place a setting name is
+ * turned into an id. */
+const setting_details_t *lookup_setting(const char *name)
+{
+    if (name == nullptr) return nullptr;
+    for (size_t i = 0; all_settings[i].setting_str != nullptr; i++) {
+        if (strcmp(name, all_settings[i].setting_str) == 0) return &all_settings[i];
+    }
+    return nullptr;
+}

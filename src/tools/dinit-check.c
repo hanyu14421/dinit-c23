@@ -297,6 +297,23 @@ static void finalise_settings(check_service_info_t *info)
         }
     }
 
+    if (info->service_type == ST_BGPROCESS) {
+        if (!info->has_pid_file || info->pid_file == nullptr || info->pid_file[0] == '\0') {
+            report_err(info->name, "process ID file ('pid-file') not specified for bgprocess "
+                    "service.");
+        }
+        if (info->has_ready_notification) {
+            report_err(info->name, "readiness notification ('ready-notification') is not "
+                    "supported for bgprocess services.");
+        }
+    }
+
+    if (info->kill_all_on_stop && info->service_type != ST_INTERNAL
+            && info->service_type != ST_SCRIPTED) {
+        report_err(info->name, "kill-all-on-stop can only be set on scripted or internal "
+                "services.");
+    }
+
     if (info->has_command) {
         check_command_path(info->name, "command", info->command);
     }

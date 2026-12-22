@@ -25,6 +25,20 @@ both  run-as-group            *  port-only setting: primary group for run-as
 both  ready-notification-fd   *  port-only setting: numeric spelling of pipefd:N
 both  ready-notification-var  *  port-only setting: named spelling of pipevar:V
 
+# ---- whole-file scenarios -------------------------------------------------------------
+# Substitution errors carry the file and line here ("Service 'p1' (<dir>/p1:3): depends-on:
+# invalid/missing variable name after '$'"); upstream drops the position and writes
+# "setting 'depends-on'". The port keeps the position on purpose: without it a `$` typo in
+# a 400-line description is a hunt. Message text only -- the verdict is the same.
+text  scenario.var-lone-dollar  <empty>  port includes file:line, upstream omits the position
+# Upstream prints "Service 'p1', error reading dependencies from directory ..." -- a comma,
+# where every other diagnostic in the same program uses a colon. The port uses the colon.
+text  scenario.depdir-missing   <empty>  upstream's comma after the service name
+# `chain-to` naming a service that does not exist: upstream's checker never walks chain_to
+# (service_record is built without it and the check in finalise is dead code), so it says
+# "No problems found". The port loads the target and reports it missing.
+both  scenario.chain-missing    <empty>  chain-to target is really checked here
+
 # ---- deliberate refusals -------------------------------------------------------------
 # A truncated line must not turn into "wait forever" (stop/start timeouts) -- see README.
 both  stop-timeout            <empty>  empty timeout refused; upstream reads it as 0 = forever

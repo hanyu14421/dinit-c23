@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
-"""Compare dinit-check's verdict on every setting against a reference build.
+"""Compare dinit-check's behaviour against a reference build.
 
-Why a matrix instead of hand-written cases: the interesting failures are not in the
-settings someone thought to test. They are in the ones nobody wrote a case for -- an
-empty value, a value the reference accepts and this implementation rejects, a setting
-whose name is in the table but whose validation was never wired up.
+Two phases, because configuration has two kinds of edges:
 
-So: every setting name in all_settings[], crossed with a corpus of hostile-ish values,
-both binaries run offline on the same service file, verdict (exit status) and text
-compared. Anything that differs must be listed in known-divergences.txt with a reason.
+  1. settings matrix -- every setting name in all_settings[] crossed with a corpus of
+     hostile values, one setting per service file. This is where an empty value, a value
+     in a base other than ten, or a setting whose validation was never wired up shows up.
+  2. scenarios -- whole service files where settings interact: repeated settings, `+=`
+     accumulation, ordering links plus dependencies, variables, real dependency
+     directories, several errors in one file (so the sequence and the line numbers are
+     compared, not just the set of messages). A matrix of single settings cannot see a
+     combination that only misbehaves together.
 
-The comparison is two-tier on purpose:
-
-  * exit status, message content (as a multiset) and message order are compared
-    separately. A whitelist entry declares which of those may differ; anything it did not
-    declare is a failure, and a dimension it declares but that never differs anywhere is
-    also a failure, so an over-broad entry cannot sit there hiding a future regression.
-    "text" still asserts the verdict; "both" must have a verdict difference somewhere.
+Both phases run the same two binaries on the same input and compare three things
+separately: exit status, message content (as a multiset) and message order -- with the
+lines kept verbatim, since indentation is part of the diagnostic. A whitelist entry
+declares which of those may differ; anything undeclared is a failure, and a dimension an
+entry declares but that never differs anywhere is also a failure, so an over-broad entry
+cannot sit there hiding a future regression.
 
 Usage:
     settings-matrix.py --reference /path/to/upstream/src/dinit-check \\
-                       --candidate /path/to/build/dinit-check
+                       --candidate /path/to/build/dinit-check [--verbose]
 
 Exit status: 0 all good, 1 unexpected differences, 77 no reference binary (skipped).
 """
@@ -40,7 +41,7 @@ WHITELIST = os.path.join(HERE, "known-divergences.txt")
 
 # Values chosen to hit each parser's edges: empty, whitespace-only, a name, a name that
 # cannot be a service name, a number, a number in a base other than ten, an overflow, a
-# boolean, and a multi-word value.
+# boolean, a multi-word value, a sign, and the exact edges of the numeric range.
 VALUES = [
     "",
     " ",
@@ -57,26 +58,119 @@ VALUES = [
     "1",
     "077",
     "a b",
-    # Sign handling and the exact edges of the numeric range: stoll accepts a leading
-    # "+", and both implementations are supposed to reject a value one past the limit.
     "+1",
     "+077",
     "2147483648",
     "-2147483649",
 ]
 
+# Whole-file scenarios. Each entry is (name, target service, {filename: content},
+# {extra file under a subdirectory: content}). `deps.d/` entries exercise the directory
+# settings against a directory that exists.
+SCENARIOS = [
+    # Ordering link and real dependency naming the same service.
+    ("dep+after", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ndepends-on = p2\nafter = p2\n",
+      "p2": "type = process\ncommand = /bin/true\n"}, {}),
+
+    # The same dependency named twice: one edge or two?
+    ("dup-dep", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ndepends-on = p2\ndepends-on = p2\n",
+      "p2": "type = process\ncommand = /bin/true\n"}, {}),
+
+    # Ordering links in both directions: a cycle that is not a dependency cycle.
+    ("after-cycle", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nafter = p2\n",
+      "p2": "type = process\ncommand = /bin/true\nafter = p1\n"}, {}),
+
+    # Four errors in one file: the sequence and the line numbers matter here, which is
+    # exactly what a sorted comparison cannot see.
+    ("multi-error", "p1",
+     {"p1": "type = bogus\nbogus-setting = 1\ncommand =\nstop-timeout = abc\n"}, {}),
+
+    # Repeated scalar setting: last one wins, no diagnostic.
+    ("repeat-scalar", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ncommand = /bin/false\n"}, {}),
+
+    # `+=` accumulation on the settings that support it.
+    ("plus-command", "p1",
+     {"p1": "type = scripted\ncommand = /bin/echo a\ncommand += b\n"}, {}),
+    ("plus-command-json", "p1",
+     {"p1": "type = scripted\ncommand = /bin/echo 'a  b'\ncommand += c\n"}, {}),
+
+    # `+=` on a setting that does not accumulate.
+    ("plus-invalid", "p1",
+     {"p1": "type = process\ncommand = /bin/true\npid-file += /tmp/x\n"}, {}),
+
+    # Variable substitution, defined and undefined, including inside a name.
+    ("var-ok", "p1",
+     {"p1": "type = process\ncommand = ${BIN}/true\n"}, {}),
+    ("var-undefined", "p1",
+     {"p1": "type = process\ncommand = ${NOPE}/true\n"}, {}),
+    ("var-in-name", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ndepends-on = ${DEPNAME}\n"}, {}),
+    ("var-lone-dollar", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ndepends-on = $\n"}, {}),
+
+    # A dependency directory that exists, one that is empty, one that is missing.
+    ("depdir-real", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ndepends-on.d = deps.d\n",
+      "p2": "type = process\ncommand = /bin/true\n",
+      "deps.d/p2": ""}, {}),
+    ("depdir-missing", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nwaits-for.d = nope.d\n"}, {}),
+
+    # Missing dependency, with and without a chain-to target that does not exist.
+    ("missing-dep", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ndepends-on = nosuch\n"}, {}),
+    ("chain-missing", "p1",
+     {"p1": "type = triggered\nchain-to = nosuch\n"}, {}),
+
+    # Type-specific finalise errors.
+    ("bgprocess-no-pidfile", "p1",
+     {"p1": "type = bgprocess\ncommand = /bin/true\n"}, {}),
+    ("scripted-no-command", "p1",
+     {"p1": "type = scripted\n"}, {}),
+    # Upstream rejects kill-all-on-stop outside scripted/internal services. The port had no
+    # finalise() at all, so it silently ignored the setting on a process service.
+    ("kill-all-on-stop-process", "p1",
+     {"p1": "type = process\ncommand = /bin/sleep 5\noptions = kill-all-on-stop\n"}, {}),
+    ("kill-all-on-stop-scripted", "p1",
+     {"p1": "type = scripted\ncommand = /bin/true\noptions = kill-all-on-stop\n"}, {}),
+    ("internal-with-command", "p1",
+     {"p1": "type = internal\ncommand = /bin/true\n"}, {}),
+
+    # Logging combinations that produce lint.
+    ("logfile-with-buffer", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nlog-type = buffer\nlogfile = /tmp/x\n"}, {}),
+    ("logtype-file-no-path", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nlog-type = file\n"}, {}),
+
+    # Line-level syntax: CRLF, no trailing newline, a comment, leading whitespace.
+    ("crlf", "p1",
+     {"p1": "type = process\r\ncommand = /bin/true\r\n"}, {}),
+    ("no-final-newline", "p1",
+     {"p1": "type = process\ncommand = /bin/true"}, {}),
+    ("comments-and-blanks", "p1",
+     {"p1": "# a comment\n\n   \ntype = process   \ncommand = /bin/true # trailing\n"}, {}),
+    ("leading-space-setting", "p1",
+     {"p1": " type = process\ncommand = /bin/true\n"}, {}),
+
+    # Empty file, and a file that is only a type.
+    ("empty", "p1", {"p1": ""}, {}),
+    ("only-type", "p1", {"p1": "type = process\n"}, {}),
+]
+
+
+# --------------------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------------------
 
 def encode_value(value):
     """A value rendered for the whitelist file: spaces spelled out, empty marked."""
     if value == "":
         return "<empty>"
     return value.replace("\\", "\\\\").replace(" ", "<space>").replace("\t", "<tab>")
-
-
-def decode_value(token):
-    if token == "<empty>":
-        return ""
-    return token.replace("<space>", " ").replace("<tab>", "\t").replace("\\\\", "\\")
 
 
 def setting_names():
@@ -87,12 +181,20 @@ def setting_names():
     return names
 
 
-def load_whitelist(path):
-    """Entries: `<scope> <setting> <value> <reason>`; scope is the kind of difference
-    that is expected: text (content only), verdict (exit status only), order (same lines,
-    different sequence) or both (exit status and content).
+def scope_dims(scope):
+    return {
+        "text": {"content", "order"},
+        "verdict": {"verdict"},
+        "order": {"order"},
+        "both": {"verdict", "content", "order"},
+    }[scope]
 
-    `value` may be `*` to cover the whole corpus for that setting.
+
+def load_whitelist(path):
+    """Entries: `<scope> <setting> <value> <reason>`.
+
+    `setting` is a setting name, or `scenario.<name>` for a whole-file scenario;
+    `value` may be `*` to cover every value of that key.
     """
     entries = {}
     if not os.path.exists(path):
@@ -112,47 +214,26 @@ def load_whitelist(path):
     return entries
 
 
-def allowed_specific(entries, setting, value):
-    return entries.get((setting, encode_value(value)))
-
-
-def allowed_any(entries, setting):
-    return entries.get((setting, "*"))
-
-
-def run(binary, service_dir):
+def run(binary, service_dir, target):
     # stderr is folded into stdout so that the captured sequence is the sequence the
     # program actually produced; capturing them separately and concatenating invents an
     # order that neither binary wrote.
-    proc = subprocess.run([binary, "--services-dir", service_dir, "p1"],
+    proc = subprocess.run([binary, "--services-dir", service_dir, target],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, timeout=60)
     out = proc.stdout.replace(service_dir, "<DIR>")
-    lines = [l.strip() for l in out.splitlines() if l.strip()]
+    # Only truly empty lines are dropped: trailing whitespace and indentation are part of
+    # the diagnostic (the dependency-cycle block is indented), and stripping every line
+    # would make a change in either invisible to the comparison.
+    lines = [l for l in out.splitlines() if l.strip()]
     return proc.returncode, lines
-
-
-# Dimensions a whitelist entry can allow to differ. "content" is the multiset of lines,
-# "order" their sequence -- content differences imply order differences, so declaring
-# content allows order too.
-DIMS = {"verdict", "content", "order"}
-
-
-def scope_dims(scope):
-    return {
-        "text": {"content", "order"},
-        "verdict": {"verdict"},
-        "order": {"order"},
-        "both": {"verdict", "content", "order"},
-    }[scope]
 
 
 def difference_dims(ref_rc, ref_lines, new_rc, new_lines):
     """Which dimensions differ. Empty set means the two runs agree.
 
     Content and order are checked separately on purpose: sorting alone would hide that a
-    file with several errors reports them in a different sequence (and would hide which
-    line came first).
+    file with several errors reports them in a different sequence.
     """
     dims = set()
     if ref_rc != new_rc:
@@ -174,10 +255,97 @@ def service_body(setting, value):
     return "type = process\ncommand = /bin/true\n%s = %s\n" % (setting, value)
 
 
+# --------------------------------------------------------------------------------------
+# Driver
+# --------------------------------------------------------------------------------------
+
+class Checker:
+    def __init__(self, reference, candidate, entries, verbose):
+        self.reference = reference
+        self.candidate = candidate
+        self.entries = entries
+        self.verbose = verbose
+        self.failures = []
+        self.used = set()
+        self.observed = {}
+        self.total = 0
+
+    def case(self, key_setting, key_value, service_dir, target, label):
+        self.total += 1
+        ref_rc, ref_out = run(self.reference, service_dir, target)
+        new_rc, new_out = run(self.candidate, service_dir, target)
+
+        dims = difference_dims(ref_rc, ref_out, new_rc, new_out)
+        if not dims:
+            if self.verbose:
+                print("same   %-28s %s" % (label, key_value or "<scenario>"))
+            return
+
+        specific = (key_setting, encode_value(key_value))
+        key = specific if specific in self.entries else (key_setting, "*")
+        entry = self.entries.get(key)
+        if entry is None:
+            self.failures.append((label, key_value, ref_rc, new_rc, ref_out, new_out,
+                                  "%s difference not in known-divergences.txt"
+                                  % "+".join(sorted(dims))))
+            return
+
+        scope, reason = entry
+        self.used.add(key)
+        self.observed.setdefault(key, set()).update(dims)
+        declared = scope_dims(scope)
+        unexpected = dims - declared
+        if unexpected:
+            # Declaring "text" must not excuse a change in what is accepted, and declaring
+            # "both" must not excuse a message-only difference.
+            self.failures.append((label, key_value, ref_rc, new_rc, ref_out, new_out,
+                                  "observed %s difference but entry allows only %s: %s"
+                                  % ("+".join(sorted(dims)), "+".join(sorted(declared)), reason)))
+        elif self.verbose:
+            print("known  %-28s %s  %s (%s)"
+                  % (label, key_value or "<scenario>", "+".join(sorted(dims)), reason))
+
+    def report(self):
+        for label, value, ref_rc, new_rc, ref_out, new_out, why in self.failures:
+            print("\nFAIL %s = %r  (%s)" % (label, value, why))
+            print("  reference rc=%d candidate rc=%d" % (ref_rc, new_rc))
+            for line in ref_out:
+                print("    ref: " + line)
+            for line in new_out:
+                print("    new: " + line)
+
+        # A partial run (`--only scenarios`) cannot see the entries of the phase it did not
+        # run, and reporting those as stale would train the reader to ignore the check.
+        def phase_of(key):
+            return "scenarios" if str(key[0]).startswith("scenario.") else "settings"
+
+        ran = getattr(self, "phases_run", set())
+
+        stale = {k for k in set(self.entries) - self.used if not ran or phase_of(k) in ran}
+        for key in sorted(stale):
+            print("\nFAIL whitelist entry '%s' %r matched nothing (fix or remove it)" % key)
+            self.failures.append(key + ("stale entry",))
+
+        # An entry that allows a dimension nothing ever exercised is not a fact about this
+        # code, it is an assumption: "both" on a setting where only the message differs
+        # today would keep hiding a future verdict regression.
+        for key in sorted(self.used):
+            scope, reason = self.entries[key]
+            never = scope_dims(scope) - self.observed.get(key, set())
+            if never:
+                print("\nFAIL whitelist entry '%s' %r declares %s but that never differed (%s)"
+                      % (key[0], key[1], "+".join(sorted(never)), reason))
+                self.failures.append(key + ("over-broad entry",))
+
+        print("\n%d cases, %d unexpected differences, %d unused entries"
+              % (self.total, len(self.failures), len(stale)))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reference", help="reference dinit-check")
     ap.add_argument("--candidate", help="dinit-check under test")
+    ap.add_argument("--only", help="run one phase: settings or scenarios")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -189,86 +357,36 @@ def main():
         print("settings-matrix: candidate dinit-check not found")
         return 1
 
-    entries = load_whitelist(WHITELIST)
-    names = setting_names()
+    checker = Checker(args.reference, candidate, load_whitelist(WHITELIST), args.verbose)
+    checker.phases_run = {"settings", "scenarios"} if args.only is None else {args.only}
     workdir = tempfile.mkdtemp(prefix="settings-matrix-")
     service_dir = os.path.join(workdir, "services")
     os.makedirs(service_dir)
     path = os.path.join(service_dir, "p1")
 
-    failures = []
-    used = set()
-    observed_dims = {}
-    total = 0
+    try:
+        if args.only in (None, "settings"):
+            for setting in setting_names():
+                for value in VALUES:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(service_body(setting, value))
+                    checker.case(setting, value, service_dir, "p1", setting)
 
-    for setting in names:
-        for value in VALUES:
-            total += 1
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(service_body(setting, value))
-            ref_rc, ref_out = run(args.reference, service_dir)
-            new_rc, new_out = run(candidate, service_dir)
+        if args.only in (None, "scenarios"):
+            for name, target, files, extra in SCENARIOS:
+                shutil.rmtree(service_dir, ignore_errors=True)
+                os.makedirs(service_dir)
+                for relpath, content in list(files.items()) + list(extra.items()):
+                    full = os.path.join(service_dir, relpath)
+                    os.makedirs(os.path.dirname(full) or service_dir, exist_ok=True)
+                    with open(full, "w", encoding="utf-8") as f:
+                        f.write(content)
+                checker.case("scenario." + name, "", service_dir, target, "scenario." + name)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
-            dims = difference_dims(ref_rc, ref_out, new_rc, new_out)
-            if not dims:
-                if args.verbose:
-                    print("same   %-22s %r" % (setting, value))
-                continue
-
-            key = (setting, encode_value(value)) if (setting, encode_value(value)) in entries \
-                    else (setting, "*")
-            entry = entries.get(key)
-            if entry is None:
-                failures.append((setting, value, ref_rc, new_rc, ref_out, new_out,
-                                 "%s difference not in known-divergences.txt"
-                                 % "+".join(sorted(dims))))
-                continue
-
-            scope, reason = entry
-            used.add(key)
-            observed_dims.setdefault(key, set()).update(dims)
-            declared = scope_dims(scope)
-            unexpected = dims - declared
-            if unexpected:
-                # Declaring "text" must not excuse a change in what is accepted, and
-                # declaring "both" must not excuse a message-only difference.
-                failures.append((setting, value, ref_rc, new_rc, ref_out, new_out,
-                                 "observed %s difference but entry allows only %s: %s"
-                                 % ("+".join(sorted(dims)), "+".join(sorted(declared)), reason)))
-            elif args.verbose:
-                print("known  %-22s %r  %s (%s)"
-                      % (setting, value, "+".join(sorted(dims)), reason))
-
-    shutil.rmtree(workdir, ignore_errors=True)
-
-    for setting, value, ref_rc, new_rc, ref_out, new_out, why in failures:
-        print("\nFAIL %s = %r  (%s)" % (setting, value, why))
-        print("  reference rc=%d candidate rc=%d" % (ref_rc, new_rc))
-        for line in ref_out:
-            print("    ref: " + line)
-        for line in new_out:
-            print("    new: " + line)
-
-    stale = set(entries) - used
-    for setting, value in sorted(stale):
-        print("\nFAIL whitelist entry '%s' %r matched nothing (fix or remove it)"
-              % (setting, value))
-
-    # An entry that allows a dimension nothing ever exercised is not a fact about this
-    # code, it is an assumption: "both" on a setting where only the message differs
-    # today would keep hiding a future verdict regression.
-    for key in sorted(used):
-        scope, reason = entries[key]
-        declared = scope_dims(scope)
-        never = declared - observed_dims.get(key, set())
-        if never:
-            print("\nFAIL whitelist entry '%s' %r declares %s but that never differed (%s)"
-                  % (key[0], key[1], "+".join(sorted(never)), reason))
-            failures.append((key[0], key[1], 0, 0, [], [], "over-broad whitelist entry"))
-
-    print("\n%d setting/value pairs, %d unexpected differences, %d stale entries"
-          % (total, len(failures), len(stale)))
-    return 0 if not failures and not stale else 1
+    checker.report()
+    return 0 if not checker.failures else 1
 
 
 if __name__ == "__main__":

@@ -361,6 +361,22 @@ static void part_positions_append(setting_part_position_t **head, unsigned start
     tail->next = p;
 }
 
+/* Append one line's part positions to an existing list, shifted by `offset`.
+ *
+ * `+=` builds one longer value out of several lines, and the part positions of the new
+ * line are relative to that line only. Appending them unshifted would make the second
+ * line's arguments point into the first line's text -- which is how `command += b` ended
+ * up reporting "executable 'b' is not an absolute path" instead of appending to
+ * `/bin/echo a`. */
+static void part_positions_append_shifted(setting_part_position_t **head,
+        const setting_part_position_t *src, unsigned offset)
+{
+    for (const setting_part_position_t *p = src; p != nullptr; p = p->next) {
+        part_positions_append(head, p->start + offset, p->end + offset);
+    }
+}
+
+
 /*
  * Read a setting value.
  *
@@ -2032,10 +2048,21 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         handle_service_type(s, ha_string_cstr(&val), position);
     } break;
     case SETTING_COMMAND: {
-        if (op != SO_PLUSASSIGN) {
-            ha_string_clear(&s->command);
-            part_positions_clear(&s->command_offsets);
+        if (op == SO_PLUSASSIGN && ha_string_length(&s->command) != 0) {
+            /* Upstream's read_setting_value() appends the delimiter and then the new
+             * value, keeping the earlier part positions, so several `command += ...`
+             * lines extend one command line. */
+            unsigned offset = (unsigned)ha_string_length(&s->command) + 1;
+            if (!ha_string_append_char(&s->command, ' ')
+                    || !ha_string_append_cstr(&s->command, ha_string_cstr(&val))) {
+                goto cleanup;
+            }
+            part_positions_append_shifted(&s->command_offsets, parts, offset);
+            part_positions_clear(&parts);
+            break;
         }
+        ha_string_clear(&s->command);
+        part_positions_clear(&s->command_offsets);
         s->command = val;
         val.str_data = nullptr;
         val.str_len = 0;
@@ -2043,10 +2070,21 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         parts = nullptr;
     } break;
     case SETTING_STOP_COMMAND: {
-        if (op != SO_PLUSASSIGN) {
-            ha_string_clear(&s->stop_command);
-            part_positions_clear(&s->stop_command_offsets);
+        if (op == SO_PLUSASSIGN && ha_string_length(&s->stop_command) != 0) {
+            /* Upstream's read_setting_value() appends the delimiter and then the new
+             * value, keeping the earlier part positions, so several `stop command += ...`
+             * lines extend one command line. */
+            unsigned offset = (unsigned)ha_string_length(&s->stop_command) + 1;
+            if (!ha_string_append_char(&s->stop_command, ' ')
+                    || !ha_string_append_cstr(&s->stop_command, ha_string_cstr(&val))) {
+                goto cleanup;
+            }
+            part_positions_append_shifted(&s->stop_command_offsets, parts, offset);
+            part_positions_clear(&parts);
+            break;
         }
+        ha_string_clear(&s->stop_command);
+        part_positions_clear(&s->stop_command_offsets);
         s->stop_command = val;
         val.str_data = nullptr;
         val.str_len = 0;
@@ -2637,6 +2675,21 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
     (void)service_arg;
     service_record_t *rval = nullptr;
 
+    /* Upstream validates these in service_settings::finalise(), which the port had not
+     * implemented at all: a bgprocess without a pid file would load cleanly and then sit
+     * un-monitorable forever, and kill-all-on-stop would be silently ignored on a process
+     * service. Both are load-time errors there, so they are load-time errors here. */
+    if (settings->onstart_flags.kill_all_on_stop
+            && settings->service_type != ST_INTERNAL
+            && settings->service_type != ST_SCRIPTED) {
+        if (load_first_error == nullptr) {
+            load_first_error = strdup(
+                    "kill-all-on-stop can only be set on scripted or internal services.");
+        }
+        load_description_errors++;
+        return nullptr;
+    }
+
     if (settings->service_type == ST_PROCESS || settings->service_type == ST_BGPROCESS
             || settings->service_type == ST_SCRIPTED) {
         if (ha_string_empty(&settings->command)) {
@@ -2645,6 +2698,25 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             }
             load_description_errors++;
             return nullptr;
+        }
+        if (settings->service_type == ST_BGPROCESS) {
+            if (settings->pid_file == nullptr || settings->pid_file[0] == '\0') {
+                if (load_first_error == nullptr) {
+                    load_first_error = strdup("process ID file ('pid-file') not specified for "
+                            "bgprocess service.");
+                }
+                load_description_errors++;
+                return nullptr;
+            }
+            if (settings->readiness_fd != -1
+                    || (settings->readiness_var != nullptr && settings->readiness_var[0] != '\0')) {
+                if (load_first_error == nullptr) {
+                    load_first_error = strdup("readiness notification ('ready-notification') "
+                            "is not supported for bgprocess services.");
+                }
+                load_description_errors++;
+                return nullptr;
+            }
         }
         if (settings->service_type == ST_BGPROCESS) {
             bgproc_service_t *bs = (bgproc_service_t *)malloc(sizeof(bgproc_service_t));
@@ -3997,6 +4069,7 @@ void check_service_info_free(check_service_info_t *info)
     free(info->command);
     free(info->stop_command);
     free(info->working_dir);
+    free(info->pid_file);
     memset(info, 0, sizeof(*info));
 }
 
@@ -4115,6 +4188,11 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     out->has_working_dir = settings.working_dir != nullptr;
     out->has_run_as = settings.run_as_uid != (uid_t)-1 || settings.run_as_gid != (gid_t)-1;
     out->has_socket_listen = settings.socket_path != nullptr;
+    out->pid_file = dup_cstr(settings.pid_file);
+    out->has_pid_file = settings.pid_file != nullptr;
+    out->has_ready_notification = settings.readiness_fd != -1
+            || (settings.readiness_var != nullptr && settings.readiness_var[0] != '\0');
+    out->kill_all_on_stop = settings.onstart_flags.kill_all_on_stop;
 
     size_t ncmd = ha_string_length(&settings.command);
     out->has_command = ncmd > 0;

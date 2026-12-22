@@ -846,6 +846,35 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
     "汇总行"与"循环明细"的先后成了拼接顺序，而不是程序产生的顺序（`after = p1` 的循环报告
     就是被这条误判的）。改为 `stderr=STDOUT` 合并捕获后再比较顺序。
 
+92. **`command += ...` 曾经是"替换"而不是"追加"**：`read_setting_value()` 自己是对的（早就有
+    单测），丢的是 settings→record 那一步——`SO_PLUSASSIGN` 走的是和 `=` 同一条路径，把旧值
+    清掉、把新值写上、把旧的 offsets 链表换成新的。于是
+    `command = /bin/echo one` + `command += two` 变成单词命令 `two`，检查器报
+    `warning: command executable 'two' is not an absolute path`，而参考实现正常通过。
+    现在按上游语义追加（一个空格分隔），并把新行 parts 的位置整体平移后接到旧链表上——不平移
+    的话第二个词的 offsets 会指进第一行的文本里，绝对路径检查又会读到错的词。
+    这条只有"整文件场景"那一层能抓到：单项矩阵逐次写单行，永远看不到两行之间的交互。
+93. **`finalise()` 整体缺失，不只是少一条规则**：上游在 `service_settings::finalise()` 里做
+    类型相关的最终校验，移植把它当"检查器的事"没搬，结果三条规则一条都没有：
+    - `type = bgprocess` 缺 `pid-file` 时**能正常载入**，然后这个服务永远不可监控（上游是载入
+      期错误：`process ID file ('pid-file') not specified for bgprocess service.`）；
+    - bgprocess 上的 `ready-notification` 同样被静默接受；
+    - `options = kill-all-on-stop` 用在 process 服务上被静默忽略（上游：
+      `kill-all-on-stop can only be set on scripted or internal services.`）。
+    两处都补了：守护进程的 `create_service_from_settings()` 在构造服务前拒绝（这是真正的产品
+    路径），`dinit-check` 的 `finalise_settings()` 镜像同样三条。只补检查器会让测试变绿而
+    daemon 继续坏，正是差分测试最容易制造的那种假绿。
+94. **矩阵补了第二阶段：整文件场景**：59 设置 × 19 值只能证明"单行、单设置"的行为一致，
+    `depends-on` 与 `after` 的组合、重复设置、变量替换与依赖解析的交互全在覆盖面之外（`+=`
+    那条 bug 就在这个洞里）。矩阵现在是 `--only settings|scenarios` 两阶段：1121 组单项 + 29
+    个整文件场景（`dep+after`、`dup-dep`、`after-cycle`、`multi-error`、`repeat-scalar`、
+    `plus-command*`、`var-*`、`depdir-*`、`missing-dep`、`chain-missing`、
+    `bgprocess-no-pidfile`、`kill-all-on-stop-*`、`crlf`、`no-final-newline`、
+    `comments-and-blanks`、`leading-space-setting`、`empty`、`only-type` 等）。
+    同时按评审意见把行内空白改成逐字比较（不再 `strip()` 每行，只过滤真正的空行），并让
+    白名单的 staleness/over-broad 检查按"本次实际跑过的阶段"过滤——否则 `--only scenarios`
+    会把整个 settings 阶段的白名单条目误报成过期。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

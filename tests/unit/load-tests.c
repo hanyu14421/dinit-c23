@@ -404,6 +404,55 @@ static void case_plus_assign(void)
     ha_string_free(&val);
 }
 
+/* "extra": `command += ...` extends the command line instead of replacing it.
+ *
+ * read_setting_value() has always appended correctly (case_plus_assign above), but the
+ * settings-to-record mapping dropped the earlier value and kept only the new offsets.
+ * `command = /bin/echo one` + `command += two` became the one-word command `two`, which
+ * then failed the absolute-path check with "executable 'two' is not an absolute path". */
+static void case_plus_assign_command(void)
+{
+    current_case = "plus-assign-command";
+    write_service("pcmd",
+            "type = process\n"
+            "command = /bin/echo one\n"
+            "command += two \"three four\"\n");
+
+    base_process_service_t *bps = load_proc("pcmd");
+    CHECK(bps != NULL);
+    if (bps == NULL) return;
+    check_str("arg0", "/bin/echo", arg_at(bps, 0));
+    check_str("arg1", "one", arg_at(bps, 1));
+    check_str("arg2", "two", arg_at(bps, 2));
+    check_str("arg3", "three four", arg_at(bps, 3));
+    CHECK(arg_at(bps, 4) == NULL);
+
+}
+
+/* "extra": upstream's finalise() rules that the port had been missing entirely.
+ *
+ * A bgprocess without a pid file cannot ever be monitored -- upstream refuses the
+ * description at load time, and so must this one, otherwise the service starts and then
+ * waits forever. kill-all-on-stop is only meaningful for scripted/internal services. */
+static void case_finalise_rules(void)
+{
+    current_case = "finalise-bgprocess-no-pidfile";
+    write_service("bp1", "type = bgprocess\ncommand = /bin/true\n");
+    CHECK(load_proc("bp1") == NULL);
+
+    current_case = "finalise-bgprocess-with-pidfile";
+    write_service("bp2", "type = bgprocess\ncommand = /bin/true\npid-file = /run/bp2.pid\n");
+    CHECK(load_proc("bp2") != NULL);
+
+    current_case = "finalise-kill-all-on-process";
+    write_service("bp3", "type = process\ncommand = /bin/sleep 5\noptions = kill-all-on-stop\n");
+    CHECK(load_proc("bp3") == NULL);
+
+    current_case = "finalise-kill-all-on-scripted";
+    write_service("bp4", "type = scripted\ncommand = /bin/true\noptions = kill-all-on-stop\n");
+    CHECK(load_proc("bp4") != NULL);
+}
+
 /* Ported from loadtests.cc test_includes */
 static void case_include(void)
 {
@@ -1000,6 +1049,8 @@ int main(void)
     case_quoting();
     case_comments();
     case_plus_assign();
+    case_plus_assign_command();
+    case_finalise_rules();
     case_include();
     case_settings();
     case_extra_settings();

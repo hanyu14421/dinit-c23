@@ -413,6 +413,10 @@ typedef struct check_service_info {
     bool has_working_dir;
     bool has_run_as;
     bool has_socket_listen;
+    char *pid_file;
+    bool has_pid_file;
+    bool has_ready_notification;
+    bool kill_all_on_stop;
 } check_service_info_t;
 
 /* Result codes for load_service_for_check(). */

@@ -57,7 +57,24 @@ run_case() {
         for _ in $(seq 1 60); do [ -S "$sock" ] && break; sleep 0.05; done
         [ -S "$sock" ] || { echo "  [$impl] daemon did not come up"; }
         "$bindir/dinitctl" -p "$sock" start p1 > /dev/null 2>&1
-        sleep 0.6
+        # Wait for the console output to go quiet instead of sleeping a fixed 0.6s.
+        # A fixed sleep made console/depfail fail about once in six runs under load:
+        # the [FAILED] line had simply not been written yet when the daemon was shut
+        # down, so the two transcripts differed by one missing line. Quiet-for-250ms
+        # with a 5s cap is still neutral between the two implementations (it looks at
+        # each side's own output, not at an expected value).
+        local last="" stable=0 cur
+        for _ in $(seq 1 100); do
+            cur=$(wc -c < "$log")
+            if [ "$cur" = "$last" ]; then
+                stable=$((stable + 1))
+                [ "$stable" -ge 5 ] && break
+            else
+                stable=0
+                last=$cur
+            fi
+            sleep 0.05
+        done
         "$bindir/dinitctl" -p "$sock" shutdown > /dev/null 2>&1
         for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
         kill -9 "$pid" 2>/dev/null

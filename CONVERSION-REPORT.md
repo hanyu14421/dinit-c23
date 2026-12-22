@@ -1385,6 +1385,47 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        一侧。**但**这条在 OOM 路径上仍不完整，见第 133 条——这是本轮唯一"这类问题仍存在"的地方，
        而且只在分配失败时出现。
 
+136. **描述解析里任何一处分配失败都会被静默吞掉：设置被丢弃，服务照常加载**（本轮主要发现）。
+    上一轮留下的 29 个"消费者链接残留"点，逐个用 `--trace` + `addr2line` 定位后全部落在这里，
+    根因不是链接回滚，而是"设置丢了也没人说"。四条独立的吞掉点：
+    - `process_service_line()` 里 12 处 `goto cleanup` 中，凡是分配失败的那 8 处（`command +=` /
+      `stop-command +=` 的 append、`depends-on` / `depends-ms` / `waits-for` / `prepared-by` 的
+      `strdup` 与 `dvec_push_back`、`before` / `after` 的 `dvec_push_back`）只是跳到 `cleanup` 释放临时
+      对象，**既不计数也不报错**。于是一行 `depends-on = a` 读不出来，服务就带着"没有这个依赖"加载成功。
+      现在统一走 `report_oom_in_description()`（内部是 `report_parse_error(..., "out of memory")`），
+      加载按描述错误失败。
+    - 同样是"存进去不管成不成"：`logfile`、`chain-to`、`consumer-of`、`depends-on.d`、
+      `depends-ms.d`、`waits-for.d` 六处直接 `strdup` 完就继续，`logfile` 甚至下一行就
+      `s->logfile[0]` 解引用（分配失败即段错误）。
+    - `SETTING_BEFORE` / `SETTING_AFTER` 只检查了 `dvec_push_back` 的返回值，没检查 `strdup` 的。
+137. **读取中断与文件结束无法区分**（`file_input_frame_t` 弹出后标志就没了）。`file_input_stack_getline()`
+    在 `dio_istream_get_line()` 返回 false 时直接弹栈，调用方 `process_service_file()` 的
+    `while (getline(...))` 于是把"行缓冲分配失败"、"读错误"当成 EOF，**文件被静默截断成前半段**，
+    已读到的设置照样生效。现在栈上粘一个 `stopped_early` / `stopped_for_memory` / `stopped_errno`
+    （弹栈前从 stream 上取），`process_service_file()` 结束后据此报错并让加载失败。
+138. **第二遍（真实 pass）建立失败被当成"不用读了"**。描述读两遍：第一遍 `env_only_pass` 只收集
+    `env-file` / `load-options`，第二遍才是真正应用设置。第二遍的 `bp_open` 或 `dio_istream_init_fd`
+    失败时，代码只是不进那个 `if` 块——**第一遍刻意忽略的所有设置因此永远不会被应用**，服务以
+    空设置加载成功（`chain` 就是这样变成"没有依赖的 internal 服务"的）。两处失败现在都报错并让
+    加载失败。
+139. **`file_input_stack_push()` 的返回值被完全忽略**（4 处调用点 + 1 处 `@include`）。它内部要
+    `malloc` 一帧并 `strdup` 文件名，失败时返回 false 且不压栈，于是整个描述文件一行都读不到，
+    而调用方继续跑出一个"什么都没设置"的服务。现在压栈失败即加载失败（`@include` 处报
+    "out of memory reading include file"）。
+140. **第 133 条的诊断是错的，这里更正**：上一轮把 29 个点归因为"重载失败时消费者链接的单向残留、
+    需要把链接建立挪到重载最后一步"。实际逐个注入点还原后，全部是上面 136~139 的静默丢弃——
+    `consumer-of` 那行没复制成功，`b->consumer_for` 与 `a->log_consumer` 都没被建立，卸载 `a`
+    自然"没有管道要接管"，于是不建 placeholder 就删掉 `a`。链接回滚逻辑本身没问题。
+    `oom-tests` 的上限因此从 29 降到 **0**，并把双向性做成显式不变式（`b` 消费 `a` 当且仅当
+    `a` 的 `log_consumer` 是 `b`），不再依赖"卸载时才发现"。三次变异验证：关掉
+    `report_oom_in_description()` → 5 点不一致；恢复第二遍的静默跳过 → 6 点；只删掉反向链接
+    的写入 → 不变式直接报 "b consumes a, but a does not name it as its consumer"。
+141. **测试侧的一处误判也要记下来**：`oom-tests` 原来假设 `chain` 对 `a` 还没有依赖，于是
+    "删完再删一次必须失败"。但卸载 `a` 被拒绝时（placeholder 分配失败），描述里的
+    `depends-on = a` 本来就还在，`service_record_add_dep()` 也不拒绝重复（上游同样不拒绝），
+    于是第二次删仍能删掉一条——那是合法的，测试不该判红。改成数链接条数：`add_dep` 恰好加一条、
+    `rm_dep` 恰好减一条，并顺带检查 `depends_on` 与 `dependents` 两侧条数一致。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -1406,10 +1447,11 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
   本机只有 gcc，所以用固定种子的确定性输入集代替，并跑在 ASan/UBSan 构建下。
 - **ASan 下的测试侧泄漏未清理**：proctests 13,264 B、load-tests 503,937 B、cptests 13,259 B、
   iostream 65,632 B，均为测试未销毁对象，无内存错误、无非法访问。
-- **OOM 注入已建成，但"重载失败时消费者链接的单向残留"仍未修**（第 129~133 条）：`oom-tests` 现在覆盖
-  503 个分配点，其中 29 个仍会让服务图不一致（悬空的 `consumer_for`），另有 0 个崩溃（修之前是 10 个）。
-  测试里有一个 `KNOWN_INCONSISTENT_MAX = 29` 的上限，只能下调；修好之后必须同步改小，否则"已知缺陷"
-  会重新变成沉默。
+- **OOM 注入：503 个分配点全部通过，已知不一致为 0**（第 129~141 条）。上一轮记为"消费者链接
+  单向残留"的 29 个点，实际是描述解析/读取链路上四处静默吞掉分配失败的地方，已全部修掉；
+  `KNOWN_INCONSISTENT_MAX` 归零，任何新出现的不一致都会立刻让 `oom-tests` 变红。
+  仍未覆盖的是测试场景之外的对象图（本场景只有 5 个服务、无进程真的启动）：`proctests` 里真起进程的
+  路径、控制协议的在线 reload、以及连续多次 unload/reload 的 FD 所有权，注入扫不到。
 - ~~`enable/disable` 不跟 `@include`、不展开变量~~ **已实现加载器级解析**（第 109 条）：描述文件由
   真加载器读，`@include`、`$VAR`（在线时按守护进程环境展开）、`@meta enable-via` 都生效。
 - ~~在线 enable/disable 按本地 `-d` 找描述文件~~ **已改为问守护进程**（第 125 条）：

@@ -20,7 +20,7 @@
  * down with it. The run without any failure (N=0) is the baseline: it must complete
  * every step, which keeps the invariant checks honest.
  *
- *   usage: LD_PRELOAD=<build>/libfailalloc.so ./oom-tests [-v]
+ *   usage: LD_PRELOAD=<build>/libfailalloc.so ./oom-tests [-v] [--trace] [--arm N]
  *          (without the shim the suite skips, exit 77)
  *
  * SPDX-License-Identifier: 0BSD
@@ -54,17 +54,19 @@
 static void (*shim_arm)(long);
 static void (*shim_disarm)(void);
 static long (*shim_count)(void);
+static void (*shim_trace)(int);
 
 /* One injection point per process. The baseline run reports how many allocations the
  * whole sequence makes, and every one of them is then failed in turn; this cap only stops
  * a pathological growth from turning the suite into a minute-long job. */
 #define MAX_ARM 4000
 
-/* Number of injection points that still leave an inconsistent graph. See
- * CONVERSION-REPORT.md section 5 ("OOM rollback"): the remaining failures are all the same
- * defect (consumer link lost across a failed reload), and this number must only ever go
- * down - lowering the ceiling is how a fix is recorded. */
-#define KNOWN_INCONSISTENT_MAX 29
+/* Number of injection points that may still leave an inconsistent graph. It is zero: every
+ * one of them was traced back to a description setting being silently dropped when an
+ * allocation failed (see CONVERSION-REPORT.md, section 4, entries 136-139), and a dropped
+ * setting is now a failed load. The constant must only ever go down, so any new
+ * inconsistency fails the suite immediately instead of joining a list of known ones. */
+#define KNOWN_INCONSISTENT_MAX 0
 
 static int verbose;
 static int problems;
@@ -195,6 +197,30 @@ static void check_graph(const char *where)
         if (r->service_state < SS_STOPPED || r->service_state > SS_STOPPING) {
             problem("%s: %s has state %d", where, name, (int)r->service_state);
         }
+        /* The consumer link is bidirectional, and a mismatch here is the defect this
+         * suite was built for: 'b' consumes 'a' means b->consumer_for == a AND
+         * a->log_consumer == b. A reload that fails half way used to write only the
+         * second half, and the damage surfaced much later as a dangling pointer. */
+        if (r->record_type == ST_PROCESS || r->record_type == ST_BGPROCESS
+                || r->record_type == ST_SCRIPTED) {
+            process_service_t *ps = (process_service_t *)r;
+            const service_record_t *producer = (const service_record_t *)ps->consumer_for;
+            if (producer != NULL
+                    && service_record_get_log_consumer((service_record_t *)producer) != ps) {
+                const char *pname = service_record_get_name(producer);
+                problem("%s: %s consumes %s, but %s does not name it as its consumer", where,
+                        name, pname != NULL ? pname : "(noname)",
+                        pname != NULL ? pname : "(noname)");
+            }
+        }
+        {
+            process_service_t *ps = service_record_get_log_consumer(r);
+            if (ps != NULL && ps->consumer_for != r) {
+                const char *cname = service_record_get_name(&ps->base.base);
+                problem("%s: %s is consumed by %s, which points elsewhere", where, name,
+                        cname != NULL ? cname : "(noname)");
+            }
+        }
         for (size_t j = 0; j < r->depends_on_count; j++) {
             service_dep_t *dep = r->depends_on[j];
             if (dep == NULL) {
@@ -225,6 +251,26 @@ static void check_graph(const char *where)
 
 }
 
+/* Number of links of one type between two records, in both directions (a mismatch
+ * between depends_on and dependents is exactly what the invariants look for). */
+static size_t count_matching_deps(service_record_t *from, service_record_t *to,
+        dependency_type_t type)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < from->depends_on_count; i++) {
+        if (from->depends_on[i]->to == to && from->depends_on[i]->dep_type == type) n++;
+    }
+    size_t m = 0;
+    for (size_t i = 0; i < to->dependents_count; i++) {
+        if (to->dependents[i]->from == from && to->dependents[i]->dep_type == type) m++;
+    }
+    if (n != m) {
+        problem("dependency count mismatch: %s has %zu links, %s has %zu",
+                service_record_get_name(from), n, service_record_get_name(to), m);
+    }
+    return n;
+}
+
 /* --------------------------------------------------------------------------
  * The sequence under injection
  * -------------------------------------------------------------------------- */
@@ -240,6 +286,15 @@ static int run_sequence(void)
     service_record_t *chain = dirload_service_set_load_service(sset, "chain", NULL, 0);
     if (chain == NULL) {
         check_graph("load chain failed");
+        if (verbose) {
+            fprintf(stderr, "   after failed load: %zu records\n", sset->base.records_count);
+            for (size_t i = 0; i < sset->base.records_count; i++) {
+                service_record_t *r = sset->base.records[i];
+                fprintf(stderr, "    [%zu] %s deps=%zu\n", i,
+                        r && service_record_get_name(r) ? service_record_get_name(r) : "(null)",
+                        r ? r->depends_on_count : 0);
+            }
+        }
         /* The set must accept the same load once the allocator works again. */
         chain = dirload_service_set_load_service(sset, "chain", NULL, 0);
         if (chain == NULL) {
@@ -258,6 +313,24 @@ static int run_sequence(void)
     service_record_t *b = service_set_find_service(&sset->base, "b", false);
     service_record_t *a = service_set_find_service(&sset->base, "a", false);
     if (b == NULL || a == NULL) {
+        if (verbose) {
+            fprintf(stderr, "   set: %zu records\n", sset->base.records_count);
+            for (size_t i = 0; i < sset->base.records_count; i++) {
+                service_record_t *r = sset->base.records[i];
+                fprintf(stderr, "   [%zu] %s type=%d deps=%zu dstates=%zu\n", i,
+                        r && service_record_get_name(r) ? service_record_get_name(r) : "(null)",
+                        r ? (int)r->record_type : -1, r ? r->depends_on_count : 0,
+                        r ? r->dependents_count : 0);
+                for (size_t j = 0; r && j < r->depends_on_count; j++) {
+                    service_dep_t *d = r->depends_on[j];
+                    fprintf(stderr, "        dep[%zu] type=%d to=%s from=%s\n", j,
+                            d ? (int)d->dep_type : -1,
+                            d && d->to ? (service_record_get_name(d->to) ?
+                                    service_record_get_name(d->to) : "(noname)") : "(null)",
+                            d && d->from == r ? "self" : "OTHER");
+                }
+            }
+        }
         problem("dependent services were not loaded with 'chain'");
         return steps;
     }
@@ -313,27 +386,42 @@ static int run_sequence(void)
         }
     }
 
-    /* Dynamic dependency: add, then remove, both of which allocate. */
+    /* Dynamic dependency: add, then remove, both of which allocate.
+     *
+     * Count matches instead of assuming "no such dependency yet": if the unload of 'a'
+     * was refused (the placeholder could not be allocated), the description's own
+     * depends-on still names this very record, and adding a second one is legitimate --
+     * service_record_add_dep() does not reject duplicates, and neither does upstream.
+     * What must hold either way is that add_dep() adds exactly one link and rm_dep()
+     * takes exactly one away. */
     service_record_t *chain_now = service_set_find_service(&sset->base, "chain", false);
     service_record_t *a_now = service_set_find_service(&sset->base, "a", false);
     if (chain_now != NULL && a_now != NULL) {
     trace("add dep");
+        size_t matching_before = count_matching_deps(chain_now, a_now, DT_REGULAR);
         service_dep_t *dep = service_record_add_dep(chain_now, a_now, DT_REGULAR);
         if (dep == NULL) {
             check_graph("add-dep failed");
+            if (count_matching_deps(chain_now, a_now, DT_REGULAR) != matching_before) {
+                problem("failed add-dep still changed the dependency list");
+            }
         }
         else {
             steps++;
+            if (count_matching_deps(chain_now, a_now, DT_REGULAR) != matching_before + 1) {
+                problem("add-dep added %zu links instead of one",
+                        count_matching_deps(chain_now, a_now, DT_REGULAR) - matching_before);
+            }
     trace("rm dep");
             if (!service_record_rm_dep(chain_now, a_now, DT_REGULAR)) {
                 check_graph("rm-dep failed");
+                problem("rm-dep did not find the link add-dep created");
             }
             else {
                 steps++;
-                /* And again: the graph must be exactly as before, so a second remove
-                 * has nothing left to do. */
-                if (service_record_rm_dep(chain_now, a_now, DT_REGULAR)) {
-                    problem("a removed dependency was found a second time");
+                size_t after_rm = count_matching_deps(chain_now, a_now, DT_REGULAR);
+                if (after_rm != matching_before) {
+                    problem("rm-dep left %zu links, expected %zu", after_rm, matching_before);
                 }
             }
         }
@@ -374,17 +462,20 @@ static int run_one(long arm_at)
 
 static void usage(void)
 {
-    printf("usage: LD_PRELOAD=<build>/libfailalloc.so %s [-v]\n", "oom-tests");
+    printf("usage: LD_PRELOAD=<build>/libfailalloc.so %s [-v] [--trace] [--arm N]\n",
+            "oom-tests");
 }
 
 int main(int argc, char **argv)
 {
     long single_arm = -1;
+    int trace_shim = 0;
     install_crash_handler();
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0) verbose = 1;
         else if (strcmp(argv[i], "--arm") == 0 && i + 1 < argc) { single_arm = atol(argv[++i]); }
+        else if (strcmp(argv[i], "--trace") == 0) { trace_shim = 1; }
         else if (strcmp(argv[i], "--help") == 0) { usage(); return 0; }
         else { usage(); return 2; }
     }
@@ -392,10 +483,13 @@ int main(int argc, char **argv)
     shim_arm = (void (*)(long))dlsym(RTLD_DEFAULT, "failalloc_arm");
     shim_disarm = (void (*)(void))dlsym(RTLD_DEFAULT, "failalloc_disarm");
     shim_count = (long (*)(void))dlsym(RTLD_DEFAULT, "failalloc_count");
+    shim_trace = (void (*)(int))dlsym(RTLD_DEFAULT, "failalloc_trace");
     if (shim_arm == NULL) {
         printf("SKIP: libfailalloc.so is not preloaded (LD_PRELOAD)\n");
         return 77;
     }
+
+    if (trace_shim && shim_trace != NULL) shim_trace(1);
 
     if (single_arm >= 0) {
         int rc = run_one(single_arm);

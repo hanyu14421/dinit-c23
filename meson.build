@@ -280,7 +280,8 @@ if get_option('tests')
   failalloc_lib = shared_library('failalloc', files('tests/unit/failalloc.c'),
     install : false)
   oom_exe = executable('oom-tests', test_base, files('tests/unit/oom-tests.c'),
-    include_directories : inc, dependencies : cap_dep, install : false)
+    include_directories : inc, dependencies : cap_dep, install : false,
+    link_args : ['-no-pie'])
   test('oom-tests', oom_exe, timeout : 300,
     env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
 

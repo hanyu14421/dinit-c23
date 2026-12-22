@@ -141,6 +141,17 @@ static void report_parse_error(file_pos_ref_t input_pos, const char *service_nam
     }
 }
 
+/* Report an allocation failure while applying one setting. This is the difference
+ * between "the daemon could not read this service" and "the daemon read it as if the
+ * line were not there": before this existed, every `goto cleanup` below simply
+ * dropped the setting, so a `depends-on` that could not be copied turned into a
+ * service that starts without its dependency -- no error, no log line, a silently
+ * different service. Failing the load is the only safe answer. */
+static void report_oom_in_description(file_pos_ref_t position, const char *service_name)
+{
+    report_parse_error(position, service_name, "out of memory");
+}
+
 /* Report a problem with a service description that is not tied to one line. Same
  * severity as report_parse_error, but the position is left empty so reporters print
  * `Service '<name>': <msg>` -- the shape upstream uses for description-level errors such
@@ -962,6 +973,38 @@ void file_input_stack_init(file_input_stack_t *s)
 {
     s->top = nullptr;
     ha_string_init(&s->line);
+    s->stopped_early = false;
+    s->stopped_for_memory = false;
+    s->stopped_errno = 0;
+}
+
+/* Record why a frame stopped: allocation failure in the line buffer, or a read error.
+ * The first cause wins; the frame is about to be freed, so nothing else can report it. */
+static void file_input_note_stop(file_input_stack_t *s, const dio_istream_t *stream)
+{
+    if (s->stopped_early) return;
+    s->stopped_early = true;
+    if (stream->string_failed) {
+        s->stopped_for_memory = true;
+    }
+    else {
+        s->stopped_errno = stream->io_error != 0 ? stream->io_error : EIO;
+    }
+}
+
+bool file_input_stack_stopped_early(const file_input_stack_t *s)
+{
+    return s->stopped_early;
+}
+
+bool file_input_stack_stopped_for_memory(const file_input_stack_t *s)
+{
+    return s->stopped_for_memory;
+}
+
+int file_input_stack_stopped_errno(const file_input_stack_t *s)
+{
+    return s->stopped_errno;
 }
 
 bool file_input_stack_push(file_input_stack_t *s, const char *file_name,
@@ -1005,6 +1048,11 @@ bool file_input_stack_getline(file_input_stack_t *s, ha_string_t *rline)
         if (dio_istream_get_line(&f->stream, rline, '\n')) {
             f->line_num++;
             return true;
+        }
+        /* End of this file, or it stopped being readable: get_line() cannot tell the
+         * caller which, so look at the stream before the frame is closed. */
+        if (f->stream.string_failed || f->stream.io_error != 0) {
+            file_input_note_stop(s, &f->stream);
         }
         s->top = f->next;
         dio_istream_close(&f->stream);
@@ -1195,7 +1243,16 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                         dio_istream_t stream;
                         dio_istream_init(&stream);
                         if (dio_istream_init_fd(&stream, fds.file_fd)) {
-                            file_input_stack_push(service_input, include_name, &stream, fds.parent_fd);
+                            if (!file_input_stack_push(service_input, include_name, &stream,
+                                    fds.parent_fd)) {
+                                /* The include cannot be read: half a description is not a
+                                 * description, so fail the load instead of continuing as if
+                                 * the directive were not there. */
+                                dio_istream_close(&stream);
+                                if (fds.parent_fd >= 0) bp_close(fds.parent_fd);
+                                report_parse_error(input_pos, name,
+                                        "%s: out of memory reading include file", include_name);
+                            }
                         }
                         else {
                             bp_close(fds.file_fd);
@@ -1264,6 +1321,20 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
         process_line_func(process_line_ctx, c_line, fpr, setting, setting_op, i, end);
         free(setting);
         ha_string_clear(&line);
+    }
+
+    /* A description that stopped being readable half way through is not a description:
+     * accepting the settings read so far is exactly how a service ends up without the
+     * dependencies its author wrote down. getline() cannot distinguish this from EOF, so
+     * the stack records it and the load fails here. */
+    if (file_input_stack_stopped_early(service_input)) {
+        if (file_input_stack_stopped_for_memory(service_input)) {
+            report_service_error(name, "out of memory reading service description");
+        }
+        else {
+            report_service_error(name, "cannot read service description: %s",
+                    strerror(file_input_stack_stopped_errno(service_input)));
+        }
     }
 
     current_service_name = saved_service_name;
@@ -2056,6 +2127,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             unsigned offset = (unsigned)ha_string_length(&s->command) + 1;
             if (!ha_string_append_char(&s->command, ' ')
                     || !ha_string_append_cstr(&s->command, ha_string_cstr(&val))) {
+                report_oom_in_description(position, service_name);
                 goto cleanup;
             }
             part_positions_append_shifted(&s->command_offsets, parts, offset);
@@ -2078,6 +2150,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             unsigned offset = (unsigned)ha_string_length(&s->stop_command) + 1;
             if (!ha_string_append_char(&s->stop_command, ' ')
                     || !ha_string_append_cstr(&s->stop_command, ha_string_cstr(&val))) {
+                report_oom_in_description(position, service_name);
                 goto cleanup;
             }
             part_positions_append_shifted(&s->stop_command_offsets, parts, offset);
@@ -2181,61 +2254,109 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
          * whitespace: a list written on one line is a single (invalid) name.
          * The name has already been validated against the table's SV_DEP_NAME. */
         char *dn = strdup(ha_string_cstr(&val));
-        if (dn == nullptr) goto cleanup;
-        if (!daemon_settings_add_dep(s, dn, DT_REGULAR)) goto cleanup;
+        if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_REGULAR)) {
+            free(dn);
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_DEPENDS_MS: {
         /* One dependency per setting. Upstream does not split the value on
          * whitespace: a list written on one line is a single (invalid) name.
          * The name has already been validated against the table's SV_DEP_NAME. */
         char *dn = strdup(ha_string_cstr(&val));
-        if (dn == nullptr) goto cleanup;
-        if (!daemon_settings_add_dep(s, dn, DT_MILESTONE)) goto cleanup;
+        if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_MILESTONE)) {
+            free(dn);
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_WAITS_FOR: {
         /* One dependency per setting. Upstream does not split the value on
          * whitespace: a list written on one line is a single (invalid) name.
          * The name has already been validated against the table's SV_DEP_NAME. */
         char *dn = strdup(ha_string_cstr(&val));
-        if (dn == nullptr) goto cleanup;
-        if (!daemon_settings_add_dep(s, dn, DT_WAITS_FOR)) goto cleanup;
+        if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_WAITS_FOR)) {
+            free(dn);
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_WAITS_FOR_D: {
         free(s->waits_for_d);
         s->waits_for_d = strdup(ha_string_cstr(&val));
+        if (s->waits_for_d == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_DEPENDS_ON_D: {
         free(s->depends_on_d);
         s->depends_on_d = strdup(ha_string_cstr(&val));
+        if (s->depends_on_d == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_DEPENDS_MS_D: {
         free(s->depends_ms_d);
         s->depends_ms_d = strdup(ha_string_cstr(&val));
+        if (s->depends_ms_d == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_BEFORE: {
         /* Same rule as the dependency settings: the whole value is one name. */
         char *dn = strdup(ha_string_cstr(&val));
+        if (dn == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
         char **slot = (char **)dvec_push_back(&s->before_svcs);
-        if (slot == nullptr) { free(dn); goto cleanup; }
+        if (slot == nullptr) {
+            /* Reserve the slot after the copy: growing first would leave a NULL entry
+             * behind in a vector the load is about to abandon anyway, but the order
+             * keeps the failure path free of half-written state. */
+            free(dn);
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
         *slot = dn;
     } break;
     case SETTING_AFTER: {
         /* Same rule as the dependency settings: the whole value is one name. */
         char *dn = strdup(ha_string_cstr(&val));
+        if (dn == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
         char **slot = (char **)dvec_push_back(&s->after_svcs);
-        if (slot == nullptr) { free(dn); goto cleanup; }
+        if (slot == nullptr) {
+            /* Reserve the slot after the copy: growing first would leave a NULL entry
+             * behind in a vector the load is about to abandon anyway, but the order
+             * keeps the failure path free of half-written state. */
+            free(dn);
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
         *slot = dn;
     } break;
     case SETTING_PREPARED_BY: {
         char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_PREPARED_BY)) {
             free(dn);
+            report_oom_in_description(position, service_name);
             goto cleanup;
         }
     } break;
     case SETTING_CHAIN_TO: {
         free(s->chain_to_name);
         s->chain_to_name = strdup(ha_string_cstr(&val));
+        if (s->chain_to_name == nullptr) {
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
     } break;
     case SETTING_CONSUMER_OF: {
         const char *v = ha_string_cstr(&val);
@@ -2245,6 +2366,10 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         else {
             free(s->consumer_of_name);
             s->consumer_of_name = strdup(v);
+            if (s->consumer_of_name == nullptr) {
+                report_oom_in_description(position, service_name);
+                goto cleanup;
+            }
         }
     } break;
     case SETTING_LOG_TYPE: {
@@ -2253,6 +2378,11 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     case SETTING_LOGFILE: {
         free(s->logfile);
         s->logfile = strdup(ha_string_cstr(&val));
+        if (s->logfile == nullptr) {
+            /* The next line dereferences it; a failed copy used to be a NULL deref. */
+            report_oom_in_description(position, service_name);
+            goto cleanup;
+        }
         /* Upstream: naming a log file implicitly selects file logging unless log-type gave
          * an explicit mode. */
         if (s->logfile[0] != '\0' && s->log_type == LT_NONE) s->log_type = LT_LOGFILE;
@@ -3732,7 +3862,20 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * '@include' paths are resolved against the service directory rather than
      * the daemon's working directory. */
     int svc_dir_fd = open_parent_dir_fd(full_path);
-    file_input_stack_push(&input_stack, full_path, &stream, svc_dir_fd);
+    if (!file_input_stack_push(&input_stack, full_path, &stream, svc_dir_fd)) {
+        /* Nothing could be read: without this check the loader went on with an empty
+         * description and produced a service with no settings at all -- no dependency,
+         * no command, no error. */
+        dio_istream_close(&stream);
+        if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
+        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory reading description", name);
+        load_description_errors++;
+        load_error_was_dep = true;
+        if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+        daemon_settings_free(&settings);
+        free(argval);
+        return nullptr;
+    }
 
     settings.argval = argval;
     settings.env_file_dir_fd = (svc_dir_fd >= 0) ? dup(svc_dir_fd) : -1;
@@ -3753,14 +3896,32 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     dio_istream_t stream2;
     dio_istream_init(&stream2);
     int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-    if (fd2 >= 0 && dio_istream_init_fd(&stream2, fd2)) {
+    /* Skipping the real pass is not a harmless degradation: everything the pre-pass
+     * deliberately ignores (every setting except env-file and load-options) would never
+     * be applied, and the service would be loaded with no dependencies, no command and
+     * no error whatsoever. A second read that cannot be set up fails the load. */
+    if (fd2 < 0) {
+        report_service_error(name, "cannot read service description: %s", strerror(errno));
+    }
+    else if (!dio_istream_init_fd(&stream2, fd2)) {
+        bp_close(fd2);
+        report_service_error(name, "out of memory reading service description");
+    }
+    else {
         file_input_stack_t input_stack2;
         file_input_stack_init(&input_stack2);
         int svc_dir_fd2 = open_parent_dir_fd(full_path);
-        file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2);
-
-        process_service_file(name, &input_stack2, process_service_line, &settings, argval,
-                resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
+        if (!file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2)) {
+            /* The real pass must read the whole file too; an empty second pass would
+             * silently undo the pre-pass and load a service with no settings. */
+            dio_istream_close(&stream2);
+            if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
+            report_service_error(name, "out of memory reading service description");
+        }
+        else {
+            process_service_file(name, &input_stack2, process_service_line, &settings, argval,
+                    resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
+        }
 
         file_input_stack_destroy(&input_stack2);
     }

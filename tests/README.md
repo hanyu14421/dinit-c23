@@ -113,8 +113,8 @@ meson compile -C meson-glibc cptests && ./meson-glibc/cptests
 
 ```bash
 meson test -C meson-glibc oom-tests
-LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests -v   # 手动跑，看每一步
-LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279
+LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests -v      # 每一步
+LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279 --trace
 ```
 
 `tests/unit/failalloc.c` 编成 `libfailalloc.so`，用 `LD_PRELOAD` 只作用于测试进程，导出
@@ -122,11 +122,16 @@ LD_PRELOAD=$PWD/meson-glibc/libfailalloc.so ./meson-glibc/oom-tests --arm 279
 分配器恢复正常，同一个场景里既能看"操作失败得干净"，也能看"失败之后对象图还能用"。
 `oom-tests` 先跑一遍无注入基线（顺便数出整个序列的分配次数，当前 503），再对每个分配点各起一个子进程
 逐一注入，场景是加载 → 重载被消费的服务 → 卸载生产者（生成 placeholder）→ 重新加载 → 动态增删依赖；
-每个子进程结束时检查记录非 NULL、记录有名字、每条依赖的 `from`/`to` 反向指针与持有者一致。
+每个子进程结束时检查：记录非 NULL、记录有名字、每个依赖的 `from`/`to` 与持有者一致、
+**消费者链接双向一致**（`b` 消费 `a` 当且仅当 `a` 的 `log_consumer` 是 `b`）。
 崩溃由 `SIGSEGV` 处理器打栈后重抛，父进程报 `died from signal`。
 
-`known-inconsistent` 行是已知未修缺陷（目前 29 个，全部是同一处：重载失败时消费者链接的单向残留），
-`KNOWN_INCONSISTENT_MAX` 是它的上限，只能下调；新增的不一致点会让测试变红。
+`--trace` 让注入器在失败点打印调用栈。输出只用 `write(2)` 和手写的十六进制格式化——任何 stdio 调用
+都会分配内存，把"第 n 次分配"错位到别的调用点，那就等于换了个测试。`oom-tests` 用 `-no-pie` 链接，
+所以打印出来的是可以直接喂给 `addr2line -f -e oom-tests <地址>` 的绝对地址。
+
+`known-inconsistent` 是允许存在的已知不一致点数量，现在是 **0**，只能下调不能上调：新增的不一致会
+立刻让测试变红，而不是悄悄进一份"已知问题"名单。
 
 ## 控制台输出对比
 

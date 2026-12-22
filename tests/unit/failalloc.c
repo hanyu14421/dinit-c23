@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 extern void *__libc_malloc(size_t);
 extern void *__libc_calloc(size_t, size_t);
@@ -42,6 +43,12 @@ static char *(*real_strdup)(const char *);
 /* state: armed means "count allocations, fail the one at fail_at" */
 static long fail_at;
 static long count;
+static int trace_on;
+
+void failalloc_trace(int on)
+{
+    trace_on = on;
+}
 
 __attribute__((constructor))
 static void failalloc_init(void)
@@ -59,11 +66,29 @@ static int fail_this(void)
     if (fail_at <= 0) return 0;
     if (count == fail_at) {
         fail_at = 0; /* one shot: the recovery path gets a working allocator */
-        if (getenv("FAILALLOC_TRACE") != NULL && real_malloc != NULL) {
+        if (trace_on && real_malloc != NULL) {
+            /* Report the failure with write(2) and a hand-rolled hex formatter: every
+             * stdio call allocates, which would shift the very allocation count that
+             * names the injection point and make "arm 400 failed at X" a lie. */
             void *bt[32];
             int n = backtrace(bt, 32);
-            fprintf(stderr, "failalloc: failing allocation #%ld\n", count);
-            backtrace_symbols_fd(bt, n, 2);
+            char buf[24];
+            ssize_t w = write(2, "failalloc: failed\n", 19);
+            (void)w;
+            for (int i = 1; i < n; i++) {
+                uintptr_t v = (uintptr_t)bt[i];
+                int k = 0;
+                buf[k++] = '#'; buf[k++] = '0' + (char)(i % 10); buf[k++] = ' ';
+                buf[k++] = '0'; buf[k++] = 'x';
+                int shift = (int)(sizeof(uintptr_t) * 8) - 4;
+                for (; shift >= 0; shift -= 4) {
+                    unsigned d = (unsigned)((v >> shift) & 0xf);
+                    buf[k++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+                }
+                buf[k++] = '\n';
+                w = write(2, buf, (size_t)k);
+                (void)w;
+            }
         }
         return 1;
     }

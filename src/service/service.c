@@ -2008,12 +2008,22 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
             ok = ensure_dep_capacity(&placeholder->base,
                     placeholder->base.depends_on_count + n_before);
         }
-        if (ok && n_before > 0) {
-            new_deps = (service_dep_t **)calloc(n_before, sizeof(service_dep_t *));
-            ok = new_deps != nullptr;
-            for (size_t k = 0; ok && k < n_before; k++) {
-                new_deps[k] = (service_dep_t *)malloc(sizeof(service_dep_t));
-                ok = new_deps[k] != nullptr;
+        if (ok) {
+            /* Always allocate something, even when n_before == 0: new_deps is then read by
+             * the DT_BEFORE loop below, and `calloc(0, ...)` may return NULL, which would
+             * turn "no DT_BEFORE dependencies" into a null-pointer path that is only
+             * provable from the counts. One spare slot costs 8 bytes and removes the
+             * distinction entirely. */
+            size_t alloc_n = (n_before > 0) ? n_before : 1;
+            new_deps = (service_dep_t **)calloc(alloc_n, sizeof(service_dep_t *));
+            if (new_deps == nullptr) {
+                ok = false;
+            }
+            else {
+                for (size_t k = 0; ok && k < n_before; k++) {
+                    new_deps[k] = (service_dep_t *)malloc(sizeof(service_dep_t));
+                    ok = new_deps[k] != nullptr;
+                }
             }
         }
 
@@ -2063,9 +2073,9 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
     }
 
     /* Move BEFORE dependencies to the placeholder, consuming the pre-allocated copies. */
-    /* new_deps is only allocated when n_before > 0, and the loop below runs at most once per
-     * DT_BEFORE dependency (each of which produced exactly one copy). */
-    assert(n_before == 0 || new_deps != nullptr);
+    /* new_deps is never null once the block above succeeded, and this loop runs at most once
+     * per DT_BEFORE dependency (each of which produced exactly one copy), so next_new_dep
+     * cannot reach n_before. */
     size_t next_new_dep = 0;
     for (size_t i = 0; i < svc->depends_on_count; ) {
         service_dep_t *dep = svc->depends_on[i];

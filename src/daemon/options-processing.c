@@ -112,8 +112,13 @@ void service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
                     memcpy(service_dir_w, user_home, user_home_len);
                     memcpy(service_dir_w + user_home_len, suffix, dinit_d_len);
                     service_dir_w[full_len - 1] = '\0';
-                    service_dir_pathlist_add(&opt->service_dir_paths, service_dir_w, true);
-                    home_service_dir_set = true;
+                    /* Same as above: a failed add does not take over the string. */
+                    if (service_dir_pathlist_add(&opt->service_dir_paths, service_dir_w, true)) {
+                        home_service_dir_set = true;
+                    }
+                    else {
+                        free(service_dir_w);
+                    }
                 }
             }
         }

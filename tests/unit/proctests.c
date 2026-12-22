@@ -2427,7 +2427,9 @@ static void case_bgproc_smooth_recove4(void)
 
     /* Start again. */
     start(&sset, &p.base);
-    daemon_instance = supply_pid_contents("/run/daemon.pid");
+    /* The pid file is read for its side effect on the fake pid sequence; this case does not
+     * observe the new value. */
+    (void) supply_pid_contents("/run/daemon.pid");
     STATE(&p.base.base.base, SS_STARTING);
     exec_succeeded(&p.base);
     handle_exit(&p.base, 0);
@@ -3993,7 +3995,8 @@ static void case_baseproc_wrappers(void)
         int fd = bp_open_mode(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
                 S_IRUSR | S_IWUSR);
         CHECK(fd >= 0);
-        struct stat st;
+        /* Zeroed so that a failed fstat cannot leave a garbage mode to be compared. */
+        struct stat st = { 0 };
         CHECK(fd >= 0 && fstat(fd, &st) == 0);
         CHECK((st.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO)) == (S_IRUSR | S_IWUSR));
         CHECK((bp_fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
@@ -4008,7 +4011,7 @@ static void case_baseproc_wrappers(void)
         int fd2 = bp_openat_mode(dfd, base, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
                 S_IRUSR | S_IWUSR | S_IRGRP);
         CHECK(fd2 >= 0);
-        struct stat st2;
+        struct stat st2 = { 0 };
         CHECK(fd2 >= 0 && fstat(fd2, &st2) == 0);
         CHECK((st2.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO))
             == (S_IRUSR | S_IWUSR | S_IRGRP));

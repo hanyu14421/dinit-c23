@@ -2451,6 +2451,49 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
       22 过 1 skip；`oom-tests` 763 + 176 + 103；`env-oom-tests` 224/375；`bstrict` 15/15；
       `banalyzer` 增量构建只剩已知 2 条。
 
+179. **按第 178 轮的修复重跑 `scan-build`：`49 → 29 bugs`，但剩下的不是"残余噪声"，而是
+    3 处我上一轮看漏的、和 1 处我上一轮"修了等于没修"的**。第 34 轮。
+    - **看漏 1 处（同一模式，第二份拷贝）**：`options-processing.c` 里 `service_dir_pathlist_add()`
+      被调用**两次**，一次拼 `XDG_CONFIG_HOME/dinit.d`、一次拼 `$HOME/.config/dinit.d`。第 178 条
+      只改了前者（`87` 行那次），后者（`116` 行）原样留着：忽略返回值 + `home_service_dir_set
+      = true`。clang 报的 `Potential leak of memory pointed to by 'service_dir_w'` 就在 116 行。
+      教训很直白 —— 同一模式的调用点必须**用 grep 找全**，不能按截图上的行号改。
+    - **"修了等于没修" 1 处**：`service.c` 的 `new_deps`。第 178 条加的是
+
+      ```c
+      assert(n_before == 0 || new_deps != nullptr);
+      ```
+
+      这条断言**逻辑上是对的，对分析器一点用都没有**：`n_before == 0` 时它直接成立，恰好放行了
+      clang 真正在追的那条路径（`n_before == 0` 且 `depends_on` 里存在 `DT_BEFORE` 依赖 ——
+      从计数上看不可能，但 clang 不知道，它只看到 `calloc(n_before, ...)` 在 `n_before == 0`
+      时可能返回 NULL）。断言只能描述"我能证明的不变量"，不能让分析器接受一个它证不出来的
+      不变量。
+
+      改成**结构上消除 NULL**：
+
+      ```c
+      size_t alloc_n = (n_before > 0) ? n_before : 1;
+      new_deps = calloc(alloc_n, sizeof(service_dep_t *));
+      ```
+
+      空数组也拿到一个合法指针，`n_before == 0` 不再是"可能为 NULL"的一条路。代价是一次 8 字节
+      分配 —— `oom-tests` 的注入点因此从 763 变成 764，新增的那一个正好是这条空依赖路径，且
+      通过。这和 178 条里 `dvec_reserve()` 拒绝 `elem_size == 0` 是同一个教训：**不要依赖
+      `calloc(0)` / `realloc(p, 0)` 的返回值语义**。
+    - **新发现 3 处（`proctests` 自己的缺陷，之前两轮都没扫到）**：
+      - `2430`：`daemon_instance = supply_pid_contents(...)` 存了不读。但它**不能直接删** ——
+        `supply_pid_contents()` 会推进 `next_fake_pid`，删了调用之后所有 pid 断言都会错位。
+        改成 `(void) supply_pid_contents(...)`：保留副作用，去掉存储。
+      - `3998` / `4013`：`struct stat st;` 未初始化，`CHECK(fd >= 0 && fstat(fd, &st) == 0)`
+        短路时 `fstat` 根本没执行，下一行却拿 `st.st_mode` 去比 —— 正是"fd 打不开"这个最需要
+        诊断的时刻读到垃圾。改成 `struct stat st = { 0 };`，并把"fd 打不开"留给 mode 比较去失败。
+    - **本轮 29 bugs 的去重账**：`options-processing.c:116`（1 类）、`service.c:2075/2076`
+      （1 类 2 行）、`dinit-env.c:144`（1 类，已在基线）、`proctests.c:2430`、`proctests.c:3998
+      /4013`。前四类全部改代码修掉，一条都没进基线。
+    - 数字：`proctests` 1217、`cptests` 1224 不变；`b1` 22 过 1 skip；`oom-tests` **764** + 176
+      + 103；`env-oom-tests` 224/375；`bstrict` 15/15 零 warning；`banalyzer` 增量零新增。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2565,7 +2608,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 33 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 34 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /

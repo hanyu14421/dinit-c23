@@ -499,7 +499,14 @@ static int check_load_reply(int socknum, cpbuffer_t *rbuffer, dinit_handle_t *ha
         const unsigned pktlen = 2 + (unsigned)sizeof(*handle_p) + 1;
         fill_buffer_to(rbuffer, socknum, pktlen);
         if (state_p != nullptr) {
-            cpbuffer_extract(rbuffer, state_p, 1, 1);
+            /* The wire carries the state in a single byte, but service_state_t is an enum
+             * (4 bytes here). Extracting straight into *state_p sets only the low byte and
+             * leaves the remaining bytes holding whatever was on the stack, so the result is
+             * neither SS_STARTED nor SS_STOPPED and -i silently drops the service. Go through
+             * a byte, as upstream does (it casts a char rvalue). */
+            unsigned char state_byte = 0;
+            cpbuffer_extract(rbuffer, &state_byte, 1, 1);
+            *state_p = (service_state_t)state_byte;
         }
         cpbuffer_extract(rbuffer, handle_p, 2, sizeof(*handle_p));
         cpbuffer_consume(rbuffer, pktlen);

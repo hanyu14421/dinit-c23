@@ -22,14 +22,28 @@ extern "C" {
 
 /* dinit_timeval_t and dinit_event_loop are defined in dinit.h. */
 
+/* The one place a `struct timespec` becomes a dinit_timeval_t.
+ *
+ * `sec` is int64_t, so the seconds value goes across unchanged: narrowing it to int32 -- which
+ * one of the two hand-written copies of this conversion used to do -- wraps once
+ * CLOCK_MONOTONIC passes INT32_MAX seconds (about 68 years of uptime), and every deadline
+ * derived from the result lands in the past. `nsec` is int32_t, and timespec guarantees
+ * 0 <= tv_nsec < 1e9, so that narrowing is real and safe.
+ *
+ * Written once, inline, because the previous duplication is what let the two paths disagree:
+ * the timer queue compared against a full-width value while the clock handed out a truncated
+ * one. */
+static inline void dinit_timeval_from_timespec(dinit_timeval_t *tv, const struct timespec *ts)
+{
+    tv->sec = (int64_t)ts->tv_sec;
+    tv->nsec = (int32_t)ts->tv_nsec;
+}
+
 static inline void dinit_timeval_now_clock(clockid_t clock, dinit_timeval_t *tv)
 {
     struct timespec ts;
     clock_gettime(clock, &ts);
-    /* dinit_timeval_t keeps int32 seconds/nanoseconds; the truncation is inherent to that type
-     * (and to the 2038 limit it inherits), so it is stated here rather than left implicit. */
-    tv->sec = (int32_t)ts.tv_sec;
-    tv->nsec = (int32_t)ts.tv_nsec;
+    dinit_timeval_from_timespec(tv, &ts);
 }
 
 static inline void dinit_timeval_now(dinit_timeval_t *tv)

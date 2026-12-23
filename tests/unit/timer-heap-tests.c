@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <time.h>
 
 #include "core/event-loop.h"
@@ -133,6 +134,29 @@ int main(void)
         CHECK(fired_at[i] >= deadlines[i] - 1,
                 "timer %d fired at %ld ms, before its %ld ms deadline",
                 i, fired_at[i], deadlines[i]);
+    }
+
+    /* GitHub issue #6: dinit_timeval_t.sec is int64_t, so a monotonic reading past INT32_MAX
+     * seconds must keep its value. The truncated conversion wrapped there (after ~68 years of
+     * uptime) and handed every deadline derived from it a time in the past. */
+    {
+        struct timespec wide;
+        wide.tv_sec = (time_t)((int64_t)INT32_MAX + 12345);
+        wide.tv_nsec = 999999999;
+
+        dinit_timeval_t tv;
+        dinit_timeval_from_timespec(&tv, &wide);
+        CHECK(tv.sec == (int64_t)((int64_t)INT32_MAX + 12345),
+                "wide seconds preserved (%lld)", (long long)tv.sec);
+        CHECK(tv.nsec == 999999999, "nanoseconds preserved (%ld)", (long)tv.nsec);
+
+        /* The clock path must hand out the same width, not narrow again on the way. */
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        dinit_timeval_now(&tv);
+        CHECK(tv.sec == (int64_t)now_ts.tv_sec || tv.sec == (int64_t)now_ts.tv_sec + 1,
+                "CLOCK_MONOTONIC seconds carried across at full width (%lld vs %lld)",
+                (long long)tv.sec, (long long)now_ts.tv_sec);
     }
 
     printf("%d checks, %d failures\n", checks, failures);

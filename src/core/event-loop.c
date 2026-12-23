@@ -130,12 +130,6 @@ __attribute__((unused)) static void timeval_to_timespec(const dinit_timeval_t *t
     ts->tv_nsec = tv->nsec;
 }
 
-static void dinit_timeval_from_timespec(dinit_timeval_t *tv, const struct timespec *ts)
-{
-    tv->sec = ts->tv_sec;
-    tv->nsec = (int32_t)ts->tv_nsec;
-}
-
 /* ---------- epoll event tagging ---------- */
 
 /* epoll hands back one 64-bit data word per event. Keep the descriptor and the watcher id

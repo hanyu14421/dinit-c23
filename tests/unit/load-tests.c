@@ -1531,6 +1531,118 @@ static void case_rlimit_bounds(void)
     }
 }
 
+/* GitHub issue #9: -9223372036854775808 must come out as LLONG_MIN through a defined conversion,
+ * and one below it must be rejected. Driven directly rather than through a description file,
+ * because no setting spans the whole long long range, so no service file can reach the boundary. */
+static void case_snum_minimum(void)
+{
+    current_case = "snum-minimum";
+    file_pos_ref_t pos = { .line_num = 1, .file_name = "test", .resolve_dir_fd = -1 };
+
+    load_reset_report_state();
+    last_error_line = 0;
+    last_error_msg[0] = '\0';
+    load_set_report_hook(capture_report, NULL);
+
+    long long v = parse_snum_param(pos, "-9223372036854775808", "svc", LLONG_MIN, LLONG_MAX);
+    CHECK(v == LLONG_MIN);
+    CHECK(last_error_line == 0);
+
+    v = parse_snum_param(pos, "9223372036854775807", "svc", LLONG_MIN, LLONG_MAX);
+    CHECK(v == LLONG_MAX);
+
+    /* The ordinary negative path must not be collateral damage of recognising the minimum. */
+    v = parse_snum_param(pos, " -20 ", "svc", -20, 19);
+    CHECK(v == -20);
+
+    v = parse_snum_param(pos, "-9223372036854775809", "svc", LLONG_MIN, LLONG_MAX);
+    CHECK(last_error_line != 0);
+    CHECK(strstr(last_error_msg, "outside allowed range") != NULL);
+
+    load_set_report_hook(NULL, NULL);
+}
+
+/* GitHub issue #7: the digit loop bounds the value by long long, but the destination is time_t, so
+ * the boundary that has to hold is "the value survives the conversion into tv_sec" -- and the
+ * digit past the loop bound is still refused. */
+static void case_timespec_seconds_range(void)
+{
+    current_case = "timespec-seconds-range";
+    file_pos_ref_t pos = { .line_num = 1, .file_name = "test", .resolve_dir_fd = -1 };
+    struct timespec ts;
+
+    load_reset_report_state();
+    last_error_line = 0;
+    last_error_msg[0] = '\0';
+    load_set_report_hook(capture_report, NULL);
+
+    memset(&ts, 0, sizeof ts);
+    parse_timespec(pos, "922337203685477579", "svc", "stop-timeout", &ts);
+    if (sizeof(time_t) >= 8) {
+        CHECK(last_error_line == 0);
+        CHECK((long long)ts.tv_sec == 922337203685477579LL);
+    }
+
+    memset(&ts, 0, sizeof ts);
+    parse_timespec(pos, "12.345", "svc", "stop-timeout", &ts);
+    CHECK((long long)ts.tv_sec == 12 && (long)ts.tv_nsec == 345000000);
+
+    last_error_line = 0;
+    last_error_msg[0] = '\0';
+    memset(&ts, 0, sizeof ts);
+    parse_timespec(pos, "9223372036854775800", "svc", "stop-timeout", &ts);
+    CHECK(last_error_line == 1);
+    CHECK(strstr(last_error_msg, "too-large value") != NULL);
+
+    load_set_report_hook(NULL, NULL);
+}
+
+/* GitHub issue #8: the numeric form has to be checked against what rlim_t can represent, not
+ * against RLIM_INFINITY alone. The sentinel and the value one below it are both accepted; the
+ * first value past the type's maximum is refused. */
+static void case_rlimit_type_max(void)
+{
+    current_case = "rlimit-type-max";
+
+    load_reset_report_state();
+    last_error_line = 0;
+    last_error_msg[0] = '\0';
+    load_set_report_hook(capture_report, NULL);
+
+    write_service("rl2",
+            "type = process\n"
+            "command = /bin/sleep 1\n"
+            "rlimit-nofile = 18446744073709551614:18446744073709551615\n");
+
+    base_process_service_t *bps = load_proc("rl2");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(last_error_line == 0);
+        service_rlimits_t *rl = NULL;
+        for (size_t i = 0; i < (size_t)bps->rlimits.count; i++) {
+            service_rlimits_t *cand = (service_rlimits_t *)dvec_get(&bps->rlimits, i);
+            if (cand->resource_id == RLIMIT_NOFILE) rl = cand;
+        }
+        CHECK(rl != NULL);
+        if (rl != NULL) {
+            CHECK(rl->limits.rlim_cur == (rlim_t)18446744073709551614ULL);
+            CHECK(rl->limits.rlim_max == RLIM_INFINITY);
+        }
+    }
+
+    write_service("rl3",
+            "type = process\n"
+            "command = /bin/sleep 1\n"
+            "rlimit-nofile = 18446744073709551616:18446744073709551616\n");
+
+    last_error_line = 0;
+    last_error_msg[0] = '\0';
+    (void)load("rl3");
+    CHECK(last_error_line != 0);
+
+    load_set_report_hook(NULL, NULL);
+}
+
 /* Ported from loadtests.cc test_subst_errs: a value that is a lone "$" is a substitution
  * error and the reported setting name must be the interned "env-file" spelling. */
 static void case_subst_error(void)
@@ -1851,6 +1963,9 @@ int main(void)
     case_continuation_err();
     case_continuation_backslash();
     case_rlimit_bounds();
+    case_snum_minimum();
+    case_timespec_seconds_range();
+    case_rlimit_type_max();
     case_subst_error();
     case_path_env_subst();
     case_dir_env_subst();

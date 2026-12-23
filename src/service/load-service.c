@@ -792,6 +792,24 @@ int parse_perms(file_pos_ref_t input_pos, const char *paramval, const char *serv
     return (int)v;
 }
 
+/* The largest value `struct timespec.tv_sec` can hold, as a long long.
+ *
+ * Computed from the type, never by converting a value that might not fit: a 64-bit (or wider)
+ * time_t cannot exceed LLONG_MAX here because the parser's accumulator is a long long, and a
+ * narrower signed one is 2^(bits-1) - 1. */
+static long long timespec_sec_max(void)
+{
+    if ((time_t)-1 > (time_t)0) {
+        /* Unsigned time_t: its maximum is at or above LLONG_MAX, which the accumulator cannot pass. */
+        return LLONG_MAX;
+    }
+    if (sizeof(time_t) >= sizeof(long long)) {
+        return LLONG_MAX;
+    }
+    unsigned bits = (unsigned)sizeof(time_t) * 8u;
+    return (long long)(((unsigned long long)1 << (bits - 1u)) - 1u);
+}
+
 void parse_timespec(file_pos_ref_t input_pos, const char *paramval, const char *servicename,
         const char *paramname, struct timespec *ts)
 {
@@ -843,6 +861,18 @@ void parse_timespec(file_pos_ref_t input_pos, const char *paramval, const char *
         }
     }
 
+    /* The digit loop above is bounded by the width of long long, but the destination is
+     * `struct timespec.tv_sec`, whose type is time_t: on an ABI with 32-bit time_t a value that
+     * passes the loop is still unrepresentable here, and the conversion would silently wrap the
+     * configured timeout. So the accepted range is the destination's range -- what upstream
+     * derives with decltype(ts.tv_sec) -- and it is compared before any conversion, because
+     * converting an out-of-range value to time_t is exactly the implementation-defined step this
+     * port refuses to depend on (see the LLONG_MIN handling in parse_snum_param). */
+    if (isec > timespec_sec_max()) {
+        report_parse_error(input_pos, servicename, "too-large value for %s", paramname);
+        return;
+    }
+
     ts->tv_sec = (time_t)isec;
     ts->tv_nsec = insec;
 }
@@ -883,14 +913,18 @@ long long parse_snum_param(file_pos_ref_t input_pos, const char *param, const ch
     }
     long long v;
     if (neg) {
-        /* (long long)uv is implementation-defined once uv exceeds LLONG_MAX; do the
-         * negation in unsigned space so "-9223372036854775808" still comes out right. */
-        if (uv > (unsigned long long)LLONG_MAX + 1) {
+        /* -LLONG_MIN has no signed representation, so the magnitude is compared and assigned in
+         * unsigned terms and the minimum is recognised explicitly. Computing `(long long)(0 - uv)`
+         * -- the earlier form -- converts an out-of-range unsigned value to signed, which C leaves
+         * implementation-defined; it happens to give LLONG_MIN on two's-complement targets, and
+         * "happens to" is not a contract this port keeps. */
+        const unsigned long long min_magnitude = (unsigned long long)LLONG_MAX + 1;
+        if (uv > min_magnitude) {
             report_parse_error(input_pos, service_name,
                     "specified value contains invalid numeric characters or is outside allowed range.");
             return 0;
         }
-        v = (long long)(0 - uv);
+        v = (uv == min_magnitude) ? LLONG_MIN : -(long long)uv;
     }
     else {
         if (uv > (unsigned long long)LLONG_MAX) {
@@ -924,6 +958,26 @@ service_rlimits_t *find_rlimits(dinit_vector_t *all_rlimits, int resource_id)
     return new_rl;
 }
 
+/* The largest value a numeric resource limit may name: the maximum representable rlim_t.
+ *
+ * Upstream compares against std::numeric_limits<rlim_t>::max(). Comparing against RLIM_INFINITY
+ * instead -- the earlier form -- conflates two different things: the sentinel that means
+ * "unlimited" and the type's upper bound. They are equal on the ABIs we build for, so nothing is
+ * observable here, but on an ABI where the sentinel sits below the maximum, the numeric form would
+ * reject values the unlimited form accepts. Derived from the type, not from the sentinel.
+ */
+static unsigned long long rlimit_max_value(void)
+{
+    if ((rlim_t)-1 > (rlim_t)0) {
+        /* Unsigned rlim_t (what Linux uses): (rlim_t)-1 is already the maximum. */
+        return (unsigned long long)(rlim_t)-1;
+    }
+    /* Signed rlim_t: maximum is 2^(bits-1) - 1. Computed in unsigned long long, whose width is at
+     * least that of rlim_t, so the shift itself is defined. */
+    unsigned long long bits = (unsigned long long)sizeof(rlim_t) * 8u;
+    return ((unsigned long long)1 << (bits - 1u)) - 1u;
+}
+
 void parse_rlimit(const char *line, file_pos_ref_t input_pos, const char *service_name,
         const char *param_name, service_rlimits_t *rlimit)
 {
@@ -946,7 +1000,7 @@ void parse_rlimit(const char *line, file_pos_ref_t input_pos, const char *servic
             char *nindex;
             errno = 0;
             unsigned long long limit = strtoull(index, &nindex, 0);
-            if (errno == ERANGE || limit > (unsigned long long)RLIM_INFINITY) {
+            if (errno == ERANGE || limit > rlimit_max_value()) {
                 report_parse_error(input_pos, service_name, "%s: too-large value.", param_name);
                 return;
             }
@@ -987,7 +1041,7 @@ void parse_rlimit(const char *line, file_pos_ref_t input_pos, const char *servic
         char *nindex;
         errno = 0;
         unsigned long long limit = strtoull(hard_start, &nindex, 0);
-        if (errno == ERANGE || limit > (unsigned long long)RLIM_INFINITY) {
+        if (errno == ERANGE || limit > rlimit_max_value()) {
             report_parse_error(input_pos, service_name, "%s: too-large value.", param_name);
             return;
         }

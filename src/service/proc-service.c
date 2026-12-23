@@ -48,6 +48,7 @@
 
 #include <daemon/dinit.h>
 #include <core/dinit-util.h>
+#include <core/event-loop.h>
 #include <core/dinit-log.h>
 #include <service/proc-service.h>
 
@@ -288,12 +289,6 @@ static void dinit_timeval_sub(const dinit_timeval_t *a, const dinit_timeval_t *b
         out->nsec += 1000000000;
         out->sec -= 1;
     }
-}
-
-static void dinit_timeval_from_timespec(dinit_timeval_t *tv, const struct timespec *ts)
-{
-    tv->sec = (int64_t)ts->tv_sec;
-    tv->nsec = (int32_t)ts->tv_nsec;
 }
 
 static bool dinit_timeval_is_zero(const dinit_timeval_t *tv)

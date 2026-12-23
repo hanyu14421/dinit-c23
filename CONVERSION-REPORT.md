@@ -3817,3 +3817,77 @@ PID 1 在 `tests/pid1-out/<case>/{ref,new}.{out,norm,calls}`，dinit-check 在
 SKIP 消息与 Alpine 上一字不差。所以 160 这个数**不随 libc 变，只随硬限变**——x86_64 开发机硬限
 1048576 时才凑满 164。这一点值得记住：把 164 当成固定口径去比"谁少测了"，会读出一个
 根本不存在的问题。
+
+### 7.8 构建期默认值全量审计
+
+7.7 那条差异说明它不是孤例，而是一类：上游把一批行为值放在 `configure` → `mconfig-gen.cc`
+→ `mconfig.h` 这条编译期链上，移植时很容易被改写成源码里一个看着合理的字面量。所以把
+`build/tools/mconfig-gen.cc` 会生成的东西全部列出来，逐条核对。
+
+方法有三层，缺一层都不可靠：
+
+1. 读 `mconfig-gen.cc` 得到**清单**（14 项）；
+2. 读两侧**实际生成的配置头**（上游 `build/includes/mconfig.h`、移植侧 `build-oom/dinit-paths.h`），
+   比对的是最终生效值，而不是源码里看起来写了什么；
+3. 对每个宏追一遍**源码使用点**，确认没有第二处把默认值硬写回去。
+
+| 项 | 上游 | 移植侧（修前） | 结论 |
+|---|---|---|---|
+| `BINDIR` | `/usr/bin`（`PREFIX=/usr`） | `/usr/local/bin`（Meson 默认 prefix） | **不等价**，已把 `prefix=/usr` 设为项目默认 |
+| `SBINDIR` | `/usr/sbin` | `/usr/local/sbin` | 同上（dinit 按绝对路径 exec shutdown，这条会真的指错地方） |
+| `SYSCONTROLSOCKET` | `/run/dinitctl`（Linux）| `/run/dinitctl`，但写死在 `mconfig.h`，无配置入口 | 值等价、**入口缺失**，已补 `-Dsyscontrolsocket=` |
+| `SHUTDOWN_PREFIX` | 空 | 空，无入口 | 值等价、入口缺失，已补 |
+| `DEFAULT_AUTO_RESTART` | 编译期，默认 `ALWAYS` | 源码里写死 `ARM_NEVER` | **不等价**，见 7.7 |
+| `DEFAULT_START_TIMEOUT` | 60，可配 | 60，无入口 | 值等价、入口缺失，已补 |
+| `DEFAULT_STOP_TIMEOUT` | 10，可配 | 10，无入口 | 值等价、入口缺失，已补 |
+| `USE_UTMPX` | 未定义时由 `dinit-utmp.h` 决定：Linux/FreeBSD/DragonFly → 1，其它 → 0；Linux 上再按 `_PATH_UTMPX` / `_PATH_WTMPX` 复查（musl 无 → 0）| `#define USE_UTMPX 1` 恒定 | **部分不等价**：glibc 上正确，musl 上错（移植侧重启、上游关闭）。已改为三态 `auto/on/off` |
+| `USE_INITGROUPS` | 缺省 1 | 1 | 等价 |
+| `SUPPORT_CGROUPS` | Linux 1 / 其它 0 | 恒 `true` | Linux 等价；非 Linux 不等价（未改） |
+| `SUPPORT_CAPABILITIES` | `AUTO`，探测 libcap | `feature 'auto'`，同样探测 | 等价（两侧在同一容器里都得出 1、在无 libcap 的机器上都得出 0）|
+| `SUPPORT_IOPRIO` | `AUTO`，探测 `linux/ioprio.h` | 恒 `true` | Linux 等价；非 Linux 不等价（未改） |
+| `SUPPORT_OOM_ADJ` | Linux 1 / 其它 0 | 恒 `true` | 同 cgroups |
+| `DINIT_VERSION` | `0.23.1pre` | `0.23.1pre` | 等价 |
+| `BUILD_SHUTDOWN` | Linux `yes` / 其它 `no` | 恒构建 `shutdown` | Linux 等价；非 Linux 不等价（未改）|
+
+**这次审计自己纠了一次错，过程比结论更值得写下来。**
+
+第一版把 `USE_UTMPX` 判成"上游默认关"：依据是 `mconfig.h` 里确实没有这个定义，`configure`
+里也只有命令行开关。据此把移植侧改成关之后，两侧 `--version` 反而分叉了——上游仍然打印 `utmp`。
+追下去才发现判断不在 `mconfig.h`，而在 `src/includes/dinit-utmp.h:14`：
+`#ifndef USE_UTMPX` 时按平台给 1，Linux 上再用 `CHECK_UTMP_PATH` 拿 `_PATH_UTMPX` /
+`_PATH_WTMPX` 复查，musl 正是被这一步关掉的。
+
+教训很具体：**"生成头里没有"不等于"关"，要一直追到使用点的兜底定义**——那个兜底在头文件里，
+而头文件不在 `mconfig-gen` 的清单上。
+
+第三方核对还把判据的边界钉住了：`_PATH_UTMPX` 在 glibc 里被 `__USE_GNU` 包着，不带
+`-D_GNU_SOURCE` 就看不见；musl 加不加都没有。所以 Meson 那个探针必须带 `-D_GNU_SOURCE`，
+否则会把 glibc 误判成 stub——这个坑第一次就踩了，第一版探针漏了参数，本地 `--version` 当场
+丢了 `utmp`。
+
+另外核对了一条 7.7 顺带怀疑的地方，结论是**它不是债**：`src/service/service.c:332` 里
+`svc->auto_restart = ARM_NEVER;` 看着像同一类问题，但上游 `service_record` 的构造函数写的就是
+`auto_restart(auto_restart_mode::NEVER)`（`src/includes/service.h:505`），随后同样由
+`load_service` 末尾覆盖。两侧一致，不改。这条值得留在报告里，因为"看出一个疑点"和"它确实是债"
+之间差一次核对。
+
+**修完的验证**：
+
+| 环境 | 移植侧 `--version` 的 feature 列表 | 上游 | 结论 |
+|---|---|---|---|
+| x86_64 glibc | `cgroups utmp supplemental-groups io-priority oom-score-adjust` | 同 | 逐字一致 |
+| aarch64 musl（Alpine，容器内装有 libcap）| `cgroups supplemental-groups capabilities io-priority oom-score-adjust` | 同 | 逐字一致 |
+
+这张表是这轮审计最直接的验收：同一份源码在两种 libc 上各自动作出与上游相同的判断，包括
+"musl 上 utmp 该关"这种不由任何人手工指定的行为。
+
+- `meson test --no-suite long`：glibc **21 / 21**、musl **21 / 21**；musl 上另有
+  `event-loop-tests` 160 checks 0 failures、igr **30 / 30**；
+- `inittab-id` / `inittab-line` 在无 utmp 的一侧被静默忽略：两侧都报 `No problems found`，`rc=0`；
+- 四个新入口实测生效：`-Ddefault_start_timeout=7 -Ddefault_stop_timeout=3
+  -Dsyscontrolsocket=/tmp/t.sock -Dshutdown_prefix=/usr/lib/dinit/ -Ddefault_auto_restart=on-failure`
+  生成的 `dinit-paths.h` 逐项对上，`on-failure` 正确落到 `2`。
+
+**明确没覆盖的**：`SUPPORT_CGROUPS` / `SUPPORT_IOPRIO` / `SUPPORT_OOM_ADJ` / `BUILD_SHUTDOWN`
+在**非 Linux** 平台上的默认值（上游一律给 0 / `no`，移植侧目前恒为开且恒构建）。本项目至今只在
+Linux 上构建与验证，这个分支没有实测，写在这里而不是让它躺在"应该没问题"里。

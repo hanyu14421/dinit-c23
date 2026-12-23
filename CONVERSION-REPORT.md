@@ -2804,6 +2804,41 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `load-tests` 3,084 B / 137 处、`proctests` 22,496 / 593、`cptests` 25,464 / 242、
        `state-tests` 59,394 / 519、`envtests` 干净。
 
+186. **时间与数值的边界：把"能表示"当成类型的问题，不是常量的问题**。第 43 轮（issue #6–#9）。
+     四项报告都指向同一类债：上游用 `std::numeric_limits<decltype(x)>::max()`、`decltype(ts.tv_sec)`
+     这类**从类型推导边界**的写法，而 C 移植版在若干处退化成了常量比较或干脆不比较。
+     - **#6 `dinit_timeval_now_clock()` 把 64 位秒截成 int32**。`dinit_timeval_t.sec` 是 `int64_t`，
+       函数却写 `tv->sec = (int32_t)ts.tv_sec;`。`CLOCK_MONOTONIC` 超过 `INT32_MAX` 秒（约 68 年开机
+       时长）后秒数回绕，由它派生的每一个 deadline 都落到过去。这是**第 41 轮那次 `-Wconversion`
+       强制转换清扫引入的语义回归**，同批注释还把 utmpx 的 32 位 ABI 理由错贴到了这个函数上。
+       更深一层的根因是**同一转换有两份手写副本**：`event-loop.c` 一份（截断）、`proc-service.c`
+       一份（正确），于是时钟路径与定时器路径对同一时刻给出不同宽度。现在 `event-loop.h` 只有
+       一个 `static inline dinit_timeval_from_timespec()`，秒按 int64 直传，纳秒按 int32 窄化
+       （`timespec` 保证 `0 <= tv_nsec < 1e9`，这一步是真窄化且安全），两份副本删除。
+     - **#7 `parse_timespec()` 的上界是 `long long`，目标却是 `time_t`**。累加器是 `long long`，
+       末尾 `ts->tv_sec = (time_t)isec;` 不作检查；在 32 位 `time_t` 的 ABI 上，能过累加器的值
+       仍可能不可表示，配置的超时被静默回绕。现在上界由 `time_t` 自己算（`timespec_sec_max()`：
+       无符号取 `LLONG_MAX`，有符号且窄于 `long long` 取 `2^(bits-1)-1`），**并且在转换之前比较**——
+       不做"先转再回读"，因为把越界值转成 `time_t` 本身就是实现定义行为，与 #9 是同一个毛病。
+     - **#8 `parse_rlimit()` 拿 `RLIM_INFINITY` 当类型上界**。软硬两个分支都写
+       `limit > (unsigned long long)RLIM_INFINITY`，把"无限"哨兵和 `rlim_t` 的最大值混为一谈。
+       两者在本仓所有目标 ABI 上相等，因此**在当前平台上不可观测**——但语义是错的：哨兵落在
+       最大值之下的 ABI 上，数值形式会被拒绝掉本来合法的值。改为 `rlimit_max_value()` 从 `rlim_t`
+       推导（无符号取 `(rlim_t)-1`，有符号取 `2^(bits-1)-1`）。
+     - **#9 `parse_snum_param()` 的 `-9223372036854775808`**。负分支先判 `uv > LLONG_MAX+1`，再
+       `v = (long long)(0 - uv);`——当 `uv == LLONG_MAX+1` 时最后这一步仍是**越界的无符号→有符号
+       转换**（实现定义）。原注释自称"在 unsigned 空间取负所以没问题"，只说对了前半句。现在
+       最小量级被显式识别：`v = (uv == min_magnitude) ? LLONG_MIN : -(long long)uv;`。
+     - **测试与反向对照**：`load-tests` 446 → **463**（`case_snum_minimum`：`LLONG_MIN`/`LLONG_MAX`
+       原值保全 + 越界一位被拒 + 普通负数不受牵连；`case_timespec_seconds_range`：循环上界内的
+       秒原值保全、小数位保全、上界处的值被拒；`case_rlimit_type_max`：`rlim_t` 最大值与哨兵
+       均被接受、越界一位被拒）。`timer-heap-tests` +1 检查组（`INT32_MAX+12345` 秒保全、
+       纳秒保全、时钟路径宽度一致）。**把 `dinit_timeval_from_timespec()` 换回 `(int32_t)` 截断 →
+       `timer-heap-tests` 立即失败，打印 `wide seconds preserved (-2147471304)`**，正是回绕后的值。
+     - 数字：`b1` 22 过、`bstrict` 零 warning、`banalyzer` 零诊断、用户那套告警集 0 条、
+       `oom-tests` 763、`env-oom-tests` 375、`cloexec-check` 0/0、干净克隆 `v42` 同数字；
+       ASan 无 `heap-buffer-overflow`/`use-after-free`/`stack-buffer`（测试侧泄漏与既有基线一致）。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

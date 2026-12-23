@@ -196,3 +196,15 @@
   （`-Wanalyzer-null-dereference`）、`dinit-monitor` 的 `cargv` 双循环释放
   （`-Wanalyzer-malloc-leak`）。`-Danalyzer=true` 下这三类只降级为 warning，不关闭检查；
   由 `tests/analyzer-baseline.txt` 逐条登记。
+
+### 描述文件里的数值越界（第 43 轮）
+
+原则：能被解析但目标类型表示不了的值，**按解析错误拒绝**，绝不静默回绕。判定在转换之前完成——
+"先转成目标类型再回读比较"本身就把越界值带进了实现定义行为。
+
+| 操作 | 失败条件 | 传播 | 资源 | 失败后状态 | 覆盖 |
+|---|---|---|---|---|---|
+| `parse_timespec()` 秒 | 超过 `time_t` 能表示的最大值（`timespec_sec_max()`，从类型推导，非 `LLONG_MAX`） | `report_parse_error` → 该设置不生效、服务加载失败 | 无分配 | `ts` 保持解析前内容，不写入回绕值 | `case_timespec_seconds_range` |
+| `parse_rlimit()` 软/硬 | 超过 `rlim_t` 能表示的最大值（`rlimit_max_value()`；`-` 仍代表 `RLIM_INFINITY`） | 同上 | 无分配 | 该 rlimit 项不写入 | `case_rlimit_type_max` |
+| `parse_snum_param()` 负值 | 量级超过 `LLONG_MAX+1` | 同上 | 无分配 | 返回 0 且已报错（调用方以错误状态为准） | `case_snum_minimum` |
+| `dinit_timeval_from_timespec()` | 无失败路径（纯转换） | — | — | 秒按 int64 直传，纳秒按 int32 窄化且 `timespec` 保证不越界 | `timer-heap-tests`（含反向对照） |

@@ -24,12 +24,14 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -785,6 +787,203 @@ static void case_orphan_reap(void)
     if (!old_subreaper) prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
 }
 
+/* A regular file cannot be polled: epoll_ctl(EPOLL_CTL_ADD) returns EPERM. Upstream dasynq does
+ * not reject such a watch. fd_watcher::add_watch() hands register_fd() emulate=true
+ * (dasynq.h:1716); when add_fd_watch() reports "unsupported" the watcher gets emulatefd set and
+ * is requeued (dasynq.h:816-830), so its callback runs once per loop iteration until it reports
+ * removal. That is how dinit keeps a log file on the event loop: the file is written in slices
+ * by the loop, not by a blocking write from the caller. Falling back to a synchronous write when
+ * epoll says EPERM - which is what a plain "return INVALID" forces on the caller - is a
+ * different program, and the difference only shows up on a slow or full file system. */
+static dinit_fd_watcher_t emu_self = DINIT_WATCHER_INVALID;
+static int emu_calls = 0;
+static dinit_event_loop_t *emu_loop = nullptr;
+
+static dinit_rearm_t emu_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)user;
+    emu_calls++;
+    CHECK(revents == DINIT_EV_WRITE,
+            "emulated callback got revents 0x%x, expected the registered write set", revents);
+    if (emu_calls >= 3) {
+        dinit_event_loop_remove_fd(emu_loop, emu_self);
+        emu_self = DINIT_WATCHER_INVALID;
+        return DINIT_REARM_NONE;
+    }
+    return DINIT_REARM_REARM;
+}
+
+static void case_regular_file_emulated(void)
+{
+    const char *path = "/tmp/dinit-emu-test.log";
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0, "could not create %s: %s", path, strerror(errno));
+    if (fd < 0) return;
+    unlink(path);
+
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    emu_calls = 0;
+    emu_loop = loop;
+
+    emu_self = dinit_event_loop_add_fd(loop, fd, DINIT_EV_WRITE, emu_cb, nullptr);
+    CHECK(emu_self != DINIT_WATCHER_INVALID,
+            "a regular-file watch must be accepted (epoll refuses it with EPERM)");
+    CHECK(dinit_event_loop_fd_is_emulated(loop, emu_self),
+            "a regular-file watch must be marked as emulated");
+    if (emu_self == DINIT_WATCHER_INVALID) {
+        close(fd);
+        emu_loop = nullptr;
+        dinit_event_loop_free(loop);
+        return;
+    }
+
+    /* Three iterations, one dispatch each: the callback re-arms twice and removes on the third.
+     * If the timeout were allowed to block, the watchdog would end the test instead. */
+    for (int i = 0; i < 3; ++i) {
+        watchdog(5);
+        dinit_event_loop_run(loop);
+        watchdog_off();
+    }
+    CHECK(emu_calls == 3, "emulated watcher fired %d times over three iterations, expected 3",
+            emu_calls);
+    CHECK(emu_self == DINIT_WATCHER_INVALID, "the callback's removal did not take effect");
+
+    close(fd);
+    emu_loop = nullptr;
+    dinit_event_loop_free(loop);
+}
+
+/* The converse: a descriptor epoll does accept must stay a real watch. If the EPERM branch were
+ * taken on any failure, a pipe would be polled at zero timeout forever. */
+static int pipe_calls = 0;
+
+static dinit_rearm_t pipe_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)user;
+    pipe_calls++;
+    CHECK(revents == DINIT_EV_READ, "pipe callback got revents 0x%x, expected read", revents);
+    return DINIT_REARM_NONE;
+}
+
+static void case_pipe_not_emulated(void)
+{
+    int p[2];
+    CHECK(pipe(p) == 0, "pipe: %s", strerror(errno));
+    if (p[0] < 0) return;
+
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    pipe_calls = 0;
+    dinit_fd_watcher_t w = dinit_event_loop_add_fd(loop, p[0], DINIT_EV_READ, pipe_cb, nullptr);
+    CHECK(w != DINIT_WATCHER_INVALID, "pipe watcher must register");
+    CHECK(!dinit_event_loop_fd_is_emulated(loop, w),
+            "a pipe must stay a real epoll watch, not an emulated one");
+
+    CHECK(write(p[1], "x", 1) == 1, "pipe write: %s", strerror(errno));
+    watchdog(5);
+    dinit_event_loop_run(loop);
+    watchdog_off();
+    CHECK(pipe_calls == 1, "pipe watcher fired %d times, expected 1", pipe_calls);
+
+    close(p[0]);
+    close(p[1]);
+    dinit_event_loop_free(loop);
+}
+
+/* The log file must be written by the event loop, not inside log_msg_end(). That is the
+ * property the "epoll refuses regular files" review put in question: if EPERM were reported as a
+ * registration failure, the daemon would have nowhere to go but a synchronous write, and a slow
+ * or full file system would stall the main loop. Here the write must be deferred to run(),
+ * which only holds if the descriptor is accepted as an emulated watch. */
+static int lg_fd = -1;
+static int lg_dup = -1;
+static dinit_event_loop_t *lg_loop = nullptr;
+static dinit_fd_watcher_t lg_w = DINIT_WATCHER_INVALID;
+static int lg_drains = 0;
+
+static void lg_disarm(void);
+
+static dinit_rearm_t lg_write_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)revents;
+    (void)user;
+    lg_drains++;
+    if (log_main_drain()) {
+        lg_disarm();
+        log_main_mark_disarmed();
+        return DINIT_REARM_NONE;
+    }
+    return DINIT_REARM_REARM;
+}
+
+static void lg_arm(int fd)
+{
+    if (lg_dup < 0) lg_dup = dup(fd);
+    if (lg_dup < 0) return;
+    lg_w = dinit_event_loop_add_fd(lg_loop, lg_dup, DINIT_EV_WRITE, lg_write_cb, nullptr);
+}
+
+static void lg_disarm(void)
+{
+    if (lg_w != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_fd(lg_loop, lg_w);
+        lg_w = DINIT_WATCHER_INVALID;
+    }
+    if (lg_dup >= 0) {
+        close(lg_dup);
+        lg_dup = -1;
+    }
+}
+
+static void case_log_file_deferred(void)
+{
+    const char *path = "/tmp/dinit-log-deferred.log";
+    lg_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0600);
+    CHECK(lg_fd >= 0, "open %s: %s", path, strerror(errno));
+    if (lg_fd < 0) return;
+
+    log_flush_all();
+    lg_loop = dinit_event_loop_new();
+    lg_drains = 0;
+    log_set_main_write_hooks(lg_arm, lg_disarm);
+    setup_main_log(lg_fd);
+
+    loglevel_t saved_cons = log_level[DLOG_CONS];
+    log_level[DLOG_CONS] = DLOG_ZERO; /* keep this test's own output clean */
+
+    log_msg_begin(DLOG_WARN, "deferred line");
+    log_msg_end(nullptr);
+
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    fstat(lg_fd, &st);
+    CHECK(st.st_size == 0,
+            "the log line reached the file (%lld bytes) before the loop ran: the write was "
+            "synchronous", (long long)st.st_size);
+    CHECK(lg_w != DINIT_WATCHER_INVALID && dinit_event_loop_fd_is_emulated(lg_loop, lg_w),
+            "the log-file watcher must be an emulated watch (epoll refuses regular files)");
+
+    watchdog(5);
+    dinit_event_loop_run(lg_loop);
+    watchdog_off();
+
+    fstat(lg_fd, &st);
+    CHECK(st.st_size > 0, "the loop did not write the log line (%lld bytes)",
+            (long long)st.st_size);
+    CHECK(lg_drains == 1, "the log drain ran %d times, expected 1", lg_drains);
+    CHECK(lg_w == DINIT_WATCHER_INVALID, "the log watcher must remove itself once drained");
+
+    log_level[DLOG_CONS] = saved_cons;
+    log_set_main_write_hooks(nullptr, nullptr);
+    close_log(); /* closes lg_fd (log_stream[DLOG_MAIN].fd) */
+    lg_fd = -1;
+    unlink(path);
+    dinit_event_loop_free(lg_loop);
+    lg_loop = nullptr;
+}
+
 int main(void)
 {
     struct sigaction sa = {0};
@@ -802,6 +1001,9 @@ int main(void)
     case_growth_overflow();
     case_log_null_tail();
     case_timerfd_degraded();
+    case_regular_file_emulated();
+    case_pipe_not_emulated();
+    case_log_file_deferred();
     case_id_counter_wrap();
     case_orphan_reap();
 

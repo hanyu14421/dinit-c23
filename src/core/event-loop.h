@@ -110,6 +110,11 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
  * id, including values past 65535 (which the original 16/16 split truncated). */
 bool dinit_event_loop_fd_tag_roundtrips(int fd, int id);
 
+/* Test hook: whether a watcher's descriptor had to be emulated because epoll refused it
+ * (EPERM on regular files). An emulated watcher is dispatched once per loop iteration instead
+ * of on readiness, which is how upstream dasynq keeps a log file on the event loop. */
+bool dinit_event_loop_fd_is_emulated(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher);
+
 /* Test hook (also the allocator used for every watcher kind): hand out the next watcher id from
  * `*next`, skipping id 0 and any id for which `taken()` returns true. Returns
  * DINIT_WATCHER_INVALID if every id in reach was taken (inconsistent `live`/`taken`). */

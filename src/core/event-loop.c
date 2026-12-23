@@ -74,7 +74,9 @@ struct dinit_event_loop {
         int id;
         int fd;
         unsigned events;
-        bool active;        /* registered in epoll? */
+        bool active;        /* registered in epoll, or emulated? */
+        bool emulated;      /* epoll refused the fd (EPERM); dispatched each iteration */
+        bool emulated_sent; /* already dispatched in the current run() */
         bool pending_remove;
         dinit_fd_cb_t cb;
         void *user;
@@ -265,6 +267,12 @@ bool dinit_event_loop_fd_tag_roundtrips(int fd, int id)
 {
     uint64_t tag = fd_event_tag(fd, id);
     return fd_event_tag_fd(tag) == fd && fd_event_tag_id(tag) == id;
+}
+
+bool dinit_event_loop_fd_is_emulated(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher)
+{
+    struct fd_entry *e = fd_entry_by_id(loop, watcher);
+    return e != nullptr && e->emulated;
 }
 
 /* Verification hook: true when every node in the monotonic timer heap is no later than its
@@ -709,6 +717,13 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
         if (t >= 0 && (timeout < 0 || t < timeout)) timeout = t;
     }
 
+    /* An emulated watcher can never make the descriptor pollable, so the loop must not block
+     * while one is active: use a zero timeout and dispatch it below. dasynq gets the same effect
+     * from requeue_watcher(), which leaves a ready watcher queued and forces the wait to return. */
+    for (size_t i = 0; i < loop->fd_count; ++i) {
+        if (loop->fds[i].emulated && loop->fds[i].active) { timeout = 0; break; }
+    }
+
     int n;
     do {
         n = epoll_wait(loop->epoll_fd, events, EVENT_LOOP_MAX_EVENTS, timeout);
@@ -754,6 +769,31 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
         if (loop->exit_requested) break;
     }
 
+    /* Emulated watchers have no readiness to report, so the callback gets the set it registered
+     * for. A callback returning REARM stays active and runs again next iteration (which is why
+     * the timeout above is zero); returning NONE removes itself, ending the busy polling. */
+    if (!loop->exit_requested) {
+        for (;;) {
+            struct fd_entry *next = nullptr;
+            for (size_t i = 0; i < loop->fd_count; ++i) {
+                struct fd_entry *e = &loop->fds[i];
+                if (e->emulated && e->active && !e->emulated_sent &&
+                        !e->pending_remove && e->cb) {
+                    next = e;
+                    break;
+                }
+            }
+            if (next == nullptr) break;
+            int id = next->id;
+            int efd = next->fd;
+            unsigned evs = next->events;
+            next->emulated_sent = true;
+            fd_dispatch_id(loop, id, efd, evs);
+            if (loop->exit_requested) break;
+        }
+        for (size_t i = 0; i < loop->fd_count; ++i) loop->fds[i].emulated_sent = false;
+    }
+
     /* Fire any expired timers even if epoll returned early. */
     if (!loop->exit_requested) {
         if (loop->timers_mono.count > 0) {
@@ -782,7 +822,9 @@ dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, uns
      * that dispatch (which is keyed on the entry id) never sees a duplicate. */
     for (size_t i = 0; i < loop->fd_count; ) {
         if (loop->fds[i].fd == fd) {
-            epoll_ctl(loop->epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+            if (!loop->fds[i].emulated) {
+                epoll_ctl(loop->epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+            }
             fd_entry_remove_at(loop, i);
             continue;
         }
@@ -807,9 +849,20 @@ dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, uns
     ev.data.u64 = fd_event_tag(fd, id);
 
     if (epoll_ctl(loop->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
-        e->active = false;
-        fd_entry_remove_at(loop, loop->fd_count - 1);
-        return DINIT_WATCHER_INVALID;
+        /* epoll rejects regular files and some other descriptors with EPERM. Upstream dasynq
+         * does not fail such a watch: fd_watcher::add_watch() calls register_fd(..., emulate =
+         * true) (dasynq.h:1716), which on a false return sets callback->emulatefd and requeues
+         * the watcher (dasynq.h:819-830), so the callback runs once per loop iteration and
+         * re-arms until it reports removal. That is how upstream keeps a log file on the event
+         * loop: the file is written in slices by the loop, never by a blocking write from the
+         * caller. Do the same instead of handing the caller a failure it can only answer with a
+         * synchronous write. */
+        if (errno != EPERM) {
+            e->active = false;
+            fd_entry_remove_at(loop, loop->fd_count - 1);
+            return DINIT_WATCHER_INVALID;
+        }
+        e->emulated = true;
     }
 
     return id;
@@ -820,7 +873,7 @@ void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
     for (size_t i = 0; i < loop->fd_count; ++i) {
         struct fd_entry *e = &loop->fds[i];
         if (e->id != watcher) continue;
-        if (e->active) {
+        if (e->active && !e->emulated) {
             epoll_ctl(loop->epoll_fd, EPOLL_CTL_DEL, e->fd, nullptr);
         }
         /* The descriptor is left open: the watcher only borrows it. Callers that own the fd

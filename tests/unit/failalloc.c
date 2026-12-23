@@ -16,8 +16,10 @@
  * allocator afterwards - which is what makes "did it roll back cleanly?" testable:
  * the operation may fail, but the object graph must still be usable.
  *
- * glibc-specific (`__libc_malloc` as the fallback when dlsym is not usable yet).
- * Deliberately not built for anything else; the OOM test skips when it is absent.
+ * Not glibc-specific. glibc exports `__libc_malloc` for the window before dlsym() can be used;
+ * everywhere else (musl, and therefore Chimera Linux) that window is served by a small static
+ * arena, so the injector -- and with it the whole OOM suite -- runs there too instead of being
+ * skipped. The stack dump is optional and comes from backtrace-compat.h.
  *
  * SPDX-License-Identifier: 0BSD
  */
@@ -32,8 +34,9 @@ void failalloc_arm2(long a, long b);
 void failalloc_disarm(void);
 long failalloc_count(void);
 
+#include "../backtrace-compat.h"
+
 #include <dlfcn.h>
-#include <execinfo.h>
 #include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -41,9 +44,39 @@ long failalloc_count(void);
 #include <string.h>
 #include <unistd.h>
 
+/* glibc exports its allocator under these names, which is what makes it possible to allocate
+ * from inside malloc() before dlsym() has resolved -- dlsym itself allocates. No other libc
+ * exports them (musl keeps its allocator private), so everywhere else the same early window is
+ * served by a small static arena below. The arena is deliberately not used on glibc: memory it
+ * hands out is not heap memory, and a later free() of it would be worse than the problem. */
+#ifdef __GLIBC__
 extern void *__libc_malloc(size_t);
 extern void *__libc_calloc(size_t, size_t);
 extern void *__libc_realloc(void *, size_t);
+#  define FAILALLOC_EARLY_MALLOC(n) __libc_malloc(n)
+#  define FAILALLOC_EARLY_CALLOC(n, sz) __libc_calloc(n, sz)
+#  define FAILALLOC_EARLY_REALLOC(p, n) __libc_realloc(p, n)
+#else
+/* Bump arena for the handful of allocations the dynamic loader and dlsym make before the real
+ * allocator is resolved. Never handed back to the libc (nothing frees it), so it cannot confuse
+ * the heap; sized so that this early window cannot exhaust it. */
+static _Alignas(16) unsigned char early_arena[64 * 1024];
+static size_t early_arena_used;
+
+static void *early_arena_alloc(size_t n)
+{
+    size_t aligned = (n + 15u) & ~(size_t)15u;
+    if (aligned < n || early_arena_used + aligned > sizeof early_arena) return NULL;
+    void *p = early_arena + early_arena_used;
+    early_arena_used += aligned;
+    return p;
+}
+
+#  define FAILALLOC_EARLY_MALLOC(n) early_arena_alloc(n)
+#  define FAILALLOC_EARLY_CALLOC(n, sz) \
+    (((n) != 0 && (sz) > (size_t)-1 / (n)) ? NULL : early_arena_alloc((n) * (sz)))
+#  define FAILALLOC_EARLY_REALLOC(p, n) ((void)(p), (void)(n), (void *)NULL)
+#endif
 
 static void *(*real_malloc)(size_t);
 static void *(*real_calloc)(size_t, size_t);
@@ -88,7 +121,7 @@ static int fail_this(void)
              * stdio call allocates, which would shift the very allocation count that
              * names the injection point and make "arm 400 failed at X" a lie. */
             void *bt[32];
-            int n = backtrace(bt, 32);
+            int n = dinit_backtrace(bt, 32);
             char buf[24];
             ssize_t w = write(2, "failalloc: failed\n", 19);
             (void)w;
@@ -143,21 +176,21 @@ void *malloc(size_t n)
 {
     if (fail_this()) return NULL;
     if (real_malloc == NULL) failalloc_init();
-    return real_malloc ? real_malloc(n) : __libc_malloc(n);
+    return real_malloc ? real_malloc(n) : FAILALLOC_EARLY_MALLOC(n);
 }
 
 void *calloc(size_t n, size_t sz)
 {
     if (fail_this()) return NULL;
     if (real_calloc == NULL) failalloc_init();
-    return real_calloc ? real_calloc(n, sz) : __libc_calloc(n, sz);
+    return real_calloc ? real_calloc(n, sz) : FAILALLOC_EARLY_CALLOC(n, sz);
 }
 
 void *realloc(void *p, size_t n)
 {
     if (fail_this()) return NULL;
     if (real_realloc == NULL) failalloc_init();
-    return real_realloc ? real_realloc(p, n) : __libc_realloc(p, n);
+    return real_realloc ? real_realloc(p, n) : FAILALLOC_EARLY_REALLOC(p, n);
 }
 
 char *strdup(const char *s)

@@ -26,7 +26,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
-#include <execinfo.h>
+#include "backtrace-compat.h"
 
 static void *(*real_malloc)(size_t);
 static void *(*real_calloc)(size_t, size_t);
@@ -81,8 +81,8 @@ static int oom_should_fail(void)
         failed_times++;
         if (failed_times == 1 && getenv("OOM_BACKTRACE") != NULL) {
             void *bt[16];
-            int n = backtrace(bt, 16);
-            backtrace_symbols_fd(bt, n, 2);
+            int n = dinit_backtrace(bt, 16);
+            dinit_backtrace_print(bt, n, 2);
         }
         if (failed_times == 1 && getenv("OOM_VERBOSE") != NULL) {
             char buf[64];

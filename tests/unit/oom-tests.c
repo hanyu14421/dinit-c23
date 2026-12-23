@@ -28,7 +28,7 @@
 
 #include "fn-symbol.h"
 #include <dlfcn.h>
-#include <execinfo.h>
+#include "../backtrace-compat.h"
 #include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -77,9 +77,9 @@ static int problems;
 static void crash_handler(int sig)
 {
     void *bt[40];
-    int n = backtrace(bt, 40);
+    int n = dinit_backtrace(bt, 40);
     fprintf(stderr, "  crash: signal %d\n", sig);
-    backtrace_symbols_fd(bt, n, 2);
+    dinit_backtrace_print(bt, n, 2);
     signal(sig, SIG_DFL);
     raise(sig);
 }

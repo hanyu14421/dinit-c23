@@ -47,6 +47,18 @@ static const char *current_case = "";
     } \
 } while (0)
 
+/* Same as CHECK, but prints the reason. Used where a bare expression name says nothing about
+ * which invariant broke (the dependency-graph checks). */
+#define CHECK_MSG(cond, ...) do { \
+    checks_run++; \
+    if (!(cond)) { \
+        checks_failed++; \
+        printf("FAIL [%s] %s:%d: ", current_case, __FILE__, __LINE__); \
+        printf(__VA_ARGS__); \
+        printf("\n"); \
+    } \
+} while (0)
+
 static void check_str(const char *what, const char *expected, const char *actual)
 {
     checks_run++;
@@ -806,6 +818,177 @@ static void case_dep_types(void)
  * be destroyed. The object is moved now. The check that distinguishes the two is identity:
  * the pointer in pm-b's dependents list must be the *same* object before and after the unload,
  * not an equal one, and the placeholder must hold that same object. */
+/* "unload-invariants": every dependency type, in both directions, before / during / after an
+ * unload.
+ *
+ * The ownership rule is one line: a service_dep_t is owned by exactly one record (from's
+ * depends_on) and referenced by exactly one other (to's dependents). Unload has two different
+ * jobs depending on the type, and getting them swapped -- or half-done -- leaves one side
+ * pointing at a freed object:
+ *
+ *   DT_BEFORE ("this record before X")  -> migrate to the placeholder, same object
+ *   DT_AFTER  ("Y after this record")   -> migrate to the placeholder, same object
+ *   DT_REGULAR / DT_PREPARED_BY / DT_MILESTONE / DT_WAITS_FOR, in either position
+ *                                       -> removed from both sides (the link dies with the record)
+ *
+ * service_set_check_dependency_invariants() is what makes this a real check: a name/state
+ * assertion still passes when a pointer dangles, an identity/count one does not.
+ */
+static void case_unload_invariants_by_type(void)
+{
+    current_case = "unload-invariants";
+    const char *err = NULL;
+    size_t n = 0;
+    service_dep_t **arr = NULL;
+
+    write_service("iv-base", "type = internal\n");
+    /* "iv-x: before = iv-core" is the shape that puts a DT_BEFORE link in *core's* depends_on
+     * (the record that has to start first owns the link: from=core, to=x). Written the other
+     * way round -- "core: before = x" -- the link lands in core's dependents instead, which is
+     * a different branch of unload entirely. */
+    write_service("iv-x", "type = internal\nbefore = iv-core\n");
+    write_service("iv-core", "type = internal\ndepends-on = iv-base\n");
+    /* Dependents of core, one per type that reaches core->dependents. */
+    write_service("iv-reg", "type = internal\ndepends-on = iv-core\n");
+    write_service("iv-pb", "type = internal\nprepared-by = iv-core\n");
+    write_service("iv-ms", "type = internal\ndepends-ms = iv-core\n");
+    write_service("iv-wf", "type = internal\nwaits-for = iv-core\n");
+    write_service("iv-after", "type = internal\nafter = iv-core\n");
+
+    service_record_t *core = load("iv-core");
+    service_record_t *base = load("iv-base");
+    service_record_t *x = load("iv-x");
+    service_record_t *reg = load("iv-reg");
+    service_record_t *pb = load("iv-pb");
+    service_record_t *ms = load("iv-ms");
+    service_record_t *wf = load("iv-wf");
+    service_record_t *after = load("iv-after");
+    CHECK(core && base && x && reg && pb && ms && wf && after);
+    if (!(core && base && x && reg && pb && ms && wf && after)) return;
+
+    /* --- before: consistent, core owns 2 links, is referenced by 5. --- */
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "before unload: %s", err ? err : "(none)");
+    service_record_get_dependencies(core, &arr, &n);
+    CHECK_MSG(n == 2, "core owns %zu links, expected 2", n);
+    service_record_get_dependents(core, &arr, &n);
+    CHECK_MSG(n == 5, "core referenced by %zu, expected 5", n);
+
+    /* --- unload. --- */
+    CHECK(service_set_unload_service(&sset->base, core));
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "after unload: %s", err ? err : "(none)");
+
+    service_record_t *ph = service_set_find_service(&sset->base, "iv-core", true);
+    CHECK(ph != NULL && ph != core);
+    if (ph == NULL) return;
+    CHECK(service_record_get_type(ph) == ST_PLACEHOLDER);
+
+    /* --- DT_BEFORE: "core before x" is now "placeholder before x", same object. --- */
+    service_record_get_dependents(x, &arr, &n);
+    CHECK_MSG(n == 1, "iv-x referenced by %zu, expected 1", n);
+    if (n == 1) {
+        CHECK(arr[0]->to == x);
+        CHECK(arr[0]->from == ph);
+        CHECK(arr[0]->dep_type == DT_BEFORE);
+    }
+    service_record_get_dependencies(ph, &arr, &n);
+    CHECK(n == 1);   /* only the before link: the after link is owned by iv-after */
+    if (n == 1) {
+        CHECK(arr[0]->to == x);
+        CHECK(arr[0]->dep_type == DT_BEFORE);
+    }
+
+    /* --- DT_AFTER: "after after core" is now "after after placeholder". --- */
+    service_record_get_dependencies(after, &arr, &n);
+    CHECK_MSG(n == 1, "iv-after owns %zu links, expected 1", n);
+    if (n == 1) {
+        CHECK(arr[0]->to == ph);
+        CHECK(arr[0]->dep_type == DT_AFTER);
+    }
+    service_record_get_dependents(ph, &arr, &n);
+    CHECK(n == 1);
+    if (n == 1) {
+        CHECK(arr[0]->from == after);
+        CHECK(arr[0]->dep_type == DT_AFTER);
+    }
+
+    /* --- hard / soft / milestone / waits-for dependents: removed from both sides. None of
+     * those services may still hold a link, and core may not still reference them. --- */
+    service_record_t *victims[] = { reg, pb, ms, wf };
+    for (size_t i = 0; i < 4; i++) {
+        service_record_get_dependencies(victims[i], &arr, &n);
+        CHECK(n == 0);
+        service_record_get_dependents(victims[i], &arr, &n);
+        CHECK(n == 0);
+    }
+
+    /* --- core's own regular dependency on base is gone from base's side too. --- */
+    service_record_get_dependents(base, &arr, &n);
+    CHECK(n == 0);
+
+    /* The real record is gone from the set; only the placeholder answers to that name. */
+    CHECK(service_set_find_service(&sset->base, "iv-core", false) == NULL);
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "final: %s", err ? err : "(none)");
+}
+
+/* "unload-chain": unloading the last referrer of a placeholder must release it.
+ *
+ * prepare_for_unload() has a branch that frees a placeholder the moment its last ordering link
+ * goes away (DT_AFTER + ST_PLACEHOLDER + is_unrefd). Nothing exercised it: the placeholder was
+ * always still referenced by the service that had just been unloaded from. This builds a chain
+ * deliberately -- core is unloaded (placeholder created, referenced by y's AFTER link), then y is
+ * unloaded, so the placeholder loses its last reference while still inside a dependency walk.
+ * If the branch frees the placeholder while any list still points at it, the invariant check
+ * (or ASan) says so on the next line. */
+static void case_unload_chain(void)
+{
+    current_case = "unload-chain";
+    const char *err = NULL;
+    size_t n = 0;
+    service_dep_t **arr = NULL;
+
+    write_service("uc-core", "type = internal\n");
+    write_service("uc-y", "type = internal\nafter = uc-core\n");
+
+    service_record_t *core = load("uc-core");
+    service_record_t *y = load("uc-y");
+    CHECK(core && y);
+    if (!(core && y)) return;
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "before: %s", err ? err : "(none)");
+
+    CHECK(service_set_unload_service(&sset->base, core));
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "after first unload: %s", err ? err : "(none)");
+
+    service_record_t *ph = service_set_find_service(&sset->base, "uc-core", true);
+    CHECK(ph != NULL && ph != core);
+    if (ph == NULL) return;
+
+    service_record_get_dependents(ph, &arr, &n);
+    CHECK_MSG(n == 1, "placeholder referenced by %zu, expected 1", n);
+
+    /* Now y goes away. Its only dependency is the AFTER link to the placeholder. */
+    CHECK(service_set_unload_service(&sset->base, y));
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "after second unload: %s", err ? err : "(none)");
+
+    /* The placeholder had nothing else keeping it alive, so the set must not still hold it with
+     * a name that resolves -- a freed object would still resolve if the removal was skipped. */
+    service_record_t *still = service_set_find_service(&sset->base, "uc-core", true);
+    if (still != NULL) {
+        /* If it is still here it must at least be consistent: no dangling from either side. */
+        service_record_get_dependencies(still, &arr, &n);
+        CHECK(n == 0);
+        service_record_get_dependents(still, &arr, &n);
+        CHECK(n == 0);
+    }
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "final: %s", err ? err : "(none)");
+}
+
 static void case_placeholder_migration(void)
 {
     current_case = "placeholder-migration";
@@ -827,6 +1010,10 @@ static void case_placeholder_migration(void)
 
     size_t count = 0;
     service_dep_t **deps = NULL;
+    const char *inv_err = NULL;
+
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &inv_err) == 0,
+            "after load: %s", inv_err ? inv_err : "(none)");
 
     /* pm-b's ordering link lives in pm-a's dependency list, with pm-b pointing back at it. */
     service_record_get_dependents(b, &deps, &count);
@@ -841,6 +1028,8 @@ static void case_placeholder_migration(void)
 
     /* PM-A must be inactive: unloading a started service is refused. */
     CHECK(service_set_unload_service(&sset->base, a));
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &inv_err) == 0,
+            "after unload: %s", inv_err ? inv_err : "(none)");
 
     service_record_t *ph = service_set_find_service(&sset->base, "pm-a", true);
     CHECK(ph != NULL);
@@ -884,6 +1073,8 @@ static void case_placeholder_migration(void)
     if (a2 == NULL) return;
 
     CHECK(service_set_find_service(&sset->base, "pm-a", false) == a2);
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &inv_err) == 0,
+            "after reload: %s", inv_err ? inv_err : "(none)");
 
     service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
@@ -1486,6 +1677,8 @@ int main(void)
     case_service_arg_deps();
     case_dep_types();
     case_placeholder_migration();
+    case_unload_invariants_by_type();
+    case_unload_chain();
     case_dep_depth();
     case_nonexistent();
     case_socket_listen();

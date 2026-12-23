@@ -871,13 +871,12 @@ void service_record_prepare_for_unload(service_record_t *svc)
         if (dep->dep_type == DT_AFTER && dependency->record_type == ST_PLACEHOLDER
                 && service_record_is_unrefd(dependency)) {
             service_set_remove_service(svc->services, dependency);
-            if (dependency->vtable && dependency->vtable->destroy) {
-                dependency->vtable->destroy(dependency);
-            }
-            else {
-                service_record_destroy(dependency);
-            }
-            free(dependency);
+            /* The vtable destroy owns the release: placeholder_service_destroy() ends with
+             * free() on the record it is given, exactly like service_record_destroy_record().
+             * Freeing here as well was a double free -- reached only when the unloaded record is
+             * the placeholder's last referrer, which is why nothing caught it until a chain was
+             * built on purpose. */
+            service_record_destroy_record(dependency);
         }
     }
     svc->depends_on_count = 0;
@@ -904,13 +903,7 @@ void service_record_prepare_for_unload(service_record_t *svc)
 
         if (before_svc->record_type == ST_PLACEHOLDER && service_record_is_unrefd(before_svc)) {
             service_set_remove_service(svc->services, before_svc);
-            if (before_svc->vtable && before_svc->vtable->destroy) {
-                before_svc->vtable->destroy(before_svc);
-            }
-            else {
-                service_record_destroy(before_svc);
-            }
-            free(before_svc);
+            service_record_destroy_record(before_svc);   /* frees the record itself too */
         }
     }
 }
@@ -2114,6 +2107,116 @@ void service_set_list_services(service_set_t *sset, service_record_t ***out_reco
     memcpy(copy, sset->records, sset->records_count * sizeof(service_record_t *));
     *out_records = copy;
     *out_count = sset->records_count;
+}
+
+/* --------------------------------------------------------------------------
+ * Dependency-graph invariant check (tests only)
+ * --------------------------------------------------------------------------
+ *
+ * The graph has exactly one owner per link: the service_dep_t lives in from->depends_on and is
+ * merely referenced by to->dependents. Every operation that moves or removes a link therefore
+ * has to keep two arrays in step, and a mistake in one of them is invisible until something
+ * later walks the wrong side -- which is why unload had the bugs described in item 184.
+ *
+ * This walks the whole set and reports the first disagreement by category so a failing test
+ * names the invariant instead of just crashing later under ASan.
+ */
+static size_t count_ptr(service_dep_t **arr, size_t n, service_dep_t *needle)
+{
+    size_t hits = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (arr[i] == needle) hits++;
+    }
+    return hits;
+}
+
+size_t service_set_check_dependency_invariants(service_set_t *sset, const char **first_error)
+{
+    size_t bad = 0;
+    size_t owning = 0;
+    size_t referencing = 0;
+    const char *err = nullptr;
+
+    for (size_t r = 0; r < sset->records_count; r++) {
+        service_record_t *svc = sset->records[r];
+        if (svc == nullptr) {
+            bad++;
+            if (err == nullptr) err = "null record in service set";
+            continue;
+        }
+
+        for (size_t i = 0; i < svc->depends_on_count; i++) {
+            service_dep_t *dep = svc->depends_on[i];
+            owning++;
+            if (dep == nullptr) {
+                bad++;
+                if (err == nullptr) err = "null dependency in depends_on";
+                continue;
+            }
+            if (dep->from != svc) {
+                bad++;
+                if (err == nullptr) err = "dep->from does not own the dependency";
+                continue;
+            }
+            if (dep->to == nullptr) {
+                bad++;
+                if (err == nullptr) err = "dependency with null target";
+                continue;
+            }
+            size_t back = count_ptr(dep->to->dependents, dep->to->dependents_count, dep);
+            if (back != 1) {
+                bad++;
+                if (err == nullptr) {
+                    err = back == 0 ? "dependency missing from the target's dependents"
+                                    : "dependency listed twice by the target";
+                }
+            }
+            if (count_ptr(svc->depends_on, svc->depends_on_count, dep) != 1) {
+                bad++;
+                if (err == nullptr) err = "dependency listed twice in depends_on";
+            }
+        }
+
+        for (size_t i = 0; i < svc->dependents_count; i++) {
+            service_dep_t *dept = svc->dependents[i];
+            referencing++;
+            if (dept == nullptr) {
+                bad++;
+                if (err == nullptr) err = "null dependency in dependents";
+                continue;
+            }
+            if (dept->to != svc) {
+                bad++;
+                if (err == nullptr) err = "dependents entry does not point back at this record";
+                continue;
+            }
+            if (dept->from == nullptr) {
+                bad++;
+                if (err == nullptr) err = "dependents entry with null owner";
+                continue;
+            }
+            size_t fwd = count_ptr(dept->from->depends_on, dept->from->depends_on_count, dept);
+            if (fwd != 1) {
+                bad++;
+                if (err == nullptr) {
+                    err = fwd == 0 ? "dependents entry not owned by its from record"
+                                   : "dependents entry owned twice";
+                }
+            }
+            if (count_ptr(svc->dependents, svc->dependents_count, dept) != 1) {
+                bad++;
+                if (err == nullptr) err = "dependents entry listed twice";
+            }
+        }
+    }
+
+    if (owning != referencing) {
+        bad++;
+        if (err == nullptr) err = "owner count differs from reference count";
+    }
+
+    if (first_error != nullptr) *first_error = err;
+    return bad;
 }
 
 void service_set_add_prop_queue(service_set_t *sset, service_record_t *service)

@@ -669,6 +669,20 @@ void service_set_replace_service(service_set_t *sset, service_record_t *orig,
         service_record_t *replacement);
 bool service_set_unload_service(service_set_t *sset, service_record_t *svc);
 void service_set_list_services(service_set_t *sset, service_record_t ***out_records, size_t *out_count);
+
+/* Walk every dependency link in the set and check that both directions agree. Returns the number
+ * of violations (0 == consistent); *first_error, when not NULL, receives a static description of
+ * the first one found. Cheap enough to call from tests around every graph mutation, and that is
+ * the only intended use: it is the executable form of the ownership invariant documented in
+ * CONVERSION-REPORT.md item 184.
+ *
+ * Invariants:
+ *   1. every service_dep_t is owned by exactly one record, through that record's depends_on;
+ *   2. the same object is referenced (non-owning) exactly once by to->dependents;
+ *   3. dep->from / dep->to name the records whose arrays hold and reference it;
+ *   4. no record's depends_on / dependents contains a null or duplicated pointer;
+ *   5. the number of owning entries equals the number of referencing entries. */
+size_t service_set_check_dependency_invariants(service_set_t *sset, const char **first_error);
 void service_set_add_prop_queue(service_set_t *sset, service_record_t *service);
 void service_set_add_transition_queue(service_set_t *sset, service_record_t *service);
 void service_set_process_queues(service_set_t *sset);

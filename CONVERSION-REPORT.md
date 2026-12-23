@@ -2694,6 +2694,67 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `cptests` 1224、`state-tests` 670、`b1` 22 过 1 skip、`bstrict` 15/15、`env-oom-tests` 224/375、
        `cloexec-check` `with=2 without=0`。
 
+184. **依赖图所有权不变量做成可执行检查：`service_set_check_dependency_invariants()`；第一次跑就抓到
+     placeholder 清理路径上的双重释放**。第 39 轮。
+     - **不变量的一句话形式**：每个 `service_dep_t` 由**恰好一个**记录拥有（`from->depends_on`），
+       被**恰好一个**其他记录引用（`to->dependents`）。引用是非拥有关系。这条拆成五条可检查项
+       （见 `service.h` 里该函数的注释）：唯一所有者、唯一引用、`from`/`to` 与所属数组一致、
+       数组内无空无重复、拥有总数 == 引用总数。
+     - **为什么要有它**：前两轮修的四处（`sdt_dir`、`sdf_path`、`control_socket_str`、`dep` 复制）都是
+       "同一个资源两个方向，一边改了另一边没改"。靠读代码找这类错，漏掉率随规模上升；靠名字断言找，
+       复制品和悬垂都能通过。**只有指针身份和全图遍历能捕获。**
+     - **先澄清一个建模方向，这是理解 unload 两个循环的前提**（`load-service.c:3671`）：
+
+       ```c
+       /* "X: before = svc"  ->  add_dep(svc, X, DT_BEFORE)  ->  from=svc, to=X,
+        *                        这条依赖挂在 svc->depends_on，X->dependents 引用它 */
+       ```
+
+       也就是说"谁先启动，谁持有这条 before 链接"。由此：
+       - `svc->depends_on` 里的 `DT_BEFORE` = 别人 before svc → **迁移**到 placeholder；
+       - `svc->dependents` 里的 `DT_AFTER` = 别人 after svc → **迁移**；
+       - 其余全部（`DT_REGULAR` / `DT_PREPARED_BY` / `DT_MILESTONE` / `DT_WAITS_FOR`，两个方向）
+         → **两侧删除**。
+     - **逐类型 × 三时刻对照**（`case_unload_invariants_by_type`，7 种类型、两个方向、卸载前 / 卸载后 /
+       最终各查一次全图）：
+
+       | 链接 | 位置 | 卸载后 |
+       |---|---|---|
+       | `DT_BEFORE`（`A: before = core`） | `core->depends_on` | 迁到 placeholder，**同一对象**，`from` 改为 placeholder |
+       | `DT_AFTER`（`B: after = core`） | `core->dependents` | 迁到 placeholder，**同一对象**，`from` 仍是 B、`to` 变 placeholder |
+       | `DT_REGULAR` / `DT_PREPARED_BY` / `DT_MILESTONE` / `DT_WAITS_FOR`（`C: … = core`） | `core->dependents` | 两侧删除，C 不再有任何依赖 |
+       | core 自己的 `DT_REGULAR`（`core: depends-on = base`） | `core->depends_on` | 两侧删除，`base->dependents` 不再引用它 |
+
+       断言包括 `deps[0] == link`（身份），不是 `deps[0]->from == ph`（相等）。
+     - **第一次跑全图检查就抓到双重释放**：
+
+       ```c
+       if (dependency->vtable && dependency->vtable->destroy) {
+           dependency->vtable->destroy(dependency);   /* placeholder_service_destroy() 以 free() 结尾 */
+       }
+       else {
+           service_record_destroy(dependency);
+       }
+       free(dependency);                              /* ← 第二次 */
+       ```
+
+       两处（`prepare_for_unload` 的清空 `depends_on` 与清空 `dependents`）都是这个形状。
+       触发条件是"被卸载的记录是 placeholder 的**最后一个**引用者"——正常的 unload 测试里 placeholder
+       总还有新引用，所以这行从没被执行过。`case_unload_chain` 专门造这条链：卸载 core（建 placeholder，
+       由 `y` 的 after 链接引用）→ 再卸载 `y` → placeholder 失去最后引用。
+       实测 `free(): double free detected in tcache 2`，进程 abort。改成 `service_record_destroy_record()`
+       （它已经包含"有 vtable 就走 vtable，否则 `service_record_destroy` + `free`"），两处各少一个 `free`。
+     - **ASan 证据**（本机 gcc 11 + `-Db_sanitize=address`，`basan`）：`load-tests` / `proctests` /
+       `cptests` / `state-tests` / `envtests` 全部**没有一条 `ERROR: AddressSanitizer`**（无 UAF、无双重
+       释放、无越界）。剩余报告全是测试侧未销毁对象的泄漏：`load-tests` 3,076 B / 136 处、
+       `proctests` 22,496 B / 593 处、`cptests` 25,464 B / 242 处、`state-tests` 59,394 B / 519 处，
+       `envtests` 干净。**"没有内存错误"和"没有泄漏报告"是两件事，这里只证明前者。**
+     - **未覆盖**：`remove_dep_at_index()` 的 `holding_acq` 分支（依赖持有引用时的 `release`）在
+       prepare 清理路径上仍无专门用例；同名 placeholder 冲突；多层 `prepared-by` 组合。
+     - 数字：`load-tests` **401**（+44：不变量检查器接入 3 处 + 逐类型用例 + 链式用例）、
+       `proctests` 1217、`cptests` 1224、`state-tests` 670、`envtests` 22、`oom-tests` 763 + `absorb` 103、
+       `b1` 22 过 1 skip。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2808,7 +2869,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 38 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 39 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /

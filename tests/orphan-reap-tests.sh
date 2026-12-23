@@ -41,9 +41,10 @@ bad() {
 
 [ -x "$NEW/dinit" ] || { echo "SKIP orphan: no dinit in $NEW"; exit 77; }
 [ -x "$NEW/dinitctl" ] || { echo "SKIP orphan: no dinitctl in $NEW"; exit 77; }
-# The assertions read /proc/<pid>/task/<pid>/children and /proc/<pid>/stat. Without those this
-# test cannot tell "reaped" from "not looked at", so it is a skip, not a pass.
-[ -r /proc/self/task/$$/children ] || { echo "SKIP orphan: no /proc/<pid>/task/<pid>/children"; exit 77; }
+# The assertions need /proc/<pid>/stat. The faster /proc/<pid>/task/<pid>/children file is not
+# guaranteed to exist -- several Android kernels are built without CONFIG_PROC_CHILDREN -- so
+# children_of() falls back to scanning ppid out of every stat file rather than skipping.
+[ -r /proc/self/stat ] || { echo "SKIP orphan: no /proc/<pid>/stat"; exit 77; }
 
 rm -rf "$ROOT"
 mkdir -p "$ROOT"
@@ -74,12 +75,25 @@ stop_daemon() {
 
 # Direct children of $1, one pid per line.
 children_of() {
-    cat "/proc/$1/task/$1/children" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$'
+    local pid=$1 f="/proc/$1/task/$1/children"
+    if [ -r "$f" ]; then
+        tr ' ' '\n' < "$f" | grep -E '^[0-9]+$'
+        return
+    fi
+    # Fallback for kernels without CONFIG_PROC_CHILDREN: read ppid (field 4) out of each
+    # /proc/<pid>/stat. The comm field is parenthesised and may contain spaces and parentheses,
+    # so the prefix through the *last* ')' is stripped before the fields are split.
+    local d p ppid
+    for d in /proc/[0-9]*; do
+        p=${d#/proc/}
+        ppid=$(sed -e 's/^.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f2)
+        [ "$ppid" = "$pid" ] && echo "$p"
+    done
 }
 
 # State of a process ("Z" for zombie), empty when it no longer exists.
 proc_state() {
-    sed -e 's/^[^)]*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1
+    sed -e 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1
 }
 
 # Comm of a process, empty when gone.

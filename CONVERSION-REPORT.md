@@ -3162,6 +3162,38 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        （`proc-service.c` 有两处主动 `waitid(P_PID)` / `waitpid`）的情况，条目仍会残留——
        与改动前行为一致，未在本轮处理。
 
+194. **Alpine（root + musl）跑出来的三条失败：两条是测试假设了"非 root + glibc"**。第 51 轮。
+     用户在 Alpine（`1`，musl + gcc，**root**）上用 `921148f` 跑全量：22 项里 3 失败 1 skip，
+     17 个 enable 用例 15 过 2 挂。三条都不是被测代码的问题，但也不是"环境噪音"——前两条说明测试
+     的前提从来没被验证过，第三条是我的移植断言写死了 glibc 的文案。
+     - **`enable-fs-failure` / `disable-fs-failure`：root 无视 0555，所以"不可写目录"这个前提根本不成立**。
+       两个用例 `chmod 555` 之后期望 `dinitctl` 失败，而 uid 0 照样能建链接、能 unlink，于是报
+       "disable succeeded on an unwritable directory"。本机一直是普通用户，所以这几轮从没暴露。
+       修法不是"检测到 root 就跳过"（那等于 Alpine 上永久失去这两个用例），而是**按 uid 选工具、然后
+       验证前提**：非 root 用 `chmod 0555`；root 用 `mount -t tmpfs -o size=1m,ro`（只读挂载是内核
+       强制的，root 也写不进去），挂完再真的 `: > dir/.write-probe` 探一次——**探针失败才算前提成立**，
+       不成立就 `SKIP` 并打印 uid 与原因。"chmod 成功了"从来不是前提成立的证据。
+       验证：本机非 root 路径 19 过 0 失败；`unshare -rm` 造一个 euid 0 + mount ns 的环境跑同一脚本，
+       两个用例走只读挂载路径**仍然 PASS**（不是 skip），19 过 0 失败。
+     - **`daemon-read-error`：`strerror(EIO)` 的拼法属于 libc，不属于我们**。用例写死
+       `Input/output error`（glibc），musl 拼 `I/O error`，于是"读失败没带 errno"这个结论是假的。
+       改成两种拼法都接受，注释写明这条检查的是"读失败**带 errno**"，不是"装了哪个 libc"。
+       `service-lookup-tests.sh` 里还有一处 grep `"Is a directory"`，那是**反向**断言（该消息必须
+       不出现），拼法不同只会让它更宽松，不构成同样的误判，未改。
+     - **`orphan-reap-tests` SKIP：`/proc/<pid>/task/<pid>/children` 这个文件不是必然存在**。
+       它取决于 `CONFIG_PROC_CHILDREN`，好几个 Android 内核（用户那台正是 `6.1.118-android14`）没开。
+       我原来的守卫是"没有这个文件就 `exit 77`"，等于**在 Alpine 上把刚补的孤儿回收用例整条丢掉**——
+       和第 49 轮那个"少跑的测试不会报失败"是同一个毛病，只是换了层皮。
+       现在 `children_of()` 两条路：有 children 文件就读它，没有就扫 `/proc/[0-9]*/stat` 取第 4 字段
+       `ppid` 对比（comm 里可能有空格和括号，所以先剥到**最后一个** `)`；`proc_state()` 同步改成
+       贪婪匹配）。守卫降成 `/proc/self/stat` 可读即可。
+       验证：把 `children_of` 里的文件名临时改成一个必然不存在的路径，强制走回退分支，3/3 通过。
+     - **验证**：`b1` 25 过 0 失败 1 skip；`bnoref` 21 过 0 失败；`dinitctl-enable-tests` 19 过 0 失败
+       （非 root 与 `unshare -rm` 两条路径各跑一次）；`env-file-tests` 4 过 0 失败；
+       `orphan-reap-tests` 3 过 0 失败（两条 children 路径各跑一次）。
+     - **写进方法论的**：这三条里有两条是"测试的前提没验证过"，一条是"断言写死了某个 libc 的文案"。
+       前者更危险：它在自己的机器上永远绿，在别人的机器上永远红，而红的那次看起来像代码坏了。
+
 ## 5. 已知未完成项
 
 - **musl 动态未验证（构建与 16～20 项测试已在 Chimera 上真跑，igr 未跑）**：本机所有 musl 结论都来自

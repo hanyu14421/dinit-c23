@@ -30,9 +30,13 @@ VERBOSE=${1:-}
 
 pass=0
 fail=0
+skipped=0
 failed_cases=""
 
 ok() { pass=$((pass + 1)); echo "PASS enable/$1"; }
+# A case whose premise cannot be established here is not a pass and not a failure: saying which
+# one was skipped and why is the only honest option.
+skip() { skipped=$((skipped + 1)); echo "SKIP enable/$1: $2"; }
 bad() {
     fail=$((fail + 1))
     failed_cases="$failed_cases $1"
@@ -122,6 +126,43 @@ case_offline_does_not_propagate() {
 # ---------------------------------------------------------------------------
 # 3. disable removes the link; online disable also survives the daemon reply
 # ---------------------------------------------------------------------------
+
+# Make $1 refuse new entries, and *verify* it does. Two environments need different tools:
+#   - an unprivileged user: chmod 0555 is enough;
+#   - uid 0: the permission bits do not apply to us at all, so the only way to get a real EACCES
+#     is a read-only mount (that one the kernel enforces for root too).
+# The probe afterwards is what matters: asserting on "chmod succeeded" is how this case passed on
+# a machine without root and then reported "disable succeeded on an unwritable directory" on
+# Alpine, where the suite runs as root. If neither works, the caller skips.
+UNWRITABLE_MOUNT=""
+make_unwritable() {
+    local dir=$1
+    UNWRITABLE_MOUNT=""
+    if [ "$(id -u)" != 0 ]; then
+        chmod 555 "$dir" || return 1
+    else
+        mount -t tmpfs -o size=1m,ro tmpfs "$dir" 2>/dev/null || return 1
+        UNWRITABLE_MOUNT=$dir
+    fi
+    if ( : > "$dir/.write-probe" ) 2>/dev/null; then
+        rm -f "$dir/.write-probe"
+        restore_writable "$dir"
+        return 1
+    fi
+    return 0
+}
+
+restore_writable() {
+    local dir=$1
+    if [ -n "$UNWRITABLE_MOUNT" ] && [ "$UNWRITABLE_MOUNT" = "$dir" ]; then
+        umount "$dir" 2>/dev/null
+        UNWRITABLE_MOUNT=""
+    else
+        chmod 755 "$dir" 2>/dev/null
+    fi
+}
+
+
 case_disable() {
     local d="$ROOT/disable"
     make_dirs "$d"
@@ -440,11 +481,15 @@ case_disable_fs_failure() {
         sleep 0.05
     done
 
-    chmod 555 "$d/svc/wf.d"
+    if ! make_unwritable "$d/svc/wf.d"; then
+        skip disable-fs-failure "cannot make a directory unwritable here (uid $(id -u))"
+        stop_daemon "$d" "$NEW"
+        return
+    fi
     out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" disable foo 2>&1); rc=$?
     sleep 0.2
     "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1; started=$?
-    chmod 755 "$d/svc/wf.d"
+    restore_writable "$d/svc/wf.d"
 
     if [ $rc -eq 0 ]; then bad disable-fs-failure "disable succeeded on an unwritable directory"; stop_daemon "$d" "$NEW"; return; fi
     if [ ! -e "$d/svc/wf.d/foo" ]; then
@@ -471,9 +516,13 @@ case_enable_fs_failure() {
     start_daemon "$d" "$NEW" || { bad enable-fs-failure "daemon did not come up"; return; }
     "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
 
-    chmod 555 "$d/svc/wf.d"
+    if ! make_unwritable "$d/svc/wf.d"; then
+        skip enable-fs-failure "cannot make a directory unwritable here (uid $(id -u))"
+        stop_daemon "$d" "$NEW"
+        return
+    fi
     out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" enable foo 2>&1); rc=$?
-    chmod 755 "$d/svc/wf.d"
+    restore_writable "$d/svc/wf.d"
     local st=1
     "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
     sleep 0.2
@@ -773,6 +822,6 @@ case_online_service_arg
 case_ref_parity
 
 echo "----"
-echo "passed: $pass  failed: $fail"
+echo "passed: $pass  failed: $fail${skipped:+  skipped: $skipped}"
 [ -n "$failed_cases" ] && echo "failed cases:$failed_cases"
 [ "$fail" -eq 0 ]

@@ -112,8 +112,11 @@ case_daemon_read_error() {
         *"Cannot read environment file"*) ;;
         *) bad daemon-read-error "no 'Cannot read environment file' message: $out"; return ;;
     esac
+    # The errno text comes from strerror(), i.e. from the libc, not from us: glibc spells EIO
+    # "Input/output error" and musl spells it "I/O error". Accepting both is the point -- what is
+    # being checked is that the read failure carries an errno at all, not which libc is installed.
     case $out in
-        *"Input/output error"*) ;;
+        *"Input/output error"*|*"I/O error"*) ;;
         *) bad daemon-read-error "the message did not carry the read error: $out"; return ;;
     esac
     if [ -e "$d/seen" ]; then

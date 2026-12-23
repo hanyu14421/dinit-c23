@@ -47,6 +47,10 @@ static inline int dinit_timeval_compare(const dinit_timeval_t *a, const dinit_ti
 
 void rootfs_is_rw(void);
 void setup_external_log(void);
+/* Entry point of the daemon proper (called by dinit-main.c after the PID-1 shims). */
+int dinit_main(int argc, char **argv);
+/* Entry point of the daemon proper (called by dinit-main.c after the PID-1 shims). */
+int dinit_main(int argc, char **argv);
 
 #ifdef __cplusplus
 }

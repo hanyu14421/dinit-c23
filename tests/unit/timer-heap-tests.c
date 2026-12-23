@@ -79,7 +79,7 @@ int main(void)
     for (int i = 0; i < TIMER_COUNT; i++) {
         dinit_timeval_t deadline = base;
         deadline.sec += deadlines[i] / 1000;
-        deadline.nsec += (deadlines[i] % 1000) * 1000000L;
+        deadline.nsec += (int32_t)((deadlines[i] % 1000) * 1000000L);
         if (deadline.nsec >= 1000000000L) {
             deadline.nsec -= 1000000000L;
             deadline.sec++;

@@ -155,7 +155,7 @@ struct service_record {
 
     service_flags_t onstart_flags;
     environment_t service_env;
-    const char *service_dsc_dir;
+    char *service_dsc_dir;   /* owned copy; the getter exposes it as const */
 
     auto_restart_mode_t auto_restart;
     failure_conditions_t failure_conditions;
@@ -517,6 +517,7 @@ bool service_record_has_lone_ref(service_record_t *svc, bool check_deps);
 bool service_record_is_unrefd(service_record_t *svc);
 bool service_record_unload_preconditions_ok(service_record_t *svc, const char **why);
 void service_record_prepare_for_unload(service_record_t *svc);
+void service_record_unrecoverable_stop(service_record_t *svc);
 void service_record_count_ordering_links(service_record_t *svc, size_t *n_after, size_t *n_before);
 /* Internal: exported so the short-reservation rollback path can be tested. */
 bool service_record_migrate_ordering_links(service_record_t *svc, service_record_t *ph,

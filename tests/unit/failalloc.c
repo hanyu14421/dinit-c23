@@ -22,6 +22,16 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include "fn-symbol.h"
+
+/* Public shim API. The tests resolve these by name with dlsym(), so nothing includes this as a
+ * header; the prototypes exist so the definitions are checked against something. */
+void failalloc_trace(int on);
+void failalloc_arm(long n);
+void failalloc_arm2(long a, long b);
+void failalloc_disarm(void);
+long failalloc_count(void);
+
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <stdio.h>
@@ -57,10 +67,10 @@ void failalloc_trace(int on)
 __attribute__((constructor))
 static void failalloc_init(void)
 {
-    real_malloc = (void *(*)(size_t))dlsym(RTLD_NEXT, "malloc");
-    real_calloc = (void *(*)(size_t, size_t))dlsym(RTLD_NEXT, "calloc");
-    real_realloc = (void *(*)(void *, size_t))dlsym(RTLD_NEXT, "realloc");
-    real_strdup = (char *(*)(const char *))dlsym(RTLD_NEXT, "strdup");
+    (void)fn_symbol_resolve(&real_malloc, sizeof real_malloc, RTLD_NEXT, "malloc");
+    (void)fn_symbol_resolve(&real_calloc, sizeof real_calloc, RTLD_NEXT, "calloc");
+    (void)fn_symbol_resolve(&real_realloc, sizeof real_realloc, RTLD_NEXT, "realloc");
+    (void)fn_symbol_resolve(&real_strdup, sizeof real_strdup, RTLD_NEXT, "strdup");
 }
 
 /* Returns true when this allocation must fail. */

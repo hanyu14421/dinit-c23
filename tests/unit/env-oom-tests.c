@@ -26,6 +26,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include "fn-symbol.h"
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -354,11 +355,11 @@ int main(int argc, char **argv)
         }
     }
 
-    shim_arm = (void (*)(long))dlsym(RTLD_DEFAULT, "failalloc_arm");
-    shim_disarm = (void (*)(void))dlsym(RTLD_DEFAULT, "failalloc_disarm");
-    shim_count = (long (*)(void))dlsym(RTLD_DEFAULT, "failalloc_count");
-    shim_trace = (void (*)(int))dlsym(RTLD_DEFAULT, "failalloc_trace");
-    shim_arm2 = (void (*)(long, long))dlsym(RTLD_DEFAULT, "failalloc_arm2");
+    fn_symbol_resolve(&shim_arm, sizeof shim_arm, RTLD_DEFAULT, "failalloc_arm");
+    fn_symbol_resolve(&shim_disarm, sizeof shim_disarm, RTLD_DEFAULT, "failalloc_disarm");
+    fn_symbol_resolve(&shim_count, sizeof shim_count, RTLD_DEFAULT, "failalloc_count");
+    fn_symbol_resolve(&shim_trace, sizeof shim_trace, RTLD_DEFAULT, "failalloc_trace");
+    fn_symbol_resolve(&shim_arm2, sizeof shim_arm2, RTLD_DEFAULT, "failalloc_arm2");
     if (shim_arm == NULL || shim_disarm == NULL || shim_count == NULL) {
         printf("SKIP: libfailalloc.so is not preloaded (LD_PRELOAD)\n");
         return 77;

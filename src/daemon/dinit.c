@@ -977,7 +977,8 @@ run_event_loop:
         flush_log();
         sync();
 #ifdef __linux__
-        reboot(RB_ENABLE_CAD);
+        /* reboot(2)'s wrapper declares the magic value as int; RB_ENABLE_CAD is defined unsigned. */
+        reboot((int)RB_ENABLE_CAD);
 #endif
 
         /* PID 1 must not exit: keeping the event loop alive avoids a kernel panic. */
@@ -1019,7 +1020,7 @@ static void confirm_restart_boot(void)
         service_set_stop_all_services(&services->base, SDT_HALT);
         return;
     }
-    term_attr.c_lflag &= ~ICANON;
+    term_attr.c_lflag &= (tcflag_t)~(tcflag_t)ICANON;
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &term_attr);
 
     /* Set non-blocking mode */
@@ -1040,7 +1041,7 @@ do_prompt:
     if (console_input_ready) {
         console_input_ready = false;
         char buf[1];
-        int r = read(STDIN_FILENO, buf, 1);  
+        ssize_t r = read(STDIN_FILENO, buf, 1);  
         if (r == 1) {
             printf("\n"); /* force new line after input */
             if (buf[0] == 'r' || buf[0] == 'R') {
@@ -1662,7 +1663,7 @@ static void sigquit_cb(int signo, void *user)
     sync();
 #ifdef __linux__
     /* Ctrl+alt+del is still ours; give it back so the kernel can reboot. */
-    reboot(RB_ENABLE_CAD);
+    reboot((int)RB_ENABLE_CAD);
 #endif
 }
 

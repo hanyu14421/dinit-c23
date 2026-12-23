@@ -203,7 +203,7 @@ typedef enum setting_op {
 static inline char *skip_comment(char *i, const char *end, unsigned *count)
 {
     bool comment = false;
-    while (i != (char *)end) {
+    while (i != end) {
         if (*i == '#') {
             comment = true;
         }
@@ -222,7 +222,7 @@ static inline char *skip_comment(char *i, const char *end, unsigned *count)
 
 static inline char *skip_ws(char *i, const char *end)
 {
-    while (i != (char *)end) {
+    while (i != end) {
         char c = *i;
         if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v')) {
             break;
@@ -246,7 +246,7 @@ static inline const char *skip_ws_cstr(const char *i, const char *end)
 
 static inline char *skip_ws_ln(char *i, const char *end, unsigned *count)
 {
-    while (i != (char *)end) {
+    while (i != end) {
         if (*i == '\n') (*count)++;
         char c = *i;
         if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v')) {
@@ -332,7 +332,7 @@ void parse_rlimit(const char *line, file_pos_ref_t input_pos, const char *servic
 
 /* Variable resolution callback type for process_service_file. */
 typedef const char *(*resolve_var_fn)(void *ctx, const char *name);
-typedef void (*process_meta_fn)(void *ctx, char *begin, char *end);
+typedef void (*process_meta_fn)(void *ctx, const char *begin, const char *end);
 typedef void (*process_line_fn)(void *ctx, const char *line, file_pos_ref_t position,
         const char *setting, setting_op_t op, char *i, const char *end);
 
@@ -344,7 +344,7 @@ void process_service_file(const char *name, struct file_input_stack *service_inp
         process_meta_fn process_meta, void *process_meta_ctx);
 
 /* Dummy callbacks. */
-static inline void null_process_meta(void *ctx, char *begin, char *end)
+static inline void null_process_meta(void *ctx, const char *begin, const char *end)
 {
     (void)ctx; (void)begin; (void)end;
 }

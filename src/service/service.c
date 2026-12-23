@@ -453,7 +453,7 @@ void service_record_destroy(service_record_t *svc)
 
     free(svc->service_name);
     free(svc->socket_path);
-    free((void *)svc->service_dsc_dir);
+    free(svc->service_dsc_dir);
     free(svc->start_on_completion);
     for (size_t i = 0; i < svc->depends_on_count; i++) {
         free(svc->depends_on[i]);
@@ -496,7 +496,7 @@ bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_d
      * throws, which aborts the load). */
     char *copy = dsc_dir != nullptr ? strdup(dsc_dir) : nullptr;
     if (dsc_dir != nullptr && copy == nullptr) return false;
-    free((void *)svc->service_dsc_dir);
+    free(svc->service_dsc_dir);
     svc->service_dsc_dir = copy;
     return true;
 }
@@ -1981,7 +1981,7 @@ static void service_record_release_console(service_record_t *svc)
  * service_set
  * -------------------------------------------------------------------------- */
 
-static service_record_t *find_service_internal(const service_record_t **records, size_t count,
+static service_record_t *find_service_internal(service_record_t **records, size_t count,
         const char *name)
 {
     for (size_t i = 0; i < count; i++) {
@@ -1989,7 +1989,7 @@ static service_record_t *find_service_internal(const service_record_t **records,
          * is skipped here rather than crashing the lookup, and callers never add one. */
         const char *rname = service_record_get_name(records[i]);
         if (rname != nullptr && strcmp(rname, name) == 0) {
-            return (service_record_t *)records[i];
+            return records[i];
         }
     }
     return nullptr;
@@ -2028,7 +2028,7 @@ service_record_t *service_set_find_service(service_set_t *sset, const char *name
         bool find_placeholders)
 {
     service_record_t *r = find_service_internal(
-            (const service_record_t **)sset->records, sset->records_count, name);
+            sset->records, sset->records_count, name);
     if (r != nullptr && !find_placeholders && service_record_get_type(r) == ST_PLACEHOLDER) {
         return nullptr;
     }

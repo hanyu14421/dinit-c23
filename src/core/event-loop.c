@@ -482,7 +482,7 @@ static dinit_rearm_t signalfd_callback(int fd, unsigned revents, void *user)
                 struct child_entry *ce = &loop->children[i];
                 siginfo_t info;
                 memset(&info, 0, sizeof(info));
-                int r = waitid(P_PID, ce->pid, &info, WEXITED | WNOHANG);
+                int r = waitid(P_PID, (id_t)ce->pid, &info, WEXITED | WNOHANG);
                 if (r == 0 && info.si_pid != 0) {
                     dinit_proc_status_t ps = {0};
                     if (info.si_code == CLD_EXITED) {

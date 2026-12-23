@@ -2109,7 +2109,7 @@ static bool process_setenv(control_conn_t *conn)
         goto badreq;
     }
 
-    conn->chklen = envvar_len + 1 + sizeof(envvar_len);
+    conn->chklen = (unsigned)(envvar_len + 1 + sizeof(envvar_len));
     if (conn->rbuf.length < conn->chklen) {
         return true;
     }

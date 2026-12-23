@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "fn-symbol.h"
 #include <stdbool.h>
 #include <stdarg.h>
 #include <fcntl.h>
@@ -3941,10 +3942,10 @@ static int oom_main(void)
     static char oom_stdout_buffer[8192];
     setvbuf(stdout, oom_stdout_buffer, _IOFBF, sizeof oom_stdout_buffer);
 
-    oom_arm = (oom_arm_fn)dlsym(RTLD_DEFAULT, "failalloc_arm");
-    oom_disarm = (oom_disarm_fn)dlsym(RTLD_DEFAULT, "failalloc_disarm");
-    oom_count = (oom_count_fn)dlsym(RTLD_DEFAULT, "failalloc_count");
-    oom_trace = (oom_trace_fn)dlsym(RTLD_DEFAULT, "failalloc_trace");
+    fn_symbol_resolve(&oom_arm, sizeof oom_arm, RTLD_DEFAULT, "failalloc_arm");
+    fn_symbol_resolve(&oom_disarm, sizeof oom_disarm, RTLD_DEFAULT, "failalloc_disarm");
+    fn_symbol_resolve(&oom_count, sizeof oom_count, RTLD_DEFAULT, "failalloc_count");
+    fn_symbol_resolve(&oom_trace, sizeof oom_trace, RTLD_DEFAULT, "failalloc_trace");
     if (oom_arm == NULL) {
         printf("SKIP: libfailalloc.so is not preloaded (LD_PRELOAD)\n");
         return 77;

@@ -31,7 +31,9 @@ static inline void dir_entry_init(dir_entry_t *entry, const char *dir_p, bool dy
 static inline void dir_entry_free(dir_entry_t *entry)
 {
     if (entry->dir_dyn_allocd) {
-        free((void *)entry->dir);
+        /* dir is owned here when dir_dyn_allocd is set; casting through uintptr_t keeps this one
+         * deliberate const-drop from weakening -Wcast-qual elsewhere. */
+        free((void *)(uintptr_t)entry->dir);
         entry->dir_dyn_allocd = false;
     }
     entry->dir = nullptr;

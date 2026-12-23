@@ -12,6 +12,7 @@
  */
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /* Compatibility: GCC versions before 13 do not provide the C23 nullptr keyword. */
 #if !defined(__cplusplus) && !defined(nullptr)
@@ -843,12 +844,13 @@ static inline void ha_string_free(ha_string_t *str)
  * PID 1, a malformed service file took the init down. */
 /* Returns the string, or "" for an empty one. The empty case is a string literal, so the return
  * type is a lie (`char *` invites `free()` on it -- that is exactly how item 168 aborted glibc).
- * Making it `const char *` is the fix the type system wants, but it drags in ~26 const-correctness
- * sites across dlist/hashset/load-service; tracked as an A-item instead of half-done here.
- * Until then: never free the result. */
+ * Making it `const char *` is the fix the type system wants, but it drags in ~18 call sites in the
+ * parser that work in place; tracked as an A-item instead of half-done here. Until then: never
+ * free the result. The cast goes through uintptr_t so this one deliberate const-drop keeps
+ * -Wcast-qual meaningful for the casts that might really be wrong. */
 static inline char *ha_string_cstr(ha_string_t *str)
 {
-    return str->str_data != nullptr ? str->str_data : (char *)"";
+    return str->str_data != nullptr ? str->str_data : (char *)(uintptr_t)"";
 }
 
 static inline const char *ha_string_cstr_const(const ha_string_t *str)

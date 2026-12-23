@@ -26,8 +26,10 @@ static inline void dinit_timeval_now_clock(clockid_t clock, dinit_timeval_t *tv)
 {
     struct timespec ts;
     clock_gettime(clock, &ts);
-    tv->sec = ts.tv_sec;
-    tv->nsec = ts.tv_nsec;
+    /* dinit_timeval_t keeps int32 seconds/nanoseconds; the truncation is inherent to that type
+     * (and to the 2038 limit it inherits), so it is stated here rather than left implicit. */
+    tv->sec = (int32_t)ts.tv_sec;
+    tv->nsec = (int32_t)ts.tv_nsec;
 }
 
 static inline void dinit_timeval_now(dinit_timeval_t *tv)

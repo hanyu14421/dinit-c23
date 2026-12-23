@@ -34,6 +34,8 @@
 #include <control/control-datatypes.h>
 #include <control/control-cmds.h>
 
+
+
 /* --------------------------------------------------------------------------
  * Result codes
  *
@@ -55,6 +57,14 @@ typedef enum dini_client_result {
     DINI_CLIENT_ERR_TOO_OLD_SERVER,
     DINI_CLIENT_ERR_NOMEM
 } dini_client_result_t;
+/* Entry points defined below. dinit-check.c repeats these by hand and no header carries them, so
+ * the definitions had nothing to be checked against (-Wmissing-prototypes). */
+dini_client_result_t check_protocol_version(int minversion, int maxversion,
+        cpbuffer_t *rbuffer, int fd, uint16_t *out_version);
+dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
+dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuffer,
+        char ***out_paths, size_t *out_count);
+
 
 /* --------------------------------------------------------------------------
  * Blocking I/O helpers
@@ -173,7 +183,7 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
         bool found = false;
         for (unsigned i = 0; i < check_len; i++) {
             if (base[i] == '\0') {
-                if (!ha_string_append_parts(&env_var, base, (int)i)) {
+                if (!ha_string_append_parts(&env_var, base, i)) {
                     ha_string_free(&env_var);
                     return DINI_CLIENT_ERR_NOMEM;
                 }
@@ -191,7 +201,7 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
         }
 
         if (!found) {
-            if (!ha_string_append_parts(&env_var, base, (int)check_len)) {
+            if (!ha_string_append_parts(&env_var, base, check_len)) {
                 ha_string_free(&env_var);
                 return DINI_CLIENT_ERR_NOMEM;
             }

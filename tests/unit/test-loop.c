@@ -19,6 +19,17 @@
 #include "core/event-loop.h"
 #include "daemon/dinit.h"
 
+/* Prototypes for this file's helpers: nothing includes them as a header, and a declaration keeps
+ * -Wmissing-prototypes honest about their signatures. */
+void test_loop_reset(void);
+size_t test_loop_active_timers(void);
+dinit_rearm_t test_loop_fire_fd(int fd, unsigned events);
+int test_loop_watcher_fd(int watcher_id);
+bool test_loop_has_fd(int fd);
+void test_loop_fire_child(pid_t pid, const dinit_proc_status_t *status);
+unsigned test_loop_advance(int64_t sec, int64_t nsec);
+
+
 struct dinit_event_loop {
     dinit_timeval_t now;
 };
@@ -134,8 +145,9 @@ void test_loop_fire_child(pid_t pid, const dinit_proc_status_t *status)
  * passed. Returns the number of timers fired. */
 unsigned test_loop_advance(int64_t sec, int64_t nsec)
 {
-    dinit_event_loop->now.sec += sec;
-    dinit_event_loop->now.nsec += nsec;
+    /* Test-only helper: the loop's clock fields are 32-bit; callers stay well inside range. */
+    dinit_event_loop->now.sec += (int32_t)sec;
+    dinit_event_loop->now.nsec += (int32_t)nsec;
     while (dinit_event_loop->now.nsec >= 1000000000) {
         dinit_event_loop->now.sec++;
         dinit_event_loop->now.nsec -= 1000000000;

@@ -341,7 +341,7 @@ static bool wait_child_status_blocking(pid_t pid, int read_fd, subproc_buffer_t 
     bool drainable = read_fd >= 0;
 
     for (;;) {
-        pid_t r = waitid(P_PID, pid, &info, drainable ? (WEXITED | WNOHANG) : WEXITED);
+        pid_t r = waitid(P_PID, (id_t)pid, &info, drainable ? (WEXITED | WNOHANG) : WEXITED);
         if (r == 0) {
             if (info.si_pid != 0) break;
         }
@@ -463,7 +463,10 @@ static dinit_proc_status_t run_process(const char *prog_args[], dinit_event_loop
                         "output may be truncated\n");
             }
         }
-        execv(prog_args[0], (char *const *)prog_args);
+        /* execv(2) is declared 'char *const argv[]' although it never writes through it; the
+         * array here is const-qualified. Round-trip through uintptr_t so the const-correct
+         * array can be passed without an explicit const-dropping cast. */
+        execv(prog_args[0], (char *const *)(uintptr_t)prog_args);
         printf("Failed to execute subprocess: ");
         perror(prog_args[0]);
         _exit(1);
@@ -598,7 +601,7 @@ static void timeout_timer_cb(void *user)
  * System shutdown
  * -------------------------------------------------------------------------- */
 
-void do_system_shutdown(shutdown_type_t shutdown_type)
+static void do_system_shutdown(shutdown_type_t shutdown_type)
 {
     sigset_t allsigs;
     sigfillset(&allsigs);
@@ -627,7 +630,7 @@ void do_system_shutdown(shutdown_type_t shutdown_type)
 
 #if defined(RB_HALT_SYSTEM)
     if (shutdown_type == SDT_HALT) {
-        reboot_type = RB_HALT_SYSTEM;
+        reboot_type = (int)RB_HALT_SYSTEM;
         shutdown_type_arg = "halt";
     }
 #elif defined(RB_HALT)
@@ -693,7 +696,7 @@ void do_system_shutdown(shutdown_type_t shutdown_type)
     };
 
     bool do_unmount_ourself = true;
-    const int execmask = S_IXOTH | S_IXGRP | S_IXUSR;
+    const mode_t execmask = S_IXOTH | S_IXGRP | S_IXUSR;
     struct stat statbuf;
 
     for (size_t i = 0; i < sizeof(hook_paths) / sizeof(hook_paths[0]); i++) {

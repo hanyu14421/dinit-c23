@@ -26,6 +26,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include "fn-symbol.h"
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <signal.h>
@@ -223,9 +224,9 @@ static void check_graph(const char *where)
         if (r->record_type == ST_PROCESS || r->record_type == ST_BGPROCESS
                 || r->record_type == ST_SCRIPTED) {
             process_service_t *ps = (process_service_t *)r;
-            const service_record_t *producer = (const service_record_t *)ps->consumer_for;
+            service_record_t *producer = ps->consumer_for;
             if (producer != NULL
-                    && service_record_get_log_consumer((service_record_t *)producer) != ps) {
+                    && service_record_get_log_consumer(producer) != ps) {
                 const char *pname = service_record_get_name(producer);
                 problem("%s: %s consumes %s, but %s does not name it as its consumer", where,
                         name, pname != NULL ? pname : "(noname)",
@@ -831,7 +832,7 @@ static void case_record_config_oom(void)
             problem("description directory still failed after the injection was withdrawn");
         }
     }
-    free((void *)svc.service_dsc_dir);
+    free(svc.service_dsc_dir);
     svc.service_dsc_dir = NULL;
 
     /* init_loading: a record whose name could not be allocated must not be marked as loading
@@ -868,10 +869,10 @@ int main(int argc, char **argv)
         else { usage(); return 2; }
     }
 
-    shim_arm = (void (*)(long))dlsym(RTLD_DEFAULT, "failalloc_arm");
-    shim_disarm = (void (*)(void))dlsym(RTLD_DEFAULT, "failalloc_disarm");
-    shim_count = (long (*)(void))dlsym(RTLD_DEFAULT, "failalloc_count");
-    shim_trace = (void (*)(int))dlsym(RTLD_DEFAULT, "failalloc_trace");
+    fn_symbol_resolve(&shim_arm, sizeof shim_arm, RTLD_DEFAULT, "failalloc_arm");
+    fn_symbol_resolve(&shim_disarm, sizeof shim_disarm, RTLD_DEFAULT, "failalloc_disarm");
+    fn_symbol_resolve(&shim_count, sizeof shim_count, RTLD_DEFAULT, "failalloc_count");
+    fn_symbol_resolve(&shim_trace, sizeof shim_trace, RTLD_DEFAULT, "failalloc_trace");
     if (shim_arm == NULL) {
         printf("SKIP: libfailalloc.so is not preloaded (LD_PRELOAD)\n");
         return 77;

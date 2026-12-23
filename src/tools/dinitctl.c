@@ -44,6 +44,10 @@
 #include <env/dinit-env.h>
 #include <daemon/options-processing.h>
 
+/* Entry point of this tool (defined far below; nothing includes a header for it). */
+int dinitctl_main(int argc, char **argv);
+
+
 #ifndef DINIT_VERSION
 #define DINIT_VERSION "(unknown)"
 #endif
@@ -188,6 +192,22 @@ struct dinit_conn { int fd; cpbuffer_t buffer; uint16_t protocol_version; };
 typedef struct dinit_conn dinit_conn_t;
 
 static bool write_all_x(int fd, const void *buf, size_t count);
+
+/* cpbuffer's offset/length parameters are 'unsigned' while most lengths computed here are
+ * 'size_t'. Convert at these two choke points, with the bound made explicit, instead of
+ * casting at every one of the ~20 call sites. Control-protocol packets are bounded by the
+ * 16-bit length field, so the assertion cannot fire for well-formed traffic. */
+static inline void rbuf_consume(cpbuffer_t *rbuf, size_t amount)
+{
+    assert(amount <= UINT_MAX);
+    cpbuffer_consume(rbuf, (unsigned)amount);
+}
+
+static inline char rbuf_char(const cpbuffer_t *rbuf, size_t idx)
+{
+    assert(idx <= (size_t)INT_MAX);
+    return cpbuffer_get_char(rbuf, (int)idx);
+}
 static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength);
 static bool fill_some(cpbuffer_t *buf, int fd);
 static bool wait_for_reply(cpbuffer_t *rbuffer, int fd);
@@ -251,7 +271,8 @@ int dinitctl_main(int argc, char **argv)
     /* Points straight at the argv string: argv outlives every use, so a heap copy only
      * created exit paths that forgot to free it. */
     const char *control_socket_arg = NULL;
-    char *control_socket_path = NULL;
+    const char *control_socket_path = NULL;
+    char *owned_socket_path = NULL;
     bool verbose = true;
     bool user_dinit = (getuid() != 0);  // communicate with user daemon
     service_dir_opt_t service_dir_opts; service_dir_opt_init(&service_dir_opts);
@@ -710,11 +731,12 @@ int dinitctl_main(int argc, char **argv)
     if (!use_passed_cfd) {
         // Locate control socket
         if (control_socket_arg != NULL) {
-            control_socket_path = (char *)control_socket_arg;
+            control_socket_path = control_socket_arg;
             user_specified_cs_path = true;
         }
         else {
-            control_socket_path = get_default_socket_path(user_dinit);
+            owned_socket_path = get_default_socket_path(user_dinit);
+            control_socket_path = owned_socket_path;
             if (control_socket_path == NULL) {
                 CERR_CSTR(DINITCTL_APPNAME ": cannot determine control socket directory (set "
                         "XDG_RUNTIME_DIR or HOME, check /etc/passwd file, or specify socket path "
@@ -740,14 +762,15 @@ int dinitctl_main(int argc, char **argv)
                 CERR_CSTR(DINITCTL_APPNAME ": perhaps no user instance is running?\n");
             }
             if (!user_specified_cs_path) {
-                free(control_socket_path);
+                free(owned_socket_path);
             }
             return 1;
         }
         /* The path is no longer needed once connected; releasing it here keeps every later
          * exit out of the picture instead of adding a free to each one. */
         if (!user_specified_cs_path) {
-            free(control_socket_path);
+            free(owned_socket_path);
+            owned_socket_path = NULL;
             control_socket_path = NULL;
         }
     }
@@ -903,7 +926,7 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
 
     wait_for_reply(rbuffer, socknum);
 
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICENAME) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICENAME) {
         return NULL;
     }
 
@@ -912,7 +935,7 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
     fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint16_t));
     uint16_t namesize;
     cpbuffer_extract(rbuffer, &namesize, 2, sizeof(uint16_t));
-    cpbuffer_consume(rbuffer, 2 + sizeof(uint16_t));
+    rbuf_consume(rbuffer, 2 + sizeof(uint16_t));
 
     ha_string_t name;
     ha_string_init(&name);
@@ -930,7 +953,7 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
             ha_string_free(&name);
             return NULL;
         }
-        cpbuffer_consume(rbuffer, to_use);
+        rbuf_consume(rbuffer, to_use);
         remaining -= to_use;
     }
 
@@ -1042,7 +1065,7 @@ static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t 
     }
 
     // version 5 packets include extended staus info:
-    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5 && pktlen < (base_pkt_size + STATUS_BUFFER5_SIZE)) {
+    if (rbuf_char(rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5 && pktlen < (base_pkt_size + STATUS_BUFFER5_SIZE)) {
         return 1;
     }
 
@@ -1059,7 +1082,7 @@ static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t 
 
     handle_t ev_handle;
     cpbuffer_extract(rbuffer, (char *)&ev_handle, 2, sizeof(ev_handle));
-    service_event_t event = (service_event_t)(cpbuffer_get_char(rbuffer, 2 + sizeof(ev_handle)));
+    service_event_t event = (service_event_t)(rbuf_char(rbuffer, 2 + sizeof(ev_handle)));
     if (ev_handle == handle) {
         if (event == completion_event) {
             if (verbose) {
@@ -1070,7 +1093,7 @@ static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t 
                 COUT_CSTR(".\n");
 
             }
-            cpbuffer_consume(rbuffer, pktlen);
+            rbuf_consume(rbuffer, pktlen);
             return 0;
         }
         else if (event == cancelled_event) {
@@ -1082,7 +1105,7 @@ static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t 
                 COUT_CSTR(" cancelled.\n");
 
             }
-            cpbuffer_consume(rbuffer, pktlen);
+            rbuf_consume(rbuffer, pktlen);
             return 1;
         }
         else if (!do_stop && event == SEVT_FAILEDSTART) {
@@ -1096,12 +1119,12 @@ static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t 
                     cpbuffer_extract(rbuffer, (char *)&launch_stage, base_pkt_size + 4,
                                     sizeof(uint16_t));
 
-                    stopped_reason_t stop_reason = (stopped_reason_t)(cpbuffer_get_char(rbuffer, base_pkt_size + 3));
+                    stopped_reason_t stop_reason = (stopped_reason_t)(rbuf_char(rbuffer, base_pkt_size + 3));
                     int exit_status;
                     int exit_si_code = 0;
                     int exit_si_status = 0;
                     cpbuffer_extract(rbuffer, (char *)&exit_status, base_pkt_size + 6, sizeof(exit_status));
-                    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5) {
+                    if (rbuf_char(rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5) {
                         exit_si_code = exit_status;
                         cpbuffer_extract(rbuffer, (char *)&exit_si_status,
                                 base_pkt_size + 6 + sizeof(exit_si_code), sizeof(exit_si_status));
@@ -1110,11 +1133,11 @@ static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t 
                     print_failure_details(stop_reason, launch_stage, exit_status, exit_si_code, exit_si_status);
                 }
             }
-            cpbuffer_consume(rbuffer, pktlen);
+            rbuf_consume(rbuffer, pktlen);
             return 1;
         }
     }
-    cpbuffer_consume(rbuffer, pktlen);
+    rbuf_consume(rbuffer, pktlen);
     return -1;
 }
 
@@ -1127,18 +1150,18 @@ static int wait_service_state(dinit_conn_t *dinit_conn, handle_t handle,
     // Wait until service started:
     int r = cpbuffer_fill_to(rbuffer, socknum, 2);
     while (r > 0) {
-        if (cpbuffer_get_char(rbuffer, 0) >= 100) {
-            unsigned pktlen = (unsigned char) cpbuffer_get_char(rbuffer, 1);
+        if (rbuf_char(rbuffer, 0) >= 100) {
+            unsigned pktlen = (unsigned char) rbuf_char(rbuffer, 1);
             fill_buffer_to(rbuffer, socknum, pktlen);
 
-            if ((CP_INFO_SERVICEEVENT == (cp_info_t)cpbuffer_get_char(rbuffer, 0) || CP_INFO_SERVICEEVENT5 == (cp_info_t)cpbuffer_get_char(rbuffer, 0))) {
+            if ((CP_INFO_SERVICEEVENT == (cp_info_t)rbuf_char(rbuffer, 0) || CP_INFO_SERVICEEVENT5 == (cp_info_t)rbuf_char(rbuffer, 0))) {
                 int ret = process_service_event(rbuffer, pktlen, handle, service_name, do_stop, verbose);
                 if (ret >= 0) {
                     return ret;
                 }
             }
             else {
-                cpbuffer_consume(rbuffer, pktlen);
+                rbuf_consume(rbuffer, pktlen);
             }
 
             r = cpbuffer_fill_to(rbuffer, socknum, 2);
@@ -1233,16 +1256,16 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             write_all_x(socknum, m.data, m.len);
 
             wait_for_reply(rbuffer, socknum);
-            if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+            if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
                 CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
                 ha_string_free(&sd_dir);
                 return 1;
             }
-            cpbuffer_consume(rbuffer, 1);
+            rbuf_consume(rbuffer, 1);
 
             fill_buffer_to(rbuffer, socknum, status_buf_size + 1 /* reserved */);
-            cpbuffer_consume(rbuffer, 1); // reserved byte
+            rbuf_consume(rbuffer, 1); // reserved byte
 
             struct timespec dinit_sdf_time;
             cpbuffer_extract(rbuffer, &dinit_sdf_time, STATUS_BUFFER5_SIZE, sizeof(dinit_sdf_time));
@@ -1259,7 +1282,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
 
             }
 
-            cpbuffer_consume(rbuffer, STATUS_BUFFER6_SIZE);
+            rbuf_consume(rbuffer, STATUS_BUFFER6_SIZE);
         }
         ha_string_free(&sd_dir);
     }
@@ -1272,7 +1295,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
     {
         char flags = (do_pin ? 1 : 0) | ((pcommand == CP_CMD_STOPSERVICE && !do_force) ? 2 : 0);
         if (command == CTL_CMD_RESTART_SERVICE) {
-            flags |= (4 | 128); // restart, pre-ack
+            flags = (char)(flags | 4 | 128); // restart, pre-ack (bit 7 is a flag bit)
         }
 
         membuf_t m;
@@ -1284,8 +1307,8 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
         write_all_x(socknum, m.data, m.len);
 
         wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
-        cp_rply_t reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
-        cpbuffer_consume(rbuffer, 1); // consume header
+        cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
+        rbuf_consume(rbuffer, 1); // consume header
 
         if (reply_pkt_h == CP_RPLY_PREACK) {
             // PREACK and the main reply):
@@ -1294,8 +1317,8 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             seen_states.failed_start = false;
 
             wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
-            reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
-            cpbuffer_consume(rbuffer, 1);
+            reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
+            rbuf_consume(rbuffer, 1);
         }
 
         if (reply_pkt_h == CP_RPLY_ALREADYSS) {
@@ -1342,25 +1365,25 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             size_t number;
             cpbuffer_fill_to(rbuffer, socknum, sizeof(number));
             cpbuffer_extract(rbuffer, &number, 0, sizeof(number));
-            cpbuffer_consume(rbuffer, sizeof(number));
+            rbuf_consume(rbuffer, sizeof(number));
             dinit_vector_t handles;
     /* etype=handle_t */
     dvec_init(&handles, sizeof(handle_t));
             dvec_reserve(&handles, number);
             for (size_t i = 0; i < number; i++) {
-                handle_t handle;
+                handle_t hd;
                 cpbuffer_fill_to(rbuffer, socknum, sizeof(handle_t));
-                cpbuffer_extract(rbuffer, &handle, 0, sizeof(handle));
-                *(handle_t *)dvec_push_back(&handles) = handle;
-                cpbuffer_consume(rbuffer, sizeof(handle));
+                cpbuffer_extract(rbuffer, &hd, 0, sizeof(hd));
+                *(handle_t *)dvec_push_back(&handles) = hd;
+                rbuf_consume(rbuffer, sizeof(hd));
             }
             // Print the directly affected dependents:
             CERR_CSTR(" ");
 
             for (size_t i = 0; i < handles.count; i++) {
-                handle_t handle = *(handle_t *)dvec_get(&handles, i);
+                handle_t hd = *(handle_t *)dvec_get(&handles, i);
                 CERR_CSTR(" ");
-                { char *__sn = get_service_name(dinit_conn, handle); if (__sn) { CERR(__sn); free(__sn); } }
+                { char *__sn = get_service_name(dinit_conn, hd); if (__sn) { CERR(__sn); free(__sn); } }
             }
             CERR_CSTR("\n");
 
@@ -1454,9 +1477,9 @@ static int issue_load_service(int socknum, const char *service_name, bool find_o
 
         return 1;
     }
-    srvname_len_t srvname_len = srvname_len_st;
+    srvname_len_t srvname_len = (srvname_len_t)srvname_len_st;
 
-    int bufsize = 3 + srvname_len;
+    size_t bufsize = 3 + (size_t)srvname_len;
     char *buf = (char *)malloc(bufsize);
     if (!buf) {
         CERR_CSTR(DINITCTL_APPNAME ": out of memory.\n");
@@ -1481,13 +1504,13 @@ static int check_load_reply(dinit_conn_t *dinit_conn, handle_t *handle_p,
     int socknum = dinit_conn->fd;
     cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    cp_rply_t reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
+    cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
     if (reply_pkt_h == CP_RPLY_SERVICERECORD) {
         fill_buffer_to(rbuffer, socknum, 2 + sizeof(*handle_p));
         cpbuffer_extract(rbuffer, (char *) handle_p, 2, sizeof(*handle_p));
-        if (state_p) *state_p = (service_state_t)(cpbuffer_get_char(rbuffer, 1));
-        //target_state = (service_state_t)(cpbuffer_get_char(rbuffer, 2 + sizeof(handle)));
-        cpbuffer_consume(rbuffer, 3 + sizeof(*handle_p));
+        if (state_p) *state_p = (service_state_t)(rbuf_char(rbuffer, 1));
+        //target_state = (service_state_t)(rbuf_char(rbuffer, 2 + sizeof(handle)));
+        rbuf_consume(rbuffer, 3 + sizeof(*handle_p));
         return 0;
     }
     else if (reply_pkt_h == CP_RPLY_NOSERVICE) {
@@ -1557,12 +1580,12 @@ static int unpin_service(dinit_conn_t *dinit_conn, const char *service_name, boo
         write_all_x(socknum, m.data, m.len);
         
         wait_for_reply(rbuffer, socknum);
-        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
             return 1;
         }
-        cpbuffer_consume(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
     if (verbose) {
@@ -1588,7 +1611,7 @@ static int unload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
 
     handle_t handle;
 
-    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
+    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
         CERR_CSTR(DINITCTL_APPNAME ": service not loaded.\n");
 
         return 1;
@@ -1608,18 +1631,18 @@ static int unload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
         write_all_x(socknum, m.data, m.len);
 
         wait_for_reply(rbuffer, socknum);
-        if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+        if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             CERR_CSTR(DINITCTL_APPNAME ": could not unload service; service not stopped, or is a"
                     " dependency of another service.\n");
 
             return 1;
         }
-        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
             return 1;
         }
-        cpbuffer_consume(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
     if (verbose) {
@@ -1645,8 +1668,8 @@ static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
 
     handle_t handle;
 
-    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
-        cpbuffer_consume(rbuffer, 1);
+    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
+        rbuf_consume(rbuffer, 1);
         if (issue_load_service(socknum, service_name, false) == 1) {
             return 1;
         }
@@ -1680,18 +1703,18 @@ static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
         write_all_x(socknum, m.data, m.len);
 
         wait_for_reply(rbuffer, socknum);
-        if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+        if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             CERR_CSTR(DINITCTL_APPNAME ": could not reload service; service in wrong state,"
                     " incompatible change, or bad service description.\n");
 
             return 1;
         }
-        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
             return 1;
         }
-        cpbuffer_consume(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
     if (verbose) {
@@ -1718,21 +1741,21 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
     unsigned status_buffer_size = proto_version < 5 ? STATUS_BUFFER_SIZE : STATUS_BUFFER5_SIZE;
 
     wait_for_reply(rbuffer, socknum);
-    while (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_SVCINFO) {
-        int hdrsize = 2 + status_buffer_size;
+    while (rbuf_char(rbuffer, 0) == (char)CP_RPLY_SVCINFO) {
+        unsigned hdrsize = 2 + status_buffer_size;
         fill_buffer_to(rbuffer, socknum, hdrsize);
-        unsigned name_len = (unsigned char)cpbuffer_get_char(rbuffer, 1);
-        service_state_t current = (service_state_t)(cpbuffer_get_char(rbuffer, 2));
-        service_state_t target = (service_state_t)(cpbuffer_get_char(rbuffer, 3));
+        unsigned name_len = (unsigned char)rbuf_char(rbuffer, 1);
+        service_state_t current = (service_state_t)(rbuf_char(rbuffer, 2));
+        service_state_t target = (service_state_t)(rbuf_char(rbuffer, 3));
 
-        int console_flags = cpbuffer_get_char(rbuffer, 4);
+        int console_flags = rbuf_char(rbuffer, 4);
         bool has_console = (console_flags & 2) != 0;
         bool waiting_console = (console_flags & 1) != 0;
         bool was_skipped = (console_flags & 4) != 0;
         bool marked_active = (console_flags & 8) != 0;
         bool has_pid = (console_flags & 16) != 0;
 
-        stopped_reason_t stop_reason = (stopped_reason_t)(cpbuffer_get_char(rbuffer, 5));
+        stopped_reason_t stop_reason = (stopped_reason_t)(rbuf_char(rbuffer, 5));
 
         pid_t service_pid;
         int exit_status;
@@ -1756,7 +1779,7 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
 
         fill_buffer_to(rbuffer, socknum, name_len + hdrsize);
 
-        char *name_ptr = cpbuffer_get_ptr(rbuffer, hdrsize);
+        char *name_ptr = cpbuffer_get_ptr(rbuffer, (int)hdrsize);
         unsigned clength = ((cpbuffer_get_contiguous_length(rbuffer, name_ptr)) < (name_len) ? (cpbuffer_get_contiguous_length(rbuffer, name_ptr)) : (name_len));
 
         ha_string_t name;
@@ -1884,11 +1907,11 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
         COUT_CSTR("\n");
 
 
-        cpbuffer_consume(rbuffer, hdrsize + name_len);
+        rbuf_consume(rbuffer, hdrsize + name_len);
         wait_for_reply(rbuffer, socknum);
     }
 
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_LISTDONE) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_LISTDONE) {
         CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
 
         return 1;
@@ -1914,7 +1937,7 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
 
     handle_t handle;
 
-    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
+    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
         if (is_status) {
             CERR_CSTR(DINITCTL_APPNAME ": service not loaded.\n");
 
@@ -1961,16 +1984,16 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         write_all_x(socknum, m.data, m.len);
 
         wait_for_reply(rbuffer, socknum);
-        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
             CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
             ha_string_free(&sdf_path);
             return 1;
         }
-        cpbuffer_consume(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
 
         fill_buffer_to(rbuffer, socknum, status_buf_size + 1 /* reserved */);
-        cpbuffer_consume(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
 
         // to dinit.
         bool sdf_has_changed = false;
@@ -1987,17 +2010,17 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
             }
         }
 
-        service_state_t current = (service_state_t)(cpbuffer_get_char(rbuffer, 0));
-        service_state_t target = (service_state_t)(cpbuffer_get_char(rbuffer, 1));
+        service_state_t current = (service_state_t)(rbuf_char(rbuffer, 0));
+        service_state_t target = (service_state_t)(rbuf_char(rbuffer, 1));
 
-        int console_flags = cpbuffer_get_char(rbuffer, 2);
+        int console_flags = rbuf_char(rbuffer, 2);
         bool has_console = (console_flags & 2) != 0;
         bool waiting_console = (console_flags & 1) != 0;
         bool was_skipped = (console_flags & 4) != 0;
         bool marked_active = (console_flags & 8) != 0;
         bool has_pid = (console_flags & 16) != 0;
 
-        stopped_reason_t stop_reason = (stopped_reason_t)(cpbuffer_get_char(rbuffer, 3));
+        stopped_reason_t stop_reason = (stopped_reason_t)(rbuf_char(rbuffer, 3));
 
         pid_t service_pid = -1;
         int exit_status = 0;
@@ -2111,6 +2134,8 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
 
                 break;
             case SRD_EXECFAILED:
+                /* A label may only precede a statement in C18; the declaration below is not one. */
+                ;
                 uint16_t launch_stage;
                 cpbuffer_extract(rbuffer, (char *)&launch_stage, 4, 2);
                 if (exit_status == 0) {
@@ -2267,7 +2292,7 @@ static int add_remove_dependency(dinit_conn_t *dinit_conn, bool add,
     wait_for_reply(rbuffer, socknum);
 
     // check reply
-    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
         if (add) {
             CERR_CSTR(DINITCTL_APPNAME ": could not add dependency: circular dependency or wrong state\n");
 
@@ -2278,7 +2303,7 @@ static int add_remove_dependency(dinit_conn_t *dinit_conn, bool add,
         }
         return 1;
     }
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
         CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
 
         return 1;
@@ -2314,7 +2339,7 @@ static int shutdown_dinit(dinit_conn_t *dinit_conn, bool verbose)
 
     wait_for_reply(rbuffer, socknum);
 
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
         CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
 
         return 1;
@@ -2326,7 +2351,7 @@ static int shutdown_dinit(dinit_conn_t *dinit_conn, bool verbose)
     }
 
     while (wait_for_info(rbuffer, socknum)) {
-        cpbuffer_consume(rbuffer, cpbuffer_get_char(rbuffer, 1));
+        rbuf_consume(rbuffer, (size_t)(unsigned char)rbuf_char(rbuffer, 1));
     }
 
     if (verbose) {
@@ -2373,7 +2398,7 @@ static const char *strip_service_arg(const char *service_name)
  */
 
 /* Diagnostics for a bad environment file: same wording as dinit-check, dinitctl prefix. */
-static void enable_env_invalid_setting(void *ctx, int line_num)
+static void enable_env_invalid_setting(const void *ctx, int line_num)
 {
     CERR_CSTR(DINITCTL_APPNAME ": warning: invalid environment variable setting in environment "
             "file ");
@@ -2381,7 +2406,7 @@ static void enable_env_invalid_setting(void *ctx, int line_num)
     { char buf[32]; snprintf(buf, sizeof(buf), " (line %d)\n", line_num); CERR_CSTR(buf); }
 }
 
-static void enable_env_bad_command(void *ctx, int line_num)
+static void enable_env_bad_command(const void *ctx, int line_num)
 {
     CERR_CSTR(DINITCTL_APPNAME ": warning: bad command in environment file ");
     CERR((const char *)ctx);
@@ -2517,7 +2542,7 @@ static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
     write_all_x(socknum, m.data, m.len);
     wait_for_reply(rbuffer, socknum);
 
-    char reply = cpbuffer_get_char(rbuffer, 0);
+    char reply = rbuf_char(rbuffer, 0);
     if (reply == (char)CP_RPLY_NAK) {
         CERR_CSTR(DINITCTL_APPNAME ": could not ");
         CERR_CSTR(enable ? "enable" : "disable");
@@ -2526,17 +2551,17 @@ static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
     }
     if (reply == (char)CP_RPLY_SERVICESTATUS && proto_version >= 7) {
         fill_buffer_to(rbuffer, socknum, 2 + STATUS_BUFFER6_SIZE);
-        *current = (service_state_t)cpbuffer_get_char(rbuffer, 2);
-        *target = (service_state_t)cpbuffer_get_char(rbuffer, 3);
+        *current = (service_state_t)rbuf_char(rbuffer, 2);
+        *target = (service_state_t)rbuf_char(rbuffer, 3);
         *have_status = true;
-        cpbuffer_consume(rbuffer, 2 + STATUS_BUFFER6_SIZE);
+        rbuf_consume(rbuffer, 2 + STATUS_BUFFER6_SIZE);
         return 0;
     }
     if (reply != (char)CP_RPLY_ACK) {
         CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
         return 1;
     }
-    cpbuffer_consume(rbuffer, 1);
+    rbuf_consume(rbuffer, 1);
     return 0;
 }
 
@@ -2558,16 +2583,16 @@ static int query_service_state(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
     write_all_x(socknum, m.data, m.len);
 
     wait_for_reply(rbuffer, socknum);
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
         CERR_CSTR(DINITCTL_APPNAME ": control socket protocol error\n");
         return 1;
     }
     /* Reply layout is the same in every protocol version: reply type, one reserved byte, then
      * the status buffer (whose first two bytes are current and target state). */
     fill_buffer_to(rbuffer, socknum, 2 + status_buf_size);
-    *current = (service_state_t)cpbuffer_get_char(rbuffer, 2);
-    *target = (service_state_t)cpbuffer_get_char(rbuffer, 3);
-    cpbuffer_consume(rbuffer, 2 + status_buf_size);
+    *current = (service_state_t)rbuf_char(rbuffer, 2);
+    *target = (service_state_t)rbuf_char(rbuffer, 3);
+    rbuf_consume(rbuffer, 2 + status_buf_size);
     return 0;
 }
 
@@ -2601,7 +2626,7 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     }
     else if (environment_file != NULL && environment_file[0] != '\0') {
         if (!read_env_file_with_loggers(environment_file, AT_FDCWD, true, &ctl_env, false,
-                (void *)environment_file, enable_env_invalid_setting, enable_env_bad_command)) {
+                environment_file, enable_env_invalid_setting, enable_env_bad_command)) {
             CERR_CSTR(DINITCTL_APPNAME ": cannot read environment file '");
             CERR(environment_file);
             CERR_CSTR("': ");
@@ -2974,19 +2999,19 @@ static int do_setenv(dinit_conn_t *dinit_conn, dinit_vector_t *env_names, bool u
             return 1;
         }
 
-        envvar_len_t envvar_len = pos - hdr_len;
+        envvar_len_t envvar_len = (envvar_len_t)(pos - hdr_len);
         memcpy(&buf[1], &envvar_len, sizeof(envvar_len));
 
         write_all_x(socknum, buf, pos);
         wait_for_reply(rbuffer, socknum);
-        if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_BADREQ) {
+        if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_BADREQ) {
             CERR_CSTR(DINITCTL_APPNAME ": failed to export environment.\n");
             return 1;
         }
-        else if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+        else if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             return 1;
         }
-        cpbuffer_consume(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
     return 0;
@@ -3014,17 +3039,17 @@ static int trigger_service(dinit_conn_t *dinit_conn, const char *service_name, b
         write_all_x(socknum, m.data, m.len);
 
         wait_for_reply(rbuffer, socknum);
-        if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+        if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             CERR_CSTR(DINITCTL_APPNAME ": cannot trigger a service that is not of 'triggered' type.\n");
 
             return 1;
         }
-        if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
             return 1;
         }
-        cpbuffer_consume(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
     return 0;
@@ -3046,13 +3071,13 @@ static int signal_send(dinit_conn_t *dinit_conn, const char *service_name, sig_n
     membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SIGNAL);
-    mb_append_u16(&m, sig_num);
+    mb_append_u16(&m, (uint16_t)sig_num);
     mb_append_handle(&m, handle);
 
     write_all_x(socknum, m.data, m.len);
 
     wait_for_reply(rbuffer, socknum);
-    cp_rply_t reply_pkt_h = (cp_rply_t)cpbuffer_get_char(rbuffer, 0);
+    cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
     if (reply_pkt_h == CP_RPLY_SIGNAL_NOPID) {
         CERR_CSTR(DINITCTL_APPNAME ": could not get valid PID of service; service is not "
                 "process-based or is in wrong state.\n");
@@ -3074,7 +3099,7 @@ static int signal_send(dinit_conn_t *dinit_conn, const char *service_name, sig_n
 
         return 1;
     }
-    cpbuffer_consume(rbuffer, 1);
+    rbuf_consume(rbuffer, 1);
     return 0;
 }
 
@@ -3125,12 +3150,12 @@ static int cat_service_log(dinit_conn_t *dinit_conn, const char *service_name, b
     write_all_x(socknum, m.data, m.len);
 
     wait_for_reply(rbuffer, socknum);
-    if (cpbuffer_get_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
+    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
         CERR_CSTR(DINITCTL_APPNAME ": cannot cat log for service not configured to buffer output.\n");
 
         return 1;
     }
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SERVICE_LOG) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICE_LOG) {
         CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
         return 1;
@@ -3139,7 +3164,7 @@ static int cat_service_log(dinit_conn_t *dinit_conn, const char *service_name, b
     fill_buffer_to(rbuffer, socknum, 2 + sizeof(unsigned));
     unsigned bufsize;
     cpbuffer_extract(rbuffer, &bufsize, 2, sizeof(unsigned));
-    cpbuffer_consume(rbuffer, 2 + sizeof(unsigned));
+    rbuf_consume(rbuffer, 2 + sizeof(unsigned));
 
     // output the log
     if (bufsize > 0) {
@@ -3158,7 +3183,7 @@ static int cat_service_log(dinit_conn_t *dinit_conn, const char *service_name, b
             if (write(STDOUT_FILENO, output_buf, l) < 0) {
                 /* Output is going nowhere (closed stdout); nothing to report. */
             }
-            cpbuffer_consume(rbuffer, l);
+            rbuf_consume(rbuffer, l);
             bufsize -= l;
             trailing_nl = (output_buf[l - 1] == '\n');
         }
@@ -3189,7 +3214,7 @@ static bool write_all_x(int fd, const void *buf, size_t count)
 
 static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength)
 {
-    int r = cpbuffer_fill_to(buf, fd, rlength);
+    int r = cpbuffer_fill_to(buf, fd, (unsigned)rlength);
     if (r <= 0) { if (r == 0) errno = 0; return false; }
     return true;
 }
@@ -3209,16 +3234,16 @@ static bool wait_for_reply(cpbuffer_t *rbuffer, int fd)
         CERR_CSTR(DINITCTL_APPNAME ": no response from the daemon (it may be out of memory)\n");
         exit(EXIT_FAILURE);
     }
-    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) == (unsigned char)CP_RPLY_OOM) {
+    if ((unsigned char)rbuf_char(rbuffer, 0) == (unsigned char)CP_RPLY_OOM) {
         CERR_CSTR(DINITCTL_APPNAME ": the daemon is out of memory\n");
         exit(EXIT_FAILURE);
     }
-    while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
+    while ((unsigned char)rbuf_char(rbuffer, 0) >= 100) {
         if (!fill_buffer_to(rbuffer, fd, 2)) return false;
-        unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
-        cpbuffer_consume(rbuffer, 1);
+        unsigned pktlen = (unsigned char)rbuf_char(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
         if (!fill_buffer_to(rbuffer, fd, pktlen)) return false;
-        cpbuffer_consume(rbuffer, pktlen - 1);
+        rbuf_consume(rbuffer, pktlen - 1);
     }
     return true;
 }
@@ -3228,23 +3253,23 @@ static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t han
 {
     const unsigned base_pkt_size = 2 + sizeof(handle_t);
     if (!fill_buffer_to(rbuffer, fd, 1)) return false;
-    while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
-        cp_info_t pkt_type = (cp_info_t)cpbuffer_get_char(rbuffer, 0);
+    while ((unsigned char)rbuf_char(rbuffer, 0) >= 100) {
+        cp_info_t pkt_type = (cp_info_t)rbuf_char(rbuffer, 0);
         if (!fill_buffer_to(rbuffer, fd, 2)) return false;
-        unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
-        cpbuffer_consume(rbuffer, 1);
+        unsigned pktlen = (unsigned char)rbuf_char(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
         if (!fill_buffer_to(rbuffer, fd, pktlen)) return false;
         if ((pkt_type == CP_INFO_SERVICEEVENT || pkt_type == CP_INFO_SERVICEEVENT5) && seen_states != NULL) {
 
             if (pktlen < base_pkt_size) return false;
             handle_t ev_handle;
             cpbuffer_extract(rbuffer, &ev_handle, 1, sizeof(ev_handle));
-            service_event_t event = (service_event_t)cpbuffer_get_char(rbuffer, 1 + sizeof(ev_handle));
+            service_event_t event = (service_event_t)rbuf_char(rbuffer, 1 + sizeof(ev_handle));
             if (ev_handle == handle) {
                 if (event == SEVT_STOPPED) seen_states->stopped = true;
                 if (event == SEVT_STARTED) seen_states->started = true;
                 if (event == SEVT_FAILEDSTART) {
-                    stopped_reason_t stop_reason = (stopped_reason_t)cpbuffer_get_char(rbuffer, base_pkt_size + 2);
+                    stopped_reason_t stop_reason = (stopped_reason_t)rbuf_char(rbuffer, base_pkt_size + 2);
                     seen_states->failed_start = true;
                     seen_states->stop_reason = stop_reason;
                     int exit_status;
@@ -3262,7 +3287,7 @@ static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t han
                 }
             }
         }
-        cpbuffer_consume(rbuffer, pktlen - 1);
+        rbuf_consume(rbuffer, pktlen - 1);
     }
     return true;
 }
@@ -3270,8 +3295,8 @@ static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t han
 static bool wait_for_info(cpbuffer_t *rbuffer, int fd)
 {
     if (!fill_buffer_to(rbuffer, fd, 2)) return false;
-    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) < 100) return false;
-    unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
+    if ((unsigned char)rbuf_char(rbuffer, 0) < 100) return false;
+    unsigned pktlen = (unsigned char)rbuf_char(rbuffer, 1);
     return fill_buffer_to(rbuffer, fd, pktlen);
 }
 
@@ -3280,13 +3305,13 @@ static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_
     char buf[1] = { (char)CP_CMD_QUERYVERSION };
     if (!write_all_x(fd, buf, 1)) return 0;
     if (!wait_for_reply(rbuffer, fd)) return 0;
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_CPVERSION) return 0;
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_CPVERSION) return 0;
     const size_t rbufsize = 1 + 2 * sizeof(uint16_t);
     if (!fill_buffer_to(rbuffer, fd, rbufsize)) return 0;
     uint16_t rminversion, cpversion;
     cpbuffer_extract(rbuffer, &rminversion, 1, sizeof(uint16_t));
     cpbuffer_extract(rbuffer, &cpversion, 1 + sizeof(uint16_t), sizeof(uint16_t));
-    cpbuffer_consume(rbuffer, rbufsize);
+    rbuf_consume(rbuffer, rbufsize);
     if (rminversion > (uint16_t)maxversion) return 0;
     if (cpversion < (uint16_t)minversion) return 0;
     return cpversion;
@@ -3301,7 +3326,7 @@ static int connect_to_daemon(const char *control_socket_path)
     if (name == NULL) { close(socknum); errno = ENOMEM; return -1; }
     name->sun_family = AF_UNIX;
     strcpy(name->sun_path, control_socket_path);
-    int connr = connect(socknum, (struct sockaddr *)name, sockaddr_size);
+    int connr = connect(socknum, (struct sockaddr *)name, (socklen_t)sockaddr_size);
     free(name);
     if (connr == -1) { close(socknum); return -1; }
     return socknum;
@@ -3363,7 +3388,7 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
             ha_string_free(&r);
             return NULL;
         }
-        cpbuffer_consume(rbuffer, length);
+        rbuf_consume(rbuffer, length);
         return ha_string_cstr(&r);
     }
     if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), rb_len)) {
@@ -3373,7 +3398,7 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
     uint32_t rlen = length - (uint32_t)rb_len;
     uint32_t clen = 0;
     while (rlen > 0) {
-        cpbuffer_consume(rbuffer, cpbuffer_get_length(rbuffer));
+        rbuf_consume(rbuffer, cpbuffer_get_length(rbuffer));
         if (!fill_some(rbuffer, socknum)) { ha_string_free(&r); return NULL; }
         char *bptr = cpbuffer_get_ptr(rbuffer, 0);
         clen = (uint32_t)cpbuffer_get_length(rbuffer);
@@ -3384,7 +3409,7 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
         }
         rlen -= clen;
     }
-    cpbuffer_consume(rbuffer, clen);
+    rbuf_consume(rbuffer, clen);
     return ha_string_cstr(&r);
 }
 
@@ -3393,25 +3418,25 @@ static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer)
     char buf[1] = { (char)CP_CMD_QUERY_LOAD_MECH };
     if (!write_all_x(socknum, buf, 1)) return NULL;
     if (!wait_for_reply(rbuffer, socknum)) return NULL;
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_LOADER_MECH) return NULL;
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_LOADER_MECH) return NULL;
     if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t))) return NULL;
-    if (cpbuffer_get_char(rbuffer, 1) != SSET_TYPE_DIRLOAD) return NULL;
+    if (rbuf_char(rbuffer, 1) != SSET_TYPE_DIRLOAD) return NULL;
     uint32_t pktsize;
     cpbuffer_extract(rbuffer, &pktsize, 2, sizeof(uint32_t));
     if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t) * 3)) return NULL;
     uint32_t cwd_len;
     cpbuffer_extract(rbuffer, &cwd_len, 2 + sizeof(uint32_t) * 2, sizeof(uint32_t));
-    cpbuffer_consume(rbuffer, 2 + sizeof(uint32_t) * 3);
-    pktsize -= 2 + sizeof(uint32_t) * 3;
+    rbuf_consume(rbuffer, 2 + sizeof(uint32_t) * 3);
+    pktsize -= 2 + (uint32_t)(sizeof(uint32_t) * 3);
     if (cwd_len == 0) return NULL;
     char *dinit_cwd = read_string_from_buffer(socknum, rbuffer, cwd_len);
     pktsize -= cwd_len;
     while (pktsize > 0) {
         size_t avail = cpbuffer_get_length(rbuffer);
-        if (avail >= pktsize) { cpbuffer_consume(rbuffer, pktsize); pktsize = 0; }
+        if (avail >= pktsize) { rbuf_consume(rbuffer, pktsize); pktsize = 0; }
         else {
             pktsize -= (uint32_t)avail;
-            cpbuffer_consume(rbuffer, avail);
+            rbuf_consume(rbuffer, avail);
             if (!fill_some(rbuffer, socknum)) { free(dinit_cwd); return NULL; }
         }
     }
@@ -3427,12 +3452,12 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
     mb_append_handle(&m, service_handle);
     if (!write_all_x(socknum, m.data, m.len)) return NULL;
     if (!wait_for_reply(rbuffer, socknum)) return NULL;
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_SVCDSCDIR) return NULL;
-    cpbuffer_consume(rbuffer, 1);
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SVCDSCDIR) return NULL;
+    rbuf_consume(rbuffer, 1);
     if (!fill_buffer_to(rbuffer, socknum, sizeof(uint32_t))) return NULL;
     uint32_t sdir_len;
     cpbuffer_extract(rbuffer, &sdir_len, 0, sizeof(uint32_t));
-    cpbuffer_consume(rbuffer, sizeof(uint32_t));
+    rbuf_consume(rbuffer, sizeof(uint32_t));
     ha_string_t result;
     ha_string_init(&result);
     size_t needed = sdir_len;
@@ -3447,7 +3472,7 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
             ha_string_free(&result);
             return NULL;
         }
-        cpbuffer_consume(rbuffer, to_use);
+        rbuf_consume(rbuffer, to_use);
         needed -= to_use;
     }
     if (ha_string_empty(&result)) { ha_string_free(&result); return NULL; }
@@ -3475,12 +3500,12 @@ static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
     char buf[2] = { (char)CP_CMD_GETALLENV, 0 };
     if (!write_all_x(csfd, buf, 2)) return false;
     if (!wait_for_reply(rbuffer, csfd)) return false;
-    if (cpbuffer_get_char(rbuffer, 0) != (char)CP_RPLY_ALLENV) return false;
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ALLENV) return false;
     const size_t allenv_hdr_size = 1 + sizeof(size_t);
     if (!fill_buffer_to(rbuffer, csfd, allenv_hdr_size)) return false;
     size_t data_size;
     cpbuffer_extract(rbuffer, &data_size, 1, sizeof(data_size));
-    cpbuffer_consume(rbuffer, allenv_hdr_size);
+    rbuf_consume(rbuffer, allenv_hdr_size);
     if (data_size == 0) return true;
     if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) return false; }
     ha_string_t env_var;
@@ -3490,12 +3515,12 @@ static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
         size_t check_len = contig_len < data_size ? contig_len : data_size;
         bool found_nul = false;
         for (size_t i = 0; i < check_len; i++) {
-            if (cpbuffer_get_char(rbuffer, i) == '\0') {
+            if (rbuf_char(rbuffer, i) == '\0') {
                 if (!ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), i)) {
                     ha_string_free(&env_var);
                     return false;
                 }
-                cpbuffer_consume(rbuffer, i + 1);
+                rbuf_consume(rbuffer, i + 1);
                 data_size -= (i + 1);
                 bool stored = environment_set_var(menv, ha_string_cstr(&env_var), true);
                 ha_string_clear(&env_var);
@@ -3509,7 +3534,7 @@ static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
             ha_string_free(&env_var);
             return false;
         }
-        cpbuffer_consume(rbuffer, check_len);
+        rbuf_consume(rbuffer, check_len);
         data_size -= check_len;
         if (data_size == 0) break;
         if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) break; }

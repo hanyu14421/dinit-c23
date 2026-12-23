@@ -205,14 +205,14 @@ static inline void environment_remove_listener(environment_t *env, env_listener_
 bool read_env_file(const char *file, int resolve_fd, bool log_warnings, environment_t *env,
         bool throw_on_open_failure);
 
-typedef void (*log_invalid_setting_fn)(void *ctx, int line_num);
-typedef void (*log_bad_command_fn)(void *ctx, int line_num);
+typedef void (*log_invalid_setting_fn)(const void *ctx, int line_num);
+typedef void (*log_bad_command_fn)(const void *ctx, int line_num);
 
-void log_bad_env(void *ctx, int line_num);
-void log_bad_env_cmd(void *ctx, int line_num);
+void log_bad_env(const void *ctx, int line_num);
+void log_bad_env_cmd(const void *ctx, int line_num);
 
 bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool log_warnings,
-        environment_t *env, bool throw_on_no_file, void *log_ctx,
+        environment_t *env, bool throw_on_no_file, const void *log_ctx,
         log_invalid_setting_fn log_inv_setting, log_bad_command_fn log_bad_cmd);
 
 #ifdef __cplusplus

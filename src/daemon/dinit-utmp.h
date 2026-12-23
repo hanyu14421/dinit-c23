@@ -22,8 +22,9 @@ static inline void set_current_time(struct utmpx *record)
 {
     struct timeval curtime;
     gettimeofday(&curtime, NULL);
-    record->ut_tv.tv_sec = curtime.tv_sec;
-    record->ut_tv.tv_usec = curtime.tv_usec;
+    /* struct utmpx defines these as int32_t on Linux; the truncation is part of the ABI. */
+    record->ut_tv.tv_sec = (int32_t)curtime.tv_sec;
+    record->ut_tv.tv_usec = (int32_t)curtime.tv_usec;
 }
 
 static inline bool log_boot(void)

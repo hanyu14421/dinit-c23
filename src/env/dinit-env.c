@@ -306,11 +306,11 @@ bool environment_get(const environment_t *env, const char *name, char **out)
         } while (0)
 
     if (env->keep_parent_env) {
-        if (dinit_hashset_contains((dinit_hashset_t *)&env->undefine, name)) {
+        if (dinit_hashset_contains(&env->undefine, name)) {
             return true;
         }
-        if (dinit_hashset_contains((dinit_hashset_t *)&env->set_vars, name)) {
-            dinit_hashset_t *set = (dinit_hashset_t *)&env->set_vars;
+        if (dinit_hashset_contains(&env->set_vars, name)) {
+            const dinit_hashset_t *set = &env->set_vars;
             size_t h = dinit_hash_env_name(name) % set->bucket_count;
             while (set->buckets[h].occupied) {
                 const char *entry = set->buckets[h].key;
@@ -330,12 +330,12 @@ bool environment_get(const environment_t *env, const char *name, char **out)
     }
 
     /* keep_parent_env == false: import only variables listed in import_from_parent. */
-    if (dinit_hashset_contains((dinit_hashset_t *)&env->import_from_parent, name)) {
+    if (dinit_hashset_contains(&env->import_from_parent, name)) {
         const char *parent_val = bp_getenv(name);
         if (parent_val != NULL) ENV_GET_FROM_PARENT(parent_val);
     }
-    if (dinit_hashset_contains((dinit_hashset_t *)&env->set_vars, name)) {
-        dinit_hashset_t *set = (dinit_hashset_t *)&env->set_vars;
+    if (dinit_hashset_contains(&env->set_vars, name)) {
+        const dinit_hashset_t *set = &env->set_vars;
         size_t h = dinit_hash_env_name(name) % set->bucket_count;
         while (set->buckets[h].occupied) {
             const char *entry = set->buckets[h].key;
@@ -424,7 +424,7 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
     }
 
     /* Add set_vars, possibly overriding parent entries. */
-    dinit_hashset_t *set = (dinit_hashset_t *)&env->set_vars;
+    const dinit_hashset_t *set = &env->set_vars;
     for (size_t i = 0; i < set->bucket_count; i++) {
         if (!set->buckets[i].occupied) continue;
         const char *var = set->buckets[i].key;
@@ -517,7 +517,7 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
     env_map_free(&parent_map);
 
     /* Apply set_vars overrides. */
-    dinit_hashset_t *set = (dinit_hashset_t *)&env->set_vars;
+    const dinit_hashset_t *set = &env->set_vars;
     for (size_t i = 0; i < set->bucket_count; i++) {
         if (!set->buckets[i].occupied) continue;
         const char *var = set->buckets[i].key;
@@ -711,13 +711,13 @@ bool environment_undefine_var(environment_t *env, const char *var_name, bool not
  * Default loggers
  * -------------------------------------------------------------------------- */
 
-void log_bad_env(void *ctx, int line_num)
+void log_bad_env(const void *ctx, int line_num)
 {
     (void)ctx;
     log_fmt_unknown(DLOG_WARN, "Bad environment variable setting on line %i", line_num);
 }
 
-void log_bad_env_cmd(void *ctx, int line_num)
+void log_bad_env_cmd(const void *ctx, int line_num)
 {
     (void)ctx;
     log_fmt_unknown(DLOG_WARN, "Bad command on line %i of environment file", line_num);
@@ -775,7 +775,7 @@ static bool parse_env_line(const char *line, char **out_var)
 }
 
 bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool log_warnings,
-        environment_t *env, bool throw_on_no_file, void *log_ctx,
+        environment_t *env, bool throw_on_no_file, const void *log_ctx,
         log_invalid_setting_fn log_inv_setting, log_bad_command_fn log_bad_cmd)
 {
     (void)log_bad_cmd;

@@ -100,7 +100,7 @@ static void wait_for_reply(cpbuffer_t *rbuffer, int fd)
     fill_buffer_to(rbuffer, fd, 1);
     while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
         fill_buffer_to(rbuffer, fd, 2);
-        int pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
+        unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
         cpbuffer_consume(rbuffer, 1);
         fill_buffer_to(rbuffer, fd, pktlen);
         cpbuffer_consume(rbuffer, pktlen - 1);
@@ -118,7 +118,7 @@ static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_
         exit(1);
     }
 
-    const int rbufsize = 1 + 2 * sizeof(uint16_t);
+    const unsigned rbufsize = 1 + 2 * (unsigned)sizeof(uint16_t);
     fill_buffer_to(rbuffer, fd, rbufsize);
 
     uint16_t rminversion;
@@ -496,7 +496,7 @@ static int check_load_reply(int socknum, cpbuffer_t *rbuffer, dinit_handle_t *ha
     unsigned char reply_pkt_h = (unsigned char)cpbuffer_get_char(rbuffer, 0);
     if (reply_pkt_h == CP_RPLY_SERVICERECORD) {
         /* type(1) + state(1) + handle + target_state(1) */
-        const int pktlen = 2 + (int)sizeof(*handle_p) + 1;
+        const unsigned pktlen = 2 + (unsigned)sizeof(*handle_p) + 1;
         fill_buffer_to(rbuffer, socknum, pktlen);
         if (state_p != nullptr) {
             cpbuffer_extract(rbuffer, state_p, 1, 1);
@@ -556,12 +556,12 @@ static size_t get_allenv(int socknum, cpbuffer_t *rbuffer)
         exit(1);
     }
 
-    const size_t allenv_hdr_size = 1 + sizeof(size_t);
-    fill_buffer_to(rbuffer, socknum, (int)allenv_hdr_size);
+    const unsigned allenv_hdr_size = 1 + (unsigned)sizeof(size_t);
+    fill_buffer_to(rbuffer, socknum, allenv_hdr_size);
 
     size_t dsize;
     cpbuffer_extract(rbuffer, &dsize, 1, sizeof(dsize));
-    cpbuffer_consume(rbuffer, (int)allenv_hdr_size);
+    cpbuffer_consume(rbuffer, allenv_hdr_size);
 
     return dsize;
 }
@@ -625,7 +625,7 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
 
     while (dsz > 0) {
         char *base = cpbuffer_get_ptr(rbuffer, 0);
-        int colen = cpbuffer_get_contiguous_length(rbuffer, base);
+        unsigned colen = cpbuffer_get_contiguous_length(rbuffer, base);
         size_t chlen = (size_t)colen < dsz ? (size_t)colen : dsz;
 
         for (size_t i = 0; i < chlen; i++) {
@@ -634,7 +634,7 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
                 fprintf(stderr, "dinit-monitor: out of memory\n");
                 exit(1);
             }
-            cpbuffer_consume(rbuffer, (int)(i + 1));
+            cpbuffer_consume(rbuffer, (unsigned)(i + 1));
             *issued = issue_var(enval, varset, command_parts, command_part_count, str_set, str_unset);
             return dsz - i - 1;
         }
@@ -643,7 +643,7 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
             fprintf(stderr, "dinit-monitor: out of memory\n");
             exit(1);
         }
-        cpbuffer_consume(rbuffer, (int)chlen);
+        cpbuffer_consume(rbuffer, (unsigned)chlen);
         dsz -= chlen;
 
         if (dsz == 0) {
@@ -1011,7 +1011,7 @@ int main(int argc, char **argv)
                     goto finished;
                 }
                 cpbuffer_extract(&rbuffer, &envln, 3, sizeof(envln));
-                cpbuffer_consume(&rbuffer, pktlen);
+                cpbuffer_consume(&rbuffer, (unsigned)pktlen);
 
                 bool issued = false;
                 read_var_and_issue(socknum, &rbuffer, (size_t)envln, &environ_set, &enval,
@@ -1026,7 +1026,7 @@ int main(int argc, char **argv)
                 dinit_handle_t ev_handle;
                 cpbuffer_extract(&rbuffer, &ev_handle, 2, sizeof(ev_handle));
                 char ev_raw = cpbuffer_get_char(&rbuffer, 2 + (int)sizeof(ev_handle));
-                cpbuffer_consume(&rbuffer, pktlen);
+                cpbuffer_consume(&rbuffer, (unsigned)pktlen);
 
                 const char *service_name = handle_map_lookup(&service_map, ev_handle);
                 const char *event_str = nullptr;
@@ -1045,7 +1045,7 @@ int main(int argc, char **argv)
                 }
             } else {
                 /* Not interesting (e.g. the v5 status variant): drop it. */
-                cpbuffer_consume(&rbuffer, pktlen);
+                cpbuffer_consume(&rbuffer, (unsigned)pktlen);
             }
 
             r = cpbuffer_fill_to(&rbuffer, socknum, 2);

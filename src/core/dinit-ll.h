@@ -62,10 +62,25 @@ static inline lls_node_t *snode_from_elem(void *elem, size_t node_offset)
     return (lls_node_t *)((char *)elem + node_offset);
 }
 
+/* Read-only views of the embedded node. The queued checks take a const element and only read
+ * `next`; rather than casting the const away, derive a const pointer to the embedded node
+ * directly. Each helper keeps the node's real type (lld for dlist, lls for slist): reading a
+ * node through the wrong struct type is a type-based-alias-analysis violation, which at -O2
+ * makes the read miss a preceding write through the right type. */
+static inline const lld_node_t *node_from_elem_const(const void *elem, size_t node_offset)
+{
+    return (const lld_node_t *)((const char *)elem + node_offset);
+}
+
+static inline const lls_node_t *snode_from_elem_const(const void *elem, size_t node_offset)
+{
+    return (const lls_node_t *)((const char *)elem + node_offset);
+}
+
 /* Return true if the node is currently linked (next != nullptr). */
 static inline bool dlist_node_is_queued(const void *elem, size_t node_offset)
 {
-    return node_from_elem((void *)elem, node_offset)->next != nullptr;
+    return node_from_elem_const(elem, node_offset)->next != nullptr;
 }
 
 /* Prepend element to the front of a doubly-linked list. */
@@ -185,7 +200,7 @@ static inline bool slist_is_empty(const slist_t *list)
 
 static inline bool slist_node_is_queued(const void *elem, size_t node_offset)
 {
-    return snode_from_elem((void *)elem, node_offset)->next != nullptr;
+    return snode_from_elem_const(elem, node_offset)->next != nullptr;
 }
 
 /* Insert at the front of a singly-linked list. */

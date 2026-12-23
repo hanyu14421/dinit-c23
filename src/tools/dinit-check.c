@@ -469,7 +469,7 @@ static int connect_to_daemon(const char *control_socket_path)
     strcpy(name.sun_path, control_socket_path);
 
     size_t size = offsetof(struct sockaddr_un, sun_path) + strlen(control_socket_path) + 1;
-    if (connect(socknum, (struct sockaddr *)&name, size) == -1) {
+    if (connect(socknum, (struct sockaddr *)&name, (socklen_t)size) == -1) {
         close(socknum);
         return -1;
     }
@@ -534,13 +534,13 @@ static void report_client_error(const char *what, dini_client_result_t r)
 }
 
 /* Environment file diagnostics, matching the reference wording.  ctx is the file path. */
-static void env_invalid_setting(void *ctx, int line_num)
+static void env_invalid_setting(const void *ctx, int line_num)
 {
     fprintf(stderr, CHECK_APPNAME ": warning: invalid environment variable setting in "
             "environment file %s (line %d)\n", (const char *)ctx, line_num);
 }
 
-static void env_bad_command(void *ctx, int line_num)
+static void env_bad_command(const void *ctx, int line_num)
 {
     fprintf(stderr, CHECK_APPNAME ": warning: bad command in environment file %s (line %d)\n",
             (const char *)ctx, line_num);
@@ -659,15 +659,15 @@ int main(int argc, char **argv)
     else {
         /* Online mode: take the service directories and the environment from the running
          * daemon, exactly as `dinit-check --online` does upstream. */
-        char *socket_path = nullptr;
-        bool socket_path_owned = false;
+        const char *socket_path = nullptr;
+        char *owned_socket_path = nullptr;
 
         if (control_socket_str != nullptr) {
-            socket_path = (char *)control_socket_str;
+            socket_path = control_socket_str;
         }
         else {
-            socket_path = get_default_socket_path(user_dinit);
-            socket_path_owned = true;
+            owned_socket_path = get_default_socket_path(user_dinit);
+            socket_path = owned_socket_path;
             if (socket_path == nullptr) {
                 fprintf(stderr, CHECK_APPNAME ": cannot locate user home directory (set "
                         "XDG_RUNTIME_DIR, HOME, check /etc/passwd file, or specify socket path "
@@ -682,10 +682,10 @@ int main(int argc, char **argv)
         if (socknum == -1) {
             fprintf(stderr, CHECK_APPNAME ": connecting to socket %s: %s\n",
                     socket_path, strerror(errno));
-            if (socket_path_owned) free(socket_path);
+            free(owned_socket_path);
             return 1;
         }
-        if (socket_path_owned) free(socket_path);
+        free(owned_socket_path);
 
         if (!cpbuffer_init(&rbuffer, 4096)) {
             fprintf(stderr, CHECK_APPNAME ": out of memory\n");

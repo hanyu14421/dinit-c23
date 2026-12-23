@@ -2001,7 +2001,7 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         err.stage = ES_SET_PRIO;
         if (nice > 19) nice = 19;
         if (nice < -20) nice = -20;
-        if (setpriority(PRIO_PROCESS, getpid(), nice) != 0) goto failure_out;
+        if (setpriority(PRIO_PROCESS, (id_t)getpid(), nice) != 0) goto failure_out;
 
         int ag_fd = open("/proc/self/autogroup", O_WRONLY);
         if (ag_fd != -1) {
@@ -2152,8 +2152,10 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
     err.stage = ES_DO_EXEC;
     extern char **environ;
-    environ = (char **)proc_env_map.env_list;
-    execvp(args[0], (char *const *)args);
+    /* Both POSIX prototypes take non-const pointer arrays although they never write through
+     * them; the env list and argv here are const-qualified. Round-trip via uintptr_t. */
+    environ = (char **)(uintptr_t)proc_env_map.env_list;
+    execvp(args[0], (char *const *)(uintptr_t)args);
 
 failure_out:
     err.st_errno = errno;

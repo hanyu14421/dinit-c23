@@ -1330,7 +1330,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
             }
             else if (meta_cmd != nullptr && strcmp(meta_cmd, "meta") == 0) {
                 if (process_meta != nullptr) {
-                    process_meta(process_meta_ctx, i, (char *)end);
+                    process_meta(process_meta_ctx, i, end);
                 }
                 free(meta_cmd);
             }
@@ -1545,7 +1545,8 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 vpos++;
             }
 
-            char *name_i = (char *)orig + vpos;
+            /* read_config_name() only reads [orig,name_end) and returns a pointer into it. */
+            char *name_i = (char *)(uintptr_t)orig + vpos;
             const char *name_end = orig + tok_orig_end;
             bool is_arg = false;
             char *name = read_config_name(&name_i, name_end, true, &is_arg);
@@ -4794,24 +4795,24 @@ static bool enable_via_name_is_valid(const char *s)
 
 /* '@meta enable-via <service>' - only meaningful in the description of the service being
  * enabled (it says which service this one is enabled under by default). */
-static void enable_meta_cb(void *ctx, char *begin, char *end)
+static void enable_meta_cb(void *ctx, const char *begin, const char *end)
 {
     struct enable_line_ctx *c = (struct enable_line_ctx *)ctx;
     if (c->target != nullptr) return;
 
-    char *p = begin;
-    char *q = end;
+    const char *p = begin;
+    const char *q = end;
     while (p < q && (*p == ' ' || *p == '\t')) p++;
     while (q > p && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == '\r' || q[-1] == '\n')) q--;
 
-    char *name_end = p;
+    const char *name_end = p;
     while (name_end < q && *name_end != ' ' && *name_end != '\t') name_end++;
     if ((size_t)(name_end - p) != strlen("enable-via")
             || strncmp(p, "enable-via", strlen("enable-via")) != 0) {
         return;
     }
 
-    char *val = name_end;
+    const char *val = name_end;
     while (val < q && (*val == ' ' || *val == '\t')) val++;
     if (val == q) {
         free(c->out->meta_error);

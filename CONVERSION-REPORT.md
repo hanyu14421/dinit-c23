@@ -10,7 +10,7 @@
 | 目标 | 状态 |
 |------|------|
 | 语言：C23 优先，C18 可编译 | 代码按 C23 书写；`src/core/dinit-compat.h` 提供完整 C18 兼容层（`nullptr`/`nullptr_t`/`static_assert`/`alignas`/`alignof`/`thread_local`/`constexpr`/`bool`/`nodiscard`/`maybe_unused`/`fallthrough`/`deprecated_msg`）。Meson 的 `c_std` 默认 `c18`，`-Dc_std=c23` 切到真 C23 |
-| 平台：仅 Linux | 事件循环直接使用 `epoll` + `timerfd` + `signalfd`，不再有 dasynq |
+| 平台：仅 Linux（永久，构建期拒绝其它目标，见 7.9） | 事件循环直接使用 `epoll` + `timerfd` + `signalfd`，不再有 dasynq；非 Linux 主机在 `meson.build` 与 `mconfig.h` 两处被硬拒绝 |
 | 外部依赖：无 | `ldd dinit` 只有 `libc.so.6`，不再依赖 `libstdc++`/`libgcc_s` |
 
 规模：22 个 `.c` + 27 个 `.h`，共 26,850 行（按 `core`/`env`/`service`/`control`/`daemon`/`tools` 六个功能目录组织）（不含 `tests/`：另有 4 个差分脚本组、6 个 C 单测程序、1 个 console 输出对比脚本）。
@@ -3888,6 +3888,44 @@ SKIP 消息与 Alpine 上一字不差。所以 160 这个数**不随 libc 变，
   -Dsyscontrolsocket=/tmp/t.sock -Dshutdown_prefix=/usr/lib/dinit/ -Ddefault_auto_restart=on-failure`
   生成的 `dinit-paths.h` 逐项对上，`on-failure` 正确落到 `2`。
 
-**明确没覆盖的**：`SUPPORT_CGROUPS` / `SUPPORT_IOPRIO` / `SUPPORT_OOM_ADJ` / `BUILD_SHUTDOWN`
-在**非 Linux** 平台上的默认值（上游一律给 0 / `no`，移植侧目前恒为开且恒构建）。本项目至今只在
-Linux 上构建与验证，这个分支没有实测，写在这里而不是让它躺在"应该没问题"里。
+**原先记为"未覆盖"的这一项，现在是范围外**：`SUPPORT_CGROUPS` / `SUPPORT_IOPRIO` /
+`SUPPORT_OOM_ADJ` / `BUILD_SHUTDOWN` 在**非 Linux** 平台上的默认值（上游一律给 0 / `no`）。
+它不再属于"没测"，而属于"不支持"，见 7.9。把没测留在"应该没问题"里是债；明确拒绝不是。
+
+### 7.9 支持面收敛：Linux-only 从约定变成构建期事实
+
+**决策**：移植侧永久不考虑 BSD 与 macOS。
+
+依据是上游自己的三处原文，不是我的判断：
+
+- `README.md`：dinit 作为系统 init，「This is currently supported only on Linux.」
+- `dinit(8)`：作为 PID 1 时「This is currently fully supported only on Linux.」；
+  `RUNNING AS SYSTEM MANAGER / PRIMARY INIT` 一节重复同一句话。
+- `TODO`：v1.0 的发布要求之一是「Be able to boot and shutdown Linux and FreeBSD (or
+  OpenBSD)」，未完成。
+
+**所以裁掉这些分支不构成与上游不等价**。上游在 BSD 上的 boot/shutdown 自己都还没做到；
+移植侧若保留半套分支，等于把上游的未完成项抄成自己的已支持项——这恰恰是要避免的那类债。
+上游把这件事写成"目标"，我们把它写成"边界"，两者的实际能力是同一条线。
+
+**落地是两处 fail fast，不是注释约定**：
+
+| 位置 | 行为 |
+|------|------|
+| `meson.build`（`project()` 之后） | `host_machine.system() != 'linux'` → 配置阶段直接 `error(...)`，并带出实际 host（cross 构建时取目标机，不是构建机） |
+| `src/mconfig.h`（文件顶部） | `#if !defined(__linux__)` → `#error`；`USE_UTMPX` 的兜底从「Linux/FreeBSD/DragonFly 1，其它 0」收成 `#define USE_UTMPX 1` |
+
+**验证**：
+
+- `cc -U__linux__ -fsyntax-only -I.` 构造非 Linux 目标 →
+  `mconfig.h:21:2: error: #error "dinit-c23 is a Linux-only port; BSD and macOS are out of scope by decision."`
+- 正常 Linux 构建：`event-loop-tests` **164 checks, 0 failures**；`meson test --no-suite long` **21/21**。
+
+**副产物**：一处不显眼的事实被确认——事件循环本来就只有 `epoll_create1`，没有 kqueue 分支
+（`src/core/event-loop.c:590`）。也就是说移植侧从来没有真正的 BSD 代码路径，唯一的平台分支
+就是 `mconfig.h` 的那一行，现已收掉。全仓 grep `__FreeBSD__|__DragonFly__|__APPLE__|__NetBSD__|__OpenBSD__`
+在源码里已无命中（`0BSD` 是许可证标识，不是平台）。
+
+**"永久"的含义**：不是"以后再说"，而是今后在任何非 Linux 主机上 meson 配置都会失败、
+绕过 meson 直接编译会在第一个包含 `mconfig.h` 的翻译单元上 `#error`。将来若要支持，
+必须显式删掉这两处守卫——这个动作在 diff 里必然可见，比散落各处的 `#ifdef` 更难被忽略。

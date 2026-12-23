@@ -17,7 +17,7 @@
 
 产物（默认特性构建）：
 
-| 二进制 | glibc 动态 | musl 静态 | glibc + capabilities |
+| 二进制 | glibc 动态 | musl 静态（仅本机 cross 构建；Chimera 的 musl 只有动态） | glibc + capabilities |
 |--------|-----------|-----------|-----------------------|
 | `dinit` | 241,056 | 289,872 | 265,440 |
 | `dinit-check` | 214,432 | 262,904 | — |
@@ -62,7 +62,8 @@ meson compile -C build-cap
   `meson-cap` 变体的 `dinit --version` feature 列表与上游逐位一致。
 - **C 标准走 `c_std=c18` + `-include core/dinit-compat.h`**：兼容层在 `DINIT_C23` 下自动
   退化，gcc 13+ 传 `-Dc_std=c23` 即可切到真 C23。
-- **musl 用 cross file 而不是 `CFLAGS=-static`**：musl 的动态加载器不在系统路径上，
+- **musl 用 cross file 而不是 `CFLAGS=-static`（仅限本机实验室；Chimera 的 musl 只有动态链接）**：
+  musl 的动态加载器不在系统路径上，
   meson 的 sanity check 若动态链接会以 `ENOENT` 失败（内核找不到解释器，报错信息指向
   的是二进制路径，很有误导性）。`meson-musl.ini` 在 `[built-in options]` 里同时给
   `c_args`/`c_link_args` 加 `-static`，sanity check 一并静态，问题消失。
@@ -108,7 +109,7 @@ meson compile -C build-cap
 | 变体 | igr（上游集成测试） | 六套单测 | 差分 vs 上游 | 控制台对比 |
 |------|--------------------|----------|--------------|-----------|
 | glibc（默认） | 27/27 | 1,938 | 40/40 | 4/4 |
-| musl 静态 | 27/27 | 1,938 | 40/40 | 4/4 |
+| musl 静态（本机 cross 构建，非 Chimera 形态） | 27/27 | 1,938 | 40/40 | 4/4 |
 | glibc + capabilities | 27/27 | 1,938 | 见 3.6 | — |
 
 表中每一行都是 Meson 构建产物的实测结果。
@@ -3004,8 +3005,43 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        相同，无新失败）。干净克隆 `/home/user/work/v46` 复验：0 警告、24 过 0 失败 1 skip。
      - **没做的事**：不关任何检查器、不改告警设置、不加 `NOLINT`、不重新引入任何 cast。
 
+191. **Chimera（clang + musl + `-Werror`）构建卡在 `<execinfo.h>`：shim 把 glibc 的两个专属物当成通用物**。第 48 轮。
+     用户交出 Chimera 上的构建目录（`build-chimera-c23` / `-c2y` / `-scan-c2y`，三个目录各 273 个 `.o`），
+     三个目录**全部停在 292/294 个目标**，错误只有两条，同一个根因：
+     `tests/unit/failalloc.c:36` 与 `tests/unit/oom-tests.c:31` 的 `fatal error: 'execinfo.h' file not found`。
+     - **`<execinfo.h>` 是 glibc/BSD 扩展，musl 根本没有这个头**。而这三个构建用的是 `-Wall -Wextra
+       -Werror -std=c2y`，clang 在 273 个目标上零警告，只在这两个文件上直接挡住——说明除它之外整棵树
+       在 clang c2y + musl 下是干净的，这本身是这轮拿到的正面结论。
+     - **第二个 glibc 专属物藏在链接期**：shim 用 `__libc_malloc`/`__libc_calloc`/`__libc_realloc` 兜
+       "dlsym 还没解析出来"那个窗口，这三个符号 glibc 之外也不存在。共享库允许未定义符号，所以它不会
+       在编译期报出来，而是等到某个时刻真的走到兜底分支才炸——**比第一条更难查**。
+     - **修法不是把测试跳过**。新增 `tests/backtrace-compat.h`：`dinit_backtrace()` /
+       `dinit_backtrace_print()` 按 `__has_include(<execinfo.h>)` 二选一；没有这个头时崩溃仍然照常上报
+       （信号照样重抛，所以崩溃仍然是失败），只是额外打一行"这台 libc 没有 execinfo"。兜底用 `write(2)`
+       而不是 stdio——**在注入器里每一次 printf 都是一次分配**，会把"第 N 次分配失败"这个 N 算错。
+     - **`__libc_*` 改成两条路**：glibc 下仍走 `__libc_*`（它给的是真堆内存，后来 `free()` 没问题）；
+       其它 libc 用一块 64 KiB 静态 bump arena 顶那个窗口，**永不还给 libc，所以不会污染堆**；
+       `realloc` 在那里直接返回 NULL 而不是假装成功（没有旧块可以让它就地长）。这块内存只在
+       `dlsym()` 解析出真分配器之前用，进了构造函数之后一次都不会走到。
+     - **结果是 OOM 注入反而在 Chimera 上能跑了**：`oom-tests` / `oom-proctests` / `env-oom-tests` 原来
+       在无 glibc 的地方会因 shim 编不出来而消失，现在 shim 编得出来，**三个套件在 musl 上是真跑，
+       不是 skip**。`tests/oom-inject.c`（手工构建的扫描helper）同步改用同一个头，全树只剩一种栈回溯写法。
+     - **验证**：glibc 侧 `b1` 0 警告、`oom-tests` 763 注入点（已知不一致 0）、`oom-proctests`、
+       `env-oom-tests` 375、`load-tests` 463、`proctests` 1217、`meson test --no-suite long -j 4` 24 过
+       0 失败、`bstrict` 0/0、`banalyzer` 0/0、用户告警集 0/0、上游 igr 30/30；非 glibc 那条分支因为本机
+       没有 musl 工具链，单独抽出来用 `-Wall -Wextra -Werror` 编译并运行（arena 分配 + calloc 溢出检查
+       + realloc 返回 NULL 三种情形都覆盖）。**没有关检查器、没有压制告警类、没有删任何测试。**
+     - **平台前提更正**：Chimera 的 musl **只支持动态链接**。报告 2.x 里"musl 用 cross file 加 `-static`"
+       是本机实验室为了跑得起来的做法（本机 musl 加载器不在系统路径上，动态 sanity check 会 `ENOENT`），
+       **不是 Chimera 上的做法**，也不该被读成"musl 已验证静态可用"。Chimera 上应当用原生 `cc`（clang /
+       gcc，target musl）、不带 `-static`。相应地，"musl **动态**"这一档的构建/测试/igr 到本轮为止
+       **一次都没有验证过**，已记入第 5 节。
+
 ## 5. 已知未完成项
 
+- **musl 动态未验证**：本机所有 musl 结论都来自一个自带 `-static` 的 cross 构建；Chimera 的 musl 只支持
+  动态链接，而"musl 动态"的构建、测试、igr 到第 48 轮为止一条都没跑过。Chimera 上应直接原生 `cc`
+  构建、不带 `-static`（第 191 条）。
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
   `c23` 分支需要在 gcc-13+/clang-16+ 上复核；代码层面已按 C23 书写，兼容层受 `DINIT_C23` 保护。
 - ~~capabilities 的成功路径未验证~~ **已在 QEMU 里验证**：VM 内 dinit 是 root（带 `CAP_SETPCAP`），

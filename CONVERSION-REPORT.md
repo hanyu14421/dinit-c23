@@ -3293,9 +3293,54 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        的复用场景准备的（同一进程反复加载），check/daemon 靠 take 就够了；多调一次 reset
        反而会把 `load_description_errors` 这个全局计数清零。
        ② *OOM 边界*：`strdup()` 失败时 `load_service_exc_msg` 保持 NULL，`dinit-check` 退化成
-       `error loading service description`，丢失原始原因。**这是可接受的退化**：OOM 下本来也构造
-       不出消息；而且上游 C++ 在同样情况下是 `throw` → `std::bad_alloc` → 直接终止进程，
-       我们的行为比上游温和（不崩，只是诊断降级），且不残留状态。
+       `error loading service description`，丢失原始原因。**当时记为"可接受的退化"，实际不成立**：
+       上游在同样情况下是 `throw` → `std::bad_alloc`，被 `dinit.cc` 的 `catch` 接住后**照样报一条**
+       （它没有因为构造异常失败就闭嘴）；而我们不仅丢原因，`check_load_service()` 因为判的是
+       "消息非空"而不是"发生过失败"，还会把半解析的 settings 当成加载成功导出。这一条已在第 54 轮
+       修掉，见下面第 197 条。
+
+     - **197. 服务级失败的事实不能依赖"消息分配成功"；daemon 也不该把一条错误打成两条**（第 54 轮）：
+       第 196 条把 `service_load_exc` 的等价物落成"一条消息 + 一个计数"，评审指出两处不等价，
+       查证后都成立，其中一处比评审说的更严重。
+       ① *OOM 时失败事实丢失*：`report_service_load_exc()` 里 `load_description_errors++` 是无条件的，
+       只有 `strdup()` 有条件。分配失败就是"计数加了、消息为 NULL"。`check_load_service()` 的出口判断写的是
+       `if (load_service_exc_msg != nullptr)`，于是 OOM 时不返回 `CHECK_LOAD_EXC`，而是继续往下走、
+       把**半解析的 settings 当成加载成功导出**（比"少打一条诊断"严重：它会让 dinit 去启动一个配置残缺的服务）。
+       上游的语义是"失败存在与否"和"失败原因能不能写成字符串"两件事，前者永远成立。
+       修法：新增 `load_service_exc_seen` 标志，`report_service_load_exc()` 里**先置位再分配**；
+       `check_load_service()` 判标志而不是判消息；`load_reset_report_state()` 与每轮 `load_reload_inner`
+       开头都清零（后者很关键：`load_first_error` 原本每次加载都会清，`load_service_exc_msg` 不清，
+       跨服务连续加载时前一个的失败会被算到后一个头上）。
+       前端各自补一条兜底：daemon 在消息为空但标志为真时打固定的 `"<svc>: error loading: out of memory"`
+       （上游 `catch (std::bad_alloc)` 也是这个行为，不是不报），`dinit-check` 在 `CHECK_LOAD_EXC` 且消息为空时
+       打 `out of memory` 而不是含糊的 `error loading service description`。
+       ② *daemon 重复输出*：`load_reload_inner()` 里那句 `if (load_description_errors != errs_before)`
+       会对服务级失败也生效，先打一条 `"<svc>: error loading: service description error"`（因为
+       `take_load_first_error()` 取的是设置级首错，此时为空）；回到 `dinit.c` 的 `record == nullptr` 分支，
+       又用 `load_service_take_exc_msg()` 打一条真原因。**上游一条，我们两条，且第一条是噪音。**
+       修法：该分支一旦发现 `load_service_exc_seen` 就只做清理并返回 NULL，把输出权交给调用方，
+       保证一次失败只打一条、而且是有原因的那条。
+       **验证**：14 个错误场景在两个架构上都与发行版基准逐字节一致（见下），说明"少打一条"没打漏、
+       "只打一条"没打错；`oom-tests` / `env-oom-tests` / 全量 21 项全过；`igr` 30/30。
+     - **198. 日志文件流走同步 `write()`，与上游"注册 OUT_EVENTS 由事件循环排空"不等价**（第 54 轮）：
+       `dinit-log.c` 里 console 流早就做成了事件循环驱动（`log_arm_hook` → `dinit_event_loop_add_fd(EV_WRITE)`
+       → drain 未写完则 rearm），但 main 流（日志文件）走的是 `log_stream_write_now()`，即直接
+       `bp_write()` 阻塞写。上游不是这样：`dinit-log.cc` 里两个流都是
+       `buffered_log_stream`（`eventloop_t::fd_watcher_impl`），初始化时分别
+       `log_stream[DLOG_CONS].add_watch(...)` 与 **`log_stream[DLOG_MAIN].add_watch(event_loop, fd, dasynq::OUT_EVENTS)`**。
+       也就是说"console 异步、文件同步"不是设计差异，是我们少做了一半。
+       后果：日志落在慢设备或写满的盘上时，主循环会在 `write()` 里卡住——dinit 是 PID 1，卡住等于整机所有服务
+       一起停摆；上游在这种情况下只是把数据留在缓冲里，等 fd 可写再写。
+       修法：给 main 流一套独立的 `log_set_main_write_hooks()` / `log_main_mark_disarmed()` 与
+       `log_main_armed` 状态；`log_stream_flush_async()` 按流选钩子（console 用 `log_arm_hook`、main 用
+       `log_main_arm_hook`），`EAGAIN` 时把未写部分 `memmove` 回缓冲并保持 armed；daemon 侧新增
+       `log_main_watch()` / `log_main_unwatch()`（`dup()` 一份 fd 注册 `DINIT_EV_WRITE`，drain 干净后摘 watcher，
+       否则 rearm），并按上游顺序在 `log_set_write_hooks()` 之后注册。**关机路径保持同步**：
+       `log_flush_all()` 与 `close_log()` 先摘 watcher 再 `log_stream_write_now()`，最后一行不能指望下一个事件。
+       **验证**：真机（aarch64）日志指向普通文件时，启动日志在首个 0.25s 内即落盘，退出后关机日志完整追加；
+       日志指向 `/dev/full`（每次写都 ENOSPC）时 daemon 存活、被管理的服务正常启动，说明写不出去不再阻塞主循环。
+       附带修掉一处旧注释的误导：`setup_main_log()` 原先注释说"日志文件稍后才打开、之前的消息稍后重放"，
+       但代码是直接同步写，与注释描述的上游行为并不一致，现在改为走异步入口。
 
 ## 5. 已知未完成项
 

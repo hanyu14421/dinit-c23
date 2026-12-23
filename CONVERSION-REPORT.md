@@ -3403,10 +3403,16 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
 ## 5. 已知未完成项
 
 
-- **musl 动态未验证（构建与 16～20 项测试已在 Chimera 上真跑，igr 未跑）**：本机所有 musl 结论都来自
-  一个自带 `-static` 的 cross 构建；Chimera 上则是原生 clang + 动态 musl，第 49 轮用户交回的日志显示
-  **0 error、275 个 `.o`、16 项测试全过**（修完门禁后应为 20 项）。仍缺的是 **igr 对拍**：`igr-runner`
-  需要上游 C++ 参考构建，Chimera 上没有。Chimera 上应直接原生 `cc` 构建、不带 `-static`（第 191 条）。
+- ~~musl 动态未验证、igr 未跑~~ **已解决（见 7.6）**：Alpine 3.23.8 容器（aarch64、gcc 15.2.0、
+  **动态** musl）上原生构建两侧，`meson test --no-suite long` 21/21、igr 30/30、
+  `event-loop-tests` 160 checks 0 failures、14 场景 `dinit-check` 105 行与普通文件日志 8 行
+  都与上游逐行一致。此前"本机 musl 结论全部来自 `-static` cross 构建、Chimera 上 igr 未跑"
+  这个缺口已经没有了。
+- **动态 musl 上的 PID 1 行为仍未验证**：容器里的 dinit 是普通进程，reboot / halt / poweroff /
+  soft-reboot / kexec 这几条要真的接管 PID 1 才有意义，Alpine 容器内没有这个语境。
+- **`default_auto_restart=on-failure` 未与上游逐条对拍**：选项已验证能编译、能生成正确宏，
+  `always`（默认）与 `never` 都做了实跑双向对照（7.7）；`on-failure` 只到"生成正确"为止，
+  没有在"退出码是否命中 `failure-conditions`"的各种组合上与上游并排跑过。
 - **`tests/qemu/cases/capabilities` 的参考树需要 `DINIT_REF_CAP`**：原来靠
   `tests/qemu/cases/capabilities/ref_bindir` 记录一个绝对路径，那只在我这台机器上成立。现在缺失即 SKIP
   并打印原因，但**这意味着别人跑 QEMU 套件时 capabilities 用例默认被跳过**，要显式给一个带 `libcap`
@@ -3693,6 +3699,9 @@ PID 1 在 `tests/pid1-out/<case>/{ref,new}.{out,norm,calls}`，dinit-check 在
 
 即"两个 libc × 上游"三角全部逐字节一致，说明行为不依赖 libc 实现。
 
+> 表里的 igr 是 27 项，那是当时上游 igr 套件的规模；上游后来加到 30 项，7.6 的
+> musl/aarch64 轮次跑的就是 30 项。数字不同是套件变了，不是结果变了。
+
 ### 7.3 glibc 专有接口排查
 
 用符号扫描确认没有隐含依赖（这些在 musl 下会直接链接失败）：
@@ -3724,3 +3733,81 @@ PID 1 在 `tests/pid1-out/<case>/{ref,new}.{out,norm,calls}`，dinit-check 在
 - Meson 下对应 `PATH=/path/to/musl/bin:$PATH meson setup bm --cross-file meson-musl.ini`
   （cross file 里已把 `-static` 加进 `c_args`/`c_link_args`，sanity check 同样静态）；
   交叉到其它架构时把 `[binaries] c` 换成 `<triple>-gcc`、`[host_machine]` 改成目标三元组即可。
+
+### 7.6 aarch64 原生 musl 上的验证（Alpine 容器，2026-12-24）
+
+7.1–7.5 用的是 x86_64 + `musl-gcc` + **静态**交叉：产物"能跑"，但没有在真正的 musl 运行时
+（musl 动态加载器、Alpine 的 `/etc`、busybox 用户空间）里作为守护进程跑过，也没有在
+非 x86_64 上构建过。这一轮在手机上用 Alpine Linux 3.23.8 容器（aarch64、gcc 15.2.0、
+动态链接 musl）从零构建两侧，并跑完整门禁。
+
+| 项 | 结果 |
+|------|------|
+| 上游 C++ 在 musl 上构建 | 成功；`--version` 报 cgroups / capabilities / io-priority / oom-score-adjust 全开 |
+| 移植侧在 musl 上构建 | 294 个编译/链接目标，0 错误 |
+| `meson test --no-suite long` | **21 / 21** |
+| igr（上游自带套件，现 30 项） | **30 / 30**；同一主机上上游自己的 dinit 也是 **30 / 30**，说明套件在该环境本身站得住 |
+| `event-loop-tests` | **160 checks，0 failures**，1 条 SKIP（原因见下） |
+| 14 个场景跑两版 `dinit-check`（上游 musl vs 移植 musl） | **105 行 IDENTICAL** |
+| 普通文件日志实跑，两版日志对照 | **8 行 IDENTICAL**，含两次自动重启 |
+
+两条属于环境、不属于实现：
+
+- **`event-loop-tests` 差 4 项**。"fd 号超过 65535 的 watcher 仍能收到事件"需要
+  `RLIMIT_NOFILE` 抬到 70016 以上，而 Android 的硬限是 **32768**（x86_64 开发机是 1048576，
+  所以那边是 164 checks）。硬限低于 65536 时，高位 fd 在该主机上**物理上不存在**，
+  这条用例无法执行。测试已改成：fd-0 用例独立出来（它不需要高位号，覆盖的是 tag 值恰好为 0
+  被当成墓碑吞掉的历史缺陷），高位用例 SKIP 并在消息里写出硬限；
+  tag 编码本身由 `case_tag_roundtrip()` 用纯函数覆盖（65536 / 70000 / 524288 等）。
+  所以这里是"160 checks 加一条写明原因的 SKIP"，不是"少 8 项而不提"。
+- **cgroup 警告**：`dinit: In multiple cgroups, cannot determine cgroup root path`。
+  上游在同一容器里输出同样一行，是 Android 多 cgroup 挂载的特征。
+
+另修了测试代码自身两处毛病，都不是实现问题：
+
+- `raise_nofile()` 在硬限低于请求值时直接 `return -1` 而**没有碰 errno**，调用方于是打印出
+  当时恰好躺在 errno 里的值；musl 上读出 "No error information"，等于什么都没说明。
+  现在该分支显式置 `EPERM`，与内核对这个请求的回答一致。
+- fd-0 用例原本挂在 `case_high_fd()` 内部，硬限不足时跟高位用例一起被跳过，等于用一个环境
+  限制顺手掩盖了一条独立的、本可执行的断言。
+
+### 7.7 这一轮抓到的真差异：默认 auto-restart 与上游不等价
+
+**musl 只是把问题照出来的那面镜子，这条差异与 libc 无关，glibc 构建上一样错。**
+
+`daemon_settings_init()` 里写着 `s->auto_restart = ARM_NEVER;`。上游同位置取的是
+`auto_restart_mode::DEFAULT_AUTO_RESTART`（`src/includes/load-service.h:1657`），
+而这个宏来自 `build/tools/mconfig-gen.cc`，configure 的默认值是 **`ALWAYS`**
+（`configure:520` 的 `: "${DEFAULT_AUTO_RESTART:="ALWAYS"}"`）。
+
+后果很具体：**任何没有写 `restart =` 的服务描述，在移植版里只运行一次，在上游里会无限重启。**
+这是行为差异，不是简化。
+
+为什么之前没被发现：
+
+- `dinit-check` 对拍是**静态**检查，不运行任何服务，默认值不参与输出；
+- igr 的 30 个场景都显式写了启动/停止条件，正好绕开"省略 `restart =`"这条路径；
+- 前面几轮的实跑场景同样是显式配置的。
+
+这一轮把"不带 `restart =` 的 `type = process` 服务"放进普通文件日志的实跑对照，差异立刻显形：
+上游日志 8 行（`svc` 起了 2 次、停了 3 次），移植版 4 行（只跑一次）。
+
+**修法**：默认值改回构建期常量，而不是源码里写死。
+
+- `meson_options.txt` 新增 `default_auto_restart`（combo：`always` / `never` / `on-failure`，
+  默认 `always`），`meson.build` 把它映射成与 `auto_restart_mode_t` 对齐的数字写进
+  `dinit-paths.h`（该头被强制 include 到每个翻译单元，因此先于 `src/mconfig.h` 生效）；
+- `load-service.c` 用 `(auto_restart_mode_t)DEFAULT_AUTO_RESTART` 赋值，并加 `_Static_assert`
+  把这个数字钉在枚举上，防止两边漂移；
+- `src/mconfig.h` 提供同名 `#ifndef` 兜底，只对绕过 Meson 的构建生效。
+
+**证伪**（不是"改完看它过了就宣布等价"）：
+
+| 构建 | 同一场景的日志 | 与上游对比 |
+|------|----------------|------------|
+| 默认（`always`） | 8 行，`svc` 自动重启 2 次 | **IDENTICAL** |
+| `-Ddefault_auto_restart=never` | 4 行，`svc` 只跑一次 | 差 5 行，**与修复前逐行相同** |
+
+即：改动确实是这个选项驱动的，而不是别的什么顺手修好了；同时 `never` 能精确复现旧行为，
+说明修复没有顺手改变别的路径。`on-failure` 只验证了能编译、能生成正确宏，**没有**在实跑里
+与上游的 `on-failure` 语义逐条对拍——列在未完成项里。

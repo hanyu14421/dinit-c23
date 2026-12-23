@@ -1,4 +1,0 @@
-[  OK  ] boot
-dinit: Service 'does-not-exist': could not find service file: No such file or directory
-dinit: missing-dep-svc: error loading: couldn't load dependency 'does-not-exist'
-[STOPPD] boot

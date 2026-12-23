@@ -19,3 +19,5 @@ tests/run*/
 compile_commands.json
 tests/stm/
 build-*/
+tests/lookup-out/
+tests/instant-exit-out/

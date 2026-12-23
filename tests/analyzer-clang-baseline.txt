@@ -1,21 +1,9 @@
-# Baseline for tests/analyzer-clang-check.sh -- "file checker count" per line.
+# Accepted clang static-analyzer findings, one per line:
+#   <source-file-name> <checker> <max-allowed-count>
+# Anything not listed here fails the gate; anything listed must stay at or below its count.
 #
-# GCC's analyser is gated by tests/analyzer-baseline.txt (see CONVERSION-REPORT.md item 176).
-# This is the clang/scan-build side: a different set of checkers, a different output format
-# ([unix.Malloc] instead of [-Wanalyzer-...]), so it needs its own list.
-#
-# Format: <source file name> <clang checker> <allowed number of diagnostics>
-#
-# The list is deliberately short. Item 178 fixed the code behind most of what scan-build
-# reported on 2026-12-23 (26 unique diagnostics, 49 counting the per-TU repeats); the ones that
-# were fixed are NOT baselined -- if any of them comes back, the check must fail:
-#
-#   fixed: dinit-util.h:220 (realloc(data,0) via elem_size==0), load-service.h:113 and the
-#          seven load-service.c "size zero" writes 1963/2467/2485/3283/3374/3425/3685,
-#          options-processing.c:87/110 and load-service.c:4618 (leak on a failed
-#          service_dir_pathlist_add), load-service.c:3740/3743 (leak on the depth-limit
-#          return), dinit-util.c:159 and load-tests.c:1352 (dead stores), dinit-iostream.c
-#          173/456 (errno read twice), load-service.c:1630 (null pointer arithmetic),
-#          dinit-utmp.h:83 and envtests.c:163 (null argument), service.c:2072/2073 and
-#          dinit-env.c:434/525 (assertions that make the invariant local).
-dinit-env.c unix.Malloc 1
+# The 36th round cleared the last entry (env/dinit-env.c, unix.Malloc @ env_map_init, 1): the leak
+# was real -- env_map_ensure_table() re-ran env_map_init() on a map that already held variables,
+# which dropped a filled env_list. The table is now allocated by env_map_table_alloc(), which
+# touches nothing but var_map_opaque. The list stays empty on purpose: a clean scan must be a
+# precondition for merging, not a number to compare against.

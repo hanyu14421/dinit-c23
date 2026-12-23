@@ -67,6 +67,7 @@
 | `dinit_grow_capacity()` / `_to()` / `dinit_checked_add()` | 扩容或加法溢出 | 返回 false，**不写输出参数** | 容器与容量原样 | `oom-tests`（32 处统一后） |
 | `dvec_resize()` | 上述 helper | 返回 false | 向量长度不变 | `event-loop-tests`、`oom-tests` |
 | 取服务名（`dinitctl` 的 `get_service_name()`） | 名字为空 | 返回 `strdup("")`；绝不把 `ha_string_cstr()` 的字面量交出去 | 调用点无条件 `free()` 返回值，字面量会 abort | 返回值恒为自有堆指针或 NULL | 端到端 `dinitctl` 脚本；clang 的 bad free 消失 |
+| 环境索引表补建（`env_map_ensure_table()`） | `var_map_opaque == NULL`（`env_map_init()` 的分配失败） | 只调 `env_map_table_alloc()`，**绝不**再走 `env_map_init()` | 复位 `env_list` / 容量 / `failed` 只允许发生在不拥有内容的 map 上 | 补建失败由调用者 `env_map_fail()`，绝不返回一个更空的成功环境 | `envtests` 22、`env-oom-tests` 224/375；定向用例待补（第 182 条） |
 | 客户端工具早退（`dinitctl` / `dinit-monitor`） | 任意失败分支 | `rc = 1; goto finished;` | 容器由单点释放，不在每个 `return` 前复制 | 返回 `rc`，不返回硬编码的 0 | `meson test` 22 项 |
 | `dinitctl -p` 的控制套接字参数 | 未指定（默认路径） | 不复制到堆，`control_socket_arg` 直接指向 `argv` | **不拥有**，因此任何出口都不需要释放 | 第 181 条：消除资源比管理资源便宜 | `dinitctl` 脚本测试；clang `unix.Malloc` 的 317 / 750 消失 |
 | 控制套接字路径（`control_socket_path`） | 用户用 `-p` 指定时它指向 `argv` | 连接成功后立即 `free` 并置 NULL（仅在非用户指定时） | 两处 `free` 全在 `if (!user_specified_cs_path)` 内 | 连接之后的 30 多个 `return` 都不再涉及该指针 | 端到端连接测试；clang 750 消失 |

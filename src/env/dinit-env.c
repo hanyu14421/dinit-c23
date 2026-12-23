@@ -138,19 +138,35 @@ static void env_map_table_free(env_map_table_t *t)
     t->size = 0;
 }
 
+/* Allocate the index table without touching anything else in the map.
+ *
+ * Splitting this out of env_map_init() is not cosmetic: env_map_ensure_table() runs on maps that
+ * already hold variables, and env_map_init() rewrites env_list / env_list_count / env_list_capacity.
+ * Calling init() from there dropped a filled list on the floor -- the variables survived nowhere --
+ * which is both a leak and a silently different environment. Only this function may be used to
+ * fill in a missing table. */
+static bool env_map_table_alloc(env_map_t *map)
+{
+    if (map->var_map_opaque != nullptr) return true;
+    env_map_table_t *t = malloc(sizeof(env_map_table_t));
+    if (t == nullptr) return false;
+    t->buckets = nullptr;
+    t->bucket_count = 0;
+    t->size = 0;
+    map->var_map_opaque = t;
+    return true;
+}
+
+/* Only for a map that owns nothing yet. A map that may already hold variables goes through
+ * env_map_ensure_table() instead. */
 void env_map_init(env_map_t *map)
 {
     map->env_list = nullptr;
     map->env_list_count = 0;
     map->env_list_capacity = 0;
     map->failed = false;
-    env_map_table_t *t = malloc(sizeof(env_map_table_t));
-    if (t != nullptr) {
-        t->buckets = nullptr;
-        t->bucket_count = 0;
-        t->size = 0;
-    }
-    map->var_map_opaque = t;
+    map->var_map_opaque = nullptr;
+    (void) env_map_table_alloc(map);
 }
 
 /* Mark the map as failed and leave it empty. Every caller treats a failed map as an error, so
@@ -179,11 +195,7 @@ bool env_map_failed(const env_map_t *map)
  * revoked: it is exactly what let an explicitly undefined variable reappear). */
 static bool env_map_ensure_table(env_map_t *map)
 {
-    if (map->var_map_opaque != nullptr) {
-        return true;
-    }
-    env_map_init(map);
-    return map->var_map_opaque != nullptr;
+    return env_map_table_alloc(map);
 }
 
 void env_map_free(env_map_t *map)

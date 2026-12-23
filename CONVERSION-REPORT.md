@@ -2583,6 +2583,56 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `oom-tests` 764 + `absorb` 103；`env-oom-tests` 224/375；`bstrict` 15/15 零 warning；
        `cloexec-check` `with=2 without=0`；`banalyzer` 重建零新增。
 
+182. **你复验到只剩 1 条，那 1 条不是噪声：`env_map_init` 被"补建索引表"的路径复用，会把已装好的
+     `env_list` 整个清掉**。第 37 轮。
+     - **输入**：全新 build 目录、全量 `scan-build`，报告从 13 份降到 **1 份**——正是上一轮留下的
+       唯一基线 `env/dinit-env.c:144` `env_map_init`。前面 7 类全部清零，说明"按资源找全"的改法成立。
+     - **为什么这条必须修而不是继续挂在基线上**：`env_map_ensure_table()` 在索引表分配失败后要重试，
+       它原来的写法是再调一次 `env_map_init()`：
+
+       ```c
+       static bool env_map_ensure_table(env_map_t *map) {
+           if (map->var_map_opaque != nullptr) return true;
+           env_map_init(map);                    /* ← 把 env_list/容量/failed 一起重置 */
+           return map->var_map_opaque != nullptr;
+       }
+       ```
+
+       而 `env_map_init()` 的前四行是 `env_list = nullptr; env_list_count = 0; env_list_capacity = 0;
+       failed = false;`。调用点恰恰是"表没了，但变量已经装在 `env_list` 里"的时刻（父环境复制循环
+       `append` 之后、`set_vars` 循环里），于是**已装好的变量既不在列表里、也没有索引指向**，纯粹泄漏；
+       更糟的是构建随后会以 `failed == false` 返回一个**更空的环境**——这不是内存问题，是静默降级，
+       正是第 23–26 轮 `FAILURE-CONTRACT` 明令禁止的那一类。
+     - **修法**：把"只分配索引表"拆成独立函数，只碰 `var_map_opaque`：
+
+       ```c
+       static bool env_map_table_alloc(env_map_t *map) {
+           if (map->var_map_opaque != nullptr) return true;
+           env_map_table_t *t = malloc(sizeof(env_map_table_t));
+           if (t == nullptr) return false;
+           t->buckets = nullptr; t->bucket_count = 0; t->size = 0;
+           map->var_map_opaque = t;
+           return true;
+       }
+       ```
+
+       `env_map_init()` 与 `env_map_ensure_table()` 都改走它。`env_map_init()` 的注释因此写明"只用于
+       不拥有任何东西的 map"，重复 init 的危险从"靠调用者自觉"变成"结构上分成两个入口"。
+     - **基线清空**：`tests/analyzer-clang-baseline.txt` 现在是空的（只留说明）。门禁语义随之改成
+       **零容忍**：任何 clang 诊断都失败。同时验证了"修掉的不许回来"——拿那条已修诊断单独造一份日志，
+       门禁 `rc=1`；无诊断的日志 `rc=0`；上一轮的 13 份旧报告 `rc=1`。
+     - **我尝试给它加回归测试，失败了一次，结论记在这里**：给 `env-oom-tests` 加"报成功就必须与未注入
+       结果条目数一致"的断言后，立刻测出 **23 处 `failed == false` 但少一条**。追下去发现不是产品缺陷，
+       而是测试自身的问题：`environment_set_var()` 的返回值原本被丢弃，注入点落在 set 阶段时变量压根
+       没记进去，用"未注入的 2 条"去要求它是错的。收窄成"仅当 set/undefine 全部成功时才比数量"后，
+       23 处消失——**但这条断言也就抓不到本条 bug 了**：触发它需要"表分配失败 + 列表已非空"的精确组合，
+       一次性注入器在重试时总是给出正常的分配器。所以断言没有留在仓库里，记为待补（需要 `arm2` 式的
+       定点组合，或把 `env_map_ensure_table` 暴露给测试）。
+       **本条修复目前只有静态推理与行为等价性支撑，没有专门的 OOM 用例。**
+     - 数字（全部不变，说明没有改变分配序列）：`envtests` 22、`load-tests` 353、`oom-tests` **764** +
+       `absorb` 103、`env-oom-tests` 224/375、`proctests` 1217、`cptests` 1224、`state-tests` 670、
+       `b1` 22 过 1 skip、`bstrict` 15/15 零 warning、`banalyzer` 零新增、`cloexec-check` `with=2 without=0`。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2697,7 +2747,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 36 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 37 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **764** 个注入点（另有 `case_add_service_oom()` /

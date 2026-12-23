@@ -2907,20 +2907,29 @@ static int find_service_file(dirload_service_set_t *sset, const char *name, char
         return -errno;
     }
 
-    const char *ext_dirs[2] = { ".d", "" };
+    /* Exactly "<dir>/<name>". An earlier version also probed "<name>.d" first, which is not
+     * just extra work: a service directory that contains "boot.d" (the usual place for
+     * 'waits-for.d'/'before.d' links) made 'boot' resolve to that *directory*, and the parse
+     * then failed with EISDIR. Any tree with the conventional "<service>.d" directories was
+     * therefore unloadable, including 'boot' itself. Upstream opens the name and nothing else.
+     *
+     * The first errno other than ENOENT is remembered and reported, as upstream does: a
+     * description file that exists but cannot be opened is not "not found". */
+    int fail_errno = 0;
     for (size_t d = 0; d < sset->service_dirs.count; d++) {
         const char *dir = sset->service_dirs.entries[d].dir;
-        for (size_t e = 0; e < 2; e++) {
-            int n = snprintf(full_path, full_path_len, "%s/%s%s", dir, name, ext_dirs[e]);
-            if ((size_t)n >= full_path_len) return -ENAMETOOLONG;
-            int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-            if (fd >= 0) {
-                bp_close(fd);
-                return 0;
-            }
+        int n = snprintf(full_path, full_path_len, "%s/%s", dir, name);
+        if ((size_t)n >= full_path_len) return -ENAMETOOLONG;
+        int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            bp_close(fd);
+            return 0;
+        }
+        if (errno != ENOENT && fail_errno == 0) {
+            fail_errno = errno;
         }
     }
-    return -ENOENT;
+    return fail_errno != 0 ? -fail_errno : -ENOENT;
 }
 
 /* --------------------------------------------------------------------------
@@ -3559,8 +3568,13 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
                 char msg[300];
                 snprintf(msg, sizeof(msg), "couldn't load dependency '%s'", (const char *)pd->to);
                 load_first_error = strdup(msg);
-                load_error_was_dep = true;
             }
+            /* Unconditionally: a dependency that failed to load makes *this* service's load
+             * a load error (upstream rethrows every dependency failure as service_load_exc),
+             * no matter what the dependency's own failure was classified as. Leaving the flag
+             * alone when a message already existed reported the dependent as a description
+             * error instead. */
+            load_error_was_dep = true;
             load_description_errors++;
             pd->to = nullptr;
         }
@@ -3575,8 +3589,13 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
                 char msg[300];
                 snprintf(msg, sizeof(msg), "couldn't load dependency '%s'", (const char *)pd->to);
                 load_first_error = strdup(msg);
-                load_error_was_dep = true;
             }
+            /* Unconditionally: a dependency that failed to load makes *this* service's load
+             * a load error (upstream rethrows every dependency failure as service_load_exc),
+             * no matter what the dependency's own failure was classified as. Leaving the flag
+             * alone when a message already existed reported the dependent as a description
+             * error instead. */
+            load_error_was_dep = true;
             load_description_errors++;
             pd->to = nullptr;
         }
@@ -4390,7 +4409,17 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 free(argval);
                 return nullptr;
             }
-            if (!update_depenencies(rval, &settings, nullptr)) {
+            if (!update_depenencies(rval, &settings, nullptr)
+                    && load_description_errors == errs_before) {
+                /* update_depenencies() reports "did not apply" for both allocation failure and
+                 * a dependency that could not be loaded, and only the error counter tells them
+                 * apart. Treating both as OOM logged "out of memory adding dependencies" for a
+                 * missing dependency or an ordering cycle, and - because the OOM branch forces
+                 * load_error_was_dep to false - made the daemon answer SERVICE_DESC_ERR where
+                 * upstream answers SERVICE_LOAD_ERR ("error in service description" instead of
+                 * "error loading service (or dependency of service)"). A dependency failure now
+                 * falls through to the generic block below, which keeps the classification
+                 * update_depenencies() already made. */
                 log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory adding dependencies",
                         name);
                 load_description_errors++;

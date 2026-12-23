@@ -1,8 +1,17 @@
 #!/bin/bash
 # Extended comparison harness: supports raw shell commands (lines starting with '!').
 ROOT=${ROOT:-$(dirname "$0")/run2}
-REF=${DINIT_REF:-/home/user/.doubao/agent_mode/workspace/ref/dinit-master/src}
-NEW=${DINIT_NEW:-/home/user/Doubao/chats/38459328866063362/dinit-c23/build/glibc}
+REF=${DINIT_REF:-}
+NEW=${DINIT_NEW:-$(dirname "$0")/../build/glibc}
+
+# A comparison needs a reference implementation. The default used to be a hard-coded path in
+# the developer's own tree, so every case failed with "[ref] daemon did not come up" on any
+# other machine instead of saying what was missing. meson passes -Dreference_bindir here.
+if [ -z "$REF" ] || [ ! -x "$REF/dinit" ]; then
+    echo "SKIP: no reference dinit; set DINIT_REF to an upstream build directory (got '${REF:-<unset>}')" >&2
+    exit 77
+fi
+
 
 norm() {
     sed -E -e 's/0x[0-9a-f]+/0xADDR/g' \

@@ -452,6 +452,16 @@ if get_option('tests')
       depends : [dinit_exe],
       timeout : 300)
 
+    # Service description lookup (a "<name>.d" directory must not shadow "<name>") and the
+    # classification of a failed dependency load (a load error, not a description error).
+    test('service-lookup-tests', find_program('bash'),
+      args : [files('tests/service-lookup-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+      },
+      depends : [dinit_exe, dinitctl_exe],
+      timeout : 300)
+
     # dinit-check: offline and --online differential cases. Needs a daemon per
     # implementation, so it starts its own throwaway instances.
     test('check-tests', find_program('bash'),

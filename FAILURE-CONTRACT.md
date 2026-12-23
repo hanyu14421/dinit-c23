@@ -226,3 +226,16 @@
 | `environment_set_var()` ×3、`env_map_failed()` | 分配失败 | 显式 `ENOMEM`（不是失败的系统调用，`free()` 也不保证不动 errno） | `oom-tests` 763 点 |
 | 其余 40 余处 | 系统调用失败 | 由该系统调用产生 | 既有 |
 | watcher 注册失败 | 扩容/ID 耗尽 | `proc_child_watch_add()` 返回 false，父进程侧处理 | 无运行时注入（仅 OOM 可达） |
+
+### 加载失败时回给客户端的回复码（第 46 轮）
+
+`dinitctl` 的文案由回复码决定，所以"哪一类失败算哪一类码"是对外契约的一部分。
+
+| 失败 | 回复码 | 客户端文案 | 上游依据 |
+|---|---|---|---|
+| 服务描述本身无效（未知设置、语法、环境构建失败…） | `SERVICE_DESC_ERR` | `error in service description.` | `service_description_exc` |
+| 依赖装不进来（缺服务、依赖自己无效、ordering 环…） | `SERVICE_LOAD_ERR` | `error loading service (or dependency of service).` | 加载器把**任何**依赖失败重抛成 `service_load_exc` |
+| 名字找不到 | `NOSERVICE` | `failed to find service description.` | `service_not_found` |
+| 分配失败 | `SERVICE_DESC_ERR` + 日志 `out of memory …` | 同上 | 本移植版的选择：OOM 不是描述错误，但也没有更贴近的码 |
+
+第 46 轮修的正是第二行被错放进第一行：`update_depenencies()` 的 false 不能一律当 OOM。

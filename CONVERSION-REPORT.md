@@ -149,13 +149,18 @@ meson compile -C build-cap
 
 ### 3.1 上游官方集成测试套件（igr-tests）
 
-最硬的验收标准是上游自带的集成测试。`run-igr.sh` 逐个调用上游 `igr-runner`，
-对含 `sd/` 目录的用例（真正会拉起 daemon 的那批）**27 个全部通过**：
+最硬的验收标准是上游自带的集成测试。全部 **30** 个用例（不是"含 `sd/` 的那批"）现在全部通过：
 
 ```bash
-DINIT_BINDIR=/path/to/dinit-c23/build/glibc bash run-igr.sh
-# ---- passed: 27  failed: 0
+# 在上游树里编译 runner（只需要它的 igr-runner，被测二进制指向本移植版）
+cd <upstream>/build && make && cd ../src/igr-tests && make igr-runner
+IGR_OUTPUT_BASE=/tmp/igr-out DINIT_BINDIR=/path/to/dinit-c23/build/glibc ./igr-runner
+# ---- Passed: 30  Failed: 0
 ```
+
+> 更早的版本这里写的是"27 个全部通过"，口径是"含 `sd/` 目录的用例"。第 46 轮把 runner 原样跑全，
+> 才发现被那句话排除掉的三条**都是失败的**（`dep-not-found`、`cycles`、`svc-arg-enable`），
+> 对应两个真缺陷（第 189 条）。"通过 27 条"是因为先按目录结构筛掉了三条，不是三条被别的用例覆盖。
 
 覆盖：`basic`、`environ`、`environ2`、`ps-environ`、`chain-to`、`force-stop`、`restart`、
 `check-basic`、`check-cycle`、`check-cycle2`、`check-lint`、`check-consumer-of`、`reload1`、`reload2`、
@@ -2931,6 +2936,41 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      - 数字：`b1` 23 过、`load-tests` 463、`proctests` 1217、`oom-tests` 763、`env-oom-tests` 375、
        `bstrict` 零 warning、`banalyzer` 零诊断、用户告警集全量重建 0 条、ASan 跑 `proctests`
        无内存错误。
+
+189. **上游 igr 全套 30 条跑不通过的三条：`<service>.d` 抢走服务描述文件，以及依赖失败被当成 OOM**。第 46 轮。
+     用户给出上游树（`dinit-master`，与本地参考树逐字节一致），用它自带的 `igr-runner` 对
+     本移植版的二进制跑全部 30 条用例，**27 过 3 挂**。两条根因，都是移植期自己引入的：
+     - **`find_service_file()` 会先试 `<dir>/<name>.d`**。上游只打开 `<dir>/<name>`。于是服务目录里
+       只要有约定俗成的 `<服务名>.d` 目录（`waits-for.d` / `before.d` / `after.d` 的链接就放在那里），
+       查找就把**那个目录**当成了描述文件，`O_RDONLY` 打开目录成功，读的时候 `EISDIR`：
+       `Error in service description for 'boot': cannot read service description: Is a directory`。
+       后果不是边角料：**任何带 `boot.d` 的树都起不来 `boot`**，也就是常规部署直接无法启动。这条
+       解释了 `svc-arg-enable`（它的 fixture 里有 `boot.d`，daemon 起不来 → `dinitctl` 连不上）。
+       修法：只打开 `dir/name`；顺手补上上游的 errno 保真——非 `ENOENT` 的第一个 errno 会被记住并
+       报告（"文件存在但打不开"不该被说成"找不到"）。
+     - **依赖加载失败被当成"内存耗尽"**。`update_depenencies()` 对"分配失败"和"某个依赖装不进来"
+       都返回 false，调用方一律按 OOM 处理：日志写 `out of memory adding dependencies`，并且因为 OOM
+       分支强制把 `load_error_was_dep` 置 false，守护进程回给客户端的是 `SERVICE_DESC_ERR`，而上游
+       回 `SERVICE_LOAD_ERR`——`dinitctl` 于是打印"error in service description."而不是
+       "error loading service (or dependency of service)"。这条解释了 `dep-not-found` 与 `cycles`。
+       修法：只有当错误计数没动时才算 OOM，依赖失败落进下面那个通用分支，保留
+       `update_depenencies()` 已经做出的分类。顺带修了同一处的**第二个**缺陷：依赖失败时
+       `load_error_was_dep = true` 原本写在 `if (load_first_error == nullptr)` 里面，如果错误消息
+       已存在（典型情况：被依赖的服务自己先失败并留了消息），这个标志就不置位——但上游是把
+       **任何**依赖失败都重抛成 `service_load_exc`。现在无条件置位。
+     - **测试**：新增 `tests/service-lookup-tests.sh`（注册进 `meson test`，`b1` 现在 25 项）：
+       `boot.d` 空目录、`waits-for.d = boot.d` 真链接、缺依赖、`after` 环、`before` 自己，
+       共 5 个用例，**不依赖上游树**。反向对照做过：把两处修复临时改回旧写法，5 条里挂 4 条
+       （`before-self` 在新旧都过 —— 它走的是 4050 行那个环检测分支，本来分类就对，我没有把它
+       算成这次修的功劳）。
+     - **顺手修的测试基建**：`tests/lib.sh` / `lib2.sh` 的默认参考路径是一个只存在于我这台机器上的
+       绝对路径，参考树不存在时每个用例都报"[ref] daemon did not come up"，看起来像被测代码坏了。
+       现在默认取 `DINIT_REF`，缺失就 `exit 77`（meson 的 SKIP）并打印缺的是什么。
+     - **方法论教训**：第 3.1 节原来写"27 个全部通过"，那个数字来自"只跑含 `sd/` 目录的用例"这个
+       筛选。**按结构筛选用例，等于让没被筛中的用例免责**。这次把 runner 原样跑全，才看见那三条。
+     - 数字：igr **30/30**、`b1` 25 项（24 过 + 1 skip）、`load-tests` 463、`proctests` 1217、
+       `oom-tests` 763、`env-oom-tests` 375、`bstrict` 零 warning、`banalyzer` 零诊断、
+       用户告警集 0 条、ASan 无内存错误。
 
 ## 5. 已知未完成项
 

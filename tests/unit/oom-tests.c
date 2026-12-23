@@ -876,6 +876,15 @@ int main(int argc, char **argv)
     fn_symbol_resolve(&shim_count, sizeof shim_count, RTLD_DEFAULT, "failalloc_count");
     fn_symbol_resolve(&shim_trace, sizeof shim_trace, RTLD_DEFAULT, "failalloc_trace");
     if (shim_arm == NULL) {
+        /* meson sets FAILALLOC_EXPECTED when it puts the shim on LD_PRELOAD. If the harness
+         * says it preloaded the shim and the symbols are not there, the run is broken (the
+         * library was not built, or the path is wrong) -- not "this test does not apply here".
+         * A fresh clone that runs `meson test` right after `meson setup` used to skip all three
+         * OOM suites silently, because the preload failed and only a "SKIP" line said so. */
+        if (getenv("FAILALLOC_EXPECTED") != NULL) {
+            printf("FAIL: FAILALLOC_EXPECTED is set but libfailalloc.so is not preloaded\n");
+            return 1;
+        }
         printf("SKIP: libfailalloc.so is not preloaded (LD_PRELOAD)\n");
         return 77;
     }

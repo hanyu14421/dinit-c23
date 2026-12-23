@@ -3249,6 +3249,15 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `env-file-tests` 报 `'!clear' did not drop the inherited environment`；
        只把 `env_isspace()` 收窄成空格+制表符：`envtests` 报 `m4.env_list_count == 2` 失败。
        复原后两者全绿。
+     - **顺手抓到一条"静默少跑"**：新克隆目录里 `meson setup` 之后直接 `meson test`，
+       **不会构建 `libfailalloc.so`**（`meson test` 只补它要跑的可执行文件），于是
+       `oom-tests` / `oom-proctests` / `env-oom-tests` 三个套件全部 `SKIP 77`——"18 过 3 skip"
+       看起来像环境限制，实际是**三个套件一行都没跑**。和第 49 轮"按结构筛选用例等于免责"、
+       第 51 轮"children 文件不在就整条丢掉"是同一个毛病第三次出现。
+       修法：meson 传 `FAILALLOC_EXPECTED=1` 的同时 `LD_PRELOAD` 那个 shim；三个测试在符号解析
+       失败时先看这个变量——**harness 说它预加载了而符号不在 = 失败（rc 1）**，只有手工直接运行
+       （没有该变量）才 `SKIP 77`。验证：只 `ninja oom-tests env-oom-tests proctests` 不建 shim，
+       `meson test oom-tests` → **Fail 1**（原来是 SKIP）；`ninja` 补齐后 21/21 全过。
      - **验证**：`b1` 25 过 0 失败 1 skip；`bnoref` 21 过 0 失败；`bstrict`（`-Werror`）/
        `banalyzer`（`-fanalyzer`）/用户告警集 0 error 0 warning；上游 igr **30/30**；
        ASan 下 `envtests` 33→38 checks 无泄漏（`env-oom-tests` 在 ASan 下注入点归零——

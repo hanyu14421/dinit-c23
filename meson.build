@@ -367,11 +367,11 @@ if get_option('tests')
     include_directories : inc, dependencies : cap_dep, install : false,
     link_args : ['-no-pie'])
   test('oom-tests', oom_exe, timeout : 300,
-    env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
+    env : ['LD_PRELOAD=' + failalloc_lib.full_path(), 'FAILALLOC_EXPECTED=1'])
   # The same shim over a sequence that really walks the process state machine (start,
   # exec, stop, reap), which oom-tests does not reach.
   test('oom-proctests', test_programs['proctests'], args : ['--oom'], timeout : 300,
-    env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
+    env : ['LD_PRELOAD=' + failalloc_lib.full_path(), 'FAILALLOC_EXPECTED=1'])
   # Allocation failure while building an environment: env_map_init() cannot report failure, so
   # the name index can be missing entirely (issue #2), and an insertion that fails after the
   # entry is already in env_list would leave a map whose list and index disagree (issue #4).
@@ -379,7 +379,7 @@ if get_option('tests')
     include_directories : inc, dependencies : cap_dep, install : false,
     link_args : ['-no-pie'])
   test('env-oom-tests', env_oom_exe, timeout : 120,
-    env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
+    env : ['LD_PRELOAD=' + failalloc_lib.full_path(), 'FAILALLOC_EXPECTED=1'])
 
   # The reference build is optional: it enables the side-by-side comparisons. Tests that do
   # not need it used to sit inside this `if` as well, so a build without -Dreference_bindir

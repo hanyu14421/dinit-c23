@@ -531,7 +531,15 @@ static void ready_notify_event(process_service_t *service, int fd)
              * empty si_code/si_status ("unknown reason" instead of "exited - status N").
              * Reap the child non-blockingly here so the failure report carries the real
              * status; the dispatch that would have done this is cancelled by stopping
-             * the child watcher. */
+             * the child watcher.
+             *
+             * Reaping here cannot leave a stale entry behind for the SIGCHLD reaper: the watcher
+             * is cancelled on the next line, and cancelling removes the pid from the event loop's
+             * child table outright (dinit_event_loop_remove_child), so a later reap finds nothing
+             * to dispatch. If the child has not exited yet (si_pid == 0) nothing is touched and
+             * the ordinary dispatch handles it. The other two waitpid() calls in this file reap a
+             * child whose watcher was never registered (proc_child_watch_add failed), so they have
+             * no entry to leave behind either. */
             if (service->base.pid != -1) {
                 siginfo_t info;
                 memset(&info, 0, sizeof(info));

@@ -286,12 +286,173 @@ static void case_repeated_build(void)
     printf("%s\n", bad == 0 ? "OK" : "FAILED");
 }
 
+
+/* Environment *files*. Until round 52 the reader only understood "NAME=VALUE" lines: the
+ * "!clear" / "!unset NAME" / "!import NAME" directives that upstream supports were dropped on
+ * the floor (the bad-command logger was a (void) cast and never called), and "NAME = VALUE" was
+ * reported as a bad setting although upstream trims the whitespace around the name. This case
+ * drives a file through the real reader and checks both the resulting environment and which
+ * logger each odd line reached. */
+static int bad_setting_lines = 0;
+static int bad_command_lines = 0;
+
+static void count_bad_setting(const void *ctx, int line_num)
+{
+    (void)ctx;
+    (void)line_num;
+    bad_setting_lines++;
+}
+
+static void count_bad_command(const void *ctx, int line_num)
+{
+    (void)ctx;
+    (void)line_num;
+    bad_command_lines++;
+}
+
+static bool write_env_file(const char *path, const char *contents)
+{
+    FILE *f = fopen(path, "w");
+    if (f == NULL) return false;
+    bool ok = fputs(contents, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+
+static void case_env_file(void)
+{
+    printf("env file directives...       ");
+
+    const char *path = "envtests-out.env";
+    if (!write_env_file(path,
+            "# a comment\n"
+            "\n"
+            "  SPACED = hello world  \n"
+            "PLAIN=plain\n"
+            "EMPTY=\n"
+            "!unset PLAIN\n"
+            "!import IMPORTED\n"
+            "!clear\n"
+            "!import IMPORTED\n"
+            "!import NOT_IN_PARENT\n"
+            "!bogus\n"
+            "=nonsense\n"
+            "merkwaardig\n")) {
+        checks_failed++;
+        checks_run++;
+        printf("FAIL could not write %s\n", path);
+        return;
+    }
+
+    setenv("IMPORTED", "from-parent", 1);
+    unsetenv("NOT_IN_PARENT");
+
+    environment_t env;
+    environment_init(&env);
+
+    bad_setting_lines = 0;
+    bad_command_lines = 0;
+    bool ok = read_env_file_with_loggers(path, -1, true, &env, true, NULL, count_bad_setting,
+            count_bad_command);
+    CHECK(ok);
+
+    /* "!import NOT_IN_PARENT" names a variable the parent does not set: skipped, not an error.
+     * "!bogus" is a bad *command*; "=nonsense" and "merkwaardig" (no '=') are bad *settings*. */
+    CHECK(bad_command_lines == 1);
+    CHECK(bad_setting_lines == 2);
+
+    /* "!clear" threw away the inheritance and everything set before it, the two "!import" lines
+     * pulled IMPORTED back in, and the last one contributed nothing. */
+    environment_t parent;
+    environment_init(&parent);
+    env_map_t map = environment_build_from_parent(&env, &parent);
+    CHECK(!env_map_failed(&map));
+    CHECK(map.env_list_count == 1);
+    if (map.env_list_count == 1) {
+        CHECK(strcmp(map.env_list[0], "IMPORTED=from-parent") == 0);
+    }
+    env_map_free(&map);
+
+    /* The same file read into a *fresh* environment without any "!clear" would keep everything:
+     * check the directives individually so the assertions above cannot pass by accident. */
+    environment_t env2;
+    environment_init(&env2);
+    const char *path2 = "envtests-out2.env";
+    if (!write_env_file(path2, "A=1\nB = 2\n!unset A\n")) {
+        checks_failed++;
+        checks_run++;
+    }
+    else {
+        CHECK(read_env_file(path2, -1, true, &env2, true));
+        check_value(&env2, "A", NULL);
+        /* "B = 2": the whitespace before the '=' is removed, the value is everything after the
+         * '=' verbatim -- the blank after the '=' included, because that is what upstream builds
+         * ("name" + '=' + line.substr(val_begin)). Trimming it here would be a nicer-looking
+         * value and a different environment from the one dinit gives the child. */
+        check_value(&env2, "B", "B= 2");
+        remove(path2);
+    }
+    environment_free(&env2);
+
+    /* A value keeps any leading blanks after the '=' (upstream copies from there verbatim). */
+    environment_t env3;
+    environment_init(&env3);
+    const char *path3 = "envtests-out3.env";
+    if (!write_env_file(path3, "LEAD=  two spaces\n")) {
+        checks_failed++;
+        checks_run++;
+    }
+    else {
+        CHECK(read_env_file(path3, -1, true, &env3, true));
+        check_value(&env3, "LEAD", "LEAD=  two spaces");
+        remove(path3);
+    }
+    environment_free(&env3);
+
+    /* A CRLF file. Upstream's command branch splits arguments on isspace(), so the '\r' after
+     * "!import KEEPME" is a separator and the name imported is KEEPME; the NAME=VALUE branch
+     * takes the value to the end of the line, so "CRV=1\r" really does carry the CR into the
+     * child's environment. Both are upstream's behaviour, and both are easy to get wrong when
+     * the blank set is narrowed to "space and tab". */
+    environment_t env4;
+    environment_init(&env4);
+    const char *path4 = "envtests-out4.env";
+    setenv("KEEPME", "yes", 1);
+    if (!write_env_file(path4, "!clear\r\n!import KEEPME\r\nCRV=1\r\n")) {
+        checks_failed++;
+        checks_run++;
+    }
+    else {
+        CHECK(read_env_file(path4, -1, true, &env4, true));
+        environment_t p4;
+        environment_init(&p4);
+        env_map_t m4 = environment_build_from_parent(&env4, &p4);
+        CHECK(!env_map_failed(&m4));
+        CHECK(m4.env_list_count == 2);
+        dinit_string_view_t nk = dsv_from_cstr("KEEPME");
+        dinit_string_view_t nc = dsv_from_cstr("CRV");
+        const char *vk = env_map_lookup(&m4, &nk);
+        const char *vc = env_map_lookup(&m4, &nc);
+        CHECK(vk != NULL && strcmp(vk, "yes") == 0);
+        CHECK(vc != NULL && strcmp(vc, "1\r") == 0);
+        env_map_free(&m4);
+        environment_free(&p4);
+        remove(path4);
+    }
+    environment_free(&env4);
+
+    environment_free(&env);
+    environment_free(&parent);
+    remove(path);
+    printf("%s\n", checks_failed == 0 ? "PASSED" : "SEE FAILURES");
+}
+
 int main(void)
 {
     case_env_1();
     case_env_2();
     case_set_var_join();
     case_repeated_build();
+    case_env_file();
 
     printf("\n%d checks, %d failures\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;

@@ -151,10 +151,58 @@ case_daemon_clean() {
     ok daemon-clean
 }
 
+
+# ---------------------------------------------------------------------------
+# 5. daemon: "!clear" + "!import" really narrows the child environment
+# ---------------------------------------------------------------------------
+# The directives used to be dropped without a word, so a service whose env file said
+# "!clear" got the whole parent environment anyway. This starts the daemon with a marker
+# variable in its own environment, writes an env file that clears and re-imports only one
+# name, and asserts that the service sees the imported one and *not* the inherited marker.
+case_daemon_clear_import() {
+    local d="$ROOT/daemon-clear"
+    rm -rf "$d"
+    mkdir -p "$d/svc"
+    printf 'type = internal\n' > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sh -c "env > %s/seen; sleep 30"\n' "$d" > "$d/svc/app"
+
+    local f="$d/clear.env"
+    printf '!clear\n!import ENVFILE_KEEP\nENVFILE_SET=set-by-file\n' > "$f"
+
+    ( cd /tmp && ENVFILE_DROP=inherited-marker ENVFILE_KEEP=kept \
+        setsid "$NEW/dinit" -d "$d/svc" -p "$d/sock" -u --env-file "$f" \
+        > "$d/log" 2>&1 < /dev/null & )
+    local i
+    for i in $(seq 1 60); do [ -S "$d/sock" ] && break; sleep 0.05; done
+    if [ ! -S "$d/sock" ]; then bad daemon-clear-import "daemon did not come up"; return; fi
+
+    "$NEW/dinitctl" -p "$d/sock" start app > /dev/null 2>&1
+    for i in $(seq 1 60); do [ -s "$d/seen" ] && break; sleep 0.05; done
+    "$NEW/dinitctl" -p "$d/sock" shutdown > /dev/null 2>&1
+
+    if [ ! -s "$d/seen" ]; then
+        bad daemon-clear-import "the service never ran" "$d/log"; pkill -f "$d/sock" 2>/dev/null; return
+    fi
+    if ! grep -qx 'ENVFILE_KEEP=kept' "$d/seen"; then
+        bad daemon-clear-import "'!import' did not pass ENVFILE_KEEP through" "$d/seen"
+        pkill -f "$d/sock" 2>/dev/null; return
+    fi
+    if ! grep -qx 'ENVFILE_SET=set-by-file' "$d/seen"; then
+        bad daemon-clear-import "the variable set by the file is missing" "$d/seen"
+        pkill -f "$d/sock" 2>/dev/null; return
+    fi
+    if grep -q '^ENVFILE_DROP=' "$d/seen"; then
+        bad daemon-clear-import "'!clear' did not drop the inherited environment" "$d/seen"
+        pkill -f "$d/sock" 2>/dev/null; return
+    fi
+    ok daemon-clear-import
+}
+
 case_check_clean
 case_check_read_error
 case_daemon_read_error
 case_daemon_clean
+case_daemon_clear_import
 
 echo "----"
 echo "passed: $pass  failed: $fail"

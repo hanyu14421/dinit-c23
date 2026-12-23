@@ -1086,8 +1086,8 @@ static void do_soft_reboot(char **argv)
 {
     sync(); 
 
-    int child_pid;
-    if ((child_pid = fork()) == 0) {
+    int child_pid = fork();
+    if (child_pid == 0) {
         /* child */
         log_flush_all();
         control_conn_close_all();

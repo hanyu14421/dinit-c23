@@ -119,7 +119,13 @@ static inline void environment_notify_listeners(environment_t *env, const char *
  * set in this environment and a fresh allocation for values inherited from the parent, so the
  * caller had no way to know whether to free it.
  *
- * Assumes the real environment is the parent (see keep_parent_env / import_from_parent). */
+ * Assumes the real environment is the parent (see keep_parent_env / import_from_parent).
+ *
+ * Production code does not call this: the two places upstream uses it (env_map::build's
+ * "!import" branch and the client's $VAR resolution) look the name up in an already-built map /
+ * read the real environment directly here, which is both cheaper and allocation-free. It stays
+ * because it is part of the environment object's public contract (tests/unit/envtests.c pins the
+ * ownership rule above) and because it is the obvious way to ask "what does this service see". */
 bool environment_get(const environment_t *env, const char *name, char **out);
 
 /* Did the build fail (as opposed to producing a legitimately empty environment)? */

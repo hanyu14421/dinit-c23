@@ -682,7 +682,15 @@ static bool process_packet(control_conn_t *conn)
         return true;
     }
 
-    cp_cmd_t cmd = (cp_cmd_t)pkt_type;
+    /* The command byte arrives from the socket: any value at all. Converting a value that is
+     * outside the enumeration's range to the enumeration type is unspecified behaviour, and the
+     * analyzer refuses the cast for exactly that reason (EnumCastOutOfRange). Reject the
+     * out-of-range byte with the same reply the switch's default arm gives, so that whatever the
+     * switch sees is a real enumerator -- including a value from a newer protocol version, which
+     * still lands in the default arm and gets BADREQ. */
+    cp_cmd_t cmd;
+    if (pkt_type > (unsigned char)CP_CMD_REM_DEP_V7) goto bad_request;
+    cmd = (cp_cmd_t)pkt_type;
     bool ok;
 
     switch (cmd) {
@@ -779,6 +787,7 @@ static bool process_packet(control_conn_t *conn)
         ok = process_query_dsc_dir(conn);
         break;
     default:
+    bad_request:
     {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         ok = queue_packet_copy(conn, bad, 1);

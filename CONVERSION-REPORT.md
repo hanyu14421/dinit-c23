@@ -3160,7 +3160,8 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      - **仍未覆盖**：真 PID 1 身份下的同一行为（本机没有可用的 PID namespace/PID1 验证手段，
        第 5 节那条仍在）；`reap_exited_children()` 里对"watcher 存在但 pid 已被别处 wait 掉"
        （`proc-service.c` 有两处主动 `waitid(P_PID)` / `waitpid`）的情况，条目仍会残留——
-       与改动前行为一致，未在本轮处理。
+       **第 52 轮查实为无债**：那一处后面紧跟 `proc_child_watch_stop()`，而摘表是真删；
+       另两处回收的子进程根本没注册过 watcher。见第 195 条。
 
 194. **Alpine（root + musl）跑出来的三条失败：两条是测试假设了"非 root + glibc"**。第 51 轮。
      用户在 Alpine（`1`，musl + gcc，**root**）上用 `921148f` 跑全量：22 项里 3 失败 1 skip，
@@ -3194,6 +3195,65 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
      - **写进方法论的**：这三条里有两条是"测试的前提没验证过"，一条是"断言写死了某个 libc 的文案"。
        前者更危险：它在自己的机器上永远绿，在别人的机器上永远红，而红的那次看起来像代码坏了。
 
+195. **A 类清账：env 文件的三个指令从来没实现过；"!clear" 的服务照样拿到整个父环境**。第 52 轮。
+     用户指定清 A 类（代码债）。按账先核现场，第一条就把账目本身推翻了：
+     `read_env_file_with_loggers()` 里 `(void)log_bad_cmd;`——上游 env 文件的 `!clear` / `!unset` /
+     `!import` 三条指令**一行都没实现**，`NAME=VALUE` 之外的任何行都被当成坏设置丢掉。
+     更贵的是第二条：`environment_build_from_parent()` 复制父环境**全部**条目、只跳过 `undefine`，
+     完全不看 `keep_parent_env` / `import_from_parent`——于是"`!clear` + `!import X`"的服务拿到的是
+     整个父环境，正好是文件要求的反面；`undefine` 也在该路径上是死代码（本来就没继承）。
+     - **解析器按上游重写**（`src/env/dinit-env.c`，`parse_env_line()`）：
+       空行/`#` 注释跳过；行首 `=` → 坏设置；`!` → 命令（`clear` / `unset A B` / `import A B`，
+       其余 → `log_bad_env_cmd`）；`NAME=VALUE` 允许名字两侧空白（`FOO = bar`），**值从 `=` 之后
+       原样到行尾**（所以 `B = 2` 得到的是 `B= 2`，`!clear` 之前设的变量被清掉）。返回类型从
+       `bool + char**` 改成 `env_line_kind_t` 五态（跳过/设置/坏设置/坏命令/分配失败），两个 logger
+       分派到正确的类别——"`!bogus` 无声无息消失"这件事本身就是债。
+     - **空白集按 `std::isspace` 对齐**（`env_isspace()`）：只认空格和制表符的话，CRLF 文件里
+       `!import FOO\r` 的 `\r` 会变成变量名的一部分（导入了 `FOO\r`，等于没导入）；上游在命令分支
+       把 `\r` 当分隔符，在 `NAME=VALUE` 分支却把 CR 留在值里（值到行尾为止）。两条都照上游做，用例钉住。
+     - **非继承分支**：`keep_parent_env == false` 时不再复制父环境，只逐个 `import_from_parent`
+       去父 map 里查（查不到就跳过，不是错误——上游 `env_map::build` 的非继承分支就是这个形状）。
+       名字同时被 `!import` 和 `!unset` 时以 `undefine` 为准（与继承分支同一条规则：标了"不传"的
+       变量任何情况下都不许出现在结果里）。
+     - **`environment_get()` 拍板保留**：上游两个调用点在我们这边分别由 `env_map` 查表和直读
+       `bp_getenv` 覆盖，生产代码不用它；但它是对外契约的一部分，`envtests` 用它钉住"返回值归调用方"
+       这条所有权规则。头文件补了这段说明——**不是"没人用就删"，也不是"没人用还留着不说"**。
+     - **`log_msg_part()` 防 NULL**：`log_msg_end()` 早就接受 NULL，`log_msg_part()` 却照样
+       `strlen(NULL)`；同一族三个函数两种契约，等于让调用方记哪个能传空。统一成"NULL = 这一段没有"。
+     - **A 类另两处查实为"无债"**：`proc-service.c:538` 的 `waitid(P_PID, …, WNOHANG)` 后面紧跟
+       `proc_child_watch_stop()`，而 `dinit_event_loop_remove_child()` 是**真摘表**（第 50 轮的
+       `P_ALL` 回收循环按 pid 查表，不会看到残留条目）；`1492`/`2697` 两处 `waitpid` 回收的是
+       `proc_child_watch_add()` **没成功**的子进程，压根没有条目。三处都在注释里写清了不变量。
+     - **clang-tidy 四处未定论收三留一**（本机没有 clang-tidy，只能按代码定论）：
+       ① `control.c:685` `(cp_cmd_t)pkt_type`——把线上的任意字节转成枚举是未指定的，
+       改成先判 `pkt_type > CP_CMD_REM_DEP_V7` 就 `goto bad_request`（与 `default` 分支同一回复），
+       进入 `switch` 的一定是真实枚举值；
+       ② `dinit.c:1090` 赋值移出 `if` 条件（`int child_pid = fork(); if (child_pid == 0)`）；
+       ③ `load-service.c:1493` `find_dollar()` 加 `s[i] != '\0'` 上界——`end` 来自
+       `ha_string_length()`，本该等于 `strlen()`，但空串的 `ha_string_cstr()` 给的是一字节字面量，
+       两道界只多一次比较，换的是"调用方给出的长度与缓冲不一致也不会越界读"。
+       ④ **`dinit-monitor.c:449` 的 GenericTaint 保留不压**：被标"不可信"的字符串**就是**通知命令
+       本身（`%n`/`%v`/`%s` 展开后的 argv），`dinit-monitor` 的存在意义就是把它 exec 出去；
+       上游同样做纯替换、不做转义。压掉它要么关检查（不做），要么加 `NOLINT`（不做）。
+       结论是"按设计接受"，写在报告里而不是藏进配置——代价是用户机器上 `-warnings-as-errors`
+       会为这一条红一次，要不要做成 baseline 门禁由用户拍板（第 5 节记着）。
+     - **测试**：`envtests` 22 → **38 checks**（新增 `case_env_file`：三条指令 + 坏命令/坏设置分类 +
+       `NAME = VALUE` 空白 + `LEAD=  两个空格` + CRLF 那条）；`env-oom-tests` 375 → **380 checks**、
+       注入点 224 → **224 + 15**（env 文件读取单独扫：注入点=一次干净读取的全部分配，任一失败都必须
+       表现为"读失败"而不是"成功但只应用了一半"——**注入要在 build 之前关掉**，否则 build 期的失败
+       会被误读成读失败，这一点第一版就写错了）；`env-file-tests` 4 → **5 过**（新增
+       `daemon-clear-import`：真 dinit + `!clear`/`!import`，断言被导入的变量到达服务、文件里设的
+       变量到达服务、dinit 自己环境里的标记变量**必须不出现**）。
+     - **反向对照**（三条证据）：把 `!` 分支直接 `return ENV_LINE_SKIP`（还原成"指令未实现"）+
+       非继承分支改回 `if (1)`：`envtests` **3 failures**（坏命令计数、条目数、`!unset` 失效）、
+       `env-file-tests` 报 `'!clear' did not drop the inherited environment`；
+       只把 `env_isspace()` 收窄成空格+制表符：`envtests` 报 `m4.env_list_count == 2` 失败。
+       复原后两者全绿。
+     - **验证**：`b1` 25 过 0 失败 1 skip；`bnoref` 21 过 0 失败；`bstrict`（`-Werror`）/
+       `banalyzer`（`-fanalyzer`）/用户告警集 0 error 0 warning；上游 igr **30/30**；
+       ASan 下 `envtests` 33→38 checks 无泄漏（`env-oom-tests` 在 ASan 下注入点归零——
+       ASan 的 malloc 先拦截，`failalloc` 不认识，这是既有已知限制，不是本轮引入）。
+
 ## 5. 已知未完成项
 
 - **musl 动态未验证（构建与 16～20 项测试已在 Chimera 上真跑，igr 未跑）**：本机所有 musl 结论都来自
@@ -3204,15 +3264,19 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
   `tests/qemu/cases/capabilities/ref_bindir` 记录一个绝对路径，那只在我这台机器上成立。现在缺失即 SKIP
   并打印原因，但**这意味着别人跑 QEMU 套件时 capabilities 用例默认被跳过**，要显式给一个带 `libcap`
   参考构建（第 192 条）。
-- **`.clang-tidy` 未经机器验证**：本机没有 clang-tidy，仓内的检查集合是按 Chimera 那份 771 KB 日志
-  反推并逐条写理由的，**没有在本地跑过一遍确认它能被解析、且结果与第 49 轮的去重统计一致**。第一次在
-  有 clang-tidy 的机器上跑时，应核对"命中数是否落回约 26 条"。
+- **`.clang-tidy` 未经机器验证（第 52 轮仍未验证，且新增两条待核对项）**：本机没有 clang-tidy，
+  仓内的检查集合是按 Chimera 那份 771 KB 日志反推并逐条写理由的，**没有在本地跑过一遍**。
+  第一次在有 clang-tidy 的机器上跑时，除核对"命中数是否落回约 26 条"，还要看第 195 条那三处修改
+  是否真的让 `EnumCastOutOfRange` / assignment-in-if / `ArrayBound` 三族归零。
 - ~~孤儿（双 fork 子进程）不回收~~ **已修**：`reap_exited_children()` 改用 `waitid(P_ALL)` 循环，
   单元用例 `case_orphan_reap` + 端到端 `tests/orphan-reap-tests.sh` 双向对照通过（第 193 条）。
-- **clang-tidy 四处结论未定**：`src/service/load-service.c:1493`（`find_dollar()` 里的 `s[i]`，报
-  "after the end of the string literal"）、`src/tools/dinit-monitor.c:449`（`GenericTaint`）、
-  `src/control/control.c:685`（`EnumCastOutOfRange`）、`src/daemon/dinit.c:1090`（assignment in if）。
-  都是一条两条，未确认是否真问题，不要当成已排除。
+- ~~clang-tidy 四处结论未定~~ **三处已改、一处按设计接受（第 195 条）**：
+  `control.c` 的 `EnumCastOutOfRange`（越界字节先拒绝再转换）、`dinit.c` 的 assignment in if、
+  `load-service.c` 的 `ArrayBound`（`find_dollar()` 加 NUL 上界）已修；`dinit-monitor.c:449` 的
+  `GenericTaint` **保留不压**——被标"不可信"的就是通知命令本身，压掉它等于关检查或加 `NOLINT`，
+  两样都不做。未决的是**要不要给 tidy 也做一个 baseline 门禁**（像 `analyzer-clang-check.sh` 那样，
+  把这一条写进 baseline 并注明理由），因为本机没有 clang-tidy，baseline 内容目前无法机器核对，
+  拍脑袋写进去就成了"用一个我编的数字当门禁"。
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
   `c23` 分支需要在 gcc-13+/clang-16+ 上复核；代码层面已按 C23 书写，兼容层受 `DINIT_C23` 保护。
 - ~~capabilities 的成功路径未验证~~ **已在 QEMU 里验证**：VM 内 dinit 是 root（带 `CAP_SETPCAP`），

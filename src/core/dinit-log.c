@@ -361,6 +361,11 @@ void log_msg_begin(loglevel_t lvl, const char *msg)
 
 void log_msg_part(const char *msg)
 {
+    /* msg may be NULL, exactly as for log_msg_end(): a part that is "not there" and a part that
+     * is empty are the same thing. log_msg_end() was fixed for this earlier; leaving the same
+     * asymmetry in log_msg_part() meant a caller that passed one of its parts conditionally had
+     * to remember which of the three calls tolerates NULL. */
+    if (msg == NULL) msg = "";
     for (int i = 0; i < DLOG_NUM; i++) {
         if (!log_current_line[i]) continue;
         if (!log_stream_append(&log_stream[i], msg, strlen(msg))) {

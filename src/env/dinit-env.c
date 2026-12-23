@@ -231,15 +231,12 @@ const char *env_map_lookup(const env_map_t *map, const dinit_string_view_t *name
  * Helpers
  * -------------------------------------------------------------------------- */
 
-static bool is_env_name_1st_char(char c)
-{
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
-}
-
-static bool is_env_name_char(char c)
-{
-    return is_env_name_1st_char(c) || (c >= '0' && c <= '9');
-}
+/* Note: there used to be is_env_name_1st_char()/is_env_name_char() here, used by the old line
+ * parser to reject names like "1FOO" or "FOO-BAR". Upstream's reader does not validate the name
+ * at all -- it splits at '=' -- so keeping the check would have made this port report "Bad
+ * environment variable setting" for lines upstream accepts, which is the opposite of the rule we
+ * follow elsewhere (be bug-compatible only where upstream is wrong, never where it is merely
+ * permissive). The helpers are gone rather than kept unused. */
 
 static const char *find_var_name_end(const char *var)
 {
@@ -481,37 +478,90 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
         return map;
     }
 
-    /* Start with parent map entries, skipping the names this environment explicitly undefined.
-     * The skip is a name lookup in a set (no allocation) done while copying, not a removal
-     * afterwards: a removal needs the index, and a missing index used to make every excluded
-     * variable look "not present", so a variable the description explicitly removed from the
-     * child environment came back. A variable marked "do not pass" must never appear in the
-     * result, whatever allocation failed. */
-    for (size_t i = 0; i < parent_map.env_list_count; i++) {
-        const char *var = parent_map.env_list[i];
-        dinit_string_view_t name = env_find_var_name(var);
-        if (dinit_hashset_contains_sv(&env->undefine, &name)) continue;
+    if (env->keep_parent_env) {
+        /* Start with parent map entries, skipping the names this environment explicitly
+         * undefined. The skip is a name lookup in a set (no allocation) done while copying, not a
+         * removal afterwards: a removal needs the index, and a missing index used to make every
+         * excluded variable look "not present", so a variable the description explicitly removed
+         * from the child environment came back. A variable marked "do not pass" must never appear
+         * in the result, whatever allocation failed. */
+        for (size_t i = 0; i < parent_map.env_list_count; i++) {
+            const char *var = parent_map.env_list[i];
+            dinit_string_view_t name = env_find_var_name(var);
+            if (dinit_hashset_contains_sv(&env->undefine, &name)) continue;
 
-        if (!env_map_append(&map, var)) {
-            env_map_free(&parent_map);
-            env_map_fail(&map);
-            return map;
+            if (!env_map_append(&map, var)) {
+                env_map_free(&parent_map);
+                env_map_fail(&map);
+                return map;
+            }
+            char *name_z = malloc(name.len + 1);
+            if (name_z == nullptr) {
+                env_map_free(&parent_map);
+                env_map_fail(&map);
+                return map;
+            }
+            memcpy(name_z, name.s, name.len);
+            name_z[name.len] = '\0';
+            if (!env_map_ensure_table(&map)
+                    || !env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
+                            map.env_list_count - 1)) {
+                free(name_z);
+                env_map_free(&parent_map);
+                env_map_fail(&map);
+                return map;
+            }
         }
-        char *name_z = malloc(name.len + 1);
-        if (name_z == nullptr) {
-            env_map_free(&parent_map);
-            env_map_fail(&map);
-            return map;
-        }
-        memcpy(name_z, name.s, name.len);
-        name_z[name.len] = '\0';
-        if (!env_map_ensure_table(&map)
-                || !env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
-                        map.env_list_count - 1)) {
-            free(name_z);
-            env_map_free(&parent_map);
-            env_map_fail(&map);
-            return map;
+    }
+    else {
+        /* keep_parent_env == false, i.e. the file said "!clear": the result starts with *nothing*
+         * inherited and gains only the names named by "!import", one parent lookup each -- this is
+         * upstream's env_map::build(parent_env) shape, where the non-inheriting branch walks
+         * import_from_parent and calls parent_env.get(name), skipping names the parent does not
+         * have. Copying the whole parent map here instead (what this function used to do, honouring
+         * only !unset) handed such a service the entire parent environment -- the exact opposite of
+         * what the file asked for -- and left !unset dead on this path, because nothing was being
+         * inherited in the first place. */
+        const dinit_hashset_t *imports = &env->import_from_parent;
+        for (size_t i = 0; i < imports->bucket_count; i++) {
+            if (!imports->buckets[i].occupied) continue;
+            const char *import_name = imports->buckets[i].key;
+            ssize_t idx = env_map_table_lookup((env_map_table_t *)parent_map.var_map_opaque,
+                    import_name);
+            if (idx < 0 || (size_t)idx >= parent_map.env_list_count) {
+                /* Not set in the parent: upstream's get() finds nothing and the import is skipped,
+                 * which is not an error. */
+                continue;
+            }
+
+            const char *var = parent_map.env_list[idx];
+            dinit_string_view_t name = env_find_var_name(var);
+            /* A name both imported and undefined stays undefined: upstream applies undefine_var
+             * before imports only by hash ordering, but an undefined variable must never be passed
+             * (same rule as the inheriting branch above). */
+            if (dinit_hashset_contains_sv(&env->undefine, &name)) continue;
+
+            if (!env_map_append(&map, var)) {
+                env_map_free(&parent_map);
+                env_map_fail(&map);
+                return map;
+            }
+            char *name_z = malloc(name.len + 1);
+            if (name_z == nullptr) {
+                env_map_free(&parent_map);
+                env_map_fail(&map);
+                return map;
+            }
+            memcpy(name_z, name.s, name.len);
+            name_z[name.len] = '\0';
+            if (!env_map_ensure_table(&map)
+                    || !env_map_table_insert((env_map_table_t *)map.var_map_opaque, name_z,
+                            map.env_list_count - 1)) {
+                free(name_z);
+                env_map_free(&parent_map);
+                env_map_fail(&map);
+                return map;
+            }
         }
     }
     env_map_free(&parent_map);
@@ -746,39 +796,151 @@ static bool append_char(char **buf, size_t *len, size_t *cap, char c)
     return true;
 }
 
-static bool parse_env_line(const char *line, char **out_var)
+/* What a line of an environment file turned out to be.
+ *
+ * Upstream's reader accepts three shapes (includes/dinit-env.h, read_env_file_input):
+ *   NAME=VALUE, and NAME = VALUE with whitespace around the name;
+ *   !command  -- "clear", "unset NAME...", "import NAME...";
+ *   comments and blank lines.
+ * Anything else is reported through one of the two loggers: a bad *setting* (looks like a
+ * name/value but has no '=') versus a bad *command* (an unknown !command). Keeping them apart
+ * matters because the messages differ and because "!bogus" used to be dropped without a word. */
+typedef enum {
+    ENV_LINE_SKIP = 0,      /* blank, comment, or a command that has been applied */
+    ENV_LINE_SET,           /* *out_var is a "NAME=VALUE" copy the caller must free */
+    ENV_LINE_BAD_SETTING,
+    ENV_LINE_BAD_COMMAND,
+    ENV_LINE_OOM
+} env_line_kind_t;
+
+/* The blank set upstream uses: std::isspace(std::locale()) over an ASCII line is
+ * " \t\n\v\f\r". '\n' cannot occur (lines are split on it), but '\r' can -- a CRLF file leaves
+ * a carriage return at the end of every line -- and it matters: upstream treats a trailing '\r' as
+ * a separator when splitting "!command" arguments (so "!import FOO\r" imports FOO, not "FOO\r"),
+ * while in the NAME=VALUE branch the value runs to the end of the line and keeps the CR. Being
+ * narrower than isspace() here would import a name with a CR in it, i.e. import nothing. */
+static bool env_isspace(char c)
 {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static env_line_kind_t parse_env_line(const char *line, environment_t *env, char **out_var)
+{
+    *out_var = nullptr;
+
     const char *p = line;
-    /* Skip leading whitespace. */
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\0' || *p == '#') {
-        *out_var = nullptr;
-        return true;
+    while (env_isspace(*p)) p++;
+    if (*p == '\0' || *p == '#') return ENV_LINE_SKIP;
+    /* "=" with no name: upstream reports this as an invalid setting, not as a bad command. */
+    if (*p == '=') return ENV_LINE_BAD_SETTING;
+
+    if (*p == '!') {
+        /* "!COMMAND ARG..." -- the command ends at the first blank, the arguments are the
+         * remaining blank-separated words (no quoting: upstream does not parse quotes either). */
+        const char *cmd_begin = ++p;
+        while (*p != '\0' && !env_isspace(*p)) p++;
+        size_t cmd_len = (size_t)(p - cmd_begin);
+
+        bool is_clear = (cmd_len == 5 && memcmp(cmd_begin, "clear", 5) == 0);
+        bool is_unset = (cmd_len == 5 && memcmp(cmd_begin, "unset", 5) == 0);
+        bool is_import = (cmd_len == 6 && memcmp(cmd_begin, "import", 6) == 0);
+        if (!is_clear && !is_unset && !is_import) return ENV_LINE_BAD_COMMAND;
+
+        for (;;) {
+            while (env_isspace(*p)) p++;
+            if (*p == '\0') break;
+            const char *arg_begin = p;
+            while (*p != '\0' && !env_isspace(*p)) p++;
+
+            /* The argument must be passed as a C string; copy just this word rather than
+             * modifying the caller's line buffer (which is reused for the next line). */
+            size_t arg_len = (size_t)(p - arg_begin);
+            char *arg = malloc(arg_len + 1);
+            if (arg == nullptr) return ENV_LINE_OOM;
+            memcpy(arg, arg_begin, arg_len);
+            arg[arg_len] = '\0';
+
+            bool ok = true;
+            if (is_unset) {
+                ok = environment_undefine_var(env, arg, true);
+            }
+            else if (is_import) {
+                ok = environment_import_parent_var(env, arg);
+            }
+            /* "clear" takes no arguments; upstream ignores any that are given. */
+            free(arg);
+            if (!ok) return ENV_LINE_OOM;
+        }
+
+        if (is_clear) environment_clear_no_inherit(env);
+        return ENV_LINE_SKIP;
     }
 
-    if (!is_env_name_1st_char(*p)) return false;
-    const char *name_start __attribute__((unused)) = p;
-    while (*p != '\0' && *p != '=') {
-        if (!is_env_name_char(*p)) return false;
-        p++;
-    }
-    if (*p != '=') return false;
+    /* "NAME=VALUE". The name runs to '=' or to whitespace; whitespace between the name and the
+     * '=' is skipped (upstream accepts "FOO = bar"), and the value is everything after the '='
+     * verbatim -- leading blanks included, because that is what upstream does. */
+    const char *name_begin = p;
+    while (*p != '\0' && *p != '=' && !env_isspace(*p)) p++;
+    const char *name_end = p;
+    while (env_isspace(*p)) p++;
+    if (*p != '=') return ENV_LINE_BAD_SETTING;
+    p++;    /* first character of the value */
+    if (name_end == name_begin) return ENV_LINE_BAD_SETTING;
 
-    /* Trim trailing whitespace around name? Original allows whitespace after '='? Actually it
-     * assigns value starting at char after '='. We keep as-is. */
-    size_t total = strlen(line) + 1;
-    char *copy = malloc(total);
-    if (copy == nullptr) return false;
-    memcpy(copy, line, total);
-    *out_var = copy;
-    return true;
+    /* Rebuild as "NAME=VALUE" with the whitespace around the name removed. */
+    size_t name_len = (size_t)(name_end - name_begin);
+    size_t value_len = strlen(p);
+    size_t total;
+    if (!dinit_checked_add(name_len, value_len, &total)
+            || !dinit_checked_add(total, 2, &total)) {
+        return ENV_LINE_OOM;
+    }
+    char *var = malloc(total);
+    if (var == nullptr) return ENV_LINE_OOM;
+    memcpy(var, name_begin, name_len);
+    var[name_len] = '=';
+    memcpy(var + name_len + 1, p, value_len + 1);
+    *out_var = var;
+    return ENV_LINE_SET;
+}
+
+
+/* Apply one parsed line. Returns false when the caller must stop reading (allocation failure). */
+static bool apply_env_line(const char *line, environment_t *env, bool log_warnings,
+        const void *log_ctx, log_invalid_setting_fn log_inv_setting, log_bad_command_fn log_bad_cmd,
+        int line_num, bool *success)
+{
+    char *var = nullptr;
+    switch (parse_env_line(line, env, &var)) {
+        case ENV_LINE_SKIP:
+            return true;
+        case ENV_LINE_SET:
+            /* A variable the file sets but we cannot record would leave the child environment
+             * different from the file: fail the read instead of reporting success. */
+            if (!environment_set_var(env, var, true)) {
+                free(var);
+                *success = false;
+                return false;
+            }
+            free(var);
+            return true;
+        case ENV_LINE_BAD_SETTING:
+            if (log_warnings && log_inv_setting != nullptr) log_inv_setting(log_ctx, line_num);
+            return true;
+        case ENV_LINE_BAD_COMMAND:
+            if (log_warnings && log_bad_cmd != nullptr) log_bad_cmd(log_ctx, line_num);
+            return true;
+        case ENV_LINE_OOM:
+        default:
+            *success = false;
+            return false;
+    }
 }
 
 bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool log_warnings,
         environment_t *env, bool throw_on_no_file, const void *log_ctx,
         log_invalid_setting_fn log_inv_setting, log_bad_command_fn log_bad_cmd)
 {
-    (void)log_bad_cmd;
 
     int fd = -1;
     if (resolve_fd >= 0 && env_file_path[0] != '/') {
@@ -835,18 +997,9 @@ bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool 
                     success = false;
                     goto done;
                 }
-                char *var = nullptr;
-                if (!parse_env_line(buf, &var)) {
-                    if (log_warnings && log_inv_setting != nullptr) {
-                        log_inv_setting(log_ctx, line_num);
-                    }
-                }
-                else if (var != nullptr) {
-                    /* A variable the file sets but we cannot record would leave the child
-                     * environment different from the file: fail the read instead. */
-                    if (!environment_set_var(env, var, true)) success = false;
-                    free(var);
-                    if (!success) goto done;
+                if (!apply_env_line(buf, env, log_warnings, log_ctx, log_inv_setting,
+                        log_bad_cmd, line_num, &success)) {
+                    goto done;
                 }
                 buf_len = 0;
                 if (buf != nullptr) buf[0] = '\0';
@@ -866,16 +1019,8 @@ bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool 
             success = false;
             goto done;
         }
-        char *var = nullptr;
-        if (!parse_env_line(buf, &var)) {
-            if (log_warnings && log_inv_setting != nullptr) {
-                log_inv_setting(log_ctx, line_num);
-            }
-        }
-        else if (var != nullptr) {
-            if (!environment_set_var(env, var, true)) success = false;
-            free(var);
-        }
+        (void)apply_env_line(buf, env, log_warnings, log_ctx, log_inv_setting, log_bad_cmd,
+                line_num, &success);
     }
 
 done:

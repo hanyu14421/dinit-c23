@@ -325,6 +325,70 @@ static void probe_build_direct(long arm)
     unsetenv("PDIRECT");
 }
 
+
+/* The environment-file reader, under allocation failure.
+ *
+ * Round 52 added the "!clear" / "!unset" / "!import" directives, and every one of them allocates
+ * (the argument copy, the rebuilt "NAME=VALUE" line). A failure in the middle of a file must
+ * surface as a failed read -- the caller then refuses to start the service -- and must not leave
+ * the environment claiming to have inherited things it did not. Injection covers exactly the
+ * allocations one clean read makes, counted the same way as the scenarios above.
+ */
+/* Read the file and check what came out. The injection is disarmed *before* the environment is
+ * built: the build is a separate step with its own scenarios above, and leaving it armed here
+ * made a build-time failure look like a read-time one. */
+static bool read_directive_file(environment_t *env)
+{
+    environment_init(env);
+    return read_env_file("env-oom-out.env", -1, false, env, true);
+}
+
+static void probe_env_file(long arm)
+{
+    static bool wrote = false;
+    if (!wrote) {
+        FILE *f = fopen("env-oom-out.env", "w");
+        if (f == NULL) {
+            CHECK(false, "cannot write env-oom-out.env");
+            return;
+        }
+        fputs("!clear\n!import FINHERIT\nFDROP=drop-me\n!unset FDROP\nFSET=set-me\n", f);
+        fclose(f);
+        wrote = true;
+    }
+
+    setenv("FINHERIT", "from-parent", 1);
+
+    environment_t env;
+    if (arm >= 0) shim_arm(arm);
+    bool ok = read_directive_file(&env);
+    shim_disarm();
+
+    if (arm == -1) {
+        /* Uninjected control: the file must be read whole. */
+        CHECK(ok, "uninjected read of a directive file must succeed");
+        CHECK(!env.keep_parent_env, "\"!clear\" must leave inheritance off");
+    }
+    else if (!ok) {
+        /* A failed read is allowed to have applied part of the file; what is not allowed is
+         * calling it success (the caller would then start the service with a half-applied
+         * environment) or corrupting the environment object. */
+        environment_free(&env);
+        return;
+    }
+
+    environment_t parent;
+    environment_init(&parent);
+    env_map_t map = environment_build_from_parent(&env, &parent);
+    CHECK(!env_map_failed(&map), "arm=%ld: the build after the read failed", arm);
+    CHECK(map.env_list_count == 2, "arm=%ld: expected 2 entries (FINHERIT, FSET), got %zu", arm,
+            map.env_list_count);
+    CHECK(!env.keep_parent_env, "arm=%ld: inheritance is still on after \"!clear\"", arm);
+    env_map_free(&map);
+    environment_free(&parent);
+    environment_free(&env);
+}
+
 struct scenario {
     const char *name;
     bool undefine;
@@ -377,6 +441,24 @@ int main(int argc, char **argv)
         probe_build_direct(arm);
     }
 
+    /* Count the allocations of one uninjected read, then fail each of them in turn. */
+    long env_file_points = 0;
+    {
+        probe_env_file(-1);      /* writes the file and checks the clean result */
+        environment_t env;
+        shim_arm(0x7fffffffL);
+        (void)read_directive_file(&env);
+        long allocations = shim_count != NULL ? shim_count() : 0;
+        shim_disarm();
+        environment_free(&env);
+        if (verbose) printf("env file: %ld allocation points\n", allocations);
+        env_file_points = allocations;
+        for (long k = 1; k <= allocations; k++) {
+            if (single_arm >= 0 && k != single_arm) continue;
+            probe_env_file(k);
+        }
+    }
+
     long total = 0;
 
     for (size_t s = 0; s < NUM_SCENARIOS; s++) {
@@ -427,7 +509,8 @@ int main(int argc, char **argv)
         }
     }
 
-    printf("env-oom: %ld injection points across %zu scenarios\n", total, NUM_SCENARIOS);
+    printf("env-oom: %ld injection points across %zu scenarios, plus %ld in the env-file reader\n",
+            total, NUM_SCENARIOS, env_file_points);
 
     if (failures == 0) {
         printf("PASSED (%d checks)\n", checks);

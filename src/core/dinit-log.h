@@ -86,6 +86,7 @@ void log_msg_begin(loglevel_t lvl, const char *msg);
  * log_parts) when the line continues with log_msg_part*()/log_msg_end(): log_parts emits a
  * complete, flushed line, so mixing the two splits the message in half. */
 void log_msg_begin_multi(loglevel_t lvl, const char *const *parts);
+/* msg may be NULL, meaning "nothing in this part" (same contract as log_msg_end). */
 void log_msg_part(const char *msg);
 /* msg may be NULL, meaning the message has no trailing part. */
 void log_msg_end(const char *msg);

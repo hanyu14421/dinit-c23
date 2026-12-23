@@ -1489,7 +1489,13 @@ static setting_part_position_t *offsets_clone(setting_part_position_t *src)
 
 static size_t find_dollar(const char *s, size_t start, size_t end)
 {
-    for (size_t i = start; i < end; i++) {
+    /* Bounded by the terminator as well as by 'end'. Callers pass ha_string_length() as 'end',
+     * which equals strlen() for a live string; but ha_string_cstr() on an empty string hands back
+     * a one-byte literal, and a caller whose length and buffer ever disagree would then read past
+     * the terminator. Stopping at '\0' costs one comparison and makes the scan safe for every
+     * pair of arguments rather than only for the ones that happen to be consistent
+     * (clang-analyzer-security.ArrayBound). */
+    for (size_t i = start; i < end && s[i] != '\0'; i++) {
         if (s[i] == '$') return i;
     }
     return (size_t)-1;

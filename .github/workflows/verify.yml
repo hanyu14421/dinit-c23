@@ -1,0 +1,153 @@
+name: verify
+
+# Three things this repository has never been able to check on its own machine:
+#
+#   debian-c23   -- build with -std=c23 (real gcc-14/15, no compatibility-header path) and run
+#                   the whole non-long test suite. Every build so far used c_std=c18 because the
+#                   development machine has gcc 11, so the C23 branch had never compiled.
+#   tidy         -- run the repository's .clang-tidy over the whole tree. That file was written
+#                   from a log captured on someone else's machine and has never been parsed.
+#   musl-igr     -- build the upstream C++ reference on musl (dynamic, no -static) and replay
+#                   its igr suite against our binaries. This is the only place musl igr can run
+#                   at all: the development host has no C++ compiler for musl.
+#
+# Results are committed to the `ci-logs` branch, one file per job, so they can be read with
+# `git fetch origin ci-logs` instead of being copied out of a browser. A failing job still
+# publishes its log: the failure *is* the result.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  debian-c23:
+    name: debian (c23)
+    runs-on: ubuntu-24.04
+    container: debian:sid
+    steps:
+      - name: deps
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            git build-essential meson ninja-build pkg-config libcap-dev python3 ca-certificates
+      - uses: actions/checkout@v4
+      - name: build and test with -std=c23
+        run: |
+          set +e
+          mkdir -p ci-logs
+          {
+            echo "### compiler"; cc --version | head -2
+            echo
+            echo "### meson setup -Dc_std=c23 -Dwerror=true"
+            meson setup b -Dc_std=c23 -Dwerror=true 2>&1; echo "setup rc=$?"
+            echo "### ninja"
+            ninja -C b 2>&1; echo "build rc=$?"
+            echo "### meson test"
+            meson test -C b --no-suite long -j 4 --print-errorlogs 2>&1; echo "test rc=$?"
+          } | tee ci-logs/debian-c23.log
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-debian-c23
+          path: ci-logs/debian-c23.log
+          if-no-files-found: warn
+
+  tidy:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            clang-18 clang-tidy-18 meson ninja-build pkg-config libcap-dev python3
+      - uses: actions/checkout@v4
+      - name: run the repository's .clang-tidy
+        run: |
+          set +e
+          mkdir -p ci-logs
+          CC=clang-18 meson setup b > /tmp/setup.out 2>&1; echo "setup rc=$?"
+          ninja -C b > /tmp/build.out 2>&1; echo "build rc=$?"
+          run-clang-tidy-18 -p b -quiet > /tmp/tidy.out 2>&1; echo "tidy rc=$?"
+          {
+            echo "### clang-tidy"; clang-tidy-18 --version | head -2
+            echo "### setup/build tail"; tail -5 /tmp/setup.out; tail -5 /tmp/build.out
+            echo
+            echo "### diagnostics"
+            cat /tmp/tidy.out
+            echo
+            echo "### counts by checker"
+            grep -oE '\[[A-Za-z0-9._-]+(,-warnings-as-errors)?\]$' /tmp/tidy.out \
+              | tr -d '[]' | sed 's/,-warnings-as-errors//' | sort | uniq -c | sort -rn
+            echo "### totals"
+            echo "diagnostic lines: $(grep -cE ': (error|warning): ' /tmp/tidy.out)"
+          } | tee ci-logs/tidy.log
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-tidy
+          path: ci-logs/tidy.log
+          if-no-files-found: warn
+
+  musl-igr:
+    name: musl igr (dynamic)
+    runs-on: ubuntu-24.04
+    container: alpine:edge
+    steps:
+      - name: deps
+        run: |
+          apk add --no-cache build-base meson ninja linux-headers libcap-dev musl-dev git python3 bash file
+      - uses: actions/checkout@v4
+      - name: build ours, build the upstream reference, replay igr
+        run: |
+          set +e
+          mkdir -p ci-logs
+          {
+            echo "### cc"; cc --version | head -2
+            echo "### our build"
+            meson setup b 2>&1 | tail -5; ninja -C b 2>&1 | tail -3
+            echo "### dynamic?"; file b/dinit | sed 's/^/    /'
+            echo "### upstream reference (C++, musl dynamic)"
+            git clone -q https://github.com/davmac314/dinit.git /tmp/up
+            ( cd /tmp/up && git checkout -q f719305 && ./configure > /dev/null 2>&1 && make -j4 > /dev/null 2>&1; echo "upstream build rc=$?" )
+            file /tmp/up/src/igr-tests/igr-runner | sed 's/^/    /'
+            echo "### igr"
+            ( cd /tmp/up/src/igr-tests && IGR_OUTPUT_BASE=/tmp/igr-out DINIT_BINDIR="$GITHUB_WORKSPACE/b" ./igr-runner 2>&1; echo "igr rc=$?" )
+          } | tee ci-logs/musl-igr.log
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-musl-igr
+          path: ci-logs/musl-igr.log
+          if-no-files-found: warn
+
+  publish:
+    name: publish logs to ci-logs
+    needs: [debian-c23, tidy, musl-igr]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: logs
+          pattern: ci-logs-*
+          merge-multiple: true
+      - name: push to the ci-logs branch
+        run: |
+          set -e
+          ls -l logs
+          # A fresh repository, not a clone: this branch holds nothing but the logs, and an
+          # orphan branch pushed from a clone would otherwise carry the whole source tree.
+          mkdir out && cd out
+          git init -q
+          git config user.name "ci"
+          git config user.email "ci@users.noreply.github.com"
+          cp ../logs/*.log .
+          printf 'run %s\ncommit %s\n' "${{ github.run_id }}" "${{ github.sha }}" > RUN.txt
+          git add -A
+          git commit -q -m "ci logs for ${{ github.sha }}"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" HEAD:ci-logs

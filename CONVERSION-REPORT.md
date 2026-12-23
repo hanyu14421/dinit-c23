@@ -2972,6 +2972,38 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `oom-tests` 763、`env-oom-tests` 375、`bstrict` 零 warning、`banalyzer` 零诊断、
        用户告警集 0 条、ASan 无内存错误。
 
+190. **A1 清账：`ha_string_cstr()` 改 `const char *`，删掉那道故意绕过 const 的 cast**。第 47 轮。
+     用户表态"上游错误的地方我们不能移植，负责是债"，并指定从 A1 开始。A1 是第 41、42 轮记账时
+     明确留下的那一笔：`ha_string_cstr()` 对没有 buffer 的空串返回 `""` 字面量，签名却写 `char *`。
+     那不是风格问题，第 168 条那个 glibc abort 就是它——`get_service_name()` 把 `""` 字面量交给
+     `free()`。为了不让 `-Wcast-qual` 变成摆设，当时把 cast 绕道 `uintptr_t`，但这只是让**这道**
+     cast 不被检查器看见，谎言本身还在类型里。
+     - **现在的形状**：`const char *ha_string_cstr(const ha_string_t *)`，空串直接 `return "";`，
+       一个 cast 都没有。写入方必须显式换成 `char *ha_string_data_mut(ha_string_t *)`——它原样返回
+       buffer，空串时是 NULL（此时确实没有 buffer），注释写明不得交给 `free()`。另加
+       `char *ha_string_release(ha_string_t *)`：把 buffer 交出去并把字符串置空，"建一个字符串再把
+       字节交出去"这件事现在有名字了。`ha_string_cstr_const()` 删除，const 版接管这个名字。
+     - **编译器替我们查出的第二笔账**：`bstrict`（`-Dwerror=true`）报 2 条
+       `return discards 'const' qualifier`，位置 `src/tools/dinitctl.c:3392` 与 `:3413`，都是
+       `read_string_from_buffer()` 的 `return ha_string_cstr(&r)`。这**不是**签名改动的机械后果：
+       该函数把局部 `ha_string_t` 的 buffer 指针当返回值交出去，既不转移也不释放，而唯一调用者
+       `get_daemon_cwd()` 在失败路径上 `free(dinit_cwd)`——调用方一直按"我拥有这块 malloc 内存"处理。
+       旧 `char *` 签名把这个所有权错位掩盖得干干净净。上游对应处是 `std::string get_daemon_cwd(...)`，
+       值语义。修法就是把它写成明话：两处 `return ha_string_release(&r);`。
+     - **真正需要就地写入的只有 5 处，不是第 178 条估计的约 18 处**：`load-service.c` 的行解析
+       （`c_line` 3 处，含续行拼接后的两次刷新）与 `nextline` 的 `j`，`proc-service.c:341`
+       `separate_args()` 的 `cstr`。行解析改成"先用 const 视图判空行、再取可写指针"，`separate_args()`
+       改成"可写指针仅用于写 nul 结束符，读取基准另存为 `base`"，空命令时写循环整体跳过——旧访问器
+       在那个情形给的正是 `""` 字面量，行为等价，且现在写入在无 buffer 时不可达。
+     - **数字校正**：第 178 条写的"约 18 处"是估计值，实测 5 处；第 141 条写"约 26 处"更是高估。
+       估计值在报告里留着会被后来的人当成事实，这里就近更正。
+     - 验证（改完从零重建）：`b1` 0 error/0 warning、`bstrict` 0/0、`banalyzer` 0/0、用户告警集 0/0、
+       `load-tests` 463、`proctests` 1217、`oom-tests` 763 注入点（已知不一致 0）、`env-oom-tests` 375、
+       `meson test --no-suite long -j 4` 24 过 0 失败 1 skip（缺 qemu）、**上游 igr 30/30**、
+       ASan 下 `load-tests` 3,084 B/137、`proctests` 22,496 B/593（与改动前的测试侧泄漏基线逐字节
+       相同，无新失败）。干净克隆 `/home/user/work/v46` 复验：0 警告、24 过 0 失败 1 skip。
+     - **没做的事**：不关任何检查器、不改告警设置、不加 `NOLINT`、不重新引入任何 cast。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2991,8 +3023,9 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
   错误文案全部纳入 `tests/check-online-tests.sh`（见 3.10、第 56～60 条）。
 - ~~`cptests/fuzz.cc` 未移植~~ **已移植为 corpus 回放**（第 61 条）。libFuzzer 本身需要 clang，
   本机只有 gcc，所以用固定种子的确定性输入集代替，并跑在 ASan/UBSan 构建下。
-- **ASan 下的测试侧泄漏未清理**：proctests 13,264 B、load-tests 503,937 B、cptests 13,259 B、
-  iostream 65,632 B，均为测试未销毁对象，无内存错误、无非法访问。
+- **ASan 下的测试侧泄漏未清理**（数字为第 47 轮实测，旧值已过期）：proctests 22,496 B/593、
+  load-tests 3,084 B/137、cptests 25,464 B/242、state-tests 59,394 B/519，均为测试未销毁对象，
+  无内存错误、无非法访问；`envtests` 干净。
 - **OOM 注入：809 个分配点全部通过，已知不一致为 0**（第 129~142 条）。上一轮记为"消费者链接
   单向残留"的 29 个点，实际是描述解析/读取链路上四处静默吞掉分配失败的地方，已全部修掉；
   `KNOWN_INCONSISTENT_MAX` 归零，任何新出现的不一致都会立刻让 `oom-tests` 变红。

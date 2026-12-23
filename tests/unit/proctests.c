@@ -4102,7 +4102,7 @@ int main(int argc, char **argv)
     case_cloexec_fail_start();
 
     if (argc > 1 && strcmp(argv[1], "--oom") == 0) {
-        if (argc > 3 && strcmp(argv[2], "--arm") == 0) oom_single_arm = atol(argv[3]);
+        if (argc > 3 && strcmp(argv[2], "--arm") == 0) oom_single_arm = (long)strtol(argv[3], NULL, 10);
         return oom_main();
     }
 

@@ -1044,7 +1044,7 @@ static void case_placeholder_migration(void)
      * below and still leave the target holding a dangling pointer if the rewrite missed. */
     service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
-    if (count == 1) {
+    if (count == 1 && deps != NULL) {
         CHECK(deps[0] == link);
         CHECK(deps[0]->from == ph);
         CHECK(deps[0]->to == b);
@@ -1055,7 +1055,7 @@ static void case_placeholder_migration(void)
     /* The placeholder holds that same object from the other side. */
     service_record_get_dependencies(ph, &deps, &count);
     CHECK(count == 1);
-    if (count == 1) {
+    if (count == 1 && deps != NULL) {
         CHECK(deps[0] == link);
         CHECK(deps[0]->to == b);
     }
@@ -1556,7 +1556,8 @@ static void case_snum_minimum(void)
     v = parse_snum_param(pos, " -20 ", "svc", -20, 19);
     CHECK(v == -20);
 
-    v = parse_snum_param(pos, "-9223372036854775809", "svc", LLONG_MIN, LLONG_MAX);
+    /* Only the error report matters here, so the return value is deliberately unused. */
+    (void)parse_snum_param(pos, "-9223372036854775809", "svc", LLONG_MIN, LLONG_MAX);
     CHECK(last_error_line != 0);
     CHECK(strstr(last_error_msg, "outside allowed range") != NULL);
 

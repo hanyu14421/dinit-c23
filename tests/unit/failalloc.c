@@ -128,7 +128,7 @@ static int fail_this(void)
             for (int i = 1; i < n; i++) {
                 uintptr_t v = (uintptr_t)bt[i];
                 int k = 0;
-                buf[k++] = '#'; buf[k++] = '0' + (char)(i % 10); buf[k++] = ' ';
+                buf[k++] = '#'; buf[k++] = (char)('0' + (i % 10)); buf[k++] = ' ';
                 buf[k++] = '0'; buf[k++] = 'x';
                 int shift = (int)(sizeof(uintptr_t) * 8) - 4;
                 for (; shift >= 0; shift -= 4) {

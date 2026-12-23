@@ -297,8 +297,11 @@ int dinitctl_main(int argc, char **argv)
     bool ignore_unstarted = false;
     bool use_passed_cfd = false;
     bool show_siglist = false;
-    ha_string_t sigstr;
-    ha_string_init(&sigstr);
+    // Upstream holds this as std::string, which frees itself on every early return; the C
+    // translation made it a ha_string_t but kept the early returns, leaking the copy each
+    // time. The value is only ever remembered from argv and never modified, and argv outlives
+    // this function, so a borrowed pointer is both equivalent and free of that whole class.
+    const char *sigstr = NULL;
     sig_num_t sig_num = -1;
 
     for (int i = 1; i < argc; i++) {
@@ -529,8 +532,8 @@ int dinitctl_main(int argc, char **argv)
             }
             else if (command == CTL_CMD_SIG_SEND) {
                 if (!show_siglist) {
-                    if (ha_string_empty(&sigstr)) {
-                        ha_string_assign_cstr(&sigstr, argv[i]);
+                    if (sigstr == NULL) {
+                        sigstr = argv[i];
                     }
                     else if (service_name == NULL) {
                         service_name = argv[i];
@@ -564,7 +567,7 @@ int dinitctl_main(int argc, char **argv)
     }
     else if (command == CTL_CMD_SIG_SEND) {
         if (show_siglist) {
-            if (ha_string_empty(&sigstr)) {
+            if (sigstr == NULL) {
                 command = CTL_CMD_SIG_LIST;
             }
             else {
@@ -572,7 +575,7 @@ int dinitctl_main(int argc, char **argv)
             }
         }
         else {
-            if (ha_string_empty(&sigstr)) {
+            if (sigstr == NULL) {
                 CERR_CSTR(DINITCTL_APPNAME ": signal number/name must be specified\n");
 
                 return 1;
@@ -582,14 +585,14 @@ int dinitctl_main(int argc, char **argv)
 
                 return 1;
             }
-            sig_num = signal_name_to_number(ha_string_cstr(&sigstr));
+            sig_num = signal_name_to_number(sigstr);
             if (sig_num <= 0) {
                 // it fails to parse as an integer)
                 char *pos;
-                sig_num = (int)strtol(ha_string_cstr(&sigstr), &pos, 10);
-                if (ha_string_length(&sigstr) != (size_t)(pos - ha_string_cstr(&sigstr))) {
+                sig_num = (int)strtol(sigstr, &pos, 10);
+                if (strlen(sigstr) != (size_t)(pos - sigstr)) {
                     CERR_CSTR(DINITCTL_APPNAME ": '");
-                    stream_ha_string(stderr, &sigstr);
+                    fputs(sigstr, stderr);
                     CERR_CSTR("' is not a valid signal name/number");
                     CERR_NL();
                     return 1;
@@ -1293,7 +1296,10 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
     // Need to issue command (eg STOPSERVICE/STARTSERVICE)
     // that optimisation).
     {
-        char flags = (do_pin ? 1 : 0) | ((pcommand == CP_CMD_STOPSERVICE && !do_force) ? 2 : 0);
+        /* The wire byte is 8 bits; bit 7 is a flag bit, so the value can exceed CHAR_MAX.
+         * The explicit cast says "this is a byte, the signedness of char does not matter",
+         * which is exactly what the protocol means and what the byte-appending helpers do. */
+        char flags = (char)((do_pin ? 1 : 0) | ((pcommand == CP_CMD_STOPSERVICE && !do_force) ? 2 : 0));
         if (command == CTL_CMD_RESTART_SERVICE) {
             flags = (char)(flags | 4 | 128); // restart, pre-ack (bit 7 is a flag bit)
         }
@@ -1748,7 +1754,10 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
         service_state_t current = (service_state_t)(rbuf_char(rbuffer, 2));
         service_state_t target = (service_state_t)(rbuf_char(rbuffer, 3));
 
-        int console_flags = rbuf_char(rbuffer, 4);
+        /* rbuf_char() hands back a char; if plain char is signed, a byte with the top bit
+         * set would arrive negative and the masks below would be working on a negative value.
+         * The field on the wire is an 8-bit flag byte, so widen it as unsigned. */
+        int console_flags = (unsigned char)rbuf_char(rbuffer, 4);
         bool has_console = (console_flags & 2) != 0;
         bool waiting_console = (console_flags & 1) != 0;
         bool was_skipped = (console_flags & 4) != 0;
@@ -1970,9 +1979,9 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         free(desc_dir2);
 
         // Issue STATUS request
-        char status_req_id = proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
+        char status_req_id = (char)(proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
                 : (proto_version == 5 ? (char)CP_CMD_SERVICESTATUS5
-                : (char)CP_CMD_SERVICESTATUS);
+                : (char)CP_CMD_SERVICESTATUS));
         unsigned status_buf_size = proto_version >= 6 ? STATUS_BUFFER6_SIZE
                 : (proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
 
@@ -2013,7 +2022,9 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         service_state_t current = (service_state_t)(rbuf_char(rbuffer, 0));
         service_state_t target = (service_state_t)(rbuf_char(rbuffer, 1));
 
-        int console_flags = rbuf_char(rbuffer, 2);
+        /* Same reason as the console_flags read in the status loop: the byte on the wire is
+         * an unsigned 8-bit flag field, not a signed char. */
+        int console_flags = (unsigned char)rbuf_char(rbuffer, 2);
         bool has_console = (console_flags & 2) != 0;
         bool waiting_console = (console_flags & 1) != 0;
         bool was_skipped = (console_flags & 4) != 0;
@@ -2570,9 +2581,9 @@ static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
 static int query_service_state(int socknum, cpbuffer_t *rbuffer, uint16_t proto_version,
         handle_t handle, service_state_t *current, service_state_t *target)
 {
-    char cmd = proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
+    char cmd = (char)(proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
             : (proto_version == 5 ? (char)CP_CMD_SERVICESTATUS5
-            : (char)CP_CMD_SERVICESTATUS);
+            : (char)CP_CMD_SERVICESTATUS));
     unsigned status_buf_size = proto_version >= 6 ? STATUS_BUFFER6_SIZE
             : (proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
 
@@ -3034,7 +3045,7 @@ static int trigger_service(dinit_conn_t *dinit_conn, const char *service_name, b
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SETTRIGGER);
     mb_append_handle(&m, handle);
-    mb_append_char(&m, trigger_value);
+    mb_append_char(&m, (char)trigger_value);
 
         write_all_x(socknum, m.data, m.len);
 

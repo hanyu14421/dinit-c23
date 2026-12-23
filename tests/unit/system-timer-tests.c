@@ -90,7 +90,7 @@ static void scan_timerfds(int *mono, int *realtime, int *total)
         int clockid = -1;
         while (fgets(line, sizeof line, f) != nullptr) {
             if (strncmp(line, "clockid:", 8) == 0) {
-                clockid = atoi(line + 8);
+                clockid = (int)strtol(line + 8, NULL, 10);
                 break;
             }
         }

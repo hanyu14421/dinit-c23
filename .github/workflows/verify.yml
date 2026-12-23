@@ -85,6 +85,8 @@ jobs:
               | tr -d '[]' | sed 's/,-warnings-as-errors//' | sort | uniq -c | sort -rn
             echo "### totals"
             echo "diagnostic lines: $(grep -cE ': (error|warning): ' /tmp/tidy.out)"
+            echo "### gate against tests/clang-tidy-baseline.txt"
+            bash tests/clang-tidy-check.sh /tmp/tidy.out; echo "gate rc=$?"
           } | tee ci-logs/tidy.log
           exit 0
       - uses: actions/upload-artifact@v4
@@ -112,8 +114,11 @@ jobs:
             meson setup b 2>&1 | tail -5; ninja -C b 2>&1 | tail -3
             echo "### dynamic?"; file b/dinit | sed 's/^/    /'
             echo "### upstream reference (C++, musl dynamic)"
-            git clone -q https://github.com/davmac314/dinit.git /tmp/up
-            ( cd /tmp/up && git checkout -q f719305 && ./configure > /dev/null 2>&1 && make -j4 > /dev/null 2>&1; echo "upstream build rc=$?" )
+            git clone -q https://github.com/davmac314/dinit.git /tmp/up 2>/tmp/up-clone.log || true
+            ( cd /tmp/up && git checkout -q f719305 && ./configure > /tmp/up-conf.log 2>&1 && make -j4 > /tmp/up-make.log 2>&1; echo "upstream build rc=$?" )
+            echo "    clone tail:"; tail -5 /tmp/up-clone.log 2>/dev/null | sed 's/^/    /'
+            echo "    configure tail:"; tail -20 /tmp/up-conf.log 2>/dev/null | sed 's/^/    /'
+            echo "    make tail:"; tail -40 /tmp/up-make.log 2>/dev/null | sed 's/^/    /'
             file /tmp/up/src/igr-tests/igr-runner | sed 's/^/    /'
             echo "### igr"
             ( cd /tmp/up/src/igr-tests && IGR_OUTPUT_BASE=/tmp/igr-out DINIT_BINDIR="$GITHUB_WORKSPACE/b" ./igr-runner 2>&1; echo "igr rc=$?" )

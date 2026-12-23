@@ -1,0 +1,35 @@
+# clang-tidy baseline: every diagnostic this repository has looked at and decided to keep.
+#
+# This file is not a mute button. Each entry names the exact checker and file, and the
+# comment above it says why the code is right (or why the cost of "fixing" it is worse).
+# tests/clang-tidy-check.sh fails on any diagnostic that is not listed here, so the list
+# can only shrink by decision -- it can never grow by accident, and a real finding cannot
+# hide behind a blanket disable.
+#
+# Format: <path relative to repo root> <checker[,checker...]> <count>
+#
+# --- suspicious sizeof -------------------------------------------------------------
+# bugprone-sizeof-expression cannot see through dinit_grow_capacity()'s contract and
+# reads `realloc(stack, ncap * sizeof(*stack))` as "sizeof a pointer to an aggregate".
+# `stack` is service_record_t **, so *stack is one element (a pointer) and sizeof(*stack)
+# is exactly the stride realloc() needs. Spelling the type out instead of *stack produces
+# the same warning, so there is nothing to rewrite: the code is what the warning asks for.
+src/control/control.c bugprone-sizeof-expression 4
+#
+# --- padding -----------------------------------------------------------------------
+# optin.performance.Padding only asks for field reordering to save a few bytes. These
+# structs document the on-disk/on-wire field order that the loader, the control protocol
+# and the tests pin down; reordering them to shave padding would trade a documented layout
+# for an undocumented micro-optimisation. Not adopted, deliberately.
+src/service/load-service.c clang-analyzer-optin.performance.Padding 1
+tests/unit/proctests.c clang-analyzer-optin.performance.Padding 1
+tests/unit/test-loop.c clang-analyzer-optin.performance.Padding 1
+#
+# --- va_list across printf-style helpers -------------------------------------------
+# All three reporters pair va_start()/vsnprintf()/va_end() correctly on every path; the
+# analyzer loses the va_list across the DINIT_PRINTF_FMT helper boundary and reports the
+# list as uninitialised. This is the one class where silencing would be dangerous, so it
+# is listed (by count) rather than disabled: a genuinely uninitialised va_list would show
+# up as an extra diagnostic over these counts and fail the gate.
+src/service/load-service.c clang-analyzer-valist.Uninitialized 2
+src/core/dinit-log.c clang-analyzer-valist.Uninitialized 1

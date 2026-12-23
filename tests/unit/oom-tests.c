@@ -865,7 +865,7 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0) verbose = 1;
-        else if (strcmp(argv[i], "--arm") == 0 && i + 1 < argc) { single_arm = atol(argv[++i]); }
+        else if (strcmp(argv[i], "--arm") == 0 && i + 1 < argc) { single_arm = (long)strtol(argv[++i], NULL, 10); }
         else if (strcmp(argv[i], "--trace") == 0) { trace_shim = 1; }
         else if (strcmp(argv[i], "--help") == 0) { usage(); return 0; }
         else { usage(); return 2; }

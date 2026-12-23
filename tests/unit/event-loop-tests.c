@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -937,6 +938,185 @@ static void lg_disarm(void)
     }
 }
 
+/* An emulated watcher that never finishes (a callback that always re-arms, i.e. a log stream
+ * whose buffer never empties) must not delay the descriptors and timers that share the loop.
+ * The zero timeout that emulation forces exists to keep the file watch progressing; if it came
+ * at the cost of starving epoll events or timers, the daemon would stop reacting to everything
+ * else while a log line trickles out. */
+static int st_emu_calls = 0;
+static int st_pipe_hits = 0;
+static int st_timer_hits = 0;
+static dinit_event_loop_t *st_loop = nullptr;
+static dinit_fd_watcher_t st_emu = DINIT_WATCHER_INVALID;
+static dinit_fd_watcher_t st_pipe = DINIT_WATCHER_INVALID;
+
+static dinit_rearm_t st_emu_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)revents;
+    (void)user;
+    st_emu_calls++;
+    return st_emu_calls >= 3 ? DINIT_REARM_NONE : DINIT_REARM_REARM;
+}
+
+static dinit_rearm_t st_pipe_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)revents;
+    (void)user;
+    st_pipe_hits++;
+    return DINIT_REARM_REARM;
+}
+
+static void st_timer_cb(void *user)
+{
+    (void)user;
+    st_timer_hits++;
+}
+
+static void case_emulated_does_not_starve(void)
+{
+    const char *path = "/tmp/dinit-emu-starve.log";
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(file >= 0, "open %s: %s", path, strerror(errno));
+    if (file < 0) return;
+    unlink(path);
+
+    int p[2];
+    CHECK(pipe(p) == 0, "pipe: %s", strerror(errno));
+    if (p[0] < 0) { close(file); return; }
+
+    st_loop = dinit_event_loop_new();
+    st_emu_calls = st_pipe_hits = st_timer_hits = 0;
+
+    st_emu = dinit_event_loop_add_fd(st_loop, file, DINIT_EV_WRITE, st_emu_cb, nullptr);
+    st_pipe = dinit_event_loop_add_fd(st_loop, p[0], DINIT_EV_READ, st_pipe_cb, nullptr);
+    CHECK(st_emu != DINIT_WATCHER_INVALID && st_pipe != DINIT_WATCHER_INVALID,
+            "watchers must register");
+
+    CHECK(write(p[1], "x", 1) == 1, "pipe write: %s", strerror(errno));
+    dinit_timeval_t now;
+    dinit_event_loop_get_time(st_loop, &now);
+    dinit_event_loop_add_timer(st_loop, &now, st_timer_cb, nullptr);
+
+    watchdog(5);
+    dinit_event_loop_run(st_loop);
+    watchdog_off();
+
+    CHECK(st_emu_calls == 1, "emulated watcher ran %d times in one iteration, expected 1",
+            st_emu_calls);
+    CHECK(st_pipe_hits == 1,
+            "the pipe was dispatched %d times while an emulated watcher re-armed: epoll events "
+            "were starved", st_pipe_hits);
+    CHECK(st_timer_hits == 1,
+            "the expired timer fired %d times while an emulated watcher re-armed: timers were "
+            "starved", st_timer_hits);
+
+    dinit_event_loop_remove_fd(st_loop, st_emu);
+    dinit_event_loop_remove_fd(st_loop, st_pipe);
+    close(file);
+    close(p[0]);
+    close(p[1]);
+    dinit_event_loop_free(st_loop);
+    st_loop = nullptr;
+}
+
+/* Two emulated watchers advance together: each runs once per iteration, and neither is starved
+ * by the other. A callback that adds a third emulated watcher must not be able to extend the
+ * current iteration: the new one is dispatched on the next pass, so the loop stays bounded even
+ * though a callback can add watchers while it runs. */
+static int fr_calls[2];
+static int fr_added_calls = 0;
+static dinit_event_loop_t *fr_loop = nullptr;
+static dinit_fd_watcher_t fr_w[2] = {DINIT_WATCHER_INVALID, DINIT_WATCHER_INVALID};
+static int fr_file = -1;
+static int fr_file2 = -1;
+static int fr_added_fd = -1;
+
+static dinit_rearm_t fr_added_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)revents;
+    (void)user;
+    fr_added_calls++;
+    return DINIT_REARM_REARM;
+}
+
+static dinit_rearm_t fr_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)revents;
+    int which = (int)(intptr_t)user;
+    fr_calls[which]++;
+    /* The first watcher adds a third exactly once, on its first call. */
+    if (which == 0 && fr_calls[0] == 1) {
+        /* A third descriptor: registering on fr_file would hit add_fd()'s same-fd cleanup and
+         * drop this very watcher. */
+        fr_added_fd = dup(fr_file);
+        if (fr_added_fd >= 0) {
+            dinit_event_loop_add_fd(fr_loop, fr_added_fd, DINIT_EV_WRITE, fr_added_cb, nullptr);
+        }
+    }
+    return DINIT_REARM_REARM;
+}
+
+static void case_emulated_fair_and_bounded(void)
+{
+    const char *path = "/tmp/dinit-emu-fair.log";
+    fr_file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fr_file >= 0, "open %s: %s", path, strerror(errno));
+    if (fr_file < 0) return;
+    unlink(path);
+
+    fr_loop = dinit_event_loop_new();
+    fr_calls[0] = fr_calls[1] = fr_added_calls = 0;
+
+    fr_w[0] = dinit_event_loop_add_fd(fr_loop, fr_file, DINIT_EV_WRITE, fr_cb,
+            (void *)(intptr_t)0);
+    /* Two watchers need two descriptors: add_fd() drops a stale entry for the same fd, and
+     * dasynq likewise allows only one watcher per descriptor. */
+    fr_file2 = dup(fr_file);
+    CHECK(fr_file2 >= 0, "dup: %s", strerror(errno));
+    if (fr_file2 < 0) { close(fr_file); fr_file = -1; dinit_event_loop_free(fr_loop); fr_loop = nullptr; return; }
+    fr_w[1] = dinit_event_loop_add_fd(fr_loop, fr_file2, DINIT_EV_WRITE, fr_cb,
+            (void *)(intptr_t)1);
+    CHECK(fr_w[0] != DINIT_WATCHER_INVALID && fr_w[1] != DINIT_WATCHER_INVALID,
+            "both emulated watchers must register");
+
+    for (int round = 0; round < 3; ++round) {
+        watchdog(5);
+        dinit_event_loop_run(fr_loop);
+        watchdog_off();
+        CHECK(fr_calls[0] == round + 1 && fr_calls[1] == round + 1,
+                "after %d iterations the two emulated watchers ran %d/%d times, expected equal "
+                "progress", round + 1, fr_calls[0], fr_calls[1]);
+        /* The third watcher starts on the pass after the one that added it, then once a pass. */
+        int expected = round;
+        CHECK(fr_added_calls == expected,
+                "after %d iterations the watcher added during dispatch ran %d times, expected "
+                "%d (it must not extend the iteration that added it)", round + 1,
+                fr_added_calls, expected);
+    }
+
+    /* Removing a watcher outside dispatch stops it: no further callback. */
+    dinit_event_loop_remove_fd(fr_loop, fr_w[1]);
+    int before = fr_calls[1];
+    watchdog(5);
+    dinit_event_loop_run(fr_loop);
+    watchdog_off();
+    CHECK(fr_calls[1] == before, "a removed emulated watcher still ran %d more time(s)",
+            fr_calls[1] - before);
+
+    close(fr_file);
+    close(fr_file2);
+    if (fr_added_fd >= 0) close(fr_added_fd);
+    fr_file = -1;
+    fr_file2 = -1;
+    fr_added_fd = -1;
+    dinit_event_loop_free(fr_loop);
+    fr_loop = nullptr;
+}
+
 static void case_log_file_deferred(void)
 {
     const char *path = "/tmp/dinit-log-deferred.log";
@@ -1003,6 +1183,8 @@ int main(void)
     case_timerfd_degraded();
     case_regular_file_emulated();
     case_pipe_not_emulated();
+    case_emulated_does_not_starve();
+    case_emulated_fair_and_bounded();
     case_log_file_deferred();
     case_id_counter_wrap();
     case_orphan_reap();

@@ -771,9 +771,21 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
 
     /* Emulated watchers have no readiness to report, so the callback gets the set it registered
      * for. A callback returning REARM stays active and runs again next iteration (which is why
-     * the timeout above is zero); returning NONE removes itself, ending the busy polling. */
+     * the timeout above is zero); returning NONE removes itself, ending the busy polling.
+     *
+     * Each emulated watcher is dispatched at most once per iteration. The budget is the number
+     * active when the iteration starts, not a count that grows as callbacks add more: a callback
+     * that adds a new emulated watcher every time it runs would otherwise spin this loop forever
+     * within one run(). dasynq's requeue_watcher() has the same property, and an unbounded loop
+     * there means run() never returns; the new watcher is dispatched on the next iteration here,
+     * which costs one extra pass and keeps the loop bounded. */
     if (!loop->exit_requested) {
-        for (;;) {
+        size_t budget = 0;
+        for (size_t i = 0; i < loop->fd_count; ++i) {
+            struct fd_entry *e = &loop->fds[i];
+            if (e->emulated && e->active && !e->pending_remove && e->cb) budget++;
+        }
+        for (size_t dispatched = 0; dispatched < budget; ++dispatched) {
             struct fd_entry *next = nullptr;
             for (size_t i = 0; i < loop->fd_count; ++i) {
                 struct fd_entry *e = &loop->fds[i];

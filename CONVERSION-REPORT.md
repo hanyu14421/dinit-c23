@@ -3811,3 +3811,9 @@ PID 1 在 `tests/pid1-out/<case>/{ref,new}.{out,norm,calls}`，dinit-check 在
 即：改动确实是这个选项驱动的，而不是别的什么顺手修好了；同时 `never` 能精确复现旧行为，
 说明修复没有顺手改变别的路径。`on-failure` 只验证了能编译、能生成正确宏，**没有**在实跑里
 与上游的 `on-failure` 语义逐条对拍——列在未完成项里。
+
+同一轮把这两个提交同步到 aarch64 **glibc** 真机（debian 容器，`RLIMIT_NOFILE` 硬限同样是
+32768）：`meson test --no-suite long` **21 / 21**、`event-loop-tests` **160 checks 0 failures**，
+SKIP 消息与 Alpine 上一字不差。所以 160 这个数**不随 libc 变，只随硬限变**——x86_64 开发机硬限
+1048576 时才凑满 164。这一点值得记住：把 164 当成固定口径去比"谁少测了"，会读出一个
+根本不存在的问题。

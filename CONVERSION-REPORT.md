@@ -3262,6 +3262,28 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `banalyzer`（`-fanalyzer`）/用户告警集 0 error 0 warning；上游 igr **30/30**；
        ASan 下 `envtests` 33→38 checks 无泄漏（`env-oom-tests` 在 ASan 下注入点归零——
        ASan 的 malloc 先拦截，`failalloc` 不认识，这是既有已知限制，不是本轮引入）。
+     - **196. `@include` 打不开时必须走"加载级"错误通道，不能带 `(file:line)`**（第 53 轮）：
+       上游在 `load-service.h:1241` 直接
+       `throw service_load_exc(name, include_name + ": cannot open: " + strerror(errno))`，
+       而 `service_load_exc` **不带位置信息**，所以两个前端打出的都是
+       `Unable to load service '<svc>': <include>: cannot open: <err>`——一个字符的 `(file:line)` 都没有。
+       我们的 C 移植最初把这处失败送进了 `report_parse_error()`，那是 `service_description_exc` 的通道，
+       必然附 `(file:line)`，**形状在上游永远不存在**。根子是翻译时把两个异常类混成了一个：
+       `service_description_exc`（带 file/line，用于描述内容本身写错）与 `service_load_exc`
+       （不带位置，用于"这个服务整体没法加载"）在上游是两条独立的错误路径，共 30 处 `throw service_load_exc`。
+       修法：给 C 侧补 `service_load_exc` 的等价物——`report_service_load_exc()` 把首条消息存进
+       `load_service_exc_msg` 并计数，`load_service_take_exc_msg()` 转移所有权；`@include` 失败分支改走它
+       并 `break` 出解析主循环（等价于上游 throw：整个描述作废，后面的设置一个都不解析）。
+       `dinit-check` 增 `CHECK_LOAD_EXC` 打印 `Unable to load service '<svc>': <msg>`；`dinit` 在
+       `record == nullptr` 时先试这条消息打 `<svc>: error loading: <msg>`，没有才回退
+       `could not find service description.`。
+       **验证方法（这轮最值得留下来的方法论）**：拿 **Chimera Linux 自带的 dinit 0.23.0（真 PID 1）**
+       当"发行版基准"，在**同一 ARM64 内核**上跑同一批 14 个错误场景（依赖环、非法 type、缺 env-file、
+       capabilities/securebits 各类错、run-as、log-type、restart-delay、未知设置、`@include`、空 capabilities），
+       两个二进制在**完全相同的路径**（`/root/gb3/t01`–`t14`）下产出 **91 行逐字节相同**的输出。
+       这比读上游源码推断强一层：源码只能证明"上游会 throw"，发行版二进制能证明"上游实际打出来的字"。
+       顺带用同一套基准反证了另外三处改动是对的（`securebits` 首错即停、`capabilities` 空串自挡、
+       描述级/设置级两个通道的分界）。真机全量：25 过 0 败 1 skip。
 
 ## 5. 已知未完成项
 

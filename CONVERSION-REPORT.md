@@ -3371,8 +3371,11 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        必须标记 emulated、三次迭代各派发一次后自摘）、`case_pipe_not_emulated`（pipe 必须仍是真实 epoll watch，
        防止把 EPERM 分支扩大到所有失败）、`case_log_file_deferred`（**直接证明写不是同步的**：`log_msg_end()` 之后
        `fstat` 文件仍是 0 字节，`dinit_event_loop_run()` 之后才落盘、drain 恰好一次、watcher 自摘）。
-       前两条里"注册成功"与"文件在 run 前为 0 字节"是可证伪的：把 `add_fd()` 的 EPERM 分支改回失败，三条断言同时红。
-       本地 21/21、igr 30/30 仍通过。
+       前两条里"注册成功"与"文件在 run 前为 0 字节"是可证伪的：把 `add_fd()` 的 EPERM 分支改回失败，三条断言同时红
+       （实测：三条 FAIL 加 watchdog 超时，日志永不落盘）。
+       本地 21/21、igr 30/30；真机 aarch64（`build-log`）`event-loop-tests` 同样 147 checks 0 failures、`meson test`
+       21/21，14 个错误场景与 Chimera 0.23.0 的 `/usr/bin/dinit-check` 对拍仍 91 行逐字节一致；
+       真机日志指向普通文件时 0.5 s 内落盘（90 字节）、服务结束正常退出并追加关机日志。
        遗留差距（如实记录）：dasynq 的模拟 watcher 挂在优先级队列里、能参与 `DISARM`/`REMOVE` 的完整生命周期；
        我们的实现是"活跃即每轮派发"，若回调长期 `REARM`（缓冲一直写不完）主循环会忙转——上游在这种情况下同样
        立即返回等待，行为一致，但没有像 dasynq 那样把 emulated watcher 纳入统一队列。

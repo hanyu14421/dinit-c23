@@ -54,7 +54,7 @@ static bool ensure_dep_capacity(service_record_t *svc, size_t needed);
 static bool ensure_dependent_capacity(service_record_t *svc, size_t needed);
 static bool ensure_listener_capacity(service_record_t *svc, size_t needed);
 static void remove_dep_at_index(service_record_t *svc, size_t idx);
-static void unlink_dep_at_index(service_record_t *svc, size_t idx);
+static void detach_dep_at_index(service_record_t *svc, size_t idx);
 
 static bool service_record_default_did_exit_clean(service_record_t *svc)
 {
@@ -303,25 +303,14 @@ static void remove_dep_at_index(service_record_t *svc, size_t idx)
 /* Remove a dependency from svc->depends_on (and from its target's dependents
  * list) without releasing the target. Used when transferring an ordering-only
  * dependency to another service. */
-static void unlink_dep_at_index(service_record_t *svc, size_t idx)
+/* Remove the pointer at idx from svc->depends_on without touching the dependency object or the
+ * target's dependents list. Used when the object is being moved to another record: ownership and
+ * the reverse link both travel with it. */
+static void detach_dep_at_index(service_record_t *svc, size_t idx)
 {
-    service_dep_t *dep = svc->depends_on[idx];
-    service_record_t *to = dep->to;
-
-    /* Remove the pointer from to->dependents. */
-    for (size_t j = 0; j < to->dependents_count; j++) {
-        if (to->dependents[j] == dep) {
-            memmove(&to->dependents[j], &to->dependents[j + 1],
-                    (to->dependents_count - j - 1) * sizeof(service_dep_t *));
-            to->dependents_count--;
-            break;
-        }
-    }
-
     memmove(&svc->depends_on[idx], &svc->depends_on[idx + 1],
             (svc->depends_on_count - idx - 1) * sizeof(service_dep_t *));
     svc->depends_on_count--;
-    free(dep);
 }
 
 /* --------------------------------------------------------------------------
@@ -897,9 +886,19 @@ void service_record_prepare_for_unload(service_record_t *svc)
     for (size_t i = svc->dependents_count; i > 0; i--) {
         service_dep_t *dept = svc->dependents[i - 1];
         service_record_t *before_svc = dept->from;
+        /* Only remove the entry that is actually this dependency. A bare index initialised to
+         * 0 and left at 0 on a miss deletes the *first* dependency of an unrelated service and
+         * frees it, which corrupts the graph silently (and reads past the end when the list is
+         * empty). Upstream removes by object identity and does nothing on a miss; so do we. */
         size_t idx = 0;
+        bool found = false;
         for (size_t k = 0; k < before_svc->depends_on_count; k++) {
-            if (before_svc->depends_on[k] == dept) { idx = k; break; }
+            if (before_svc->depends_on[k] == dept) { idx = k; found = true; break; }
+        }
+        if (!found) {
+            log_simple(DLOG_WARN,
+                    "Dependency graph inconsistency during unload: dependent link not found");
+            continue;
         }
         remove_dep_at_index(before_svc, idx);
 
@@ -1990,7 +1989,6 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
 
     process_service_t *consumer = service_record_get_log_consumer(svc);
     placeholder_service_t *placeholder = nullptr;
-    service_dep_t **new_deps = nullptr;
 
     if (consumer != nullptr || n_after > 0 || n_before > 0) {
         placeholder = create_placeholder(sset, service_record_get_name(svc));
@@ -1999,6 +1997,9 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
             return false;
         }
 
+        /* Only capacity has to be reserved; the dependency objects themselves are moved, not
+         * copied (see the DT_BEFORE loop below). Keeping this to two reallocs is what makes
+         * "fail leaves the graph untouched" true: once they succeed nothing else can fail. */
         bool ok = true;
         if (n_after > 0) {
             ok = ensure_dependent_capacity(&placeholder->base,
@@ -2008,33 +2009,9 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
             ok = ensure_dep_capacity(&placeholder->base,
                     placeholder->base.depends_on_count + n_before);
         }
-        if (ok) {
-            /* One spare slot on purpose. new_deps is read by the DT_BEFORE loop below even
-             * when n_before == 0 (where `calloc(0, ...)` may return NULL), and if the counts
-             * ever disagree the loop may index one past the last filled slot. The spare slot
-             * is always zero (calloc), so the loop's null check catches both cases without
-             * reading out of bounds. Eight bytes buys an in-bounds guard. */
-            size_t alloc_n = n_before + 1;
-            new_deps = (service_dep_t **)calloc(alloc_n, sizeof(service_dep_t *));
-            if (new_deps == nullptr) {
-                ok = false;
-            }
-            else {
-                for (size_t k = 0; ok && k < n_before; k++) {
-                    new_deps[k] = (service_dep_t *)malloc(sizeof(service_dep_t));
-                    ok = new_deps[k] != nullptr;
-                }
-            }
-        }
 
         if (!ok) {
             log_simple(DLOG_ERROR, "Out of memory moving dependencies during unload");
-            if (new_deps != nullptr) {
-                for (size_t k = 0; k < n_before; k++) {
-                    free(new_deps[k]);
-                }
-                free(new_deps);
-            }
             service_set_remove_service(sset, &placeholder->base);
             service_record_destroy_record(&placeholder->base);
             return false;
@@ -2061,6 +2038,12 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
     for (size_t i = 0; i < svc->dependents_count; ) {
         service_dep_t *dept = svc->dependents[i];
         if (dept->dep_type == DT_AFTER) {
+            if (placeholder->base.dependents_count
+                    == placeholder->base.dependents_capacity) {
+                /* The count taken above and the loop must agree; if they ever do not, not
+                 * moving the link is wrong but writing past the array is worse. */
+                break;
+            }
             dept->to = &placeholder->base;
             placeholder->base.dependents[placeholder->base.dependents_count++] = dept;
 
@@ -2072,42 +2055,31 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
         i++;
     }
 
-    /* Move BEFORE dependencies to the placeholder, consuming the pre-allocated copies. */
-    /* new_deps is never null once the block above succeeded, and this loop runs at most once
-     * per DT_BEFORE dependency (each of which produced exactly one copy), so next_new_dep
-     * cannot reach n_before. */
-    size_t next_new_dep = 0;
+    /* Move BEFORE dependencies to the placeholder. The dependency object is MOVED, not copied,
+     * for the same reason the DT_AFTER loop moves its objects: it is referenced from two places
+     * (this record's depends_on and the target's dependents), and moving it keeps both pointing
+     * at the same live object with no allocation in between. Copying -- the earlier approach --
+     * needed one malloc per dependency, so a failure there had to be rolled back, and it had to
+     * rewrite the target's dependents entry to point at the copy. Whenever that rewrite did not
+     * find the old object the target was left holding a pointer to a dependency whose record was
+     * about to be destroyed. There is nothing to rewrite now. */
     for (size_t i = 0; i < svc->depends_on_count; ) {
         service_dep_t *dep = svc->depends_on[i];
         if (dep->dep_type == DT_BEFORE) {
-            /* Copy the dependency into the placeholder and repoint the target's
-             * dependents entry to the new dependency object. */
-            service_dep_t *new_dep = new_deps[next_new_dep++];
-            if (new_dep == nullptr) {
-                /* Unreachable: n_before counts exactly the DT_BEFORE dependencies. Stopping
-                 * is better than copying through a null or past-the-end slot. */
-                break;
+            if (placeholder->base.depends_on_count
+                    == placeholder->base.depends_on_capacity) {
+                break;   /* same guard as the DT_AFTER loop: no write past the reserved end */
             }
-            *new_dep = *dep;
-            new_dep->from = &placeholder->base;
-            placeholder->base.depends_on[placeholder->base.depends_on_count++] = new_dep;
-
-            service_record_t *to = dep->to;
-            for (size_t j = 0; j < to->dependents_count; j++) {
-                if (to->dependents[j] == dep) {
-                    to->dependents[j] = new_dep;
-                    break;
-                }
-            }
-
-            /* Unlink the old dependency without releasing: the ordering link is
-             * preserved by the placeholder copy. */
-            unlink_dep_at_index(svc, i);
+            dep->from = &placeholder->base;
+            placeholder->base.depends_on[placeholder->base.depends_on_count++] = dep;
+            /* detach, not unlink: the object is still owned (by the placeholder) and still
+             * referenced from the target's dependents list, so it must not be freed and its
+             * reverse link must not be removed. */
+            detach_dep_at_index(svc, i);
             continue;
         }
         i++;
     }
-    free(new_deps);
 
     service_record_prepare_for_unload(svc);
     service_set_remove_service(sset, svc);

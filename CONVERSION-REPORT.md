@@ -2633,6 +2633,67 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `absorb` 103、`env-oom-tests` 224/375、`proctests` 1217、`cptests` 1224、`state-tests` 670、
        `b1` 22 过 1 skip、`bstrict` 15/15 零 warning、`banalyzer` 零新增、`cloexec-check` `with=2 without=0`。
 
+183. **`service_set_unload_service()` 审计：C 版把"移动链表节点"实现成"复制依赖对象 + 改写反向链接"，
+     多出一次可能失败的分配、一个悬垂窗口，并在 `prepare_for_unload` 里留下"找不到就删第 0 个"**。
+     第 38 轮。
+     - 上游的形状：`dependencies` 是 `std::list<dependency>`（值），`dependents` 是 `std::list<dependency *>`。
+         搬迁就是 `splice`：**节点换链表，对象地址不变**，所以目标服务的 `dependents` 里的指针天然仍然
+         有效，一次分配都不需要，更没有"改写反向链接"这一步。C 版用两个指针数组，本可以同样只搬指针
+         （`dep->from = placeholder; ph->depends_on[ph->count++] = dep;`），DT_AFTER 那半边也正是这么
+         做的。但 DT_BEFORE 那半边选择了复制：
+
+           ```c
+           *new_dep = *dep;                 /* 复制 */
+           new_dep->from = &placeholder->base;
+           for (j) if (to->dependents[j] == dep) { to->dependents[j] = new_dep; break; }
+           unlink_dep_at_index(svc, i);      /* 这个函数会 free(dep) */
+           ```
+
+           三个后果：
+           1. **多出 `n_before` 次 `malloc`**，于是有了上游不存在的失败点，需要"全成或全不动"的回滚
+              （第 35 轮为了这个还加了 `calloc(n_before + 1)` 的哨兵槽）；
+           2. **反向链接改写失败 = 悬垂**。`to->dependents` 里若没有 `dep`（任何一次不一致），新对象就不在
+              任何列表里，而旧 `dep` 仍被 `to` 指着、`from` 指向马上要销毁的记录；
+           3. **顺序耦合**：`unlink_dep_at_index()` 会从 `to->dependents` 删 `dep` 并 `free(dep)`，它能安全
+              执行**恰恰因为**上一段刚把 `to->dependents[j]` 换成了 `new_dep`（于是它找不到）。这条隐式契约
+              没有任何注释，改任何一行都会变成"把刚搬过去的对象删掉并释放"。
+     - **修法**：新增 `detach_dep_at_index()`——只从 `svc->depends_on` 摘指针，不碰对象、不碰反向链接、
+       不 free。DT_BEFORE 改为移动：
+
+           ```c
+           dep->from = &placeholder->base;
+           placeholder->base.depends_on[count++] = dep;
+           detach_dep_at_index(svc, i);
+           ```
+
+       `unlink_dep_at_index()` 随即失去唯一调用者（编译器报 `defined but not used`）→ 删除。它的存在本身
+       就是"复制方案"的产物。第 35 轮那个"恒零哨兵槽"随 `new_deps` 一起消失，`oom-tests` 从 764 回到 763。
+       两个循环各加一条容量守卫：计数与实际不一致时"宁可不搬，也不越界写"（旧代码靠哨兵槽防越界）。
+     - **同一次审计里发现的第二个缺陷，比第一个严重**：`service_record_prepare_for_unload()` 处理剩余的
+       `dependents` 时用"找下标、默认 0"：
+
+           ```c
+           size_t idx = 0;
+           for (k) if (before_svc->depends_on[k] == dept) { idx = k; break; }
+           remove_dep_at_index(before_svc, idx);      /* 没找到时 idx 仍是 0 */
+           ```
+
+       没找到就**删掉那个服务的第一条依赖并 `free` 它**；若它的列表为空，`depends_on[0]` 是越界读，
+       `free` 的是野指针。上游是 `before_svc->rm_dep(**i)`——按对象移除，找不到什么也不做。现在改成
+       `found` 标志 + 找不到时 `DLOG_WARN` 并保留原图。
+     - **验证靠指针身份，不靠名字**：`load-tests` 的 `case_placeholder_migration` 原本只检查 `from`/`to`/
+       `dep_type`——复制品全部满足。加了 `CHECK(deps[0] == link)`（卸载前后是同一个对象，两个方向各一次）后，
+       把 `service.c` 换回上一版（复制实现）重跑：**2 failures**；换回新实现：**0 failures**。
+       这是本轮唯一能区分"移动"与"复制"的断言。
+     - **审计过、结论是等价的**：placeholder 懒创建（consumer / after / before 三者任一才建，创建先于一切
+       破坏性改动）；consumer 的接管顺序（先 transfer_output_pipe 再 set_consumer_for）；AFTER 循环里
+       `dept->to` 改写与 `memmove` 摘除；`service_record_destroy_record()` 经 vtable 走
+       `placeholder_service_destroy()` 并 `free()` 自身（所以 `create_placeholder` 的两个失败分支一个不该
+       再 `free(ph)`、一个必须先 `service_record_destroy()` 再 `free(ph)`，两者都已正确）。
+     - 数字：`oom-tests` **763**（-1，哨兵槽）、`load-tests` **357**（+4，身份断言）、`proctests` 1217、
+       `cptests` 1224、`state-tests` 670、`b1` 22 过 1 skip、`bstrict` 15/15、`env-oom-tests` 224/375、
+       `cloexec-check` `with=2 without=0`。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2747,15 +2808,15 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 37 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 38 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
-> `system-timer-tests` 116、`oom-tests` **764** 个注入点（另有 `case_add_service_oom()` /
+> `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /
 > `case_record_config_oom()` / `case_reload_type_change()` 不在主扫描内）、
 > `oom-proctests` 两段扫描（0 / 1 个分配点）、`env-oom-tests` **224 个注入点 / 375 checks**。
 > 第 27 轮另在 `oom-tests` 里加了两段独立扫描：`error-class` **176 个注入点**（无依赖服务的加载失败
 > 必须归类为描述错误）和 `absorb` **103 个注入点**（卸载/重载占位记录后不得留下悬垂的
-> `log_consumer`），两者的注入点各自 fork，不与主扫描的 764 混算。
+> `log_consumer`），两者的注入点各自 fork，不与主扫描的 763 混算。
 > `bstrict`（`-Dwerror=true`）15 项全过。C2y 相关的三处构建问题（`dinitctl` 缺 `cap_dep`、
 > `File.full_path()` 与最低 Meson 版本不符、clang 的 `-Wunused-but-set-global` /
 > `-Wdeprecated-octal-literals`）已在源码层修掉，见第 172 条；同一台 aarch64 机器随后暴露的
@@ -2773,7 +2834,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 > 第 25 轮 `env-oom-tests` 的注入点从 232 降到 224：删掉了"undefine 事后删除 + 每次删除重建索引"
 > 那段代码，可失败的分配点本身就少了；断言从"304 checks"增到"375 checks"（新增 undefine 泄漏
 > 断言与 `probe_build_direct()`）。
-> 注入点数从第 20 轮的 809 降到 764（第 35 轮为 763，第 34 轮那次结构性修正加回一点），不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次
+> 注入点数从第 20 轮的 809 降到 763，不是覆盖面缩小：`env_map_table_insert()` 不再为每个变量多做一次
 > `strdup()`（第 161 条），每个服务描述少一个可失败的分配点。
 > 第 36 轮：`scan-build` 全量从 16 类降到 **8 类**（13 份报告），其中 7 类是同一批"资源 + 多出口"
 > 缺陷的余尾，按资源一次修完（`control_socket_str` 整体消除、`sd_dir` 块末、`name` 用完即释、

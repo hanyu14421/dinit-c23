@@ -798,10 +798,14 @@ static void case_dep_types(void)
  *
  * "before"/"after" links are owned by the *other* service's description, so unloading a
  * service must not drop them: upstream's unload migrates list nodes while iterating and had
- * a bug where the iterator advanced past the moved node. This port copies the DT_BEFORE
- * dependencies into a placeholder instead. Nothing exercised that path, so here it is:
- * unload 'pm-a' (which 'pm-b' must run after and which must run before 'pm-b') and load it
- * again, then check both directions point at the *new* record and nothing is duplicated. */
+ * a bug where the iterator advanced past the moved node.
+ *
+ * This port used to copy the DT_BEFORE dependency into the placeholder, which meant the target
+ * service's dependents list had to be rewritten to point at the copy -- and if that rewrite did
+ * not find the old object, the target kept a pointer to a dependency whose record was about to
+ * be destroyed. The object is moved now. The check that distinguishes the two is identity:
+ * the pointer in pm-b's dependents list must be the *same* object before and after the unload,
+ * not an equal one, and the placeholder must hold that same object. */
 static void case_placeholder_migration(void)
 {
     current_case = "placeholder-migration";
@@ -827,6 +831,7 @@ static void case_placeholder_migration(void)
     /* pm-b's ordering link lives in pm-a's dependency list, with pm-b pointing back at it. */
     service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
+    service_dep_t *link = (count == 1) ? deps[0] : NULL;   /* kept for the identity checks */
     if (count == 1) {
         CHECK(deps[0]->from == a);
         CHECK(deps[0]->to == b);
@@ -844,15 +849,26 @@ static void case_placeholder_migration(void)
         CHECK(service_record_get_type(ph) == ST_PLACEHOLDER);
     }
 
-    /* Both other services now point at the placeholder, and the links still exist. */
+    /* Both other services now point at the placeholder, and the links still exist -- as the
+     * same objects they were before the unload. A copy would satisfy every name/state check
+     * below and still leave the target holding a dangling pointer if the rewrite missed. */
     service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
     if (count == 1) {
+        CHECK(deps[0] == link);
         CHECK(deps[0]->from == ph);
         CHECK(deps[0]->to == b);
         CHECK(deps[0]->dep_type == DT_BEFORE);
     }
     free(deps);
+
+    /* The placeholder holds that same object from the other side. */
+    service_record_get_dependencies(ph, &deps, &count);
+    CHECK(count == 1);
+    if (count == 1) {
+        CHECK(deps[0] == link);
+        CHECK(deps[0]->to == b);
+    }
 
     /* get_dependencies() hands back the record's own array: never free it. */
     service_record_get_dependencies(c, &deps, &count);

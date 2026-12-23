@@ -8,10 +8,18 @@ option('ioprio', type : 'boolean', value : true,
   description : 'Enable I/O priority support (SUPPORT_IOPRIO)')
 option('oom_score_adjust', type : 'boolean', value : true,
   description : 'Enable OOM score adjustment (SUPPORT_OOM_ADJ)')
-option('utmp', type : 'boolean', value : true,
-  description : 'Update utmp/wtmp records (USE_UTMPX)')
+option('utmp', type : 'combo', choices : ['auto', 'on', 'off'], value : 'auto',
+  description : 'Update utmp/wtmp records (USE_UTMPX); auto follows upstream - on where _PATH_UTMPX exists, off where <utmpx.h> is a stub (musl), exactly as CHECK_UTMP_PATH does')
 option('initgroups', type : 'boolean', value : true,
   description : 'Use initgroups() for supplementary groups (USE_INITGROUPS)')
+option('syscontrolsocket', type : 'string', value : '/run/dinitctl',
+  description : 'Control socket path (SYSCONTROLSOCKET); upstream defaults to /run/dinitctl on Linux, /var/run/dinitctl elsewhere')
+option('shutdown_prefix', type : 'string', value : '',
+  description : 'Prefix applied to the shutdown/halt/reboot command names (SHUTDOWN_PREFIX); upstream defaults to empty')
+option('default_start_timeout', type : 'integer', value : 60,
+  description : 'Default start timeout in seconds for services that do not set one (DEFAULT_START_TIMEOUT)')
+option('default_stop_timeout', type : 'integer', value : 10,
+  description : 'Default stop timeout in seconds for services that do not set one (DEFAULT_STOP_TIMEOUT)')
 option('default_auto_restart', type : 'combo', choices : ['always', 'never', 'on-failure'], value : 'always',
   description : 'Default for restart= when a service description omits it; upstream configure defaults to always (DEFAULT_AUTO_RESTART)')
 option('static_link', type : 'boolean', value : false,

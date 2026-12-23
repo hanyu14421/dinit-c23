@@ -7,6 +7,11 @@ project('dinit-c23', 'c',
     'warning_level=2',
     'buildtype=debugoptimized',
     'b_pie=false',
+    # Upstream's configure defaults PREFIX to /usr, so BINDIR/SBINDIR come out as
+    # /usr/bin and /usr/sbin and the shutdown program (which the daemon execs by
+    # absolute path, see 116 below) is looked up there. Meson's own default is
+    # /usr/local, which would silently point that lookup at /usr/local/sbin.
+    'prefix=/usr',
   ])
 
 cc = meson.get_compiler('c')
@@ -38,7 +43,21 @@ else
   feat_args += '-DSUPPORT_OOM_ADJ=0'
 endif
 
-if get_option('utmp')
+# utmp is tri-state because its upstream default is decided inside
+# src/includes/dinit-utmp.h, not by configure: on Linux/FreeBSD/DragonFly it is on,
+# elsewhere off, and on Linux the decision is revisited after <utmpx.h> is included,
+# because some implementations (musl) provide stubs with no _PATH_UTMPX to write to
+# (that is upstream's CHECK_UTMP_PATH). Meson's header-symbol probe is the
+# build-time equivalent of that second step, so `auto` reproduces both steps.
+_utmp_opt = get_option('utmp')
+if _utmp_opt == 'on'
+  feat_args += '-DUSE_UTMPX=1'
+elif _utmp_opt == 'off'
+  feat_args += '-DUSE_UTMPX=0'
+elif cc.has_header_symbol('utmpx.h', '_PATH_UTMPX', args : ['-D_GNU_SOURCE'])
+  # _PATH_UTMPX sits behind glibc's __USE_GNU, and the build defines _GNU_SOURCE
+  # everywhere, so the probe has to as well - otherwise glibc is misread as a stub
+  # implementation. musl defines it under no combination, which is the point.
   feat_args += '-DUSE_UTMPX=1'
 else
   feat_args += '-DUSE_UTMPX=0'
@@ -137,6 +156,14 @@ if not _auto_restart_values.has_key(_auto_restart_option)
   error('default_auto_restart must be one of never/always/on-failure, got "' + _auto_restart_option + '"')
 endif
 paths_conf.set('DEFAULT_AUTO_RESTART', _auto_restart_values[_auto_restart_option])
+# The remaining values mconfig-gen.cc carries. Upstream takes them from configure, so
+# they are project options here rather than constants buried in a source file: a
+# distribution that packages dinit passes --syscontrolsocket=..., --shutdown-prefix=...
+# and the two timeouts, and a port that cannot accept the same knobs is not equivalent.
+paths_conf.set_quoted('SYSCONTROLSOCKET', get_option('syscontrolsocket'))
+paths_conf.set_quoted('SHUTDOWN_PREFIX', get_option('shutdown_prefix'))
+paths_conf.set('DEFAULT_START_TIMEOUT', get_option('default_start_timeout'))
+paths_conf.set('DEFAULT_STOP_TIMEOUT', get_option('default_stop_timeout'))
 paths_header = configure_file(output : 'dinit-paths.h', configuration : paths_conf)
 
 common_args = [

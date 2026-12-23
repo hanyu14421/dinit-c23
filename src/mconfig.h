@@ -21,7 +21,19 @@
 #define SUPPORT_OOM_ADJ 1
 #endif
 #ifndef USE_UTMPX
+/* Upstream decides this in src/includes/dinit-utmp.h when nothing defines it: on
+ * Linux, FreeBSD and DragonFly utmp is on, everywhere else off. The Meson build
+ * passes -DUSE_UTMPX itself (its `utmp` option is tri-state and its `auto` value
+ * probes _PATH_UTMPX, which is what upstream's CHECK_UTMP_PATH does for musl), so
+ * this block only serves builds that do not come through Meson. Those builds get
+ * the platform half of the rule and not the stub half; a Linux-musl build without
+ * Meson would therefore end up with utmp on, which writes to a database that does
+ * not exist. */
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__DragonFly__)
 #define USE_UTMPX 1
+#else
+#define USE_UTMPX 0
+#endif
 #endif
 #ifndef USE_INITGROUPS
 #define USE_INITGROUPS 1

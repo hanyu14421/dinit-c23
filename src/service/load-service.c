@@ -2003,7 +2003,15 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     }
     s->service_type = ST_INTERNAL;
     s->term_signal = SIGTERM;
-    s->auto_restart = ARM_NEVER;
+    /* Upstream takes this from DEFAULT_AUTO_RESTART, which configure sets to ALWAYS:
+     * a service that says nothing about restarting is restarted forever. Writing
+     * ARM_NEVER here made every description without `restart =` a one-shot service,
+     * which is a behavioural difference, not a simplification. The numeric macro is
+     * pinned to the enum by the assertion below. */
+    _Static_assert(DEFAULT_AUTO_RESTART == ARM_NEVER || DEFAULT_AUTO_RESTART == ARM_ALWAYS
+            || DEFAULT_AUTO_RESTART == ARM_ON_FAILURE,
+            "DEFAULT_AUTO_RESTART must match an auto_restart_mode_t value");
+    s->auto_restart = (auto_restart_mode_t)DEFAULT_AUTO_RESTART;
     /* Upstream defaults to PROCESS_ERR: a non-zero exit or an unexpected signal
      * counts as failure, which is what `restart = on-failure` reacts to. */
     s->failure_conditions = FC_PROCESS_ERR;

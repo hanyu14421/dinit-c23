@@ -93,7 +93,14 @@ static int raise_nofile(int want)
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) < 0) return -1;
     if (rl.rlim_cur >= (rlim_t)want) return 0;
-    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < (rlim_t)want) return -1;
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < (rlim_t)want) {
+        /* The hard limit is the cap; asking for more is refused with EPERM.
+         * Returning -1 here without touching errno made the caller print
+         * whatever stale value happened to be in it - on musl that reads as
+         * "No error information", which says nothing about the real cause. */
+        errno = EPERM;
+        return -1;
+    }
     rl.rlim_cur = (rlim_t)want;
     return setrlimit(RLIMIT_NOFILE, &rl);
 }
@@ -183,15 +190,38 @@ static void run_high_fd_case(int fd_number, const char *what)
 static void case_high_fd(void)
 {
     const int high = 70000; /* above the old 16-bit field, below the usual hard limit */
+    struct rlimit rl;
+
+    /* The descriptor number is bounded by the hard limit, and that is not
+     * something this test can talk its way around: on a host whose
+     * RLIMIT_NOFILE hard cap is 32768 (Android, and some hardened images) no
+     * descriptor above 65535 can exist at all, so "past the 16-bit field"
+     * cannot be exercised with a live descriptor there. State that instead of
+     * dressing it up as a soft failure. The encoding itself is covered by
+     * case_tag_roundtrip(), which needs no real descriptor. */
+    if (getrlimit(RLIMIT_NOFILE, &rl) < 0) {
+        printf("SKIP high-fd: getrlimit: %s\n", strerror(errno));
+        return;
+    }
+    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < (rlim_t)high + 16) {
+        printf("SKIP high-fd: hard RLIMIT_NOFILE is %llu, so no descriptor above "
+               "65535 can exist here; tag encoding is covered by "
+               "case_tag_roundtrip()\n", (unsigned long long)rl.rlim_max);
+        return;
+    }
     if (raise_nofile(high + 16) < 0) {
         printf("SKIP high-fd: cannot raise RLIMIT_NOFILE to %d: %s\n", high + 16,
                 strerror(errno));
-        /* The tag itself is still covered by case_tag_roundtrip(). */
         return;
     }
     run_high_fd_case(high, "high-fd");
+}
 
-    /* fd 0 with watcher id 0 used to encode to the zero tombstone and be swallowed. */
+/* fd 0 with watcher id 0 used to encode to the zero tombstone and be swallowed.
+ * It needs no high descriptor number, so it stays verifiable even where the
+ * hard limit forbids the case above. */
+static void case_fd_zero(void)
+{
     run_high_fd_case(0, "fd-zero");
 }
 
@@ -1173,6 +1203,7 @@ int main(void)
 
     case_tag_roundtrip();
     case_high_fd();
+    case_fd_zero();
     case_self_removal();
     case_middle_removes_later();
     case_add_during_dispatch();

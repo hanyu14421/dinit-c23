@@ -12,6 +12,8 @@ option('utmp', type : 'boolean', value : true,
   description : 'Update utmp/wtmp records (USE_UTMPX)')
 option('initgroups', type : 'boolean', value : true,
   description : 'Use initgroups() for supplementary groups (USE_INITGROUPS)')
+option('default_auto_restart', type : 'combo', choices : ['always', 'never', 'on-failure'], value : 'always',
+  description : 'Default for restart= when a service description omits it; upstream configure defaults to always (DEFAULT_AUTO_RESTART)')
 option('static_link', type : 'boolean', value : false,
   description : 'Link statically (the normal choice for musl)')
 option('tests', type : 'boolean', value : true,

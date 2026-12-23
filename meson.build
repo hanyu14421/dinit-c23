@@ -128,6 +128,15 @@ install_sbindir = get_option('prefix') / get_option('sbindir')
 paths_conf = configuration_data()
 paths_conf.set_quoted('BINDIR', install_bindir)
 paths_conf.set_quoted('SBINDIR', install_sbindir)
+# A service description that says nothing about restarting is restarted forever
+# upstream (configure's default is DEFAULT_AUTO_RESTART=ALWAYS). The numbers match
+# auto_restart_mode_t: never 0, always 1, on-failure 2.
+_auto_restart_values = {'never' : 0, 'always' : 1, 'on-failure' : 2}
+_auto_restart_option = get_option('default_auto_restart')
+if not _auto_restart_values.has_key(_auto_restart_option)
+  error('default_auto_restart must be one of never/always/on-failure, got "' + _auto_restart_option + '"')
+endif
+paths_conf.set('DEFAULT_AUTO_RESTART', _auto_restart_values[_auto_restart_option])
 paths_header = configure_file(output : 'dinit-paths.h', configuration : paths_conf)
 
 common_args = [

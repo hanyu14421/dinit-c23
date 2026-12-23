@@ -49,5 +49,15 @@
 #ifndef DEFAULT_STOP_TIMEOUT
 #define DEFAULT_STOP_TIMEOUT 10
 #endif
+/* Fallback only: Meson generates this into dinit-paths.h, which is force-included
+ * ahead of every translation unit, so this block is reached only by builds that do
+ * not come through Meson.
+ *
+ * Upstream's configure defaults DEFAULT_AUTO_RESTART to ALWAYS, so a service
+ * description without `restart =` is restarted forever. The numeric value must
+ * match auto_restart_mode_t (never 0, always 1, on-failure 2). */
+#ifndef DEFAULT_AUTO_RESTART
+#define DEFAULT_AUTO_RESTART 1
+#endif
 
 #endif

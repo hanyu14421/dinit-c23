@@ -156,6 +156,10 @@ open_with_dir_result_t open_with_dir(const char *dirname, const char *basename, 
     const char *cur_basename = basename;
 
 begin:
+    /* A label may only precede a statement in C18; a declaration is not one, so the empty
+     * statement keeps -Wpedantic quiet without moving the variable's scope. (C23 allows the
+     * declaration directly after the label, but this file has to build on older compilers.) */
+    ;
     int parent_dir_fd;
     if (cur_dirname == nullptr || cur_dirname[0] == '\0') {
         parent_dir_fd = resolve_fd;
@@ -241,10 +245,13 @@ begin:
                     cur_dirname = "";
                 }
                 else {
+                    /* Terminate parent directory path in place. The view points into path_buf,
+                     * which this function owns, so the write goes through path_buf: casting the
+                     * const view back to char * would silently disable -Wcast-qual for every
+                     * other cast in this file. */
+                    size_t pp_off = (size_t)(pp.s - path_ish.s);
                     cur_dirname = pp.s;
-                    /* Terminate parent directory path in place. */
-                    char *mut = (char *)pp.s;
-                    mut[pp.len] = '\0';
+                    path_buf[pp_off + pp.len] = '\0';
                 }
             }
 

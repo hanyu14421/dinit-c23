@@ -86,7 +86,10 @@ static ssize_t ostream_put(dio_ostream_t *os, const char *msg, size_t count)
             bufv[1].iov_base = NULL;
             bufv[1].iov_len = 0;
         }
-        bufv[2].iov_base = (void *)msg;
+        /* writev() does not modify the buffers, but iovec has no const form. Cast through
+         * uintptr_t so this one deliberate const-drop does not make -Wcast-qual useless for the
+         * casts that might really be discarding const. */
+        bufv[2].iov_base = (void *)(uintptr_t)msg;
         bufv[2].iov_len = remaining_bytes;
 
         ssize_t cur_written_bytes = writev_unintr(os->fd, bufv, 3);
@@ -260,7 +263,7 @@ bool dio_ostream_flush(dio_ostream_t *os)
         char *ptr = cpbuffer_get_ptr(os->buf, 0);
         unsigned len = cpbuffer_get_contiguous_length(os->buf, ptr);
 
-        unsigned iovs_to_write = 1;
+        int iovs_to_write = 1;   /* writev() takes int; keeping it int avoids a sign conversion */
         struct iovec bufv[2];
 
         bufv[0].iov_base = ptr;

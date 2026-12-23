@@ -613,8 +613,11 @@ static inline ssize_t complete_read(int fd, void *buf, size_t n)
 {
     char *cbuf = (char *)buf;
     ssize_t r = 0;
-    while ((size_t)r < n) {
-        ssize_t res = bp_read(fd, cbuf + r, n - r);
+    /* r is non-negative and <= n by construction (it only grows by a positive `res`), so the
+     * cast is a widening one; comparing the signed value first keeps -Wsign-conversion honest
+     * instead of silencing it. */
+    while (r >= 0 && (size_t)r < n) {
+        ssize_t res = bp_read(fd, cbuf + (size_t)r, n - (size_t)r);
         if (res == 0) {
             return r;
         }
@@ -838,6 +841,11 @@ static inline void ha_string_free(ha_string_t *str)
  * It is not cosmetic. `type =` or `depends-on =` (an empty value) used to leave
  * a NULL here, and the first strcmp()/strdup() on it killed the loader -- in
  * PID 1, a malformed service file took the init down. */
+/* Returns the string, or "" for an empty one. The empty case is a string literal, so the return
+ * type is a lie (`char *` invites `free()` on it -- that is exactly how item 168 aborted glibc).
+ * Making it `const char *` is the fix the type system wants, but it drags in ~26 const-correctness
+ * sites across dlist/hashset/load-service; tracked as an A-item instead of half-done here.
+ * Until then: never free the result. */
 static inline char *ha_string_cstr(ha_string_t *str)
 {
     return str->str_data != nullptr ? str->str_data : (char *)"";

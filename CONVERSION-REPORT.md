@@ -3037,11 +3037,98 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        gcc，target musl）、不带 `-static`。相应地，"musl **动态**"这一档的构建/测试/igr 到本轮为止
        **一次都没有验证过**，已记入第 5 节。
 
+192. **测试门禁挂错了位置：没有参考树就少注册 10 个测试，而"少跑的测试"不会报失败**。第 49 轮。
+     用户交出 Chimera 上的第二包（三个构建目录各 **275** 个 `.o`、`chimera-c2y-build.log` 0 error、
+     `meson-logs/testlog.txt` **16 过 0 失败**）。编译侧是干净的正面结论（`oom: 786 injection points
+     OK`、`env-oom: 260 points across 4 scenarios`、`load-tests` 463、`proctests` 1217、`cptests` 1224、
+     `state-tests` 670、`longrun-tests` 4 项全过都真跑在 musl + clang 上），但**测试只有 16 项**，
+     本机同一个提交是 25 项。
+     - **根因**：`console-tests`、`monitor-tests`、`dinitctl-enable-tests`、`prepared-by-check-tests`、
+       `env-file-tests`、`instant-exit-tests`、`service-lookup-tests`、`check-tests`、`settings-matrix`、
+       `qemu-pid1-tests` 十个 `test()` 全写在 `if ref_bindir != ''` 块里。Chimera 没有上游参考构建，
+       于是这十个**静默不存在**——其中 **5 个根本不需要参考树**（`dinitctl-enable`、`prepared-by`、
+       `env-file`、`instant-exit`、`service-lookup`），它们的前置条件只有"被测二进制存在"。
+       这正是第 189 条自己写下的那句话的复发：**按结构筛选用例，等于让没被选中的用例免责**；
+       区别只是这次筛它的是构建配置，而不是我手写的 `sd/` 过滤。
+     - **修法**：拆成三个 `if ref_bindir != ''` 块，只包真正做并排比较的四项
+       （`console`、`monitor`、`check`、`settings-matrix`）与 `qemu-pid1`；五个无参考依赖的移到块外。
+       不动任何脚本内容，`endif` 与缩进按块就地补，diff 只有缩进与三个 `if`。
+       验证方式不是"本机还是 25 过"，而是**专门建一个不带 `-Dreference_bindir` 的构建目录**
+       `/home/user/work/bnoref`：注册 **20 项**（+ long 套件共 21）、跑完 **20 过 0 失败**。
+       用户那份 Chimera 日志跑的是 15 个单测 + `longrun-tests`（16 项，全部真跑真过），
+       十个集成测试一个都没注册——修完应当是 **20 + long**，而不是继续"全绿"。
+     - **同一类地雷还有五处**：`tests/console-tests.sh:19`、`monitor-tests.sh:18`、
+       `check-online-tests.sh:21`、`pid1-tests.sh:18`、`qemu-pid1-tests.sh:21` 的
+       `REF=${DINIT_REF:-/home/user/.doubao/.../dinit-master/src}` 把"我这台机器的绝对路径"写成了
+       默认值。参考树不在时它们不是 skip，而是一墙 `[ref] daemon did not come up`——
+       看起来像被测代码坏了。五个脚本统一改成"`DINIT_REF` 为空或 `$REF/dinit` 不可执行 → `exit 77`"，
+       并打印缺的是什么（`lib.sh`/`lib2.sh` 第 46 轮已经这么改了，这五个是漏的）。
+       另有一处 fixture `tests/qemu/cases/capabilities/ref_bindir` 记录的是本机另一个 configure 树的
+       绝对路径：删掉该文件，capabilities 用例的参考改由环境变量 `DINIT_REF_CAP` 指定，缺失或参考
+       自身没链 `libcap` 时 SKIP 并说明原因，不再"跑两遍 QEMU 然后跟空对拍"。
+     - **clang-tidy 的 771 KB 日志不是 771 KB 的问题**：去重后 **860 个唯一 `file:line:col` / 1021 条
+       check 命中**，其中 `cert-err33-c` 444 + `insecureAPI.DeprecatedOrUnsafeBufferHandling` 282 +
+       `multi-level-implicit-pointer-conversion` 133 + `easily-swappable-parameters` 66 + `signed-bitwise` 59
+       ≈ **984 条（按站点去重后约 834）落在五个对本代码不适用的族**：`*_s` 函数是可选 Annex K（glibc/musl
+       都没实现，C23 已把它废弃）；`cert-err33-c` 要求给每个 `printf` 加 `(void)!`，而本树的写路径本来就走
+       检查过返回值的 `write_all_x()`；`easily-swappable-parameters` 命中的是 POSIX 接口形状本身
+       （`open(path, flags, mode)`）。**真正的候选只有约 26 条。**
+       新增仓内 `.clang-tidy`：`-*` 起步，只开 `clang-analyzer-*`、`bugprone-*`、`cert-*`、`portability-*`，
+       再把上面五个族逐条关掉，**每个关闭都写理由，理由同时进本报告**。这不是压制——压制是不写理由地
+       让告警消失；这里是把"这条检查对本代码没有意义"变成可审查的一行文字，并让检查集合固定下来，
+       两次运行可比。不设 `WarningsAsErrors`（体检报告不是门禁），`HeaderFilterRegex` 限定 `src/`。
+     - **逐条看的 tidy 结论**：`dinit-check.c` 的 `chain[chain_len]` OOB 与 `dinit-util.h` 的
+       `ha_string_append_parts` memcpy 都是**假阳性**（前者见下条；后者全树没有"把自己追加到自己"的调用，
+       且 `ha_string_reserve` 的分配恒为 `len + 1`）；`branch-clone` 4 处是故意重复分支。
+       **两处保留标识符是真问题**：`src/core/dinit-socket.h:5` 的 `_DINIT_SOCKET_H_INCLUDED`
+       （下划线+大写是保留给实现的，已改 `DINIT_SOCKET_H_INCLUDED`）、`src/tools/dinitctl.c:1386` 的
+       `char *__sn`（双下划线，已改 `sn`）。这两条与 `cert-dcl37-c`/`cert-dcl51-cpp` 对得上，不是噪音。
+     - **我加的"防御"先是错的，是 settings-matrix 把它抓出来的**：给 `chain[chain_len]` 补上界时我写成
+       `if (chain_len >= services_count) exit(...)`，并写了"每个服务最多入链一次"的注释。`settings-matrix`
+       立刻挂 6 条（`depends-on`/`depends-ms`/`waits-for`/`after` 各两种写法，全是**自依赖**）：参考版
+       正常输出 `p1 -> p1 -> p1.`，我这边打 `internal: dependency chain longer than the service set`。
+       读代码才看清真正的不变量——**根节点故意不标 `visited`**，否则回边到根就无法被识别成环，所以根
+       可以被推第二次，上界是 `services_count + 1`（数组也正好是这个尺寸）。上游这里是 `std::vector`，
+       无限增长，因此从来没有这个界。改回 `chain_len > services_count` 并把"为什么是 +1"写进注释。
+       这条记在这里的理由不是修好了，而是：**加防御代码同样需要证明，跑不出来就说明证明错了**。
+     - **ASan 下 `event-loop-tests` 一直在 abort，而且之前几轮的"ASan 干净"没看见它**：
+       `case_growth_overflow()` 用 `elem_size = 1` 调 `dvec_resize(&v2, SIZE_MAX / 2 + 1)`，
+       这个尺寸**通过了字节数检查、真的进了 `realloc`**（8 EiB），ASan 直接
+       `allocation-size-too-big` abort。之所以长期没暴露，是因为跑法是
+       `./basan/event-loop-tests 2>&1 | head`——管道的退出码把 abort 吃掉了。
+       修法不是给 ASan 加 `allocator_may_return_null=1`（那等于让测试去猜分配器），而是把用例换成
+       `elem_size = 8` / `SIZE_MAX / 8 + 1`：被验证的是**算术守卫**（`dinit_grow_capacity()` 在分配前就拒），
+       在任何分配器上都一样，注释里写清为什么不在单测里依赖"分配器会说 no"。
+     - **验证**：`b1` 25 项 → **24 过 0 失败 1 skip**（`qemu-pid1`，本机无 qemu）；`bnoref` **20 过 0 失败**；
+       `bstrict`/`banalyzer`/用户告警集 **0 error 0 warning**；`load-tests` 463、`proctests` 1217、
+       `cptests` 1224、`state-tests` 670、`envtests` 22、`event-loop-tests` 120、`timer-heap-tests` 37、
+       `oom-tests` 763 注入点（已知不一致 0）、`env-oom-tests` 375 检查；**上游 igr 30/30**；
+       ASan 下 `load-tests` 3,084 B/137、`proctests` 22,496 B/593、`cptests` 25,464 B/242、
+       `state-tests` 59,394 B/519（与既有测试侧泄漏基线逐字节相同，**无内存错误**），
+       `event-loop-tests` 现在**无泄漏也不再 abort**。
+     - **没做的事**：不关任何检查器、不加 `NOLINT`、不改告警设置；`load-service.c:1493`
+       （`find_dollar()` 的 `s[i]`）、`dinit-monitor.c:449`（`GenericTaint`）、`control.c:685`
+       （`EnumCastOutOfRange`）、`dinit.c:1090`（assignment in if）四处 tidy 结论仍未定，记在待办里；
+       第 3.4 节那条**孤儿（双 fork）子进程不回收**的功能缺口（`event-loop.c` 只有
+       `waitid(P_PID)`，上游是 `waitid(P_ALL)` 循环）本轮仍未动。
+
 ## 5. 已知未完成项
 
-- **musl 动态未验证**：本机所有 musl 结论都来自一个自带 `-static` 的 cross 构建；Chimera 的 musl 只支持
-  动态链接，而"musl 动态"的构建、测试、igr 到第 48 轮为止一条都没跑过。Chimera 上应直接原生 `cc`
-  构建、不带 `-static`（第 191 条）。
+- **musl 动态未验证（构建与 16～20 项测试已在 Chimera 上真跑，igr 未跑）**：本机所有 musl 结论都来自
+  一个自带 `-static` 的 cross 构建；Chimera 上则是原生 clang + 动态 musl，第 49 轮用户交回的日志显示
+  **0 error、275 个 `.o`、16 项测试全过**（修完门禁后应为 20 项）。仍缺的是 **igr 对拍**：`igr-runner`
+  需要上游 C++ 参考构建，Chimera 上没有。Chimera 上应直接原生 `cc` 构建、不带 `-static`（第 191 条）。
+- **`tests/qemu/cases/capabilities` 的参考树需要 `DINIT_REF_CAP`**：原来靠
+  `tests/qemu/cases/capabilities/ref_bindir` 记录一个绝对路径，那只在我这台机器上成立。现在缺失即 SKIP
+  并打印原因，但**这意味着别人跑 QEMU 套件时 capabilities 用例默认被跳过**，要显式给一个带 `libcap`
+  参考构建（第 192 条）。
+- **`.clang-tidy` 未经机器验证**：本机没有 clang-tidy，仓内的检查集合是按 Chimera 那份 771 KB 日志
+  反推并逐条写理由的，**没有在本地跑过一遍确认它能被解析、且结果与第 49 轮的去重统计一致**。第一次在
+  有 clang-tidy 的机器上跑时，应核对"命中数是否落回约 26 条"。
+- **clang-tidy 四处结论未定**：`src/service/load-service.c:1493`（`find_dollar()` 里的 `s[i]`，报
+  "after the end of the string literal"）、`src/tools/dinit-monitor.c:449`（`GenericTaint`）、
+  `src/control/control.c:685`（`EnumCastOutOfRange`）、`src/daemon/dinit.c:1090`（assignment in if）。
+  都是一条两条，未确认是否真问题，不要当成已排除。
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
   `c23` 分支需要在 gcc-13+/clang-16+ 上复核；代码层面已按 C23 书写，兼容层受 `DINIT_C23` 保护。
 - ~~capabilities 的成功路径未验证~~ **已在 QEMU 里验证**：VM 内 dinit 是 root（带 `CAP_SETPCAP`），

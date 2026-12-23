@@ -1383,7 +1383,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             for (size_t i = 0; i < handles.count; i++) {
                 handle_t hd = *(handle_t *)dvec_get(&handles, i);
                 CERR_CSTR(" ");
-                { char *__sn = get_service_name(dinit_conn, hd); if (__sn) { CERR(__sn); free(__sn); } }
+                { char *sn = get_service_name(dinit_conn, hd); if (sn) { CERR(sn); free(sn); } }
             }
             CERR_CSTR("\n");
 

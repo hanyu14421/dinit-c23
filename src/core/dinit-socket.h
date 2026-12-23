@@ -2,8 +2,8 @@
  * dinit socket helpers - C23 conversion.
  * Linux-only: accept4 / SOCK_NONBLOCK / SOCK_CLOEXEC are always available.
  */
-#ifndef _DINIT_SOCKET_H_INCLUDED
-#define _DINIT_SOCKET_H_INCLUDED
+#ifndef DINIT_SOCKET_H_INCLUDED
+#define DINIT_SOCKET_H_INCLUDED
 
 #include <sys/socket.h>
 #include <fcntl.h>

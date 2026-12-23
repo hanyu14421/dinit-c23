@@ -381,10 +381,14 @@ if get_option('tests')
   test('env-oom-tests', env_oom_exe, timeout : 120,
     env : ['LD_PRELOAD=' + failalloc_lib.full_path()])
 
-  # Console status lines, compared byte for byte against a reference build.
-  # Needs the daemon binaries, so it only runs when a reference is configured:
-  #   meson configure -Dreference_bindir=/path/to/upstream/src
+  # The reference build is optional: it enables the side-by-side comparisons. Tests that do
+  # not need it used to sit inside this `if` as well, so a build without -Dreference_bindir
+  # registered 16 tests where a configured build registers 25, and still reported "all passed"
+  # (seen on Chimera, which has no reference build at all). Only the comparisons are gated now.
   ref_bindir = get_option('reference_bindir')
+
+  # Console status lines, compared byte for byte against a reference build.
+  #   meson configure -Dreference_bindir=/path/to/upstream/src
   if ref_bindir != ''
     test('console-tests', find_program('bash'),
       args : [files('tests/console-tests.sh')],
@@ -395,8 +399,11 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe],
       timeout : 300)
 
-    # dinit-monitor: CLI text/exit status plus the notification command sequence for
-    # service and environment events. Same side-by-side comparison.
+  endif
+
+  # dinit-monitor: CLI text/exit status plus the notification command sequence for
+  # service and environment events. Same side-by-side comparison.
+  if ref_bindir != ''
     test('monitor-tests', find_program('bash'),
       args : [files('tests/monitor-tests.sh')],
       env : {
@@ -405,11 +412,13 @@ if get_option('tests')
       },
       depends : [dinit_exe, dinitctl_exe, dinit_monitor_exe],
       timeout : 300)
+  endif
 
-    # dinitctl enable/disable: the waits-for.d symlink plus the control-protocol dependency
-    # update of the running daemon, including "name@arg". Kept out of console-tests because it
-    # asserts behaviour (did the enabled service start?) rather than console text.
-    test('dinitctl-enable-tests', find_program('bash'),
+  # dinitctl enable/disable: the waits-for.d symlink plus the control-protocol dependency
+  # update of the running daemon, including "name@arg". Kept out of console-tests because it
+  # asserts behaviour (did the enabled service start?) rather than console text. The reference
+  # half (DINIT_REF) is optional here: the script skips it when the variable is empty.
+  test('dinitctl-enable-tests', find_program('bash'),
       args : [files('tests/dinitctl-enable-tests.sh')],
       env : {
         'DINIT_NEW' : meson.current_build_dir(),
@@ -462,8 +471,9 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe],
       timeout : 300)
 
-    # dinit-check: offline and --online differential cases. Needs a daemon per
-    # implementation, so it starts its own throwaway instances.
+  # dinit-check: offline and --online differential cases. Needs a daemon per
+  # implementation, so it starts its own throwaway instances.
+  if ref_bindir != ''
     test('check-tests', find_program('bash'),
       args : [files('tests/check-online-tests.sh')],
       env : {

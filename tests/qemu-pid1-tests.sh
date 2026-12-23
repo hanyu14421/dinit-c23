@@ -18,7 +18,11 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 NEW=${DINIT_NEW:-$HERE/../meson-musl}
-REF=${DINIT_REF:-/home/user/.doubao/agent_mode/workspace/ref/dinit-master/src}
+REF=${DINIT_REF:-}
+if [ -z "$REF" ] || [ ! -x "$REF/dinit" ]; then
+    echo "[SKIP] DINIT_REF is not set or has no dinit binary: this suite diffs against the reference" >&2
+    exit 77
+fi
 QEMU_DIR=${QEMU_DIR:-/home/user/dinit-qemu}
 mkdir -p "$HERE/.qemu-work"
 WORK=$(mktemp -d "$HERE/.qemu-work/run.XXXXXX")
@@ -105,10 +109,29 @@ run_case() {
     if [ -f "$case_dir/ref_bindir" ]; then
         case_ref=$(cat "$case_dir/ref_bindir")
     fi
-
-    if [ -f "$case_dir/cap-only" ] && ! ldd "$NEW/dinit" 2>/dev/null | grep -q libcap; then
-        echo "SKIP $name (needs a build with -Dcapabilities=enabled)"
+    # The per-case hint file records an absolute path on whichever machine the case was
+    # authored on. If it does not exist here, say which case is being skipped and why instead
+    # of running QEMU twice and diffing against nothing.
+    if [ ! -x "$case_ref/dinit" ]; then
+        echo "SKIP $name (reference build not available: $case_ref)"
         return
+    fi
+
+    if [ -f "$case_dir/cap-only" ]; then
+        if ! ldd "$NEW/dinit" 2>/dev/null | grep -q libcap; then
+            echo "SKIP $name (needs a build with -Dcapabilities=enabled)"
+            return
+        fi
+        # The comparison side needs a libcap-enabled reference too; that is normally a separate
+        # configure/make tree, so it is named by DINIT_REF_CAP rather than by a recorded
+        # absolute path (which only exists on the machine the case was authored on).
+        if [ -n "${DINIT_REF_CAP:-}" ]; then
+            case_ref=$DINIT_REF_CAP
+        fi
+        if ! ldd "$case_ref/dinit" 2>/dev/null | grep -q libcap; then
+            echo "SKIP $name (reference is not libcap-enabled: set DINIT_REF_CAP)"
+            return
+        fi
     fi
 
     if [ -f "$case_dir/glibc-only" ] && [ "$NEW_VARIANT" != dynamic ]; then

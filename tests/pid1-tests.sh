@@ -15,7 +15,11 @@
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-REF=${DINIT_REF:-/home/user/.doubao/agent_mode/workspace/ref/dinit-master/src}
+REF=${DINIT_REF:-}
+if [ -z "$REF" ] || [ ! -x "$REF/dinit" ]; then
+    echo "[SKIP] DINIT_REF is not set or has no dinit binary: this suite diffs against the reference" >&2
+    exit 77
+fi
 NEW=${DINIT_NEW:-$HERE/../meson-glibc}
 ROOT="$HERE/pid1-out"
 VERBOSE=${1:-}

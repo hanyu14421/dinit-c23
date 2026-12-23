@@ -595,11 +595,16 @@ static void case_growth_overflow(void)
     CHECK(v.count == 0 && v.capacity == 0, "a failed dvec_resize leaves the vector untouched");
     dvec_free(&v);
 
-    /* Same for a resize that is only slightly too large to double into. */
+    /* Same for a resize that is too large to double into. The element size is 8 on purpose:
+     * with 1 the count SIZE_MAX/2 + 1 passes the byte-count check and the request really does
+     * reach the allocator, and then the result is a property of the allocator rather than of
+     * this code -- ASan aborts on the 8 EiB request (allocation-size-too-big) instead of
+     * returning NULL, so the case would pass only on allocators that say no. What belongs in a
+     * unit test is the arithmetic guard, which refuses the request before any allocation. */
     dinit_vector_t v2;
-    dvec_init(&v2, 1);
+    dvec_init(&v2, 8);
     CHECK(dvec_resize(&v2, 4), "small dvec_resize succeeds");
-    CHECK(!dvec_resize(&v2, SIZE_MAX / 2 + 1), "dvec_resize past the doubleable range fails");
+    CHECK(!dvec_resize(&v2, SIZE_MAX / 8 + 1), "dvec_resize past the addressable range fails");
     CHECK(v2.count == 4, "the failed growth kept the previous count");
     dvec_free(&v2);
 }

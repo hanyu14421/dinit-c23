@@ -939,6 +939,18 @@ int main(int argc, char **argv)
                 break;
             }
             next_link->visited = true;
+            /* Bound, and why it is services_count + 1 rather than services_count:
+             * every service except the root of this traversal is marked visited before it is
+             * pushed, so each of those can appear once; the root is deliberately left unmarked
+             * so that a back-edge to it is recognised as a cycle (upstream does the same -- its
+             * chain is a std::vector that simply grows). The root can therefore be pushed one
+             * extra time, which is why both arrays are allocated services_count + 1. Without
+             * this trap the invariant lived only in the argument above, and a later edit that
+             * forgot to mark a pushed service would corrupt the heap instead of failing here. */
+            if (chain_len > services_count) {
+                fprintf(stderr, "internal: dependency chain longer than the service set\n");
+                exit(EXIT_FAILURE);
+            }
             chain_index[chain_len] = 0;
             chain[chain_len] = next_link;
             chain_len++;

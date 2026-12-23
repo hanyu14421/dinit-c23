@@ -15,7 +15,18 @@ set -u
 
 HERE=$(dirname "$0")
 ROOT="$HERE/monitor-out"
-REF=${DINIT_REF:-/home/user/.doubao/agent_mode/workspace/ref/dinit-master/src}
+REF=${DINIT_REF:-}
+# These cases exist only as a comparison against the reference build, so their absence is a
+# SKIP, not a pass. (The default used to be an absolute path on one machine, which turned
+# "no reference here" into a wall of failures that looked like the port was broken.)
+if [ -z "$REF" ]; then
+    echo "[SKIP] DINIT_REF is not set: this suite compares against the reference build" >&2
+    exit 77
+fi
+if [ ! -x "$REF/dinit" ]; then
+    echo "[SKIP] DINIT_REF=$REF has no dinit binary" >&2
+    exit 77
+fi
 NEW=${DINIT_NEW:-$HERE/../meson-glibc}
 VERBOSE=${1:-}
 

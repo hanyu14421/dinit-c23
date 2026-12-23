@@ -21,3 +21,4 @@ tests/stm/
 build-*/
 tests/lookup-out/
 tests/instant-exit-out/
+tests/orphan-out/

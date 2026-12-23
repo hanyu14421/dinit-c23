@@ -3112,6 +3112,56 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        第 3.4 节那条**孤儿（双 fork）子进程不回收**的功能缺口（`event-loop.c` 只有
        `waitid(P_PID)`，上游是 `waitid(P_ALL)` 循环）本轮仍未动。
 
+193. **孤儿（双 fork）子进程从不回收：dinit 自己是 subreaper，却只回收"登记过的"pid**。第 50 轮。
+     这是转译丢掉的一条语义，不是上游缺陷。上游两处配合才能成立，我们只有前一半：
+     - `src/daemon/dinit.c` **有** `prctl(PR_SET_CHILD_SUBREAPER, 1)`（第 747 行，移植时抄对了）。
+       它的作用写在注释里：服务双 fork 之后，孤儿子进程**re-parent 到 dinit**，而不是真 PID 1。
+       也就是说那个进程**成了 dinit 的孩子**，但它的父服务已经退出，永远不会有 child watcher 登记它。
+     - 回收侧却只对登记过的 pid 做 `waitid(P_PID, ce->pid, …)`（`src/core/event-loop.c`，SIGCHLD 分支）。
+       于是这个孤儿**永远不会被 wait**：它以僵尸状态挂到守护进程生命周期结束。每启动一次
+       "自己后台化"的服务就多一个僵尸，PID 消耗是线性增长，`dinitctl list` 里那些服务的 pid 也一直
+       指着一个僵尸。
+     - **上游怎么做的**：`dasynq/childproc.h` 的 `receive_signal()` 里是
+       `while (waitid(P_ALL, 0, &child_info, WNOHANG | WEXITED) == 0)`，拿到的 pid 去 waiter 表里查，
+       查不到（= 孤儿）就只回收、不派发。`P_ALL` 与 `PR_SET_CHILD_SUBREAPER` 是一对：前者不会返回
+       别人的孩子，后者保证"我们的"包括被交回来的孤儿。
+     - **修法**：`reap_exited_children()` 用 `waitid(P_ALL, 0, …, WEXITED | WNOHANG)` 循环到
+       `si_pid == 0` 或 `ECHILD`；每个 pid 在 `loop->children` 里线性查一次，查到就按老规则
+       （先摘表再回调）派发，查不到就 `continue`——**回收本身就是目的，没有回调可跑**。
+       原来的 per-pid 循环是**替换**而不是并存：两个循环会抢同一个状态，输的那个看到 `ECHILD`，
+       然后它的 watcher 条目会永远留在表里。
+     - **单元用例**（`tests/unit/event-loop-tests.c` 新增 `case_orphan_reap`，120 → **127 checks**）：
+       测试进程自己 `prctl(PR_SET_CHILD_SUBREAPER, 1)`，fork 中间子进程，中间再 fork 孙进程并把孙
+       进程 pid 通过管道交回来、自己立刻退出。断言两件事：① 中间子进程（有 watcher）仍被正常派发
+       一次、退出码正确；② 孙进程（无 watcher）在退出后 `waitid(P_PID, 孙, WEXITED|WNOHANG)`
+       返回 `-1/ECHILD`——**僵尸仍然是"我们的孩子"，会被返回**，所以 ECHILD 才是"被回收了"的证明，
+       而不是"还没退出"。
+     - **反向对照**（关键，否则这条测试只是自我安慰）：把同一棵树里的回收循环改回旧的 per-pid 写法，
+       单独编 `event-loop-tests`：**127 checks 1 failure**，失败行正是
+       `orphan_reap: the orphan (pid …) is still a child (r=0 si_pid=…)`。
+     - **端到端用例**（新增 `tests/orphan-reap-tests.sh`，注册进 `meson test`，不需要参考树）：
+       真 `dinit` + 真服务，服务命令是 `/bin/sh -c "( sleep 30 & )"`——字面意义的双 fork。
+       三个用例：① 睡眠进程**必须**出现在 `/proc/<dinit>/task/<dinit>/children` 里（否则说明
+       subreaper 没生效，这个用例就是空转，直接判失败而不是"通过"）；杀掉它后 `/proc/<pid>/stat`
+       必须整体消失（僵尸仍然存在，state 为 `Z`）；② 连续 start 10 次，dinit 的子进程里
+       **僵尸数必须为 0**（两次读数：杀之前、杀之后）；③ 回归位：有 watcher 的服务退出码不能被
+       `P_ALL` 循环吞掉，用 `exit 3` 服务断言状态文本为 `(terminated; exited - status 3)`。
+       对**改动前**的二进制跑同一脚本：`reap-one` 报 `left behind in state 'Z'`、
+       `reap-many` 报 **“10 zombie(s) left after the orphans exited out of 10 starts”**——
+       正好是"每次后台化启动漏一个"的定量证据；对改动后的二进制 3/3 通过。
+     - **顺便纠正一个我自己的误判**：`exit 0` 的服务 `dinitctl status` 打
+       `State: STOPPED (terminated)` 看起来像"退出状态丢了"，实测**改动前也一样**，且上游
+       `dinitctl.cc` 的 `stopped_reason_t::TERMINATED` 分支只在 `exit_si_status != 0` 时才追加
+       `"; exited - status N"`。是文案符合上游，我的用例期望写错了，改成 `exit 3` 来验状态真的送达。
+     - **验证**：`b1` 26 项 → **25 过 0 失败 1 skip**（`qemu-pid1`）；`bnoref`（无参考树）
+       **21 过 0 失败**；`bstrict`/`banalyzer`/用户告警集 0 error 0 warning；`load-tests` 463、
+       `proctests` 1217、`event-loop-tests` **127**；ASan 下 `event-loop-tests` 无泄漏无 abort，
+       `proctests`/`load-tests` 仍为既有测试侧泄漏（22,496 B/593、3,084 B/137）；上游 igr **30/30**。
+     - **仍未覆盖**：真 PID 1 身份下的同一行为（本机没有可用的 PID namespace/PID1 验证手段，
+       第 5 节那条仍在）；`reap_exited_children()` 里对"watcher 存在但 pid 已被别处 wait 掉"
+       （`proc-service.c` 有两处主动 `waitid(P_PID)` / `waitpid`）的情况，条目仍会残留——
+       与改动前行为一致，未在本轮处理。
+
 ## 5. 已知未完成项
 
 - **musl 动态未验证（构建与 16～20 项测试已在 Chimera 上真跑，igr 未跑）**：本机所有 musl 结论都来自
@@ -3125,6 +3175,8 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
 - **`.clang-tidy` 未经机器验证**：本机没有 clang-tidy，仓内的检查集合是按 Chimera 那份 771 KB 日志
   反推并逐条写理由的，**没有在本地跑过一遍确认它能被解析、且结果与第 49 轮的去重统计一致**。第一次在
   有 clang-tidy 的机器上跑时，应核对"命中数是否落回约 26 条"。
+- ~~孤儿（双 fork 子进程）不回收~~ **已修**：`reap_exited_children()` 改用 `waitid(P_ALL)` 循环，
+  单元用例 `case_orphan_reap` + 端到端 `tests/orphan-reap-tests.sh` 双向对照通过（第 193 条）。
 - **clang-tidy 四处结论未定**：`src/service/load-service.c:1493`（`find_dollar()` 里的 `s[i]`，报
   "after the end of the string literal"）、`src/tools/dinit-monitor.c:449`（`GenericTaint`）、
   `src/control/control.c:685`（`EnumCastOutOfRange`）、`src/daemon/dinit.c:1090`（assignment in if）。

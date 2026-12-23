@@ -28,7 +28,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -662,6 +664,127 @@ static void case_timerfd_degraded(void)
     dinit_event_loop_free(loop);
 }
 
+/* A service that double-forks leaves an orphan, and dinit is a subreaper
+ * (prctl(PR_SET_CHILD_SUBREAPER) in src/daemon/dinit.c), so that orphan becomes dinit's child
+ * without any watcher registered for it. A loop that reaps only the registered pids leaves it
+ * as a zombie for the life of the daemon -- one per start of every daemonising service.
+ *
+ * This case reproduces the shape exactly: we become a subreaper, fork a middle child, that child
+ * forks a grandchild and exits. The middle child is watched and must still be dispatched
+ * normally; the grandchild has no watcher and must still be reaped. The proof that it was reaped
+ * by us and not merely that it has not exited yet is waitid(P_PID, orphan, ...) returning ECHILD:
+ * a zombie would still be our child and would be returned.
+ */
+struct orphan_state {
+    dinit_event_loop_t *loop;
+    int middle_reaped;
+    int middle_exit;
+    pid_t orphan;
+};
+
+static void orphan_middle_cb(pid_t pid, const dinit_proc_status_t *ps, void *user)
+{
+    struct orphan_state *st = (struct orphan_state *)user;
+    (void)pid;
+    st->middle_reaped++;
+    st->middle_exit = ps->did_exit ? ps->exit_status : -1;
+    dinit_event_loop_exit(st->loop);
+}
+
+static void orphan_timer_cb(void *user)
+{
+    dinit_event_loop_exit((dinit_event_loop_t *)user);
+}
+
+static void case_orphan_reap(void)
+{
+    int old_subreaper = 0;
+    if (prctl(PR_GET_CHILD_SUBREAPER, &old_subreaper, 0, 0, 0) != 0) {
+        printf("SKIP orphan_reap: PR_GET_CHILD_SUBREAPER: %s\n", strerror(errno));
+        return;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        printf("SKIP orphan_reap: PR_SET_CHILD_SUBREAPER: %s\n", strerror(errno));
+        return;
+    }
+
+    int p[2];
+    CHECK(pipe(p) == 0, "orphan_reap: pipe: %s", strerror(errno));
+
+    pid_t middle = fork();
+    if (middle == 0) {
+        /* middle child: fork the grandchild, hand its pid to the test, then exit at once so the
+         * grandchild is orphaned while we are still running. */
+        close(p[0]);
+        pid_t grand = fork();
+        if (grand == 0) {
+            /* grandchild: report itself, then outlive the middle child by a little. */
+            pid_t me = getpid();
+            ssize_t wr = write(p[1], &me, sizeof(me));
+            close(p[1]);
+            (void)wr;
+            usleep(60000);
+            _exit(3);
+        }
+        close(p[1]);
+        _exit(0);
+    }
+    CHECK(middle > 0, "orphan_reap: fork: %s", strerror(errno));
+    close(p[1]);
+
+    struct orphan_state st = {0};
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    st.loop = loop;
+
+    pid_t grand = 0;
+    ssize_t rd = read(p[0], &grand, sizeof(grand));
+    close(p[0]);
+    CHECK(rd == (ssize_t)sizeof(grand) && grand > 0,
+            "orphan_reap: grandchild did not report its pid (read %zd)", rd);
+    st.orphan = grand;
+
+    dinit_child_watcher_t w = dinit_event_loop_add_child(loop, middle, orphan_middle_cb, &st);
+    CHECK(w != DINIT_WATCHER_INVALID, "orphan_reap: add_child failed");
+
+    /* Round 1: the middle child's own exit must still be dispatched. */
+    dinit_timeval_t now;
+    dinit_event_loop_get_time(loop, &now);
+    dinit_timeval_t dl = now;
+    dl.sec += 5;
+    dinit_event_loop_add_timer(loop, &dl, orphan_timer_cb, loop);
+
+    watchdog(10);
+    dinit_event_loop_run(loop);
+    watchdog_off();
+    CHECK(st.middle_reaped == 1, "orphan_reap: middle child dispatched %d times, expected 1",
+            st.middle_reaped);
+    CHECK(st.middle_exit == 0, "orphan_reap: middle child exit status %d, expected 0",
+            st.middle_exit);
+
+    /* Round 2: the grandchild exits during this round; its SIGCHLD must reap it even though no
+     * watcher exists for it. The round ends on the timer, not on a callback. */
+    dinit_event_loop_get_time(loop, &now);
+    dinit_timeval_t dl2 = now;
+    dl2.nsec += 250000000;
+    if (dl2.nsec >= 1000000000) { dl2.sec += dl2.nsec / 1000000000; dl2.nsec %= 1000000000; }
+    dinit_event_loop_add_timer(loop, &dl2, orphan_timer_cb, loop);
+
+    watchdog(10);
+    dinit_event_loop_run(loop);
+    watchdog_off();
+
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    int r = waitid(P_PID, (id_t)st.orphan, &info, WEXITED | WNOHANG);
+    CHECK(r == -1 && errno == ECHILD,
+            "orphan_reap: the orphan (pid %d) is still a child (r=%d si_pid=%d, errno=%s): "
+            "it was left unreaped as a zombie", (int)st.orphan, r, (int)info.si_pid,
+            strerror(errno));
+
+    dinit_event_loop_free(loop);
+    if (!old_subreaper) prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
+}
+
 int main(void)
 {
     struct sigaction sa = {0};
@@ -680,6 +803,7 @@ int main(void)
     case_log_null_tail();
     case_timerfd_degraded();
     case_id_counter_wrap();
+    case_orphan_reap();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

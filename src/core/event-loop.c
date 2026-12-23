@@ -451,6 +451,59 @@ static void signal_dispatch(dinit_event_loop_t *loop, int signo)
     }
 }
 
+/* Reap every child that has exited, not only the registered ones.
+ *
+ * dinit marks itself a subreaper (prctl(PR_SET_CHILD_SUBREAPER) in src/daemon/dinit.c), so a
+ * service that double-forks hands its orphaned grandchild to us: that process becomes our
+ * child, but no child watcher was ever registered for it. Reaping only the registered pids left
+ * such an orphan as a zombie for the whole life of the daemon -- one per start of every
+ * daemonising service, which is how pid exhaustion happens on a long-lived init. Upstream's
+ * loop does waitid(P_ALL, ...) for exactly this reason (dasynq childproc.h).
+ *
+ * waitid(P_ALL) returns the registered pids as well, so this replaces the per-pid loop instead
+ * of running alongside it: two loops would compete for the same status, and the loser would see
+ * ECHILD and leave its watcher entry behind.
+ */
+static void reap_exited_children(dinit_event_loop_t *loop)
+{
+    for (;;) {
+        siginfo_t info;
+        memset(&info, 0, sizeof(info));
+        if (waitid(P_ALL, (id_t)0, &info, WEXITED | WNOHANG) != 0) {
+            if (errno == EINTR) continue;
+            /* ECHILD: no children left. This is the normal way the loop ends. */
+            break;
+        }
+        if (info.si_pid == 0) break;    /* children exist, but none has exited */
+
+        dinit_proc_status_t ps = {0};
+        if (info.si_code == CLD_EXITED) {
+            ps.did_exit = true;
+            ps.exit_status = info.si_status;
+        }
+        else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
+            ps.did_term = true;
+            ps.term_signal = info.si_status;
+            if (info.si_code == CLD_DUMPED) ps.did_fail = true;
+        }
+
+        size_t i = 0;
+        while (i < loop->child_count && loop->children[i].pid != info.si_pid) ++i;
+        if (i == loop->child_count) {
+            /* Nobody is waiting for this one -- an orphan that reparented to us. Reaping it is
+             * the whole point of the call; there is no callback to run. */
+            continue;
+        }
+
+        dinit_child_cb_t cb = loop->children[i].cb;
+        pid_t pid = loop->children[i].pid;
+        void *cu = loop->children[i].user;
+        /* remove before calling: the callback may add or remove watchers */
+        loop->children[i] = loop->children[--loop->child_count];
+        if (cb) cb(pid, &ps, cu);
+    }
+}
+
 static dinit_rearm_t signalfd_callback(int fd, unsigned revents, void *user)
 {
     (void)fd;
@@ -471,32 +524,7 @@ static dinit_rearm_t signalfd_callback(int fd, unsigned revents, void *user)
         int signo = (int)fdsi.ssi_signo;
         signal_dispatch(loop, signo);
         if (signo == SIGCHLD) {
-            /* drain child statuses for watched pids */
-            for (size_t i = 0; i < loop->child_count; ) {
-                struct child_entry *ce = &loop->children[i];
-                siginfo_t info;
-                memset(&info, 0, sizeof(info));
-                int r = waitid(P_PID, (id_t)ce->pid, &info, WEXITED | WNOHANG);
-                if (r == 0 && info.si_pid != 0) {
-                    dinit_proc_status_t ps = {0};
-                    if (info.si_code == CLD_EXITED) {
-                        ps.did_exit = true;
-                        ps.exit_status = info.si_status;
-                    } else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
-                        ps.did_term = true;
-                        ps.term_signal = info.si_status;
-                        if (info.si_code == CLD_DUMPED) ps.did_fail = true;
-                    }
-                    dinit_child_cb_t cb = ce->cb;
-                    pid_t pid = ce->pid;
-                    void *cu = ce->user;
-                    /* remove before callback in case callback re-adds */
-                    loop->children[i] = loop->children[--loop->child_count];
-                    if (cb) cb(pid, &ps, cu);
-                } else {
-                    ++i;
-                }
-            }
+            reap_exited_children(loop);
         }
     }
     return DINIT_REARM_REARM;

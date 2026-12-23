@@ -471,6 +471,18 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe],
       timeout : 300)
 
+  # Orphans of a double-forking service: dinit is a subreaper, so the grandchild reparents to it
+  # with no watcher registered; the reap loop must take it anyway, or it stays a zombie for the
+  # life of the daemon. Drives the real daemon and reads /proc to tell "reaped" from "not looked
+  # at"; skips when /proc/<pid>/task/<pid>/children is unavailable.
+  test('orphan-reap-tests', find_program('bash'),
+    args : [files('tests/orphan-reap-tests.sh')],
+    env : {
+      'DINIT_NEW' : meson.current_build_dir(),
+    },
+    depends : [dinit_exe, dinitctl_exe],
+    timeout : 300)
+
   # dinit-check: offline and --online differential cases. Needs a daemon per
   # implementation, so it starts its own throwaway instances.
   if ref_bindir != ''

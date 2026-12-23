@@ -3284,6 +3284,18 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        这比读上游源码推断强一层：源码只能证明"上游会 throw"，发行版二进制能证明"上游实际打出来的字"。
        顺带用同一套基准反证了另外三处改动是对的（`securebits` 首错即停、`capabilities` 空串自挡、
        描述级/设置级两个通道的分界）。真机全量：25 过 0 败 1 skip。
+       **两个边界的补充证据（评审提出，已实证）**：
+       ① *状态污染*：`load_service_exc_msg` 是文件级静态变量，评审担心"连续检查多个服务时前一个
+       的异常消息污染下一个"。实际不会：`load_service_take_exc_msg()` 是**转移语义**，取走即置 NULL，
+       且 `report_service_load_exc()` 对同一次加载只记首条。真机四组验证（`a` 单独 / `b` 单独 /
+       `a b`（一个失败一个成功）/ `a c`、`c d`（两个都失败））全部各自正确，无一串味。
+       `dinit-check` 入口不调 `load_reset_report_state()` 也是对的——reset 是给 `dinitctl`
+       的复用场景准备的（同一进程反复加载），check/daemon 靠 take 就够了；多调一次 reset
+       反而会把 `load_description_errors` 这个全局计数清零。
+       ② *OOM 边界*：`strdup()` 失败时 `load_service_exc_msg` 保持 NULL，`dinit-check` 退化成
+       `error loading service description`，丢失原始原因。**这是可接受的退化**：OOM 下本来也构造
+       不出消息；而且上游 C++ 在同样情况下是 `throw` → `std::bad_alloc` → 直接终止进程，
+       我们的行为比上游温和（不崩，只是诊断降级），且不残留状态。
 
 ## 5. 已知未完成项
 

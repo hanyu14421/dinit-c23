@@ -116,6 +116,7 @@ void load_reset_report_state(void)
     load_error_was_dep = false;
 }
 
+DINIT_PRINTF_FMT(3, 4)
 static void report_parse_error(file_pos_ref_t input_pos, const char *service_name,
         const char *fmt, ...)
 {
@@ -164,6 +165,7 @@ static void report_oom_in_description(file_pos_ref_t position, const char *servi
  * severity as report_parse_error, but the position is left empty so reporters print
  * `Service '<name>': <msg>` -- the shape upstream uses for description-level errors such
  * as an unreadable environment file or an unreadable dependency directory. */
+DINIT_PRINTF_FMT(2, 3)
 static void report_service_error(const char *service_name, const char *fmt, ...)
 {
     if (service_name == nullptr) {

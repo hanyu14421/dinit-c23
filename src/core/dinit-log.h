@@ -70,7 +70,7 @@ void log_console_mark_disarmed(void);
 void log_flush_all(void);
 
 /* Log a printf-style formatted message (for transitional/warning use only). */
-void log_fmt_unknown(loglevel_t lvl, const char *fmt, ...);
+void log_fmt_unknown(loglevel_t lvl, const char *fmt, ...) DINIT_PRINTF_FMT(2, 3);
 
 /* Core log function (renamed from 'log' to avoid collision with math.h). */
 void dinit_log(loglevel_t lvl, const char *msg);

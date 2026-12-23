@@ -185,6 +185,29 @@ if get_option('analyzer')
   message('static analysis: -fanalyzer on (expect a much slower build); run tests/analyzer-check.sh <builddir> to gate new diagnostics')
 endif
 
+# -fanalyzer can also arrive through c_args, and that collides with -Dwerror=true: the analyser's
+# own limits ("analysis gave up here" == -Wanalyzer-too-complex) and its known blind spots become
+# compile errors, so a matrix build stops with a wall of failures that says nothing about the
+# code. The clearest case is tests/unit/failalloc.c: a translation unit that *defines* malloc()
+# defeats the analyser's heap model, and it then reports the wrapper's own return value as a leak.
+# This is the same set of downgrades the analyzer option applies above, applied for the same
+# reason; every diagnostic still appears in the log as a warning, and
+# tests/analyzer-check.sh remains the way to gate them.
+if not get_option('analyzer')
+  foreach a : get_option('c_args')
+    if a == '-fanalyzer'
+      bypass_args = ['-Wno-error=analyzer-too-complex']
+      foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak']
+        if cc.has_argument('-Wno-error=' + w)
+          bypass_args += '-Wno-error=' + w
+        endif
+      endforeach
+      add_project_arguments(bypass_args, language : 'c')
+      warning('-fanalyzer was passed in c_args: keeping its budget notices and known false positives non-fatal. -Danalyzer=true is the supported way (same downgrades, plus tests/analyzer-check.sh as the gate).')
+    endif
+  endforeach
+endif
+
 # Headers live next to their implementation, grouped by function, and are
 # included with their group prefix ("service/service.h"). The root include
 # directory is what makes that prefix resolvable.

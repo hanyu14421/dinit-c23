@@ -208,3 +208,10 @@
 | `parse_rlimit()` 软/硬 | 超过 `rlim_t` 能表示的最大值（`rlimit_max_value()`；`-` 仍代表 `RLIM_INFINITY`） | 同上 | 无分配 | 该 rlimit 项不写入 | `case_rlimit_type_max` |
 | `parse_snum_param()` 负值 | 量级超过 `LLONG_MAX+1` | 同上 | 无分配 | 返回 0 且已报错（调用方以错误状态为准） | `case_snum_minimum` |
 | `dinit_timeval_from_timespec()` | 无失败路径（纯转换） | — | — | 秒按 int64 直传，纳秒按 int32 窄化且 `timespec` 保证不越界 | `timer-heap-tests`（含反向对照） |
+
+### 本轮新增的两条边界（第 44 轮）
+
+| 操作 | 失败条件 | 传播 | 资源 | 失败后状态 | 覆盖 |
+|---|---|---|---|---|---|
+| 变参格式包装（`report_parse_error()` / `report_service_error()` / `log_fmt_unknown()` / 测试侧 `problem()` / `write_service()`） | 格式串与实参类型不匹配 | 编译期（`-Wformat=2` + `DINIT_PRINTF_FMT`；无属性时这类调用**完全不被检查**） | 无 | 不进入运行期 | 独立探针：有属性报 `-Wformat=`，无属性静默 |
+| `getrlimit()`/`setrlimit()` 的资源 id | — | 不走失败路径；`rlimit_arg()` 只做 `int → __rlimit_resource_t` 的定点转换（glibc），非 glibc 恒等 | 无 | 记录里的 `resource_id` 仍是 `int`，设置加载代码不感知 libc 枚举 | `case_rlimit_bounds`、`case_rlimit_type_max` |

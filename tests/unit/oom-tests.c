@@ -101,6 +101,7 @@ static void trace(const char *what)
     if (verbose) fprintf(stderr, "  step: %s\n", what);
 }
 
+DINIT_PRINTF_FMT(1, 2)
 static void problem(const char *fmt, ...)
 {
     va_list ap;
@@ -118,6 +119,7 @@ static void problem(const char *fmt, ...)
 
 static char svc_dir[512];
 
+DINIT_PRINTF_FMT(2, 3)
 static void write_service(const char *name, const char *fmt, ...)
 {
     char path[1024];

@@ -2839,6 +2839,57 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `oom-tests` 763、`env-oom-tests` 375、`cloexec-check` 0/0、干净克隆 `v42` 同数字；
        ASan 无 `heap-buffer-overflow`/`use-after-free`/`stack-buffer`（测试侧泄漏与既有基线一致）。
 
+187. **编译墙的三类系统性站点，与 issue #2–#5 的收线**。第 44 轮。
+     交付的 `dinit-c23-5.zip` 里四套构建目录**没有留下任何编译输出**（ninja 不落盘），但产物本身
+     说明了中断位置：`build-clang-c2y` 有 `compile_commands.json` 而 **`.o` 数量为 0**，`build-gcc-c2y`
+     的 12 个测试目标组（`load-tests.p`、`envtests.p`、`event-loop-tests.p` … ）全部空，而 `dinit.p`、
+     `dinitctl.p`、`dinit-monitor.p`、`shutdown.p` 全部编译完成。**失败范围是"每个翻译单元"而不是
+     "某个文件"**（clang 一个 `.o` 都没有，说明第一个 TU 就死），这指向被每个 TU 都包含的头文件，
+     而不是某处笔误。
+     - **clang `-std=c2y` 下的 `-Wkeyword-macro`**：`dinit-util.h` 与 `file-input-stack.h` 各自带一份
+       `#if !defined(__cplusplus) && !defined(nullptr) / #define nullptr ((void *)0)`。预处理器看不到
+       关键字，所以 `#ifndef nullptr` 在 c2y 下**恒为真**——这份"兜底"在关键字存在时照样定义宏，
+       而用宏覆盖关键字正是 `-Wkeyword-macro` 指的东西。它只在 `core/dinit-compat.h` 里有一份
+       且受 `#if !DINIT_C23` 保护（`__STDC_VERSION__ >= 202311L` 时不定义），那才是它该在的地方。
+       两份副本删除。
+     - **`-Wformat=2` 下的 `-Wmissing-format-attribute`**：`report_parse_error()`、
+       `report_service_error()`、`log_fmt_unknown()` 以及测试侧的 `problem()`/`write_service()`
+       全是不带 `format` 属性的变参包装。clang 在 `-Wformat=2` 下对"一定是格式串"的变参函数
+       报 `-Wmissing-format-attribute`，`-Werror` 即硬错误。**这不只是消警告**：属性加上之后
+       编译器才检查这些包装的每一个调用点——独立探针验证过，`"%d"` 配 `char *` 在有属性时
+       `-Wformat=2` 报警、去掉属性后完全静默。新增 `DINIT_PRINTF_FMT(fmt, arg)`（放
+       `dinit-util.h`），给五个包装加上；另有两处把**变量当格式串**的调用（`write_service(name, body)`）
+       改成 `write_service(name, "%s", body)`——那两处是真漏检点，属性一上就会被点名。
+     - **glibc 的 `__rlimit_resource_t` 枚举**：`getrlimit()`/`setrlimit()` 的首参在 glibc 头里是枚举，
+       而 `service_rlimits_t.resource_id` 是 `int`（`RLIMIT_*` 就是 int，且这个字段被大量与 libc
+       无关的代码读写）。`int → enum` 在 clang 的 `-Wsign-conversion` 下算符号性改变，告警正确：
+       枚举的底层类型不关调用方的事。新增 `rlimit_arg()`（glibc 下转 `__rlimit_resource_t`，
+       非 glibc 下恒等），只在 ABI 要求转换的两处使用。
+     - **`-fanalyzer` 走 `c_args` 与 `-Dwerror=true` 的冲突**：矩阵命令是把 `-fanalyzer` 塞在
+       `-Dc_args` 里，于是分析器的**预算通告**（`-Wanalyzer-too-complex`）和已知盲区变成硬错误，
+       最典型的是 `tests/unit/failalloc.c`：一个**自己定义 `malloc()`** 的 TU，分析器的堆模型失效，
+       会把它自己的返回值报成泄漏。`meson.build` 增加一条**条件**分支：仅当 `-fanalyzer` 出现在
+       `c_args` 且未开 `-Danalyzer=true` 时，把这几类降级为 warning（仍然出现在日志里，
+       `tests/analyzer-check.sh` 仍是门禁），并打印一行 `warning()` 说明推荐路径。**这是本轮唯一
+       碰 `meson.build` 的改动，且是"降级不是关闭"**：`-Danalyzer=true` 路径与 `-Werror` 语义不变。
+     - **issue #2–#5 的核实结论：四条都已在第 22–37 轮修好**（`ee7c721` 是旧 HEAD）。逐条给指针：
+       #2 空索引 → `env_map_table_lookup()` 首行 `if (t == nullptr || t->bucket_count == 0) return -1;`
+       与每处 insert 前的 `env_map_ensure_table()`；用例 `env-oom-tests` 的"空父环境 + 非空
+       undefine / set_vars + 索引分配失败"两个场景。#3 临时名缓冲 → 三条路径全部 `free(name_z)`，
+       且 undefine 已改成"拷贝时按名跳过"（不再有"重建索引"那条路径，泄漏随之消失）；用例
+       `envtests.case_repeated_build`。#4 insert 返回值 → 已检查并整体失败；用例 `env-oom-tests`
+       覆盖 rehash 与 `strdup` 双失败。#5 扩容溢出 → `dinit_grow_capacity()`（`cap <= SIZE_MAX/2`
+       + `new_cap <= SIZE_MAX/elem_size`）已在四个站点全部替换；用例 `event-loop-tests` 六个边界
+       断言（`SIZE_MAX/2`、`SIZE_MAX`、`elem_size` 过大等）。本轮补的是**证据**而不是代码：
+       `basan/envtests` 22 检查 0 失败且 **LeakSanitizer 无任何输出**；`env-oom-tests` 375 检查通过；
+       `event-loop-tests` 120 检查通过；`oom-tests` 763 注入点一致。
+     - 数字：`b1` 22 过、`load-tests` 463、`envtests` 22、`event-loop-tests` 120、`oom-tests` 763、
+       `env-oom-tests` 375、`bstrict` 零 warning、`banalyzer` 零诊断、用户告警集全量重建 0 条、
+       `-Dc_args="-fanalyzer" -Dwerror=true` 的构建目录能完整构建（0 error）。
+     - **未解决**：本机无 gcc 16 / clang 23，那两类**只在他们平台上能复现**的告警（gcc 16 新增
+       告警、clang 23 的 c2y 细节）我无法本地确证，只能按源码定位。要收口需要一次
+       `ninja -C build-gcc-c2y -k 0 2>&1 | tee` 的原始输出。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

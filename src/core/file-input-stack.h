@@ -13,9 +13,7 @@
 
 #include "core/dinit-iostream.h"
 
-#if !defined(__cplusplus) && !defined(nullptr)
-#define nullptr ((void *)0)
-#endif
+/* `nullptr` is supplied by core/dinit-compat.h (force-included); see the note there. */
 
 typedef struct file_input_frame {
     char *file_name;        /* heap allocated */

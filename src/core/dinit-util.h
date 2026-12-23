@@ -14,9 +14,26 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Compatibility: GCC versions before 13 do not provide the C23 nullptr keyword. */
-#if !defined(__cplusplus) && !defined(nullptr)
-#define nullptr ((void *)0)
+/* `nullptr` comes from src/core/dinit-compat.h, which is force-included into every translation
+ * unit and maps it only when the language does not provide the keyword. This header used to
+ * carry a second copy of that mapping (and file-input-stack.h a third), which is what made
+ * clang's -Wkeyword-macro fire under -std=c2y: a copy guarded by `#ifndef nullptr` is defined
+ * even where the keyword exists, and defining it replaces the keyword rather than standing in
+ * for it. One definition, in the header whose job that is.
+ */
+
+/* printf-style argument checking for the port's own formatting wrappers.
+ *
+ * The wrappers (report_parse_error, report_service_error, log_fmt_unknown and the test helpers)
+ * all take a format string plus variadic arguments, and without this attribute the compiler
+ * cannot check a single call: a wrong conversion specifier or a mismatched argument type is
+ * invisible until it prints garbage or crashes. clang states it as
+ * -Wmissing-format-attribute when -Wformat=2 is on; GCC accepts the attribute silently. */
+#if defined(__GNUC__) || defined(__clang__)
+#define DINIT_PRINTF_FMT(fmt_index, arg_index) \
+    __attribute__((format(printf, fmt_index, arg_index)))
+#else
+#define DINIT_PRINTF_FMT(fmt_index, arg_index)
 #endif
 #include <stddef.h>
 #include <stdint.h>

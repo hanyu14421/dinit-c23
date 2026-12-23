@@ -52,6 +52,28 @@
 #include <core/dinit-log.h>
 #include <service/proc-service.h>
 
+/* The resource-id argument of getrlimit()/setrlimit().
+ *
+ * glibc declares that parameter as an enum (`__rlimit_resource_t`), while the port stores the id
+ * as an int -- the RLIMIT_* constants are int, and the same field is compared and copied by code
+ * that has no business knowing about a libc-specific enum. Converting int to that enum is a
+ * change of signedness as far as clang's -Wsign-conversion is concerned, and it is right: the
+ * enum's underlying type is not the caller's business. The conversion at this boundary is exact
+ * because the values are the very constants the enum was built from; naming it here keeps the
+ * cast at the two places where the ABI demands it instead of scattering casts through the
+ * settings code. */
+#if defined(__GLIBC__)
+static inline __rlimit_resource_t rlimit_arg(int resource_id)
+{
+    return (__rlimit_resource_t)resource_id;
+}
+#else
+static inline int rlimit_arg(int resource_id)
+{
+    return resource_id;
+}
+#endif
+
 #if SUPPORT_CAPABILITIES
 #include <sys/capability.h>
 #include <sys/prctl.h>
@@ -1985,11 +2007,11 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         const service_rlimits_t *limit = &rlimits[i];
         struct rlimit setlimits;
         if (!limit->hard_set || !limit->soft_set) {
-            if (getrlimit(limit->resource_id, &setlimits) != 0) goto failure_out;
+            if (getrlimit(rlimit_arg(limit->resource_id), &setlimits) != 0) goto failure_out;
         }
         if (limit->hard_set) setlimits.rlim_max = limit->limits.rlim_max;
         if (limit->soft_set) setlimits.rlim_cur = limit->limits.rlim_cur;
-        if (setrlimit(limit->resource_id, &setlimits) != 0) goto failure_out;
+        if (setrlimit(rlimit_arg(limit->resource_id), &setlimits) != 0) goto failure_out;
     }
 
     if (nice_is_set) {

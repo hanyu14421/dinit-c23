@@ -79,6 +79,7 @@ static void check_str(const char *what, const char *expected, const char *actual
 
 static char svc_dir[512];
 
+DINIT_PRINTF_FMT(2, 3)
 static void write_service(const char *name, const char *fmt, ...)
 {
     char path[1024];
@@ -1285,7 +1286,7 @@ static void case_dep_depth(void)
         char body[128];
         snprintf(name, sizeof(name), "dd%d", i);
         snprintf(body, sizeof(body), "type = internal\ndepends-on = dd%d\n", i - 1);
-        write_service(name, body);
+        write_service(name, "%s", body);
     }
 
     service_record_t *r0 = load("dd0");
@@ -1317,7 +1318,7 @@ static void case_dep_depth(void)
         char body[128];
         snprintf(name, sizeof(name), "deep%d", i);
         snprintf(body, sizeof(body), "type = internal\ndepends-on = deep%d\n", i - 1);
-        write_service(name, body);
+        write_service(name, "%s", body);
     }
 
     char deepest[32];

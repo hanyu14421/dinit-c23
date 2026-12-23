@@ -108,6 +108,12 @@ static void *report_hook_ctx;
  * report_parse_error()/report_service_error(). */
 static char *load_service_exc_msg;
 
+/* Whether a service-level load failure happened, independent of whether its message could
+ * be stored. Upstream throws service_load_exc, so the failure exists even if building the
+ * exception's string throws bad_alloc; a caller still has to know that the description did
+ * not load rather than that it failed to be found. */
+static bool load_service_exc_seen;
+
 void load_set_report_hook(load_report_fn fn, void *ctx)
 {
     report_hook = fn;
@@ -121,6 +127,7 @@ void load_reset_report_state(void)
     load_first_error = nullptr;
     free(load_service_exc_msg);
     load_service_exc_msg = nullptr;
+    load_service_exc_seen = false;
     load_error_was_dep = false;
 }
 
@@ -216,6 +223,7 @@ static void report_service_load_exc(const char *service_name, const char *fmt, .
         service_name = current_service_name;
     }
     load_description_errors++;
+    load_service_exc_seen = true;
     load_error_was_dep = false;
 
     char msg[512];
@@ -236,6 +244,15 @@ char *load_service_take_exc_msg(void)
     char *r = load_service_exc_msg;
     load_service_exc_msg = nullptr;
     return r;
+}
+
+/* Whether the description just loaded failed at the service level (upstream
+ * service_load_exc). Remains true after load_service_take_exc_msg(), so a caller can tell
+ * "the message was lost" apart from "no service-level failure happened". Cleared by
+ * load_reset_report_state(). */
+bool load_service_exc_was_seen(void)
+{
+    return load_service_exc_seen;
 }
 
 /* Take (and clear) the first error message recorded for the description just loaded. */
@@ -4216,9 +4233,14 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     char *argval = nullptr;
 
     /* Each load is a self-contained attempt: a message left over from a previous (failed)
-     * load must not be reported as this service's error. */
+     * load must not be reported as this service's error. The service-level failure state
+     * is reset too, so that a caller cannot attribute an earlier '@include' failure to
+     * this service. */
     free(load_first_error);
     load_first_error = nullptr;
+    free(load_service_exc_msg);
+    load_service_exc_msg = nullptr;
+    load_service_exc_seen = false;
     load_error_was_dep = false;
 
     /* A service name given as "name@arg" carries a service argument (used for '$1' in the
@@ -4391,6 +4413,17 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     file_input_stack_destroy(&input_stack);
 
     if (load_description_errors != errs_before) {
+        if (load_service_exc_seen) {
+            /* A service-level failure (upstream service_load_exc, e.g. an '@include' that
+             * cannot be opened). The message is kept in load_service_exc_msg and reported by
+             * the caller, as "<svc>: error loading: <msg>" by the daemon or
+             * "Unable to load service '<svc>': <msg>" by dinit-check. Printing a generic
+             * line here as well made the daemon emit both lines where upstream emits one. */
+            daemon_settings_free(&settings);
+            free(argval);
+            return nullptr;
+        }
+
         /* A malformed service description must not be loaded (upstream throws out of
          * the loader); otherwise a mistyped substitution would silently become a
          * literal argument. Report the error the way upstream does:
@@ -5178,10 +5211,12 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
             res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta, nullptr);
     file_input_stack_destroy(&stack2);
 
-    if (load_service_exc_msg != nullptr) {
+    if (load_service_exc_seen) {
         /* The description could not be read as a whole (an '@include' that failed to open).
          * Upstream throws out of the parse at that point, so no record exists at all; do not
-         * export the half-parsed settings as if they described a service. */
+         * export the half-parsed settings as if they described a service. Testing the flag
+         * rather than the message also keeps an out-of-memory description from being
+         * exported as a successfully loaded (but empty) service. */
         daemon_settings_free(&settings);
         if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
         free(argval);

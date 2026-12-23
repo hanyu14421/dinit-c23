@@ -435,8 +435,15 @@ typedef struct check_service_info {
 #define CHECK_LOAD_EXC 4
 
 /* Ownership of the returned string transfers to the caller, who must free() it.
- * Returns NULL when the last load did not fail at the service level. */
+ * Returns NULL when the last load did not fail at the service level, or when it did but
+ * the message could not be stored (out of memory). */
 char *load_service_take_exc_msg(void);
+
+/* Whether the last load failed at the service level, whether or not the message could be
+ * stored. Use this (not the returned message) to decide that the description did not load;
+ * an out-of-memory failure has no message but is still a load failure. Cleared by
+ * load_reset_report_state() and by the start of each load. */
+bool load_service_exc_was_seen(void);
 
 /* Parse a service description for checking purposes. Problems inside the description are
  * delivered to the report hook; a non-OK return value means the description as a whole could

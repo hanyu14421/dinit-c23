@@ -122,6 +122,61 @@ static void log_console_unwatch(void)
     }
 }
 
+/* Main (log file) stream: same asynchronous treatment as the console. Upstream registers
+ * the log-file descriptor with the event loop (dinit-log.cc:
+ * log_stream[DLOG_MAIN].add_watch(event_loop, fd, dasynq::OUT_EVENTS)), so a blocking write
+ * there would diverge -- an unwritable log device (full disk, slow mount) would stall the
+ * daemon instead of leaving the line buffered until the descriptor becomes writable. */
+static dinit_fd_watcher_t log_main_watcher = DINIT_WATCHER_INVALID;
+static int log_main_dupfd = -1;
+
+static dinit_rearm_t log_main_watch_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd; (void)revents; (void)user;
+    if (log_main_drain()) {
+        dinit_event_loop_remove_fd(dinit_event_loop, log_main_watcher);
+        log_main_watcher = DINIT_WATCHER_INVALID;
+        close(log_main_dupfd);
+        log_main_dupfd = -1;
+        log_main_mark_disarmed();
+        return DINIT_REARM_NONE;
+    }
+    return DINIT_REARM_REARM;
+}
+
+static void log_main_watch(int fd)
+{
+    if (dinit_event_loop == nullptr) return;
+
+    if (log_main_dupfd < 0) {
+        log_main_dupfd = dup(fd);
+        if (log_main_dupfd < 0) {
+            log_main_drain();
+            log_main_mark_disarmed();
+            return;
+        }
+    }
+
+    log_main_watcher = dinit_event_loop_add_fd(dinit_event_loop, log_main_dupfd,
+            DINIT_EV_WRITE, log_main_watch_cb, nullptr);
+    if (log_main_watcher == DINIT_WATCHER_INVALID) {
+        close(log_main_dupfd);
+        log_main_dupfd = -1;
+        log_main_drain();
+        log_main_mark_disarmed();
+    }
+}
+
+static void log_main_unwatch(void)
+{
+    if (log_main_watcher != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_fd(dinit_event_loop, log_main_watcher);
+        log_main_watcher = DINIT_WATCHER_INVALID;
+        close(log_main_dupfd);
+        log_main_dupfd = -1;
+    }
+}
+
 static void control_socket_ready(void);
 static void confirm_restart_boot(void);
 static void flush_log(void);
@@ -665,6 +720,7 @@ int dinit_main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     log_set_write_hooks(log_console_watch, log_console_unwatch);
+    log_set_main_write_hooks(log_main_watch, log_main_unwatch);
 
     if (!am_system_init && !opts.control_socket_path_set) {
         const char *rundir = getenv("XDG_RUNTIME_DIR");
@@ -813,6 +869,12 @@ int dinit_main(int argc, char **argv)
             if (exc != nullptr) {
                 log_parts(DLOG_ERROR, svc, ": error loading: ", exc, nullptr);
                 free(exc);
+            }
+            else if (load_service_exc_was_seen()) {
+                /* Service-level failure whose message could not be stored (copying it ran
+                 * out of memory). Upstream still reports the failure -- it catches
+                 * std::bad_alloc -- so report a fixed message rather than nothing. */
+                log_parts(DLOG_ERROR, svc, ": error loading: out of memory", nullptr);
             }
             else if (load_service_description_errors() == errs_before) {
                 /* If the description was found but failed to load, the loader has already

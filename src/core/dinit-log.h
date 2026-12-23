@@ -61,10 +61,17 @@ void log_to_cons(loglevel_t lvl, bool to_cons, const char *msg);
  * synchronously; the ordering of console lines vs. output of other processes depends on it).
  * The daemon registers the hooks; other binaries simply write synchronously. */
 void log_set_write_hooks(void (*arm)(int fd), void (*disarm)(void));
+/* Same for the main (log-file) stream. Upstream registers that stream with the event loop
+ * too, so a full log device must leave its data buffered for a later writable event rather
+ * than blocking the daemon. */
+void log_set_main_write_hooks(void (*arm)(int fd), void (*disarm)(void));
 /* Write out buffered console data; returns true when the buffer is empty. */
 bool log_console_drain(void);
+/* Write out buffered main-log data; returns true when the buffer is empty. */
+bool log_main_drain(void);
 /* Called by the hook owner once the watcher has been removed. */
 void log_console_mark_disarmed(void);
+void log_main_mark_disarmed(void);
 
 /* Write out anything still buffered; used before exec/exit. */
 void log_flush_all(void);

@@ -53,7 +53,10 @@ typedef struct log_stream {
  * the terminal, which is the order upstream produces. */
 static void (*log_arm_hook)(int fd) = nullptr;
 static void (*log_disarm_hook)(void) = nullptr;
-static bool log_armed = false;
+static void (*log_main_arm_hook)(int fd) = nullptr;
+static void (*log_main_disarm_hook)(void) = nullptr;
+static bool log_console_armed = false;
+static bool log_main_armed = false;
 
 void log_set_write_hooks(void (*arm)(int fd), void (*disarm)(void))
 {
@@ -61,9 +64,24 @@ void log_set_write_hooks(void (*arm)(int fd), void (*disarm)(void))
     log_disarm_hook = disarm;
 }
 
+/* Hooks for the main stream (the log file). Upstream registers that stream with OUT_EVENTS
+ * on the event loop too (dinit-log.cc: log_stream[DLOG_MAIN].add_watch(event_loop, fd,
+ * dasynq::OUT_EVENTS)), so a blocking write here would diverge: a full log device would
+ * stall the daemon instead of leaving the data buffered for a later writable event. */
+void log_set_main_write_hooks(void (*arm)(int fd), void (*disarm)(void))
+{
+    log_main_arm_hook = arm;
+    log_main_disarm_hook = disarm;
+}
+
 void log_console_mark_disarmed(void)
 {
-    log_armed = false;
+    log_console_armed = false;
+}
+
+void log_main_mark_disarmed(void)
+{
+    log_main_armed = false;
 }
 
 static log_stream_t log_stream[DLOG_NUM];
@@ -139,29 +157,51 @@ bool log_console_drain(void)
     return log_stream_write_now(&log_stream[DLOG_CONS]);
 }
 
-/* Console stream: buffer and let the event loop write it out. */
+bool log_main_drain(void)
+{
+    return log_stream_write_now(&log_stream[DLOG_MAIN]);
+}
+
+/* Buffer and let the event loop write it out. Both streams are event-loop driven, exactly
+ * like upstream, where both the console and the main (log-file) stream are registered with
+ * dasynq::OUT_EVENTS. */
 static void log_stream_flush_async(log_stream_t *s)
 {
     if (s->fd == -1 || s->len == 0) return;
 
-    if (log_arm_hook == nullptr) {
+    bool *armed;
+    void (*arm)(int fd);
+    if (s == &log_stream[DLOG_CONS]) {
+        armed = &log_console_armed;
+        arm = log_arm_hook;
+    }
+    else {
+        armed = &log_main_armed;
+        arm = log_main_arm_hook;
+    }
+
+    if (arm == nullptr) {
         /* No event loop (e.g. a short-lived helper): write synchronously. */
         log_stream_write_now(s);
         return;
     }
 
-    if (!log_armed) {
-        log_armed = true;
-        log_arm_hook(s->fd);
+    if (!*armed) {
+        *armed = true;
+        arm(s->fd);
     }
 }
 
 /* Flush everything that is still buffered, synchronously. */
 void log_flush_all(void)
 {
-    if (log_disarm_hook != nullptr && log_armed) {
+    if (log_disarm_hook != nullptr && log_console_armed) {
         log_disarm_hook();
-        log_armed = false;
+        log_console_armed = false;
+    }
+    if (log_main_disarm_hook != nullptr && log_main_armed) {
+        log_main_disarm_hook();
+        log_main_armed = false;
     }
     log_stream_write_now(&log_stream[DLOG_CONS]);
     log_stream_write_now(&log_stream[DLOG_MAIN]);
@@ -169,11 +209,7 @@ void log_flush_all(void)
 
 static void log_stream_flush(log_stream_t *s)
 {
-    if (s == &log_stream[DLOG_CONS]) {
-        log_stream_flush_async(s);
-        return;
-    }
-    log_stream_write_now(s);
+    log_stream_flush_async(s);
 }
 
 static bool log_stream_append(log_stream_t *s, const char *data, size_t n)
@@ -208,13 +244,16 @@ void init_log(bool syslog_format)
     log_stream[DLOG_MAIN].fd = -1;
     log_stream[DLOG_MAIN].len = 0;
     log_stream[DLOG_MAIN].released = false;
+    log_console_armed = false;
+    log_main_armed = false;
     console_enabled = true;
 }
 
 void close_log(void)
 {
-    log_stream_flush(&log_stream[DLOG_CONS]);
-    log_stream_flush(&log_stream[DLOG_MAIN]);
+    /* Shutdown path: everything buffered must reach its stream now, not at the next
+     * writable event. */
+    log_flush_all();
     if (log_stream[DLOG_MAIN].fd != -1 && log_stream[DLOG_MAIN].fd > STDERR_FILENO) {
         bp_close(log_stream[DLOG_MAIN].fd);
     }
@@ -227,8 +266,10 @@ void setup_main_log(int fd)
     log_stream[DLOG_MAIN].fd = fd;
     log_stream[DLOG_MAIN].released = false;
     external_log_open = true;
-    /* Write out anything logged before the log file was opened (see log_stream_write_now). */
-    log_stream_write_now(&log_stream[DLOG_MAIN]);
+    /* Write out anything logged before the log file was opened (see log_stream_write_now).
+     * Through the event loop when there is one: the file stream is asynchronous upstream
+     * too. */
+    log_stream_flush_async(&log_stream[DLOG_MAIN]);
 }
 
 bool is_log_flushed(void)

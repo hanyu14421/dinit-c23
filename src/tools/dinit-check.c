@@ -383,10 +383,11 @@ static check_svc_t *load_service(const char *name)
         }
         else if (r == CHECK_LOAD_EXC) {
             /* Service-level failure (upstream service_load_exc): the reason belongs on the
-             * "Unable to load" line, not in a setting diagnostic with a file/line. */
+             * "Unable to load" line, not in a setting diagnostic with a file/line. A failure
+             * whose message could not be stored can only be an out-of-memory one. */
             char *msg = load_service_take_exc_msg();
             fprintf(stderr, "Unable to load service '%s': %s\n", name,
-                    msg != nullptr ? msg : "error loading service description");
+                    msg != nullptr ? msg : "out of memory");
             free(msg);
         }
         else if (r == CHECK_LOAD_OUT_OF_MEMORY) {

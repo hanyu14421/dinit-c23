@@ -72,6 +72,8 @@
 | 卸载时清理剩余 `dependents`（`service_record_prepare_for_unload()`） | 目标服务的 `depends_on` 里找不到该依赖 | `DLOG_WARN` 并**保留原图**，绝不删除别的依赖 | 下标必须来自匹配成功的那一次，不能用 `0` 当默认值 | 图保持一致；空列表下不越界 | `proctests` / `load-tests`；第 183 条 |
 | 依赖图不变量（全图） | 任一 `service_dep_t` 的所有者或引用者不是恰好 1 个 | `service_set_check_dependency_invariants()` 返回违规数，测试用 `CHECK_MSG` 断言 0 | 每链接一所有者（`from->depends_on`）+ 一引用（`to->dependents`） | 返回 0 才算图一致 | `load-tests` 401（逐类型 + 链式 + 身份断言）；ASan 无 `ERROR: AddressSanitizer` |
 | 清理失效 placeholder（`prepare_for_unload()`） | placeholder 不再被引用 | `service_record_destroy_record()` **一次**释放记录（它内部已按 vtable 决定是否 `free`） | vtable destroy 自带 `free()`，外层不得再 `free()` | 无双重释放 | `case_unload_chain`（旧代码实测 `double free detected`，现 0） |
+| 卸载请求（`service_set_unload_service()`） | 依赖图存在无法解释的链接 | `service_record_unload_preconditions_ok()` 全集合双向只读校验；不通过则返回 false，控制连接回 NAK | 记录即将被销毁，任何无法解释的链接都会连证据一起消失 | 图逐字节不变 | `case_unload_refuses_corrupt_graph`（取消拒绝 → 段错误） |
+| 排序链接迁移（`service_record_migrate_ordering_links()`） | 预留容量不足 | 把已搬链接改回 `from`/`to` 并塞回原数组，返回 false（源数组只减不增，回滚不可能失败） | 要么全搬、要么一条不搬 | 调用前的图 | `case_migrate_short_reservation`（不回滚 → `target kept 4 links / core owns 1`） |
 | 客户端工具早退（`dinitctl` / `dinit-monitor`） | 任意失败分支 | `rc = 1; goto finished;` | 容器由单点释放，不在每个 `return` 前复制 | 返回 `rc`，不返回硬编码的 0 | `meson test` 22 项 |
 | `dinitctl -p` 的控制套接字参数 | 未指定（默认路径） | 不复制到堆，`control_socket_arg` 直接指向 `argv` | **不拥有**，因此任何出口都不需要释放 | 第 181 条：消除资源比管理资源便宜 | `dinitctl` 脚本测试；clang `unix.Malloc` 的 317 / 750 消失 |
 | 控制套接字路径（`control_socket_path`） | 用户用 `-p` 指定时它指向 `argv` | 连接成功后立即 `free` 并置 NULL（仅在非用户指定时） | 两处 `free` 全在 `if (!user_specified_cs_path)` 内 | 连接之后的 30 多个 `return` 都不再涉及该指针 | 端到端连接测试；clang 750 消失 |

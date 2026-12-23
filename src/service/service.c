@@ -852,6 +852,146 @@ bool service_record_is_unrefd(service_record_t *svc)
             && svc->log_consumer == nullptr;
 }
 
+/* Drop `dep` from `to->dependents`. Returns false when it was not there, which means the two
+ * sides of the link already disagreed before anyone asked for the removal. */
+static bool dep_remove_ref(service_record_t *to, service_dep_t *dep)
+{
+    for (size_t j = 0; j < to->dependents_count; j++) {
+        if (to->dependents[j] == dep) {
+            memmove(&to->dependents[j], &to->dependents[j + 1],
+                    (to->dependents_count - j - 1) * sizeof(service_dep_t *));
+            to->dependents_count--;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool dependents_contains(const service_record_t *to, const service_dep_t *dep)
+{
+    for (size_t j = 0; j < to->dependents_count; j++) {
+        if (to->dependents[j] == dep) return true;
+    }
+    return false;
+}
+
+static bool depends_on_contains(const service_record_t *from, const service_dep_t *dep)
+{
+    for (size_t j = 0; j < from->depends_on_count; j++) {
+        if (from->depends_on[j] == dep) return true;
+    }
+    return false;
+}
+
+/* Can this record be unloaded without the graph becoming unexplainable?
+ *
+ * Unloading destroys the record, so any link this function cannot account for is either dropped
+ * (a dependent silently loses an ordering constraint) or left pointing at freed memory. Both are
+ * invisible afterwards: the record that held the evidence is gone, and the invariant checker
+ * walks only what is still reachable from the set. Refusing is the only answer that keeps the
+ * defect observable -- the caller reports the failure and the graph stays exactly as it was,
+ * wrong in the same way it was wrong before, but still there to be inspected.
+ *
+ * This is a read-only pass. service_record_prepare_for_unload() still has to tolerate a
+ * corrupted graph, because the loader calls it on records whose load failed and which must be
+ * torn down regardless of what state the graph is in.
+ */
+bool service_record_unload_preconditions_ok(service_record_t *svc, const char **why)
+{
+    const char *unused = nullptr;
+    if (why == nullptr) {
+        why = &unused;
+    }
+    *why = nullptr;
+
+    for (size_t i = 0; i < svc->depends_on_count; i++) {
+        service_dep_t *dep = svc->depends_on[i];
+        if (dep == nullptr) { *why = "null dependency in depends_on"; return false; }
+        if (dep->from != svc) { *why = "dependency owner is not the record being unloaded"; return false; }
+        if (dep->to == nullptr) { *why = "dependency with no target"; return false; }
+        if (!dependents_contains(dep->to, dep)) {
+            *why = "target does not reference the dependency";
+            return false;
+        }
+    }
+
+    for (size_t i = 0; i < svc->dependents_count; i++) {
+        service_dep_t *dept = svc->dependents[i];
+        if (dept == nullptr) { *why = "null dependency in dependents"; return false; }
+        if (dept->to != svc) { *why = "dependent link targets another record"; return false; }
+        if (dept->from == nullptr) { *why = "dependent link with no owner"; return false; }
+        if (!depends_on_contains(dept->from, dept)) {
+            *why = "dependent link is not owned by its source";
+            return false;
+        }
+    }
+
+    /* The checks above only look at the record being unloaded, and that is not enough: a link that
+     * lives in another record's depends_on and points at this one is invisible from here when the
+     * referring side has lost it. Unload would then destroy the record this link points at and
+     * leave the other record holding a pointer into freed memory -- with nothing left to inspect.
+     * So walk every record for links that involve this one and require both sides to agree. */
+    service_set_t *set = svc->services;
+    if (set != nullptr) {
+        for (size_t r = 0; r < set->records_count; r++) {
+            service_record_t *rec = set->records[r];
+            if (rec == nullptr) {
+                *why = "null record in service set";
+                return false;
+            }
+            for (size_t i = 0; i < rec->depends_on_count; i++) {
+                service_dep_t *dep = rec->depends_on[i];
+                if (dep == nullptr) {
+                    *why = "null dependency in the service set";
+                    return false;
+                }
+                if (dep->from != svc && dep->to != svc) {
+                    continue;
+                }
+                if (dep->from != rec) {
+                    *why = "dependency owner does not own the array entry";
+                    return false;
+                }
+                if (dep->to == nullptr) {
+                    *why = "dependency with no target";
+                    return false;
+                }
+                if (!dependents_contains(dep->to, dep)) {
+                    *why = "a link to or from this record is not referenced by its target";
+                    return false;
+                }
+            }
+            /* The mirror image, and the one that hides better: a referrer that still points at a
+             * link its owner no longer has. Walking depends_on cannot see it -- the link is not in
+             * any depends_on array at all -- so it has to be looked for from the dependents side. */
+            for (size_t i = 0; i < rec->dependents_count; i++) {
+                service_dep_t *dept = rec->dependents[i];
+                if (dept == nullptr) {
+                    *why = "null dependent link in the service set";
+                    return false;
+                }
+                if (dept->from != svc && dept->to != svc) {
+                    continue;
+                }
+                if (dept->to != rec) {
+                    *why = "dependent link points at a record that does not list it";
+                    return false;
+                }
+                if (dept->from == nullptr) {
+                    *why = "dependent link with no owner";
+                    return false;
+                }
+                if (!depends_on_contains(dept->from, dept)) {
+                    *why = "a dependent link is not owned by its source";
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
 void service_record_prepare_for_unload(service_record_t *svc)
 {
     /* Remove all dependencies. */
@@ -859,13 +999,14 @@ void service_record_prepare_for_unload(service_record_t *svc)
         service_dep_t *dep = svc->depends_on[i];
         service_record_t *dependency = dep->to;
 
-        for (size_t j = 0; j < dependency->dependents_count; j++) {
-            if (dependency->dependents[j] == dep) {
-                memmove(&dependency->dependents[j], &dependency->dependents[j + 1],
-                        (dependency->dependents_count - j - 1) * sizeof(service_dep_t *));
-                dependency->dependents_count--;
-                break;
-            }
+        if (dependency == nullptr) {
+            log_simple(DLOG_WARN,
+                    "Dependency graph inconsistency during unload: dependency with no target");
+            continue;
+        }
+        if (!dep_remove_ref(dependency, dep)) {
+            log_simple(DLOG_WARN,
+                    "Dependency graph inconsistency during unload: target did not reference the dependency");
         }
 
         if (dep->dep_type == DT_AFTER && dependency->record_type == ST_PLACEHOLDER
@@ -881,12 +1022,40 @@ void service_record_prepare_for_unload(service_record_t *svc)
     }
     svc->depends_on_count = 0;
 
-    /* Remove all dependents (only expected for "before" ordering links). */
-    for (size_t i = svc->dependents_count; i > 0; i--) {
-        service_dep_t *dept = svc->dependents[i - 1];
+    /* Remove all dependents (only expected for "before" ordering links).
+     *
+     * The array is detached first and iterated from a private snapshot. remove_dep_at_index()
+     * can release the record, and release can run stop propagation, which walks and rewrites
+     * dependency lists of services on the far side of the graph -- including this one. Iterating
+     * live indices across a call that may re-enter would let the loop skip a link or read past
+     * the shrunk array. Taking the array out of the record makes the loop's view immutable. */
+    service_dep_t **snapshot = svc->dependents;
+    size_t n_snapshot = svc->dependents_count;
+    svc->dependents = nullptr;
+    svc->dependents_count = 0;
+    svc->dependents_capacity = 0;
+
+    for (size_t i = n_snapshot; i > 0; i--) {
+        service_dep_t *dept = snapshot[i - 1];
+        if (dept == nullptr) {
+            log_simple(DLOG_WARN,
+                    "Dependency graph inconsistency during unload: null dependent link");
+            continue;
+        }
+
         service_record_t *before_svc = dept->from;
-        /* Only remove the entry that is actually this dependency. A bare index initialised to
-         * 0 and left at 0 on a miss deletes the *first* dependency of an unrelated service and
+        if (before_svc == nullptr) {
+            /* Nobody owns the link: nothing can ever reach it again, and it points at the record
+             * that is about to be destroyed. Freeing it is the only option that neither leaks
+             * the object nor leaves a pointer into freed memory. */
+            log_simple(DLOG_WARN,
+                    "Dependency graph inconsistency during unload: dependent link with no owner; dropping it");
+            free(dept);
+            continue;
+        }
+
+        /* Only remove the entry that is actually this dependency. A bare index initialised to 0
+         * and left at 0 on a miss deletes the *first* dependency of an unrelated service and
          * frees it, which corrupts the graph silently (and reads past the end when the list is
          * empty). Upstream removes by object identity and does nothing on a miss; so do we. */
         size_t idx = 0;
@@ -895,8 +1064,12 @@ void service_record_prepare_for_unload(service_record_t *svc)
             if (before_svc->depends_on[k] == dept) { idx = k; found = true; break; }
         }
         if (!found) {
+            /* The owner's array does not know this link, so nothing owns it. Releasing a target
+             * on behalf of a link that does not exist would decrement a count that was never
+             * incremented; drop the object and say so. */
             log_simple(DLOG_WARN,
-                    "Dependency graph inconsistency during unload: dependent link not found");
+                    "Dependency graph inconsistency during unload: dependent link not found; dropping it");
+            free(dept);
             continue;
         }
         remove_dep_at_index(before_svc, idx);
@@ -906,6 +1079,7 @@ void service_record_prepare_for_unload(service_record_t *svc)
             service_record_destroy_record(before_svc);   /* frees the record itself too */
         }
     }
+    free(snapshot);
 }
 
 /* --------------------------------------------------------------------------
@@ -1962,23 +2136,129 @@ static placeholder_service_t *create_placeholder(service_set_t *sset, const char
     return ph;
 }
 
-bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
+void service_record_count_ordering_links(service_record_t *svc, size_t *n_after, size_t *n_before)
 {
-    /* Everything needed to move the ordering links is allocated up front, before
-     * any link is touched. If an allocation fails, the dependency graph is left
-     * exactly as it was rather than half migrated. */
-    size_t n_after = 0;
-    size_t n_before = 0;
+    size_t after = 0;
+    size_t before = 0;
     for (size_t i = 0; i < svc->dependents_count; i++) {
-        if (svc->dependents[i]->dep_type == DT_AFTER) {
-            n_after++;
-        }
+        if (svc->dependents[i]->dep_type == DT_AFTER) after++;
     }
     for (size_t i = 0; i < svc->depends_on_count; i++) {
-        if (svc->depends_on[i]->dep_type == DT_BEFORE) {
-            n_before++;
+        if (svc->depends_on[i]->dep_type == DT_BEFORE) before++;
+    }
+    *n_after = after;
+    *n_before = before;
+}
+
+/* Move the ordering links that outlive the record: DT_AFTER entries out of dependents, DT_BEFORE
+ * entries out of depends_on. Objects are MOVED, not copied, so both directions of each link keep
+ * pointing at the same live dependency with no allocation between them.
+ *
+ * reserve_after / reserve_before are the capacities to reserve on `ph`. Production passes the
+ * exact counts from service_record_count_ordering_links(); passing less exercises the rollback
+ * below, which is why this is not static -- see case_migrate_short_reservation.
+ *
+ * Either every eligible link moves or none does. A partial move would leave some links owned by
+ * the placeholder and some by a record that is about to be destroyed: the exact shape of "all
+ * tests pass, graph broken" this function has to make impossible.
+ */
+bool service_record_migrate_ordering_links(service_record_t *svc, service_record_t *ph,
+        size_t reserve_after, size_t reserve_before)
+{
+    if (reserve_after > 0
+            && !ensure_dependent_capacity(ph, ph->dependents_count + reserve_after)) {
+        return false;
+    }
+    if (reserve_before > 0
+            && !ensure_dep_capacity(ph, ph->depends_on_count + reserve_before)) {
+        return false;
+    }
+
+    size_t moved_after = 0;
+    size_t moved_before = 0;
+    bool ran_out = false;
+
+    for (size_t i = 0; i < svc->dependents_count; ) {
+        service_dep_t *dept = svc->dependents[i];
+        if (dept->dep_type != DT_AFTER) {
+            i++;
+            continue;
+        }
+        if (ph->dependents_count == ph->dependents_capacity) {
+            /* The count taken before the call and the loop must agree; if they ever do not, not
+             * moving the link is wrong but writing past the array is worse. */
+            ran_out = true;
+            break;
+        }
+        dept->to = ph;
+        ph->dependents[ph->dependents_count++] = dept;
+        memmove(&svc->dependents[i], &svc->dependents[i + 1],
+                (svc->dependents_count - i - 1) * sizeof(service_dep_t *));
+        svc->dependents_count--;
+        moved_after++;
+    }
+
+    if (!ran_out) {
+        for (size_t i = 0; i < svc->depends_on_count; ) {
+            service_dep_t *dep = svc->depends_on[i];
+            if (dep->dep_type != DT_BEFORE) {
+                i++;
+                continue;
+            }
+            if (ph->depends_on_count == ph->depends_on_capacity) {
+                ran_out = true;
+                break;
+            }
+            dep->from = ph;
+            ph->depends_on[ph->depends_on_count++] = dep;
+            /* detach, not unlink: the object is still owned (by the placeholder) and still
+             * referenced from the target's dependents list, so it must not be freed and its
+             * reverse link must not be removed. */
+            detach_dep_at_index(svc, i);
+            moved_before++;
         }
     }
+
+    if (!ran_out) {
+        return true;
+    }
+
+    /* Put the links that already moved back where they came from. Both arrays on `svc` only
+     * shrank, so their capacity still holds what is coming back and nothing here can fail.
+     * Link order within an array carries no meaning (the loader sorts by dependency, not by
+     * position), so appending rather than restoring the original slot is enough. */
+    while (moved_after > 0) {
+        service_dep_t *dept = ph->dependents[--ph->dependents_count];
+        dept->to = svc;
+        svc->dependents[svc->dependents_count++] = dept;
+        moved_after--;
+    }
+    while (moved_before > 0) {
+        service_dep_t *dep = ph->depends_on[--ph->depends_on_count];
+        dep->from = svc;
+        svc->depends_on[svc->depends_on_count++] = dep;
+        moved_before--;
+    }
+
+    log_simple(DLOG_ERROR, "Ordering-link migration ran out of reserved space; unload abandoned");
+    return false;
+}
+
+bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
+{
+    /* Refuse before touching anything when the graph cannot be accounted for: see the comment on
+     * service_record_unload_preconditions_ok(). Nothing has been created or moved yet, so the
+     * caller can carry on as if the request had never been made. */
+    const char *why = nullptr;
+    if (!service_record_unload_preconditions_ok(svc, &why)) {
+        log_fmt_unknown(DLOG_ERROR, "%s: not unloading: dependency graph inconsistent (%s)",
+                service_record_get_name(svc), why != nullptr ? why : "unknown");
+        return false;
+    }
+
+    size_t n_after = 0;
+    size_t n_before = 0;
+    service_record_count_ordering_links(svc, &n_after, &n_before);
 
     process_service_t *consumer = service_record_get_log_consumer(svc);
     placeholder_service_t *placeholder = nullptr;
@@ -1990,27 +2270,19 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
             return false;
         }
 
-        /* Only capacity has to be reserved; the dependency objects themselves are moved, not
-         * copied (see the DT_BEFORE loop below). Keeping this to two reallocs is what makes
-         * "fail leaves the graph untouched" true: once they succeed nothing else can fail. */
-        bool ok = true;
-        if (n_after > 0) {
-            ok = ensure_dependent_capacity(&placeholder->base,
-                    placeholder->base.dependents_count + n_after);
-        }
-        if (ok && n_before > 0) {
-            ok = ensure_dep_capacity(&placeholder->base,
-                    placeholder->base.depends_on_count + n_before);
-        }
-
-        if (!ok) {
-            log_simple(DLOG_ERROR, "Out of memory moving dependencies during unload");
+        /* The last fallible step. It reserves the capacity it needs and moves the links in one
+         * go, undoing itself if it cannot: on false the graph is exactly as it was found, and the
+         * placeholder -- which owns nothing at that point -- is dropped. */
+        if (!service_record_migrate_ordering_links(svc, &placeholder->base, n_after, n_before)) {
             service_set_remove_service(sset, &placeholder->base);
             service_record_destroy_record(&placeholder->base);
             return false;
         }
     }
 
+    /* Nothing below can fail. That is the reason the consumer hand-off sits here and not before
+     * the migration: re-pointing the consumer at a placeholder that then had to be thrown away
+     * would leave the process service reading from a record that no longer exists. */
     if (consumer != nullptr) {
         int read_fd = -1;
         int write_fd = -1;
@@ -2025,53 +2297,6 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
         /* The consumer must now read from the placeholder, which owns the pipe until the
          * service is loaded again. */
         process_service_set_consumer_for(consumer, &placeholder->base);
-    }
-
-    /* Move AFTER dependents to the placeholder; capacity is already reserved. */
-    for (size_t i = 0; i < svc->dependents_count; ) {
-        service_dep_t *dept = svc->dependents[i];
-        if (dept->dep_type == DT_AFTER) {
-            if (placeholder->base.dependents_count
-                    == placeholder->base.dependents_capacity) {
-                /* The count taken above and the loop must agree; if they ever do not, not
-                 * moving the link is wrong but writing past the array is worse. */
-                break;
-            }
-            dept->to = &placeholder->base;
-            placeholder->base.dependents[placeholder->base.dependents_count++] = dept;
-
-            memmove(&svc->dependents[i], &svc->dependents[i + 1],
-                    (svc->dependents_count - i - 1) * sizeof(service_dep_t *));
-            svc->dependents_count--;
-            continue;
-        }
-        i++;
-    }
-
-    /* Move BEFORE dependencies to the placeholder. The dependency object is MOVED, not copied,
-     * for the same reason the DT_AFTER loop moves its objects: it is referenced from two places
-     * (this record's depends_on and the target's dependents), and moving it keeps both pointing
-     * at the same live object with no allocation in between. Copying -- the earlier approach --
-     * needed one malloc per dependency, so a failure there had to be rolled back, and it had to
-     * rewrite the target's dependents entry to point at the copy. Whenever that rewrite did not
-     * find the old object the target was left holding a pointer to a dependency whose record was
-     * about to be destroyed. There is nothing to rewrite now. */
-    for (size_t i = 0; i < svc->depends_on_count; ) {
-        service_dep_t *dep = svc->depends_on[i];
-        if (dep->dep_type == DT_BEFORE) {
-            if (placeholder->base.depends_on_count
-                    == placeholder->base.depends_on_capacity) {
-                break;   /* same guard as the DT_AFTER loop: no write past the reserved end */
-            }
-            dep->from = &placeholder->base;
-            placeholder->base.depends_on[placeholder->base.depends_on_count++] = dep;
-            /* detach, not unlink: the object is still owned (by the placeholder) and still
-             * referenced from the target's dependents list, so it must not be freed and its
-             * reverse link must not be removed. */
-            detach_dep_at_index(svc, i);
-            continue;
-        }
-        i++;
     }
 
     service_record_prepare_for_unload(svc);

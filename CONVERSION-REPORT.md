@@ -2755,6 +2755,55 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `proctests` 1217、`cptests` 1224、`state-tests` 670、`envtests` 22、`oom-tests` 763 + `absorb` 103、
        `b1` 22 过 1 skip。
 
+185. **卸载的失败路径：宁可拒绝，也不"整理干净"**。第 40 轮。
+     - **审计对象**：`service_set_unload_service()` 的部分迁移失败处理，以及
+       `service_record_prepare_for_unload()` 的不变量损坏路径。共同点是"正常测试全过，异常情况下图早就坏了"。
+     - **找到的第一处**：`prepare_for_unload()` 第二个循环找不到链接时只 `log + continue`。之后的
+       `service_record_destroy_record()` 会销毁那个记录，于是这条链接**从两个方向同时消失**，
+       它的对象成为孤儿（泄漏），而"图曾经不一致"这件事随记录一起被销毁，检查器再也看不到。
+       更糟的是孤儿对象里的 `to` 指向已释放的记录。
+     - **修法不是补一句 log，而是把"能不能卸"变成卸载的前置条件**：
+       `service_record_unload_preconditions_ok(svc, &why)`，只读、不碰任何状态。不满足则
+       `service_set_unload_service()` 直接返回 false，控制连接回 NAK（该分支 `control.c` 早已存在），
+       记录留在集合里、图保持原样。**"一致"的定义只有一份**，就是检查器用的那份。
+     - **写这个检查时踩到的真问题，值得单独记一笔**：第一版只检查 `svc` 自己的两个数组，
+       测试照样让它通过了——因为**"指向本记录、但本记录没有列出的链接"从本记录完全看不到**。
+       它只存在于 `other->depends_on` 里。于是检查必须遍历整个集合，两个方向都要：
+       - 扫每条记录的 `depends_on`：链接涉及本记录时，要求 `from` 就是该记录、且 `to` 的
+         `dependents` 里确实有它；
+       - 扫每条记录的 `dependents`：链接涉及本记录时，要求 `to` 就是该记录、且 `from` 的
+         `depends_on` 里确实有它。**第二条才是能抓住"所有者一方丢了条目"的那条**——
+         那种链接不在任何 `depends_on` 里，从 `depends_on` 侧永远扫不到。
+     - **找到的第二处**：迁移循环里的容量守卫 `break`。它保证不越界写，但**接着往下走**
+       （`prepare_for_unload` + 销毁记录），于是没搬走的链接会被当作"待清理"删掉：
+       依赖图内存安全，语义静默丢失（一个 `after` 约束消失）。而且它只可能由"计数与循环不一致"
+       触发——正是那种"只在异常下发生"的分支。
+     - 改成 `service_record_migrate_ordering_links(svc, ph, reserve_after, reserve_before)`：
+       自己预留容量、自己搬，**搬不动就整体回滚**（把已搬的链接 `from`/`to` 改回、塞回原数组；
+       两个源数组只减不增，容量一定够，回滚本身不可能失败），返回 false。调用方丢掉 placeholder、
+       返回 false，图与调用前逐字节相同。
+     - **这条分支生产路径不可达**（生产传的是精确计数），所以它被写成**可被测试触发的**：
+       函数非 static，测试传一个偏小的预留值。容量增长粒度为 4，所以测试用 5 条链接、预留 4：
+       前 4 条移动、第 5 条撞上容量，回滚后断言两侧计数、每条链接的 `to`、以及全图不变量。
+     - **顺手修的两个顺序问题**：
+       - consumer 交接（`transfer_output_pipe` + `process_service_set_consumer_for`）原本在迁移之前。
+         迁移一旦失败，consumer 就指向一个即将被销毁的 placeholder。现在所有可能失败的步骤
+         都在它之前，而它之后没有任何步骤会失败——这个顺序本身就是那条不变量。
+       - `prepare_for_unload()` 遍历 `svc->dependents` 时，循环体内会调
+         `remove_dep_at_index()` → `service_record_release()` → 可能同步跑停止传播，而停止传播会走
+         图另一侧的依赖列表，**包括这个数组**。现在先把数组整体摘下、用自己的快照遍历，锁住循环
+         看到的视图。（`holding_acq` 分支在 unload 路径上实际不可达：控制接口要求 lone ref，
+         持有引用时不会被批准卸载；但快照让它即便可达也不会失效。）
+     - **反向对照（证明新用例抓得住旧行为）**：把拒绝改成恒真 → `load-tests` **段错误**；
+       把回滚改成"不回滚直接继续" → 3 条失败，打印 `target kept 4 links / core owns 1`
+       （正是迁移一半的形状）。
+     - 数字：`load-tests` **446**（+45：`case_unload_refuses_corrupt_graph` 双向腐化 + 修复后重试成功、
+       `case_migrate_short_reservation` 短预留回滚），其余不变；`b1` 22 过 1 skip、`bstrict` 15/15 零
+       warning、`banalyzer` 零诊断、`oom-tests` 763 + `absorb` 103、`env-oom-tests` 375、
+       `cloexec-check` with=2 without=0。ASan 全量**无 `ERROR: AddressSanitizer`**，测试侧泄漏
+       `load-tests` 3,084 B / 137 处、`proctests` 22,496 / 593、`cptests` 25,464 / 242、
+       `state-tests` 59,394 / 519、`envtests` 干净。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。
@@ -2869,7 +2918,7 @@ QEMU / 真 PID 1（新增 3 个用例，与上游并排 diff）：
 
 ## 6. 复跑验证
 
-> 第 39 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
+> 第 40 轮后的当前状态（glibc，本机 `b1` 构建目录）：`meson test --no-suite long -j 4` → **23 项，
 > 22 过 1 跳过**（跳过的是需要 qemu 的 `qemu-pid1-tests`）。单测检查点数：`load-tests` 353、
 > `state-tests` 670、`proctests` **1217**、`cptests` 1224、`event-loop-tests` **120**、`envtests` 22、
 > `system-timer-tests` 116、`oom-tests` **763** 个注入点（另有 `case_add_service_oom()` /

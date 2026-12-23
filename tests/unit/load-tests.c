@@ -1108,6 +1108,168 @@ static void case_placeholder_migration(void)
     }
 }
 
+/* "unload-refuses": a graph that cannot be accounted for must stop the unload, not be tidied up.
+ *
+ * prepare_for_unload() used to log a warning and skip the link when it could not find it. Skipping
+ * is the worst of the options: the record is destroyed a moment later, so the link is gone, the
+ * object that belonged to it is orphaned, and -- because the record that held the evidence is
+ * freed -- the invariant checker can no longer see that anything was ever wrong. The process keeps
+ * running with a dependency silently removed.
+ *
+ * Refusing keeps the defect observable: the record stays, the caller reports the failure, and the
+ * graph is left exactly as wrong as it already was. Repairing it afterwards must then succeed,
+ * which is what proves the refusal was a decision and not a dead end.
+ */
+static void case_unload_refuses_corrupt_graph(void)
+{
+    current_case = "unload-refuses";
+    const char *err = NULL;
+
+    write_service("cg-core", "type = internal\n");
+    write_service("cg-a", "type = internal\nbefore = cg-core\n");
+    write_service("cg-b", "type = internal\nafter = cg-core\n");
+    write_service("cg-c", "type = internal\ndepends-on = cg-core\n");
+
+    service_record_t *core = load("cg-core");
+    service_record_t *a = load("cg-a");
+    service_record_t *b = load("cg-b");
+    service_record_t *c = load("cg-c");
+    CHECK(core && a && b && c);
+    if (!(core && a && b && c)) return;
+
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "start: %s", err ? err : "(none)");
+
+    /* --- corruption 1: the referring side loses the link, the owner keeps it. ---
+     * This is what a failed rewrite of to->dependents leaves behind (the shape of the defect the
+     * DT_BEFORE copy used to produce). */
+    service_dep_t *lost = NULL;
+    size_t idx = (size_t)-1;
+    for (size_t i = 0; i < core->dependents_count; i++) {
+        if (core->dependents[i]->from == b) { lost = core->dependents[i]; idx = i; break; }
+    }
+    CHECK(lost != NULL);
+    if (lost == NULL) return;
+    memmove(&core->dependents[idx], &core->dependents[idx + 1],
+            (core->dependents_count - idx - 1) * sizeof(service_dep_t *));
+    core->dependents_count--;
+
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) != 0,
+            "the corrupted graph should be reported by the checker");
+
+    CHECK_MSG(!service_set_unload_service(&sset->base, core),
+            "unload must refuse a graph it cannot account for");
+    /* Nothing may have been created or destroyed by the refusal. */
+    CHECK(service_set_find_service(&sset->base, "cg-core", false) == core);
+    CHECK(service_set_find_service(&sset->base, "cg-core", true) == core);   /* no placeholder */
+    CHECK(service_set_find_service(&sset->base, "cg-a", false) == a);
+    CHECK(service_set_find_service(&sset->base, "cg-b", false) == b);
+    CHECK(service_set_find_service(&sset->base, "cg-c", false) == c);
+    CHECK(b->depends_on_count == 1 && b->depends_on[0] == lost);
+
+    /* Repair and retry: the same request must now go through. */
+    core->dependents[core->dependents_count++] = lost;
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "after repair: %s", err ? err : "(none)");
+    CHECK(service_set_unload_service(&sset->base, core));
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "after unload: %s", err ? err : "(none)");
+
+    /* --- corruption 2: the owning side loses the link, the referring side keeps it. ---
+     * Unload iterates dependents and asks the owner to remove the entry; a missing entry used to
+     * mean "delete index 0 of that other service". */
+    write_service("cg2-core", "type = internal\n");
+    write_service("cg2-x", "type = internal\nbefore = cg2-core\n");
+    service_record_t *core2 = load("cg2-core");
+    service_record_t *x2 = load("cg2-x");
+    CHECK(core2 && x2);
+    if (!(core2 && x2)) return;
+    CHECK(core2->depends_on_count == 1);
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "cg2 start: %s", err ? err : "(none)");
+
+    service_dep_t *orphan = core2->depends_on[0];
+    core2->depends_on[0] = NULL;
+    core2->depends_on_count = 0;
+    /* x2->dependents still references it: one side says the link exists, the other does not. */
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) != 0,
+            "the orphaned link should be reported by the checker");
+    CHECK_MSG(!service_set_unload_service(&sset->base, core2),
+            "unload must refuse when the owning side does not know the link");
+    CHECK(service_set_find_service(&sset->base, "cg2-core", false) == core2);
+    CHECK(x2->dependents_count == 1 && x2->dependents[0] == orphan);
+
+    core2->depends_on[0] = orphan;
+    core2->depends_on_count = 1;
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "cg2 after repair: %s", err ? err : "(none)");
+    CHECK(service_set_unload_service(&sset->base, core2));
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "cg2 after unload: %s", err ? err : "(none)");
+}
+
+/* "migrate-short": the ordering-link migration, given less reserved space than it needs, must move
+ * nothing at all.
+ *
+ * Production reserves the exact count, so this path is unreachable there -- which is precisely why
+ * it is worth a test. The alternative shape (break out of the loop and carry on) leaves some links
+ * owned by the placeholder and the rest owned by a record that is being destroyed, and every test
+ * that does not build the short count still passes.
+ */
+static void case_migrate_short_reservation(void)
+{
+    current_case = "migrate-short";
+    const char *err = NULL;
+
+    /* Five links, four reserved. Capacity grows in steps of four, so asking for four really does
+     * reserve four -- reserving "one" would round up to the same four and prove nothing. */
+    write_service("ms-core", "type = internal\n");
+    write_service("ms-p1", "type = internal\nafter = ms-core\n");
+    write_service("ms-p2", "type = internal\nafter = ms-core\n");
+    write_service("ms-p3", "type = internal\nafter = ms-core\n");
+    write_service("ms-p4", "type = internal\nafter = ms-core\n");
+    write_service("ms-p5", "type = internal\nafter = ms-core\n");
+    write_service("ms-target", "type = internal\n");
+
+    service_record_t *core = load("ms-core");
+    service_record_t *target = load("ms-target");
+    service_record_t *p[5];
+    p[0] = load("ms-p1"); p[1] = load("ms-p2"); p[2] = load("ms-p3");
+    p[3] = load("ms-p4"); p[4] = load("ms-p5");
+    CHECK(core && target && p[0] && p[1] && p[2] && p[3] && p[4]);
+    if (!(core && target && p[0] && p[1] && p[2] && p[3] && p[4])) return;
+
+    size_t n_after = 0;
+    size_t n_before = 0;
+    service_record_count_ordering_links(core, &n_after, &n_before);
+    CHECK_MSG(n_after == 5, "counted %zu AFTER links, expected 5", n_after);
+    CHECK(n_before == 0);
+
+    CHECK_MSG(!service_record_migrate_ordering_links(core, target, 4, 0),
+            "migration with a short reservation must fail");
+
+    /* Nothing moved, on either side, and the graph is untouched. */
+    CHECK_MSG(target->dependents_count == 0, "target kept %zu links after rollback",
+            target->dependents_count);
+    CHECK_MSG(core->dependents_count == 5, "core owns %zu links after rollback",
+            core->dependents_count);
+    for (size_t i = 0; i < core->dependents_count; i++) {
+        CHECK(core->dependents[i]->to == core);
+    }
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "after rollback: %s", err ? err : "(none)");
+
+    /* With the right reservation the same call succeeds and moves the same objects. */
+    CHECK(service_record_migrate_ordering_links(core, target, 5, 0));
+    CHECK(target->dependents_count == 5);
+    CHECK(core->dependents_count == 0);
+    for (size_t i = 0; i < target->dependents_count; i++) {
+        CHECK(target->dependents[i]->to == target);
+    }
+    CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
+            "after migration: %s", err ? err : "(none)");
+}
+
 /* "extra": dependency depth is computed while loading and the limit is enforced there.
  *
  * Neither used to happen: every record kept the 0 from its struct initialiser, so a chain
@@ -1679,6 +1841,8 @@ int main(void)
     case_placeholder_migration();
     case_unload_invariants_by_type();
     case_unload_chain();
+    case_unload_refuses_corrupt_graph();
+    case_migrate_short_reservation();
     case_dep_depth();
     case_nonexistent();
     case_socket_listen();

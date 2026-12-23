@@ -338,11 +338,16 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
     const char **r = (const char **)malloc((count + 1) * sizeof(const char *));
     if (r == nullptr) return nullptr;
 
-    char *cstr = ha_string_cstr(s);
+    /* A cleared command owns no buffer, and there is then nothing to terminate: the recorded
+     * offsets can only be read from. Keeping a separate read base preserves exactly what the
+     * old (honest-about-nothing) accessor produced for that case, without ever writing through
+     * a pointer that may be NULL. */
+    char *cstr = ha_string_data_mut(s);
+    const char *base = (cstr != nullptr) ? cstr : "";
 
     /* First store nul terminator for each part. */
     p = arg_indices;
-    while (p != nullptr) {
+    while (cstr != nullptr && p != nullptr) {
         if (p->end < ha_string_length(s)) {
             cstr[p->end] = 0;
         }
@@ -353,7 +358,7 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
     size_t i = 0;
     p = arg_indices;
     while (p != nullptr) {
-        r[i++] = cstr + p->start;
+        r[i++] = base + p->start;
         p = p->next;
     }
     r[i] = nullptr;

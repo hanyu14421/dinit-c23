@@ -859,20 +859,37 @@ static inline void ha_string_free(ha_string_t *str)
  * It is not cosmetic. `type =` or `depends-on =` (an empty value) used to leave
  * a NULL here, and the first strcmp()/strdup() on it killed the loader -- in
  * PID 1, a malformed service file took the init down. */
-/* Returns the string, or "" for an empty one. The empty case is a string literal, so the return
- * type is a lie (`char *` invites `free()` on it -- that is exactly how item 168 aborted glibc).
- * Making it `const char *` is the fix the type system wants, but it drags in ~18 call sites in the
- * parser that work in place; tracked as an A-item instead of half-done here. Until then: never
- * free the result. The cast goes through uintptr_t so this one deliberate const-drop keeps
- * -Wcast-qual meaningful for the casts that might really be wrong. */
-static inline char *ha_string_cstr(ha_string_t *str)
-{
-    return str->str_data != nullptr ? str->str_data : (char *)(uintptr_t)"";
-}
-
-static inline const char *ha_string_cstr_const(const ha_string_t *str)
+/* Read-only view: the string, or "" for one with no buffer.
+ *
+ * The result is const, and that is the whole point. It used to be `char *`, which made `free()`
+ * on the "" literal look legal -- that is exactly how item 168 aborted glibc, and the type was
+ * only kept dishonest with a `(char *)(uintptr_t)` cast so that -Wcast-qual stayed meaningful
+ * for the casts that might really be wrong. Callers that write into the buffer must say so by
+ * using ha_string_data_mut() instead. */
+static inline const char *ha_string_cstr(const ha_string_t *str)
 {
     return str->str_data != nullptr ? str->str_data : "";
+}
+
+/* Mutable view for the few callers that rewrite the buffer in place (the parser records offsets
+ * into it while building values). Returns the buffer as-is: a cleared string has none, so this
+ * is NULL in that case -- a caller that intends to write has to have reserved first. Nothing
+ * here can be handed to free(). */
+static inline char *ha_string_data_mut(ha_string_t *str)
+{
+    return str->str_data;
+}
+
+/* Give up ownership of the buffer: the string is left empty and the caller owns the result
+ * (free() it). This is the honest form of "build a string, hand the bytes out"; returning
+ * ha_string_cstr() instead left the caller's ownership implicit, which is what the const return
+ * type above now refuses to allow. */
+static inline char *ha_string_release(ha_string_t *str)
+{
+    char *p = str->str_data;
+    str->str_data = nullptr;
+    str->str_len = 0;
+    return p;
 }
 
 static inline bool ha_string_empty(const ha_string_t *str)

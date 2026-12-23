@@ -1228,11 +1228,15 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
     while (file_input_stack_getline(service_input, &line)) {
         unsigned line_num = file_input_stack_current_line(service_input);
 
-        char *c_line = ha_string_cstr(&line);
-        if (c_line[0] == '\0') {
+        /* Read with the const view (a cleared line has no buffer at all), then take the
+         * writable pointer: the line parser terminates values in place. It is non-NULL here
+         * precisely because the line is not empty. */
+        const char *line_cstr = ha_string_cstr(&line);
+        if (line_cstr[0] == '\0') {
             ha_string_clear(&line);
             continue;
         }
+        char *c_line = ha_string_data_mut(&line);
 
         size_t linelen = strlen(c_line);
         while (linelen > 0 && c_line[linelen - 1] == '\\') {
@@ -1259,7 +1263,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 report_parse_error(oompos, name, "out of memory");
                 break;
             }
-            c_line = ha_string_cstr(&line);
+            c_line = ha_string_data_mut(&line);
             linelen = strlen(c_line);
 
             ha_string_t nextline;
@@ -1273,7 +1277,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 ha_string_free(&nextline);
                 break;
             }
-            char *j = ha_string_cstr(&nextline);
+            char *j = ha_string_data_mut(&nextline);
             const char *endnext = j + strlen(j);
             unsigned dummy = 0;
             j = skip_ws_ln(j, endnext, &dummy);
@@ -1297,7 +1301,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 break;
             }
             ha_string_free(&nextline);
-            c_line = ha_string_cstr(&line);
+            c_line = ha_string_data_mut(&line);
             linelen = strlen(c_line);
         }
 

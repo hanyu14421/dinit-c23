@@ -685,7 +685,7 @@ int dinit_main(int argc, char **argv)
                 str_list_free(&opts.services_to_start);
                 return EXIT_FAILURE;
             }
-            control_socket_path = ha_string_cstr_const(&control_socket_str);
+            control_socket_path = ha_string_cstr(&control_socket_str);
         }
     }
 

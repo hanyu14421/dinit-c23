@@ -3389,7 +3389,7 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
             return NULL;
         }
         rbuf_consume(rbuffer, length);
-        return ha_string_cstr(&r);
+        return ha_string_release(&r);
     }
     if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), rb_len)) {
         ha_string_free(&r);
@@ -3410,7 +3410,7 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
         rlen -= clen;
     }
     rbuf_consume(rbuffer, clen);
-    return ha_string_cstr(&r);
+    return ha_string_release(&r);
 }
 
 static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer)

@@ -118,17 +118,17 @@ static inline void log_msg_end_int(long long a)
 
 static inline void log_service_started_hs(const ha_string_t *str)
 {
-    log_service_started(ha_string_cstr_const(str));
+    log_service_started(ha_string_cstr(str));
 }
 
 static inline void log_service_failed_hs(const ha_string_t *str, bool dep_failed)
 {
-    log_service_failed(ha_string_cstr_const(str), dep_failed);
+    log_service_failed(ha_string_cstr(str), dep_failed);
 }
 
 static inline void log_service_stopped_hs(const ha_string_t *str)
 {
-    log_service_stopped(ha_string_cstr_const(str));
+    log_service_stopped(ha_string_cstr(str));
 }
 
 /* Variadic log: accepts loglevel_t, then a nullptr-terminated list of const char* parts. */

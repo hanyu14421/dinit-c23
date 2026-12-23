@@ -3367,18 +3367,38 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        它们（传该 watcher 注册时的事件位），回调返回 `REARM` 则下轮再派发、返回 `NONE` 则自摘——与 dasynq 的
        `requeue_watcher` 语义一致，用轮询代替它的队列；`remove_fd()` 与 `add_fd()` 的同 fd 清理路径对 emulated
        条目跳过 `epoll_ctl(EPOLL_CTL_DEL)`。
-       **验证**（`tests/unit/event-loop-tests.c`，147 checks）：新增 `case_regular_file_emulated`（普通文件注册必须成功、
+       **验证**（`tests/unit/event-loop-tests.c`，164 checks）：新增 `case_regular_file_emulated`（普通文件注册必须成功、
        必须标记 emulated、三次迭代各派发一次后自摘）、`case_pipe_not_emulated`（pipe 必须仍是真实 epoll watch，
        防止把 EPERM 分支扩大到所有失败）、`case_log_file_deferred`（**直接证明写不是同步的**：`log_msg_end()` 之后
        `fstat` 文件仍是 0 字节，`dinit_event_loop_run()` 之后才落盘、drain 恰好一次、watcher 自摘）。
        前两条里"注册成功"与"文件在 run 前为 0 字节"是可证伪的：把 `add_fd()` 的 EPERM 分支改回失败，三条断言同时红
        （实测：三条 FAIL 加 watchdog 超时，日志永不落盘）。
-       本地 21/21、igr 30/30；真机 aarch64（`build-log`）`event-loop-tests` 同样 147 checks 0 failures、`meson test`
+       本地 21/21、igr 30/30；真机 aarch64（`build-log`）`event-loop-tests` 同样 164 checks 0 failures、`meson test`
        21/21，14 个错误场景与 Chimera 0.23.0 的 `/usr/bin/dinit-check` 对拍仍 91 行逐字节一致；
        真机日志指向普通文件时 0.5 s 内落盘（90 字节）、服务结束正常退出并追加关机日志。
-       遗留差距（如实记录）：dasynq 的模拟 watcher 挂在优先级队列里、能参与 `DISARM`/`REMOVE` 的完整生命周期；
-       我们的实现是"活跃即每轮派发"，若回调长期 `REARM`（缓冲一直写不完）主循环会忙转——上游在这种情况下同样
-       立即返回等待，行为一致，但没有像 dasynq 那样把 emulated watcher 纳入统一队列。
+       **能证明什么、不能证明什么**（第 55 轮评审后按此口径收窄）：
+       本机制保证的只有三件事——不在 `log_msg_end()` 的调用路径里排空整个缓冲区、把写交给事件循环、
+       靠 `REARM` 分批推进。它**不保证单次 `write()` 不阻塞**：普通文件上 `O_NONBLOCK` 对 `write()` 不生效
+       （POSIX 语义），存储设备、文件系统、回写压力仍可能让那一次 `write()` 停顿。换句话说，这一条把
+       "整段缓冲的同步写"缩小成"一次系统调用的延迟"，不是把延迟消掉。上游同样如此（它也只能做到这一步），
+       所以这不是移植偏差，但也不能表述成"非阻塞"。
+       为"长期 `REARM` 会不会拖垮循环"补了两条测试（164 checks）：
+       `case_emulated_does_not_starve`（一个永远 `REARM` 的模拟 watcher 存在时，同一轮里 pipe 的可读事件与
+       已到期 timer 都必须照常派发一次）、`case_emulated_fair_and_bounded`（两个模拟 watcher 每轮各推进一次、
+       进度相等；回调里新增的第三个必须留到下一轮，不得延长本轮；外部 `remove_fd()` 之后不得再回调）。
+       同一轮派发数以本轮开始时的活跃数为上限正是为此：`cb` 每次运行都新加一个模拟 watcher 时，不设上限会让
+       `run()` 在一轮内无限派发（dasynq 的 `requeue_watcher` 有同样性质，那里表现是 `run()` 不返回）。
+       证伪实测：把上限去掉，"不得延长本轮"的三条断言立即全红。
+       **仍未验证**（这些不因测试通过就算等价）：
+       ① 忙转——模拟 watcher 长期 `REARM` 且无其他事件时，daemon 主循环会以零超时持续空转（100% CPU）。
+          上游同样（`run()` 直到队列空才返回），但本移植没有做 CPU 占用的量化，也没有做"长时间不可完成写入"
+          的实测（普通文件 `write()` 不会长期 `EAGAIN`，所以现实里很难构造出这个状态，这既是它难被触发的原因，
+          也意味着缺少证据）；
+       ② 模拟 watcher 与 dasynq 优先级队列的调度差异——dasynq 里它参与 `DISARM`/`REMOVE` 的统一生命周期，
+          我们只是"活跃即每轮一次"，优先级、批量上限、与 timer/child 的先后关系都未经与上游并排对拍；
+       ③ 描述符在两次派发之间被关闭的路径——`log_main_unwatch()`/`close_log()` 会先摘 watcher 再关 fd，
+          但"回调持有一个已关闭描述符"的边界（`write()` 返回 `EBADF` → `log_stream_shutdown()`）只有代码审查，
+          没有专门的注入测试。
 
 ## 5. 已知未完成项
 

@@ -3337,12 +3337,48 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        `log_main_watch()` / `log_main_unwatch()`（`dup()` 一份 fd 注册 `DINIT_EV_WRITE`，drain 干净后摘 watcher，
        否则 rearm），并按上游顺序在 `log_set_write_hooks()` 之后注册。**关机路径保持同步**：
        `log_flush_all()` 与 `close_log()` 先摘 watcher 再 `log_stream_write_now()`，最后一行不能指望下一个事件。
-       **验证**：真机（aarch64）日志指向普通文件时，启动日志在首个 0.25s 内即落盘，退出后关机日志完整追加；
-       日志指向 `/dev/full`（每次写都 ENOSPC）时 daemon 存活、被管理的服务正常启动，说明写不出去不再阻塞主循环。
+       **验证（第一版，后来被证伪，见 199）**：真机（aarch64）日志指向普通文件时，启动日志在首个 0.25s 内即落盘，退出后关机日志完整追加；
+       日志指向 `/dev/full`（每次写都 ENOSPC）时 daemon 存活、被管理的服务正常启动。
+       **这两条测试不构成"非阻塞排空"的证明**：`/dev/full` 只是让 `write()` 立刻返回 `ENOSPC`，
+       而普通文件根本进不了 `epoll`——`epoll_ctl(EPOLL_CTL_ADD)` 对它返回 `EPERM`，
+       `log_main_watch()` 的注册必然失败，于是执行 `log_main_drain(); log_main_mark_disarmed()`，
+       又回到同步全量写。也就是说这两条只证明了"不会崩"，没有证明"写由事件循环分片完成"。
+       真正的修法与证明见 199。
        附带修掉一处旧注释的误导：`setup_main_log()` 原先注释说"日志文件稍后才打开、之前的消息稍后重放"，
        但代码是直接同步写，与注释描述的上游行为并不一致，现在改为走异步入口。
 
+     - **199. `epoll` 不接受普通文件（`EPERM`），上游靠 dasynq 的"模拟监听"兜住，我们原来直接判失败**（第 55 轮）：
+       评审指出 198 的结论不成立：Linux `epoll_ctl(EPOLL_CTL_ADD)` 对普通文件返回 `EPERM`（自写 C 程序实测
+       `r=-1 errno=1 (Operation not permitted)`，同一程序对 pipe 返回 0）。因此 `log_main_watch()` 的注册必然失败，
+       198 的修法在普通文件上退化成本条要消除的同步全量写——"日志文件非阻塞排空"从未被真正建立。
+       **上游的真实做法**（这是关键，此前只查到一半）：`dinit-log.cc:315` 调的是三参数的
+       `fd_watcher::add_watch(event_loop, fd, dasynq::OUT_EVENTS)`，而它的实参写死
+       `eloop.register_fd(this, fd, flags, enabled, true)`（`dasynq.h:1716`，第 5 个参数就是 `emulate`）。
+       `register_fd` 把这个值当 `soft_fail` 传给 `add_fd_watch`（`dasynq.h:816`），`epoll.h:237` 遇 `soft_fail && errno == EPERM`
+       时**不抛异常而是返回 false**，于是 `dasynq.h:819-830` 设置 `callback->emulatefd = true`、
+       `emulate_enabled = enabled`，并在 enabled 时 `requeue_watcher(callback)`：这个 watcher 从此不靠内核通知，
+       由事件循环每轮派发一次，`fd_event` 写一条消息、写不完返回 `REARM` 下轮再写。所以上游对普通文件日志是
+       "**模拟监听 + 分片写**"，既不是崩溃，也不是调用方同步写。
+       **我们的问题**：`dinit_event_loop_add_fd()` 对任何 `epoll_ctl` 失败都 `fd_entry_remove_at()` + 返回
+       `DINIT_WATCHER_INVALID`，daemon 层拿不到描述符只能 `log_main_drain()` 同步写——这一步正是评审说的退化。
+       **修法**（`src/core/event-loop.c`）：`struct fd_entry` 增 `emulated` / `emulated_sent`；`add_fd()` 只在
+       `errno == EPERM` 时把条目保留并标 `emulated`（其他错误仍按失败返回，不掩盖 `EBADF`/`ENOMEM` 这类真故障）；
+       `dinit_event_loop_run()` 在存在活跃 emulated watcher 时把 epoll 超时压到 0，并在 epoll 事件派发之后逐个派发
+       它们（传该 watcher 注册时的事件位），回调返回 `REARM` 则下轮再派发、返回 `NONE` 则自摘——与 dasynq 的
+       `requeue_watcher` 语义一致，用轮询代替它的队列；`remove_fd()` 与 `add_fd()` 的同 fd 清理路径对 emulated
+       条目跳过 `epoll_ctl(EPOLL_CTL_DEL)`。
+       **验证**（`tests/unit/event-loop-tests.c`，147 checks）：新增 `case_regular_file_emulated`（普通文件注册必须成功、
+       必须标记 emulated、三次迭代各派发一次后自摘）、`case_pipe_not_emulated`（pipe 必须仍是真实 epoll watch，
+       防止把 EPERM 分支扩大到所有失败）、`case_log_file_deferred`（**直接证明写不是同步的**：`log_msg_end()` 之后
+       `fstat` 文件仍是 0 字节，`dinit_event_loop_run()` 之后才落盘、drain 恰好一次、watcher 自摘）。
+       前两条里"注册成功"与"文件在 run 前为 0 字节"是可证伪的：把 `add_fd()` 的 EPERM 分支改回失败，三条断言同时红。
+       本地 21/21、igr 30/30 仍通过。
+       遗留差距（如实记录）：dasynq 的模拟 watcher 挂在优先级队列里、能参与 `DISARM`/`REMOVE` 的完整生命周期；
+       我们的实现是"活跃即每轮派发"，若回调长期 `REARM`（缓冲一直写不完）主循环会忙转——上游在这种情况下同样
+       立即返回等待，行为一致，但没有像 dasynq 那样把 emulated watcher 纳入统一队列。
+
 ## 5. 已知未完成项
+
 
 - **musl 动态未验证（构建与 16～20 项测试已在 Chimera 上真跑，igr 未跑）**：本机所有 musl 结论都来自
   一个自带 `-static` 的 cross 构建；Chimera 上则是原生 clang + 动态 musl，第 49 轮用户交回的日志显示

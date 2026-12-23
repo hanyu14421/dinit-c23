@@ -17,6 +17,21 @@ project('dinit-c23', 'c',
 cc = meson.get_compiler('c')
 
 # ---------------------------------------------------------------------------
+# Scope guard: Linux only, permanently.
+#
+# Upstream documents init/PID 1 behaviour as "currently supported only on Linux"
+# (README.md; dinit(8), RUNNING AS SYSTEM MANAGER / PRIMARY INIT) and lists
+# FreeBSD/OpenBSD boot+shutdown as an unfinished 1.0 goal in TODO. So dropping BSD
+# and macOS here is not a divergence from upstream - it is the same boundary drawn
+# once, at configure time, instead of being left to rot as untested #if branches.
+# Refuse early and loudly rather than fail halfway through with epoll/kqueue
+# errors that look like a porting bug.
+# ---------------------------------------------------------------------------
+if host_machine.system() != 'linux'
+  error('dinit-c23 is a Linux-only port; host_machine is "@0@". BSD and macOS are out of scope by decision.'.format(host_machine.system()))
+endif
+
+# ---------------------------------------------------------------------------
 # Feature switches
 #
 # Every optional subsystem is a project argument rather than a config header, so
@@ -49,6 +64,8 @@ endif
 # because some implementations (musl) provide stubs with no _PATH_UTMPX to write to
 # (that is upstream's CHECK_UTMP_PATH). Meson's header-symbol probe is the
 # build-time equivalent of that second step, so `auto` reproduces both steps.
+# The FreeBSD/DragonFly half of the upstream rule has no analogue here: the scope
+# guard above refuses every non-Linux host before this block is reached.
 _utmp_opt = get_option('utmp')
 if _utmp_opt == 'on'
   feat_args += '-DUSE_UTMPX=1'

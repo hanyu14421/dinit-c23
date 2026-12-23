@@ -441,6 +441,17 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
       timeout : 300)
 
+    # A child that exits immediately must still be seen to exit. The port forks and then
+    # registers a watcher (dasynq does both in one operation), so the window is real; 70 real
+    # fork/exec cycles have to report their status and not hang.
+    test('instant-exit-tests', find_program('bash'),
+      args : [files('tests/instant-exit-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+      },
+      depends : [dinit_exe],
+      timeout : 300)
+
     # dinit-check: offline and --online differential cases. Needs a daemon per
     # implementation, so it starts its own throwaway instances.
     test('check-tests', find_program('bash'),

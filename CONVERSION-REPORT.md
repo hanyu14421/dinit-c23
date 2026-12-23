@@ -2890,6 +2890,48 @@ daemon 的，诊断还写错了流（混在 stdout 里）。`tests/check-online-
        告警、clang 23 的 c2y 细节）我无法本地确证，只能按源码定位。要收口需要一次
        `ninja -C build-gcc-c2y -k 0 2>&1 | tee` 的原始输出。
 
+188. **子进程启动的三条对照意见：一条不可达、一条方向对、一条真但已在设计里挡住**。第 45 轮。
+     对照 `base_process_service::run_child_proc()` 与 `base_process_service_run_child_proc()` 的评审提出
+     三点。逐条核实，结论不是"全收"也不是"全驳"。
+     - **(1) `notify_fd == -1` 的 errno：真代码异味，但路径当前不可达。** `failure_out` 会把
+       `err.st_errno = errno` 送进状态管道，而这个分支跳过去时没有任何系统调用失败，写出去的是
+       子进程从父进程继承的**残留 errno**。上游走 `dup2(-1, force_notify_fd)` 得到 `EBADF`。
+       **但评审把它标成"确诊的行为差异"是不对的**：`force_notify_fd != -1` 使
+       `have_notify = (notification_var 非空) || (force_notification_fd != -1)` 为真，其上方必然已经
+       建好通知管道，所以进入这个 `if` 时 `notify_fd` 不可能是 -1；`dinit` 的停止子进程路径两个 fd
+       都是 -1，连这个 `if` 都不进。仍然改成显式 `errno = EBADF`：注释里那句"和上游走到同一个地方"
+       要成立就得有 errno，而且哪天 `notify_pipe` 又变成条件创建，这个分支会立刻变成可达。
+       顺带把**同一类**（失败点不是失败的系统调用、因此 errno 靠不住）的另外四处补上：
+       `environment_set_var()` 失败 ×3 与 `env_map_failed()` ×1 → `errno = ENOMEM`。这一类是评审这
+       一条真正推广出来的东西：**`failure_out` 的语义是"用 errno 报告失败"，所以每个分支都有义务
+       制造 errno**，而不是继承上一个调用留下的。
+     - **(2) utmp 从子进程挪到父进程：差异属实，但方向是对的。** 上游在 `process_service::after_fork()`
+       里写，也就是 `fork()` 之后、`exec()` 之前的**子进程**里；C 版在父进程写。评审说"当前还不能
+       判定为功能性 bug"，我同意，并补上它没说的理由：**utmp 函数不是 async-signal-safe**，在
+       fork 后的子进程里调用它们，安全性依赖"dinit 今天恰好是单线程"，而不是依赖契约；放到父进程
+       是把这条依赖去掉。PID 两边都是新子进程的 PID，记录都在回到事件循环之前就存在，时序差异
+       只有几百微秒。**但有一个 C 版独有的情形要收**：原来写在 `proc_child_watch_add()` 之前，若注册
+       失败（把子进程 SIGKILL 掉那条路），utmp 里会留下一个我们自己杀掉的进程的记录，而上游的
+       fork 与注册是一次操作，碰不到这个情形。写入已移到注册成功之后。
+     - **(3) fork 之后 watcher 注册失败：无重复回收，且"子进程先退出"这个窗口不丢状态——理由在结构里。**
+       失败路径是 `kill(SIGKILL)` + `waitpid(pid)` 循环 + `bps->pid = -1` + `goto out_cs_h`，`out_cs_h`
+       只放循环注册的 watcher 并关管道，`tracking_child` 还没置位，不会二次回收。评审问的
+       "子进程在注册前已退出、SIGCHLD 已产生、status 会不会丢"，答案是**不会，而且不是靠运气**：
+       这个移植版**没有任何 `waitpid(-1)` 式全局回收**，事件循环只对已注册的 pid 做
+       `waitid(P_PID, ce->pid, WEXITED|WNOHANG)`；而 `fork()` 到 `add_child()` 之间只有赋值和 utmp
+       写入，**没有一次事件循环迭代**，所以循环不可能在这段中间把 SIGCHLD 记录读掉。
+       这正是上游 `child_listener.fork()` 把两件事做成一次操作所提供的那种保证，C 版用"不全局回收
+       + 不中途让出循环"重建了它。
+     - **测试**：新增 `tests/instant-exit-tests.sh`（注册进 `meson test`，`b1` 现在 23 项）：
+       非零退出 40 轮、`/bin/true` 干净退出 20 轮、自杀信号 10 轮，**共 70 次真实 fork/exec**，
+       每轮都必须报出正确状态且不得超时（超时=状态丢了，服务永远停在 STARTED）。
+       诚实说明：这 70 轮能证明"当前设计不丢状态"，但**做不出让它失败的反向对照**——能打破它的
+       只有"把注册推迟到下一次循环迭代之后"这种结构改动，而那正是这个测试将来会以超时抓住的
+       回归。
+     - 数字：`b1` 23 过、`load-tests` 463、`proctests` 1217、`oom-tests` 763、`env-oom-tests` 375、
+       `bstrict` 零 warning、`banalyzer` 零诊断、用户告警集全量重建 0 条、ASan 跑 `proctests`
+       无内存错误。
+
 ## 5. 已知未完成项
 
 - **真 C23 编译未验证**：本机 gcc 11 不支持 `-std=c23`，实际编译标准是 `c18`（兼容层生效）。

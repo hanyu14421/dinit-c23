@@ -215,3 +215,14 @@
 |---|---|---|---|---|---|
 | 变参格式包装（`report_parse_error()` / `report_service_error()` / `log_fmt_unknown()` / 测试侧 `problem()` / `write_service()`） | 格式串与实参类型不匹配 | 编译期（`-Wformat=2` + `DINIT_PRINTF_FMT`；无属性时这类调用**完全不被检查**） | 无 | 不进入运行期 | 独立探针：有属性报 `-Wformat=`，无属性静默 |
 | `getrlimit()`/`setrlimit()` 的资源 id | — | 不走失败路径；`rlimit_arg()` 只做 `int → __rlimit_resource_t` 的定点转换（glibc），非 glibc 恒等 | 无 | 记录里的 `resource_id` 仍是 `int`，设置加载代码不感知 libc 枚举 | `case_rlimit_bounds`、`case_rlimit_type_max` |
+
+### 子进程启动失败时的 errno（第 45 轮）
+
+`failure_out` 的语义是"把 errno 通过状态管道交给父进程"，所以**每个跳转分支都必须制造 errno**。
+
+| 分支 | 失败条件 | errno 由谁产生 | 覆盖 |
+|---|---|---|---|
+| `notify_fd == -1` 而要求固定 fd 号 | 配置错误（当前不可达，见第 188 条） | 显式 `EBADF`（对齐上游 `dup2(-1,…)`） | 编译期路径，运行期不可达 |
+| `environment_set_var()` ×3、`env_map_failed()` | 分配失败 | 显式 `ENOMEM`（不是失败的系统调用，`free()` 也不保证不动 errno） | `oom-tests` 763 点 |
+| 其余 40 余处 | 系统调用失败 | 由该系统调用产生 | 既有 |
+| watcher 注册失败 | 扩容/ID 耗尽 | `proc_child_watch_add()` 返回 false，父进程侧处理 | 无运行时注入（仅 OOM 可达） |

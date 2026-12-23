@@ -1477,20 +1477,6 @@ skip_enable_log_watch:
     else {
         bps->pid = forkpid;
 
-#if USE_UTMPX
-        /* Record the new child in the utmp database.  The reference implementation does
-         * this in process_service::after_fork(), i.e. only for services that declare an
-         * inittab-id / inittab-line. */
-        if (bps->base.record_type == ST_PROCESS) {
-            process_service_t *ps = (process_service_t *)bps;
-            if ((ps->inittab_id != nullptr && ps->inittab_id[0] != '\0')
-                    || (ps->inittab_line != nullptr && ps->inittab_line[0] != '\0')) {
-                create_utmp_entry(ps->inittab_id != nullptr ? ps->inittab_id : "",
-                        ps->inittab_line != nullptr ? ps->inittab_line : "", bps->pid);
-            }
-        }
-#endif
-
         /* Supervise the child: SIGCHLD delivery is turned into a status callback. */
         if (!proc_child_watch_add(&bps->child_listener, bps->pid)) {
             log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
@@ -1505,6 +1491,33 @@ skip_enable_log_watch:
         }
         bps->reserved_child_watch = true;
         bps->tracking_child = true;
+
+#if USE_UTMPX
+        /* Record the new child in the utmp database -- in the parent, and only once the child
+         * is being watched.
+         *
+         * Two deliberate differences from the reference implementation, which calls
+         * process_service::after_fork() in the child between fork() and exec():
+         *
+         *  - The utmp functions are not async-signal-safe. In the child they run after fork()
+         *    with whatever locks the parent held at that moment still held; that is survivable
+         *    only because dinit is single-threaded today. Writing from the parent removes the
+         *    constraint instead of depending on it.
+         *  - Ordering: the record is written after the watcher is registered, so a child we
+         *    are about to kill (registration failed) never gets an entry. Upstream cannot hit
+         *    that case, since its fork and registration are one operation.
+         *
+         * The pid is the same either way, and the entry exists before we return to the event
+         * loop -- long before the child's exit can be observed. */
+        if (bps->base.record_type == ST_PROCESS) {
+            process_service_t *ps = (process_service_t *)bps;
+            if ((ps->inittab_id != nullptr && ps->inittab_id[0] != '\0')
+                    || (ps->inittab_line != nullptr && ps->inittab_line[0] != '\0')) {
+                create_utmp_entry(ps->inittab_id != nullptr ? ps->inittab_id : "",
+                        ps->inittab_line != nullptr ? ps->inittab_line : "", bps->pid);
+            }
+        }
+#endif
         if (bps->base.record_type == ST_BGPROCESS) {
             ((bgproc_service_t *)bps)->monitoring_daemon = false;
         }
@@ -1883,8 +1896,20 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
         /* -1 used to fall through to dup2(-1, force_notify_fd), which fails with EBADF and
          * ends up in the same place; say it here so "no notification pipe but a required fd
-         * number" reads as the configuration error it is. */
-        if (notify_fd == -1) goto failure_out;
+         * number" reads as the configuration error it is.
+         *
+         * errno is set explicitly because `failure_out` reports it to the parent: a branch
+         * that fails without a failing system call would otherwise publish whatever errno the
+         * child inherited from the parent's own last call, and the parent would log a start
+         * failure naming an unrelated error. Upstream reaches this state through dup2(), which
+         * sets EBADF, so the reported code is EBADF. (This branch is currently unreachable:
+         * force_notification_fd != -1 makes have_notify true, so a notification pipe is always
+         * created above. It is kept because it documents the configuration error, and because
+         * `notify_pipe` becoming conditional again would silently resurrect the stale errno.) */
+        if (notify_fd == -1) {
+            errno = EBADF;
+            goto failure_out;
+        }
         if (notify_fd != force_notify_fd) {
             if (dup2(notify_fd, force_notify_fd) == -1) goto failure_out;
             close(notify_fd);
@@ -1921,7 +1946,12 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
          * it would never be considered ready (or would use a stale fd number). */
         bool var_ok = environment_set_var(&bps->base.service_env, var_str, false);
         free(var_str);
-        if (!var_ok) goto failure_out;
+        if (!var_ok) {
+            /* Not a failing system call: environment_set_var() reports allocation failure by
+             * returning false, and free() is not obliged to leave errno alone. */
+            errno = ENOMEM;
+            goto failure_out;
+        }
     }
 
     if (bps->socket_fd != -1) {
@@ -1935,6 +1965,7 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
          * fail the exec rather than start it with half an activation environment. */
         if (!environment_set_var(&bps->base.service_env, "LISTEN_FDS=1", false)
                 || !environment_set_var(&bps->base.service_env, nbuf, false)) {
+            errno = ENOMEM;
             goto failure_out;
         }
     }
@@ -1944,14 +1975,20 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         char *bp = buf_print_str(csenvbuf, "DINIT_CS_FD=");
         bp = buf_print_int(bp, csfd);
         (void)bp;
-        if (!environment_set_var(&bps->base.service_env, csenvbuf, false)) goto failure_out;
+        if (!environment_set_var(&bps->base.service_env, csenvbuf, false)) {
+            errno = ENOMEM;
+            goto failure_out;
+        }
     }
 
     err.stage = ES_READ_ENV_FILE;
     proc_env_map = environment_build_from_parent(&bps->base.service_env, &main_env);
     /* A failed build is not an empty environment: exec'ing with it would drop the service's
      * whole configured environment (or, worse, keep a variable it excluded). */
-    if (env_map_failed(&proc_env_map)) goto failure_out;
+    if (env_map_failed(&proc_env_map)) {
+        errno = ENOMEM;
+        goto failure_out;
+    }
 
     if (working_dir != nullptr && working_dir[0] != '\0') {
         err.stage = ES_CHDIR;

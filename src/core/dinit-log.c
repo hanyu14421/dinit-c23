@@ -107,8 +107,11 @@ static void log_stream_shutdown(log_stream_t *s)
 static bool log_stream_write_now(log_stream_t *s)
 {
     if (s->fd == -1) {
-        s->len = 0;
-        return true;
+        /* No stream yet: keep what is buffered. The main log file is opened a little later
+         * (setup_external_log() runs after find_cgroup_path()), and upstream replays the
+         * messages logged in between once the file exists. Clearing here made the port drop
+         * the cgroup-root warning from the log file while the reference kept it. */
+        return false;
     }
 
     size_t written = 0;
@@ -222,9 +225,10 @@ void close_log(void)
 void setup_main_log(int fd)
 {
     log_stream[DLOG_MAIN].fd = fd;
-    log_stream[DLOG_MAIN].len = 0;
     log_stream[DLOG_MAIN].released = false;
     external_log_open = true;
+    /* Write out anything logged before the log file was opened (see log_stream_write_now). */
+    log_stream_write_now(&log_stream[DLOG_MAIN]);
 }
 
 bool is_log_flushed(void)
@@ -269,7 +273,7 @@ static void do_log_parts(loglevel_t lvl, bool to_cons, const char *const *parts,
      * silently drop the "[  OK  ]" line, whose NOTICE level sits below the console
      * threshold of WARN. */
     log_current_line[DLOG_CONS] = to_cons && console_enabled;
-    log_current_line[DLOG_MAIN] = (lvl >= log_level[DLOG_MAIN]) && (log_stream[DLOG_MAIN].fd != -1);
+    log_current_line[DLOG_MAIN] = (lvl >= log_level[DLOG_MAIN]);
 
     for (int idx = 0; idx < DLOG_NUM; idx++) {
         if (!log_current_line[idx]) continue;
@@ -331,7 +335,7 @@ static size_t log_msg_mark[DLOG_NUM];
 void log_msg_begin_multi(loglevel_t lvl, const char *const *parts)
 {
     log_current_line[DLOG_CONS] = (lvl >= log_level[DLOG_CONS]) && console_enabled;
-    log_current_line[DLOG_MAIN] = (lvl >= log_level[DLOG_MAIN]) && (log_stream[DLOG_MAIN].fd != -1);
+    log_current_line[DLOG_MAIN] = (lvl >= log_level[DLOG_MAIN]);
 
     for (int i = 0; i < DLOG_NUM; i++) {
         log_msg_mark[i] = log_stream[i].len;

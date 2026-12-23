@@ -559,7 +559,15 @@ static inline void cap_iab_wrapper_init(cap_iab_wrapper_t *w)
 
 static inline bool cap_iab_wrapper_parse(cap_iab_wrapper_t *w, const char *text)
 {
-    if (text == nullptr || text[0] == '\0') return true;
+    /* Upstream's cap_iab_wrapper constructor returns early on an empty string and leaves
+     * the wrapped handle null, so an empty value is rejected as "invalid capabilities"
+     * even though libcap itself accepts "". A whitespace-only value is not empty, goes to
+     * libcap, and is rejected there. Both therefore fail. (This used to return true for
+     * "", silently accepting `capabilities =` where the reference errors out.) */
+    if (text == nullptr || text[0] == '\0') {
+        w->iab = nullptr;
+        return false;
+    }
     w->iab = cap_iab_from_text(text);
     return w->iab != nullptr;
 }

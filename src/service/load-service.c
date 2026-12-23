@@ -2787,7 +2787,11 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 report_parse_error(position, service_name, "unknown securebits flag: %s",
                         tmp != nullptr ? tmp : "?");
                 free(tmp);
-                bit = 0;
+                /* Upstream throws service_description_exc at the first unknown flag, which
+                 * abandons the rest of this setting's word list. Keep the bits accepted so
+                 * far and stop scanning, otherwise a description with two bad flags reports
+                 * two messages where the reference reports one. */
+                break;
             }
             s->secbits |= bit;
         }

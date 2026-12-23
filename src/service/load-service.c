@@ -102,6 +102,12 @@ static const char *current_service_name;
 static load_report_fn report_hook;
 static void *report_hook_ctx;
 
+/* C equivalent of upstream's service_load_exc: a failure that prevents the description
+ * from being loaded at all, as opposed to a bad value on one line. Defined here because
+ * load_reset_report_state() clears it; the reporter lives further down, next to
+ * report_parse_error()/report_service_error(). */
+static char *load_service_exc_msg;
+
 void load_set_report_hook(load_report_fn fn, void *ctx)
 {
     report_hook = fn;
@@ -113,6 +119,8 @@ void load_reset_report_state(void)
     load_description_errors = 0;
     free(load_first_error);
     load_first_error = nullptr;
+    free(load_service_exc_msg);
+    load_service_exc_msg = nullptr;
     load_error_was_dep = false;
 }
 
@@ -189,6 +197,45 @@ static void report_service_error(const char *service_name, const char *fmt, ...)
                 service_name != nullptr ? service_name : "<unknown>", msg);
         load_first_error = strdup(full);
     }
+}
+
+/* Service-level load failure, the C equivalent of upstream's service_load_exc.
+ *
+ * Upstream has two distinct failure classes and they are *not* interchangeable:
+ * service_description_exc carries a file/line position and is reported as
+ * "Error in service description for '<svc>' (file ..., line ...)"; service_load_exc
+ * carries no position and is reported as "Unable to load service '<svc>': <msg>" by
+ * dinit-check, or "<svc>: error loading: <msg>" by the daemon. A description that
+ * cannot be read at all is the latter: there is no single line to blame.
+ *
+ * Only the first message is kept, matching the exception that propagates first. */
+DINIT_PRINTF_FMT(2, 3)
+static void report_service_load_exc(const char *service_name, const char *fmt, ...)
+{
+    if (service_name == nullptr) {
+        service_name = current_service_name;
+    }
+    load_description_errors++;
+    load_error_was_dep = false;
+
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    if (load_service_exc_msg == nullptr) {
+        load_service_exc_msg = strdup(msg);
+    }
+}
+
+/* Hand the service-level failure message (if any) to the caller, transferring ownership.
+ * Returns NULL when the description failed only at the setting level. */
+char *load_service_take_exc_msg(void)
+{
+    char *r = load_service_exc_msg;
+    load_service_exc_msg = nullptr;
+    return r;
 }
 
 /* Take (and clear) the first error message recorded for the description just loaded. */
@@ -1356,9 +1403,18 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                              * service started half-configured with only a log message to show for
                              * it. Upstream throws and fails the load; so does this now. The
                              * '@include-opt' form still ignores ENOENT, which is its whole point,
-                             * but a permission error or an I/O error there is still a failure. */
-                            report_parse_error(input_pos, name, "%s: cannot open: %s",
+                             * but a permission error or an I/O error there is still a failure.
+                             *
+                             * The failure is service-level, not setting-level: upstream throws
+                             * service_load_exc here, which dinit-check reports as
+                             * "Unable to load service '<name>': <msg>" -- there is no line to
+                             * point at once the file cannot be read. Stop parsing for the same
+                             * reason: upstream abandons the description at the throw, so any
+                             * diagnostics from the remaining lines would be messages it never
+                             * prints. */
+                            report_service_load_exc(name, "%s: cannot open: %s",
                                     include_name, strerror(err));
+                            break;
                         }
                     }
                     else {
@@ -5121,6 +5177,16 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
             res_fn ? res_fn : resolve_env_var,
             res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta, nullptr);
     file_input_stack_destroy(&stack2);
+
+    if (load_service_exc_msg != nullptr) {
+        /* The description could not be read as a whole (an '@include' that failed to open).
+         * Upstream throws out of the parse at that point, so no record exists at all; do not
+         * export the half-parsed settings as if they described a service. */
+        daemon_settings_free(&settings);
+        if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
+        free(argval);
+        return CHECK_LOAD_EXC;
+    }
 
     /* Export what the checker needs. */
     out->name = strdup(fullname);

@@ -427,6 +427,16 @@ typedef struct check_service_info {
 #define CHECK_LOAD_NOT_FOUND 1
 #define CHECK_LOAD_READ_ERROR 2
 #define CHECK_LOAD_OUT_OF_MEMORY 3
+/* The description was found and read, but could not be loaded as a whole -- the C
+ * equivalent of upstream's service_load_exc (e.g. an '@include' file that cannot be
+ * opened). Callers must report it as "Unable to load service '<name>': <msg>" rather
+ * than as a setting-level diagnostic, and must call load_service_take_exc_msg() to
+ * obtain <msg> and release it. */
+#define CHECK_LOAD_EXC 4
+
+/* Ownership of the returned string transfers to the caller, who must free() it.
+ * Returns NULL when the last load did not fail at the service level. */
+char *load_service_take_exc_msg(void);
 
 /* Parse a service description for checking purposes. Problems inside the description are
  * delivered to the report hook; a non-OK return value means the description as a whole could

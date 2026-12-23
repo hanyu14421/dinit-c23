@@ -805,9 +805,18 @@ int dinit_main(int argc, char **argv)
         unsigned errs_before = load_service_description_errors();
         service_record_t *record = dirload_service_set_load_service(services, svc, nullptr, 0);
         if (record == nullptr) {
-            /* If the description was found but failed to load, the loader has already
-             * reported why; only complain about a missing description otherwise. */
-            if (load_service_description_errors() == errs_before) {
+            /* A service-level failure (upstream service_load_exc, e.g. an '@include' that
+             * could not be opened) carries its own message and is reported the way upstream
+             * reports it: "<svc>: error loading: <msg>". The setting-level diagnostics, if
+             * any, have already been logged by the loader itself. */
+            char *exc = load_service_take_exc_msg();
+            if (exc != nullptr) {
+                log_parts(DLOG_ERROR, svc, ": error loading: ", exc, nullptr);
+                free(exc);
+            }
+            else if (load_service_description_errors() == errs_before) {
+                /* If the description was found but failed to load, the loader has already
+                 * reported why; only complain about a missing description otherwise. */
                 log_parts(DLOG_ERROR, svc, ": could not find service description.", nullptr);
             }
         }

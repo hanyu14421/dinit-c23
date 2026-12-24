@@ -67,6 +67,7 @@ static void call_bring_down(service_record_t *svc);
 static bool call_can_interrupt_start(service_record_t *svc);
 static bool call_issue_start_interrupt(service_record_t *svc);
 static void call_becoming_inactive(service_record_t *svc);
+static void kill_all_timer_cb(void *user);
 
 /* --------------------------------------------------------------------------
  * Default vtable behaviour for base service_record_t
@@ -181,6 +182,26 @@ static void call_bring_down(service_record_t *svc)
     }
     else {
         service_record_default_bring_down(svc);
+    }
+}
+
+/* The one-second grace after the broadcast SIGTERM issued for kill-all-on-stop. The timer is
+ * one-shot: the loop has already taken it off the heap by the time this runs, so nothing needs
+ * releasing here. What remains is exactly what service_record_execute_transition used to do
+ * after its sleep, plus draining whatever the bring-down queued -- a timer callback is not
+ * inside service_set_process_queues(), so it has to drain the queue itself. */
+static void kill_all_timer_cb(void *user)
+{
+    service_record_t *svc = (service_record_t *)user;
+    /* Fetch the set first: call_bring_down() may let the record reach its final state, and the
+     * record must not be touched afterwards. */
+    service_set_t *sset = svc->services;
+    svc->waiting_kill_all = false;
+    svc->kill_all_timer = DINIT_WATCHER_INVALID;
+    kill(-1, SIGKILL);
+    call_bring_down(svc);
+    if (sset != nullptr) {
+        service_set_process_queues(sset);
     }
 }
 
@@ -332,6 +353,7 @@ bool service_record_init(service_record_t *svc, service_set_t *set, const char *
     svc->auto_restart = ARM_NEVER;
     svc->smooth_recovery = false;
     svc->term_signal = SIGTERM;
+    svc->kill_all_timer = DINIT_WATCHER_INVALID;
     svc->socket_uid = (uid_t)-1;
     svc->socket_gid = (gid_t)-1;
     svc->services = set;
@@ -372,6 +394,16 @@ static const struct service_state_transition service_state_transitions[] = {
 void service_set_state(service_record_t *svc, service_state_t new_state)
 {
     service_state_t old_state = svc->service_state;
+
+    /* Leaving SS_STOPPING abandons a pending kill-all grace: the record is no longer on its way
+     * down, so the KILL must not land on a service that has been restarted in the meantime. */
+    if (old_state == SS_STOPPING && new_state != SS_STOPPING && svc->waiting_kill_all) {
+        if (dinit_event_loop != nullptr) {
+            dinit_event_loop_remove_timer(dinit_event_loop, svc->kill_all_timer);
+        }
+        svc->waiting_kill_all = false;
+        svc->kill_all_timer = DINIT_WATCHER_INVALID;
+    }
 
 #ifndef NDEBUG
     if (old_state != new_state) {
@@ -461,6 +493,15 @@ void service_record_destroy(service_record_t *svc)
     free(svc->depends_on);
     free(svc->dependents);
     free(svc->listeners);
+
+    /* A record destroyed during the kill-all grace must not leave a timer pointing at freed
+     * memory: the callback would run against a record that no longer exists. */
+    if (svc->waiting_kill_all) {
+        if (dinit_event_loop != nullptr) {
+            dinit_event_loop_remove_timer(dinit_event_loop, svc->kill_all_timer);
+        }
+        svc->waiting_kill_all = false;
+    }
 
     memset(svc, 0, sizeof(*svc));
 }
@@ -1888,10 +1929,37 @@ void service_record_execute_transition(service_record_t *svc)
         if (!svc->waiting_for_deps || service_record_stop_check_dependents(svc)) {
             svc->waiting_for_deps = false;
             if (svc->onstart_flags.kill_all_on_stop) {
+                if (svc->waiting_kill_all) {
+                    /* The TERM-to-KILL grace is already armed. Something re-queued the record
+                     * during that second; sending TERM again would restart the clock and the
+                     * transition would never finish. */
+                    return;
+                }
                 log_simple_to_cons(DLOG_NOTICE, true,
                         "Sending TERM/KILL to all processes...\n");
                 kill(-1, SIGTERM);
-                sleep(1);
+
+                /* Hold the record in SS_STOPPING for one second without holding the loop: arm
+                 * a one-shot timer and let its callback send KILL and bring the service down.
+                 * shutdown.c already waits the same second this way. The sleep that used to be
+                 * here blocked child reaping, the control socket and every other timer for its
+                 * whole duration. */
+                if (dinit_event_loop != nullptr) {
+                    dinit_timeval_t deadline;
+                    dinit_timeval_now(&deadline);
+                    deadline.sec += 1;
+                    dinit_timer_watcher_t timer = dinit_event_loop_add_timer(dinit_event_loop,
+                            &deadline, kill_all_timer_cb, svc);
+                    if (timer != DINIT_WATCHER_INVALID) {
+                        svc->kill_all_timer = timer;
+                        svc->waiting_kill_all = true;
+                        return;
+                    }
+                }
+
+                /* No event loop (unit tests) or no room for a timer. A stop that hangs is the
+                 * worse failure, so send KILL now rather than wait for a callback that cannot
+                 * arrive. */
                 kill(-1, SIGKILL);
             }
             call_bring_down(svc);

@@ -209,6 +209,14 @@ struct service_record {
     bool force_stop;
     int term_signal;
 
+    /* kill-all-on-stop: the grace period between SIGTERM and SIGKILL is a one-shot timer, not a
+     * sleep. Sleeping here stalled the whole event loop for a second -- no child reaping, no
+     * control socket, no other timer -- while the shutdown path in shutdown.c had already been
+     * doing the same wait as a timer. While the grace is pending the record stays in SS_STOPPING
+     * with nothing queued; kill_all_timer_cb() finishes the transition. */
+    dinit_timer_watcher_t kill_all_timer;
+    bool waiting_kill_all;
+
     char *socket_path;
     int socket_perms;
     uid_t socket_uid;

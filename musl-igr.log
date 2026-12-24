@@ -1,0 +1,83 @@
+### cc
+cc (Alpine 16.2.0) 16.2.0
+Copyright (C) 2026 Free Software Foundation, Inc.
+### our build
+Program bash found: YES (/bin/bash)
+Program bash found: YES (/bin/bash)
+Build targets in project: 19
+
+Found ninja-1.9.0 at /usr/bin/ninja
+[292/294] Compiling C object dinit.p/src_core_dinit-util.c.o
+[293/294] Linking target dinitctl
+[294/294] Linking target dinit
+### dynamic?
+    b/dinit: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-musl-x86_64.so.1, BuildID[sha1]=1e4da6b2b317834ffcbdf1e3627ed08247befdbc, with debug_info, not stripped
+### upstream reference (C++, musl dynamic)
+upstream build rc=2
+    clone tail:
+    configure tail:
+      ... Yes.
+    Checking whether "-fno-plt" is accepted by the compiler...
+      ... Yes.
+    Checking whether "-fno-rtti" is accepted by the compiler...
+      ... Yes.
+    Checking whether "-fno-rtti" breaks exceptions...
+      ... No.
+    Checking whether "-flto" is accepted as an option for both compiling and linking...
+      ... Yes.
+    Checking whether linking with librt is required...
+      ... No.
+    Looking for "libcap" via pkg-config...
+      ... Found.
+    Checking whether header "linux/ioprio.h" is available...
+      ... Yes.
+    Checking whether "-fsanitize=address,undefined" is accepted as an option for both compiling and linking...
+      ... Yes.
+    Creating mconfig...
+      ... done.
+    Done!
+    make tail:
+    make -C src all
+    make[1]: Entering directory '/tmp/up/src'
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit.cc -o dinit.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c load-service.cc -o load-service.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c service.cc -o service.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c proc-service.cc -o proc-service.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c baseproc-service.cc -o baseproc-service.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c control.cc -o control.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-log.cc -o dinit-log.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-main.cc -o dinit-main.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c run-child-proc.cc -o run-child-proc.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c options-processing.cc -o options-processing.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-env.cc -o dinit-env.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c settings.cc -o settings.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-iostream.cc -o dinit-iostream.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinitctl.cc -o dinitctl.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-client.cc -o dinit-client.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-check.cc -o dinit-check.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-monitor.cc -o dinit-monitor.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c shutdown.cc -o shutdown.o
+    g++ -o dinit dinit.o load-service.o service.o proc-service.o baseproc-service.o control.o dinit-log.o dinit-main.o run-child-proc.o options-processing.o dinit-env.o settings.o dinit-iostream.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto  -lcap
+    g++ -o dinit-monitor dinit-monitor.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto 
+    g++ -o dinitctl dinitctl.o options-processing.o settings.o dinit-iostream.o dinit-client.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto 
+    g++ -o dinit-check dinit-check.o options-processing.o settings.o dinit-iostream.o dinit-client.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto  -lcap
+    g++ -o shutdown shutdown.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto 
+    make[1]: Leaving directory '/tmp/up/src'
+    make -C doc/manpages all
+    make[1]: Entering directory '/tmp/up/doc/manpages'
+    m4 -DVERSION=0.23.1pre -DMONTH=December -DYEAR=2026 -DSHUTDOWN_PREFIX=\
+       -DSUPPORT_CGROUPS=1\
+       dinit.8.m4 > dinit.8
+    m4 -DVERSION=0.23.1pre -DMONTH=December -DYEAR=2026 -DSHUTDOWN_PREFIX=\
+       dinitctl.8.m4 > dinitctl.8
+    /bin/sh: line 0: m4: not found
+    /bin/sh: make[1]: *** [Makefile:28: dinit.8] Error 127
+    line 0: m4: not found
+    make[1]: *** Waiting for unfinished jobs....
+    make[1]: *** [Makefile:33: dinitctl.8] Error 127
+    make[1]: Leaving directory '/tmp/up/doc/manpages'
+    make: *** [Makefile:6: all] Error 2
+    /tmp/up/src/igr-tests/igr-runner: cannot open `/tmp/up/src/igr-tests/igr-runner' (No such file or directory)
+### igr
+/__w/_temp/bb6348c8-93bf-41df-bdf5-b7230bd5c156.sh: line 16: ./igr-runner: not found
+igr rc=127

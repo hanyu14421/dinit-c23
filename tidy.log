@@ -1,0 +1,489 @@
+### clang-tidy
+Ubuntu LLVM version 18.1.3
+  Optimized build.
+### setup/build tail
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Build targets in project: 19
+
+Found ninja-1.13.2 at /usr/local/bin/ninja
+   20 | #define bool _Bool
+      |              ^
+1 warning generated.
+[293/294] Compiling C object env-oom-tests.p/src_service_load-service.c.o
+[294/294] Linking target env-oom-tests
+
+### diagnostics
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/daemon/dinit-main.c
+1803 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/failalloc.c
+6821 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/tools/dinitctl.c
+9455 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/env-oom-tests.c
+8436 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/core/signal-map.c
+4979 warnings generated.
+9958 warnings generated.
+14937 warnings generated.
+19916 warnings generated.
+24895 warnings generated.
+29874 warnings generated.
+34853 warnings generated.
+39832 warnings generated.
+44811 warnings generated.
+49790 warnings generated.
+54769 warnings generated.
+59748 warnings generated.
+64727 warnings generated.
+69706 warnings generated.
+74685 warnings generated.
+79664 warnings generated.
+84643 warnings generated.
+89622 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/control/dinit-client.c
+8656 warnings generated.
+17312 warnings generated.
+25968 warnings generated.
+34624 warnings generated.
+43280 warnings generated.
+51936 warnings generated.
+60592 warnings generated.
+69248 warnings generated.
+77904 warnings generated.
+86560 warnings generated.
+95216 warnings generated.
+103872 warnings generated.
+112528 warnings generated.
+121184 warnings generated.
+129840 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/core/event-loop.c
+8722 warnings generated.
+17444 warnings generated.
+26166 warnings generated.
+34888 warnings generated.
+43610 warnings generated.
+52332 warnings generated.
+61054 warnings generated.
+69776 warnings generated.
+78498 warnings generated.
+87220 warnings generated.
+95942 warnings generated.
+104664 warnings generated.
+113386 warnings generated.
+122108 warnings generated.
+130830 warnings generated.
+139552 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/timer-heap-tests.c
+7395 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/tools/dinit-check.c
+9452 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/service/cgroups-state.c
+45 warnings generated.
+90 warnings generated.
+135 warnings generated.
+180 warnings generated.
+225 warnings generated.
+270 warnings generated.
+315 warnings generated.
+360 warnings generated.
+405 warnings generated.
+450 warnings generated.
+495 warnings generated.
+540 warnings generated.
+585 warnings generated.
+630 warnings generated.
+675 warnings generated.
+720 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/oom-tests.c
+9244 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/daemon/dinit.c
+9711 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/subproc-buffer-tests.c
+7702 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/service/baseproc-sys.c
+6721 warnings generated.
+13442 warnings generated.
+20163 warnings generated.
+26884 warnings generated.
+33605 warnings generated.
+40326 warnings generated.
+47047 warnings generated.
+53768 warnings generated.
+60489 warnings generated.
+67210 warnings generated.
+73931 warnings generated.
+80652 warnings generated.
+87373 warnings generated.
+94094 warnings generated.
+100815 warnings generated.
+107536 warnings generated.
+114257 warnings generated.
+120978 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/system-timer-tests.c
+7662 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/env/dinit-env.c
+8347 warnings generated.
+16694 warnings generated.
+25041 warnings generated.
+33388 warnings generated.
+41735 warnings generated.
+50082 warnings generated.
+58429 warnings generated.
+66776 warnings generated.
+75123 warnings generated.
+83470 warnings generated.
+91817 warnings generated.
+100164 warnings generated.
+108511 warnings generated.
+116858 warnings generated.
+125205 warnings generated.
+133552 warnings generated.
+141899 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/event-loop-tests.c
+8738 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/daemon/shutdown.c
+8917 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/service/settings.c
+1068 warnings generated.
+2136 warnings generated.
+3204 warnings generated.
+4272 warnings generated.
+5340 warnings generated.
+6408 warnings generated.
+7476 warnings generated.
+8544 warnings generated.
+9612 warnings generated.
+10680 warnings generated.
+11748 warnings generated.
+12816 warnings generated.
+13884 warnings generated.
+14952 warnings generated.
+16020 warnings generated.
+17088 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/daemon/options-processing.c
+8431 warnings generated.
+16862 warnings generated.
+25293 warnings generated.
+33724 warnings generated.
+42155 warnings generated.
+50586 warnings generated.
+59017 warnings generated.
+67448 warnings generated.
+75879 warnings generated.
+84310 warnings generated.
+92741 warnings generated.
+101172 warnings generated.
+109603 warnings generated.
+118034 warnings generated.
+126465 warnings generated.
+134896 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/service/proc-service.c
+10780 warnings generated.
+21560 warnings generated.
+32340 warnings generated.
+43120 warnings generated.
+53900 warnings generated.
+64680 warnings generated.
+75460 warnings generated.
+86240 warnings generated.
+97020 warnings generated.
+107800 warnings generated.
+118580 warnings generated.
+129360 warnings generated.
+140140 warnings generated.
+150920 warnings generated.
+161700 warnings generated.
+172480 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/core/dinit-util.c
+8341 warnings generated.
+16682 warnings generated.
+25023 warnings generated.
+33364 warnings generated.
+41705 warnings generated.
+50046 warnings generated.
+58387 warnings generated.
+66728 warnings generated.
+75069 warnings generated.
+83410 warnings generated.
+91751 warnings generated.
+100092 warnings generated.
+108433 warnings generated.
+116774 warnings generated.
+125115 warnings generated.
+133456 warnings generated.
+141797 warnings generated.
+150138 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/state-tests.c
+9152 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/daemon/subproc-buffer.c
+6525 warnings generated.
+13050 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/tools/dinit-monitor.c
+8725 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/settings-tests.c
+2352 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/envtests.c
+8347 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/proctests.c
+../tests/unit/proctests.c:3495:18: warning: Excessive padding in 'struct (unnamed at ../tests/unit/proctests.c:3495:18)' (6 padding bytes, where 2 is optimal). Optimal fields order: signo, code, fc, fails, consider reordering the fields or adding explicit padding members [clang-analyzer-optin.performance.Padding]
+ 3495 |     static const struct { failure_conditions_t fc; int signo; int code; bool fails; } cases[] = {
+      |                  ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+../tests/unit/proctests.c:3495:18: note: Excessive padding in 'struct (unnamed at ../tests/unit/proctests.c:3495:18)' (6 padding bytes, where 2 is optimal). Optimal fields order: signo, code, fc, fails, consider reordering the fields or adding explicit padding members
+ 3495 |     static const struct { failure_conditions_t fc; int signo; int code; bool fails; } cases[] = {
+      |                  ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+9227 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/iostreamtests.c
+8347 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/test-loop.c
+../tests/unit/test-loop.c:61:9: warning: Excessive padding in 'loop_timer_t' (11 padding bytes, where 3 is optimal). Optimal fields order: cb, user, deadline, id, active, consider reordering the fields or adding explicit padding members [clang-analyzer-optin.performance.Padding]
+   61 | typedef struct {
+      |         ^~~~~~~~
+   62 |     int id;
+      |     ~~~~~~~
+   63 |     dinit_timeval_t deadline;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~
+   64 |     dinit_timer_cb_t cb;
+      |     ~~~~~~~~~~~~~~~~~~~~
+   65 |     void *user;
+      |     ~~~~~~~~~~~
+   66 |     bool active;
+      |     ~~~~~~~~~~~~
+   67 | } loop_timer_t;
+      | ~
+../tests/unit/test-loop.c:61:9: note: Excessive padding in 'loop_timer_t' (11 padding bytes, where 3 is optimal). Optimal fields order: cb, user, deadline, id, active, consider reordering the fields or adding explicit padding members
+   61 | typedef struct {
+      |         ^~~~~~~~
+   62 |     int id;
+      |     ~~~~~~~
+   63 |     dinit_timeval_t deadline;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~
+   64 |     dinit_timer_cb_t cb;
+      |     ~~~~~~~~~~~~~~~~~~~~
+   65 |     void *user;
+      |     ~~~~~~~~~~~
+   66 |     bool active;
+      |     ~~~~~~~~~~~~
+   67 | } loop_timer_t;
+      | ~
+6610 warnings generated.
+13220 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/cptests.c
+9587 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/tools/dinit-check-stubs.c
+9155 warnings generated.
+18310 warnings generated.
+27465 warnings generated.
+36620 warnings generated.
+45775 warnings generated.
+54930 warnings generated.
+64085 warnings generated.
+73240 warnings generated.
+82395 warnings generated.
+91550 warnings generated.
+100705 warnings generated.
+109860 warnings generated.
+119015 warnings generated.
+128170 warnings generated.
+137325 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/tests/unit/load-tests.c
+9272 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/control/control.c
+../src/control/control.c:996:5: warning: suspicious usage of 'sizeof(A*)'; pointer to aggregate [bugprone-sizeof-expression]
+  996 |     PUSH(start);
+      |     ^
+../src/control/control.c:988:43: note: expanded from macro 'PUSH'
+  988 |         if (!dinit_grow_capacity(scap, 4, sizeof(*stack), &ncap)) { cycle = true; goto done; } \
+      |                                           ^~~~~~~~~~~~~~
+../src/control/control.c:1014:47: warning: suspicious usage of 'sizeof(A*)'; pointer to aggregate [bugprone-sizeof-expression]
+ 1014 |             if (!dinit_grow_capacity(vcap, 4, sizeof(*visited), &ncap)) {
+      |                                               ^~~~~~~~~~~~~~~~
+../src/control/control.c:1018:61: warning: suspicious usage of 'sizeof(A*)'; pointer to aggregate [bugprone-sizeof-expression]
+ 1018 |             service_record_t **na = realloc(visited, ncap * sizeof(*visited));
+      |                                                             ^~~~~~~~~~~~~~~~
+../src/control/control.c:1037:13: warning: suspicious usage of 'sizeof(A*)'; pointer to aggregate [bugprone-sizeof-expression]
+ 1037 |             PUSH(dep_to);
+      |             ^
+../src/control/control.c:988:43: note: expanded from macro 'PUSH'
+  988 |         if (!dinit_grow_capacity(scap, 4, sizeof(*stack), &ncap)) { cycle = true; goto done; } \
+      |                                           ^~~~~~~~~~~~~~
+9473 warnings generated.
+18946 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/service/service.c
+9345 warnings generated.
+18690 warnings generated.
+28035 warnings generated.
+37380 warnings generated.
+46725 warnings generated.
+56070 warnings generated.
+65415 warnings generated.
+74760 warnings generated.
+84105 warnings generated.
+93450 warnings generated.
+102795 warnings generated.
+112140 warnings generated.
+121485 warnings generated.
+130830 warnings generated.
+140175 warnings generated.
+149520 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/service/load-service.c
+../src/service/load-service.c:145:5: warning: Function 'vsnprintf' is called with an uninitialized va_list argument [clang-analyzer-valist.Uninitialized]
+  145 |     vsnprintf(msg, sizeof(msg), fmt, ap);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:138:9: note: Assuming 'service_name' is not equal to nullptr
+  138 |     if (service_name == nullptr) {
+      |         ^~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:138:5: note: Taking false branch
+  138 |     if (service_name == nullptr) {
+      |     ^
+../src/service/load-service.c:145:5: note: Function 'vsnprintf' is called with an uninitialized va_list argument
+  145 |     vsnprintf(msg, sizeof(msg), fmt, ap);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:193:5: warning: Function 'vsnprintf' is called with an uninitialized va_list argument [clang-analyzer-valist.Uninitialized]
+  193 |     vsnprintf(msg, sizeof(msg), fmt, ap);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:186:9: note: Assuming 'service_name' is not equal to nullptr
+  186 |     if (service_name == nullptr) {
+      |         ^~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:186:5: note: Taking false branch
+  186 |     if (service_name == nullptr) {
+      |     ^
+../src/service/load-service.c:193:5: note: Function 'vsnprintf' is called with an uninitialized va_list argument
+  193 |     vsnprintf(msg, sizeof(msg), fmt, ap);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:234:5: warning: Function 'vsnprintf' is called with an uninitialized va_list argument [clang-analyzer-valist.Uninitialized]
+  234 |     vsnprintf(msg, sizeof(msg), fmt, ap);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:234:5: note: Function 'vsnprintf' is called with an uninitialized va_list argument
+  234 |     vsnprintf(msg, sizeof(msg), fmt, ap);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:1898:16: warning: Excessive padding in 'struct daemon_settings' (39 padding bytes, where 7 is optimal). Optimal fields order: name, command_offsets, stop_command_offsets, working_dir, pid_file, env_file, logfile, socket_path, readiness_var, chain_to_name, consumer_of_name, run_in_cgroup, capabilities, secbits, waits_for_d, depends_on_d, depends_ms_d, argval, get_service_set, res_ctx, res_fn, inittab_id, inittab_line, command, stop_command, restart_interval, restart_delay, stop_timeout, start_timeout, depends, waits_for, before_svcs, after_svcs, rlimits, settings_envmap, settings_env, service_type, env_file_dir_fd, log_type, logfile_perms, logfile_uid, logfile_uid_gid, logfile_gid, max_log_buffer_sz, term_signal, auto_restart, socket_perms, socket_uid, socket_uid_gid, socket_gid, max_restarts, readiness_fd, run_as_uid, run_as_uid_gid, run_as_gid, nice, ioprio, oom_adj, export_passwd_vars, export_service_name, log_type_set, failure_conditions, smooth_recovery, run_once, nice_is_set, oom_adj_is_set, env_only_pass, onstart_flags, consider reordering the fields or adding explicit padding members [clang-analyzer-optin.performance.Padding]
+ 1898 | typedef struct daemon_settings {
+      |         ~~~~~~~^~~~~~~~~~~~~~~~~
+ 1899 |     char *name;
+      |     ~~~~~~~~~~~
+ 1900 |     service_type_t service_type;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1901 | 
+ 1902 |     ha_string_t command;
+      |     ~~~~~~~~~~~~~~~~~~~~
+ 1903 |     setting_part_position_t *command_offsets;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1904 | 
+ 1905 |     ha_string_t stop_command;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1906 |     setting_part_position_t *stop_command_offsets;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1907 | 
+ 1908 |     char *working_dir;
+      |     ~~~~~~~~~~~~~~~~~~
+ 1909 |     char *pid_file;
+      |     ~~~~~~~~~~~~~~~
+ 1910 |     char *env_file;
+      |     ~~~~~~~~~~~~~~~
+ 1911 |     int env_file_dir_fd;
+      |     ~~~~~~~~~~~~~~~~~~~~
+ 1912 |     bool export_passwd_vars;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~
+ 1913 |     bool export_service_name;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~
+../src/service/load-service.c:1898:16: note: Excessive padding in 'struct daemon_settings' (39 padding bytes, where 7 is optimal). Optimal fields order: name, command_offsets, stop_command_offsets, working_dir, pid_file, env_file, logfile, socket_path, readiness_var, chain_to_name, consumer_of_name, run_in_cgroup, capabilities, secbits, waits_for_d, depends_on_d, depends_ms_d, argval, get_service_set, res_ctx, res_fn, inittab_id, inittab_line, command, stop_command, restart_interval, restart_delay, stop_timeout, start_timeout, depends, waits_for, before_svcs, after_svcs, rlimits, settings_envmap, settings_env, service_type, env_file_dir_fd, log_type, logfile_perms, logfile_uid, logfile_uid_gid, logfile_gid, max_log_buffer_sz, term_signal, auto_restart, socket_perms, socket_uid, socket_uid_gid, socket_gid, max_restarts, readiness_fd, run_as_uid, run_as_uid_gid, run_as_gid, nice, ioprio, oom_adj, export_passwd_vars, export_service_name, log_type_set, failure_conditions, smooth_recovery, run_once, nice_is_set, oom_adj_is_set, env_only_pass, onstart_flags, consider reordering the fields or adding explicit padding members
+ 1898 | typedef struct daemon_settings {
+      |         ~~~~~~~^~~~~~~~~~~~~~~~~
+ 1899 |     char *name;
+      |     ~~~~~~~~~~~
+ 1900 |     service_type_t service_type;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1901 | 
+ 1902 |     ha_string_t command;
+      |     ~~~~~~~~~~~~~~~~~~~~
+ 1903 |     setting_part_position_t *command_offsets;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1904 | 
+ 1905 |     ha_string_t stop_command;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1906 |     setting_part_position_t *stop_command_offsets;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 1907 | 
+ 1908 |     char *working_dir;
+      |     ~~~~~~~~~~~~~~~~~~
+ 1909 |     char *pid_file;
+      |     ~~~~~~~~~~~~~~~
+ 1910 |     char *env_file;
+      |     ~~~~~~~~~~~~~~~
+ 1911 |     int env_file_dir_fd;
+      |     ~~~~~~~~~~~~~~~~~~~~
+ 1912 |     bool export_passwd_vars;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~
+ 1913 |     bool export_service_name;
+      |     ~~~~~~~~~~~~~~~~~~~~~~~~~
+9458 warnings generated.
+18919 warnings generated.
+28380 warnings generated.
+37841 warnings generated.
+47302 warnings generated.
+56763 warnings generated.
+66224 warnings generated.
+75685 warnings generated.
+85146 warnings generated.
+94607 warnings generated.
+104068 warnings generated.
+113529 warnings generated.
+122990 warnings generated.
+132451 warnings generated.
+141912 warnings generated.
+151373 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/core/dinit-log.c
+../src/core/dinit-log.c:359:5: warning: Function 'vsnprintf' is called with an uninitialized va_list argument [clang-analyzer-valist.Uninitialized]
+  359 |     vsnprintf(buf, sizeof(buf), fmt, ap);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+../src/core/dinit-log.c:359:5: note: Function 'vsnprintf' is called with an uninitialized va_list argument
+  359 |     vsnprintf(buf, sizeof(buf), fmt, ap);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+8389 warnings generated.
+16780 warnings generated.
+25171 warnings generated.
+33562 warnings generated.
+41953 warnings generated.
+50344 warnings generated.
+58735 warnings generated.
+67126 warnings generated.
+75517 warnings generated.
+83908 warnings generated.
+92299 warnings generated.
+100690 warnings generated.
+109081 warnings generated.
+117472 warnings generated.
+125863 warnings generated.
+134254 warnings generated.
+142645 warnings generated.
+151036 warnings generated.
+clang-tidy-18 -p=b -quiet /home/runner/work/dinit-c23/dinit-c23/src/core/dinit-iostream.c
+8347 warnings generated.
+16694 warnings generated.
+25041 warnings generated.
+33388 warnings generated.
+41735 warnings generated.
+50082 warnings generated.
+58429 warnings generated.
+66776 warnings generated.
+75123 warnings generated.
+83470 warnings generated.
+91817 warnings generated.
+100164 warnings generated.
+108511 warnings generated.
+116858 warnings generated.
+125205 warnings generated.
+133552 warnings generated.
+141899 warnings generated.
+150246 warnings generated.
+
+### counts by checker
+      4 clang-analyzer-valist.Uninitialized
+      4 bugprone-sizeof-expression
+      3 clang-analyzer-optin.performance.Padding
+### totals
+diagnostic lines: 11
+### gate against tests/clang-tidy-baseline.txt
+clang-tidy-check: OK (no diagnostic outside the baseline)
+gate rc=0

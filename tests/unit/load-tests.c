@@ -161,6 +161,42 @@ static const char *arg_at(base_process_service_t *bps, size_t idx)
  * Cases
  * -------------------------------------------------------------------------- */
 
+/* run-once is this port's own setting, so there is no upstream case to port. The
+ * accepted spellings must set the flag and every other spelling must fail the load:
+ * the prefix test this replaced read "TRUE" as false and "yellow" as true, which is a
+ * silent behaviour change rather than a rejected typo. */
+static void case_run_once_bool(void)
+{
+    current_case = "run_once_bool";
+
+    base_process_service_t *bps = NULL;
+
+    write_service("ro_yes", "type = scripted\ncommand = /bin/true\nrun-once = yes\n");
+    bps = load_proc("ro_yes");
+    CHECK(bps != NULL && bps->base.run_once);
+
+    write_service("ro_true", "type = scripted\ncommand = /bin/true\nrun-once = true\n");
+    bps = load_proc("ro_true");
+    CHECK(bps != NULL && bps->base.run_once);
+
+    write_service("ro_no", "type = scripted\ncommand = /bin/true\nrun-once = no\n");
+    bps = load_proc("ro_no");
+    CHECK(bps != NULL && !bps->base.run_once);
+
+    write_service("ro_false", "type = scripted\ncommand = /bin/true\nrun-once = false\n");
+    bps = load_proc("ro_false");
+    CHECK(bps != NULL && !bps->base.run_once);
+
+    const char *const bad[] = { "TRUE", "Yes", "YES", "yellow", "1abc", "1", "maybe", "" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char desc[128];
+        snprintf(desc, sizeof desc,
+                "type = scripted\ncommand = /bin/true\nrun-once = %s\n", bad[i]);
+        write_service("ro_bad", "%s", desc);
+        CHECK(load_proc("ro_bad") == NULL);
+    }
+}
+
 /* Ported from loadtests.cc test_basic */
 static void case_basic(void)
 {
@@ -1953,6 +1989,7 @@ int main(void)
     case_finalise_rules();
     case_include();
     case_settings();
+    case_run_once_bool();
     case_extra_settings();
     case_console_options();
     case_service_arg_deps();

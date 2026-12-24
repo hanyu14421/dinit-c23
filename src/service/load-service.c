@@ -2713,8 +2713,20 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                     "restart must be one of: \"yes\", \"true\", \"no\", \"false\" or \"on-failure\"");
     } break;
     case SETTING_RUN_ONCE: {
+        /* Exact words only, same rule as smooth-recovery below. The prefix test that used to
+         * be here accepted "yellow"/"1abc" as true and silently read "TRUE" as false while
+         * "Yes"/"YES" came out true -- the spelling decided the value, not the word. */
         const char *v = ha_string_cstr(&val);
-        s->run_once = (*v == 'y' || *v == 'Y' || *v == '1' || strcmp(v, "true") == 0);
+        if (strcmp(v, "yes") == 0 || strcmp(v, "true") == 0) {
+            s->run_once = true;
+        }
+        else if (strcmp(v, "no") == 0 || strcmp(v, "false") == 0) {
+            s->run_once = false;
+        }
+        else {
+            report_parse_error(position, service_name,
+                    "run-once must be one of: \"yes\", \"true\", \"no\" or \"false\"");
+        }
     } break;
     case SETTING_SMOOTH_RECOVERY: {
         /* Exact words only. The previous prefix test accepted "yellow"/"1abc", which is a

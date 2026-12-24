@@ -26,10 +26,11 @@ tests/unit/proctests.c clang-analyzer-optin.performance.Padding 1
 tests/unit/test-loop.c clang-analyzer-optin.performance.Padding 1
 #
 # --- va_list across printf-style helpers -------------------------------------------
-# All three reporters pair va_start()/vsnprintf()/va_end() correctly on every path; the
+# All four reporters (report_parse_error, report_service_error, report_service_load_exc,
+# dinit-log's) pair va_start()/vsnprintf()/va_end() correctly on every path; the
 # analyzer loses the va_list across the DINIT_PRINTF_FMT helper boundary and reports the
 # list as uninitialised. This is the one class where silencing would be dangerous, so it
 # is listed (by count) rather than disabled: a genuinely uninitialised va_list would show
 # up as an extra diagnostic over these counts and fail the gate.
-src/service/load-service.c clang-analyzer-valist.Uninitialized 2
+src/service/load-service.c clang-analyzer-valist.Uninitialized 3
 src/core/dinit-log.c clang-analyzer-valist.Uninitialized 1

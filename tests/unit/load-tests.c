@@ -1019,13 +1019,18 @@ static void case_placeholder_migration(void)
     /* pm-b's ordering link lives in pm-a's dependency list, with pm-b pointing back at it. */
     service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
-    service_dep_t *link = (count == 1) ? deps[0] : NULL;   /* kept for the identity checks */
-    if (count == 1) {
+    /* An empty dependent list hands back a NULL array; a broken one could hand back a
+     * single NULL element. Both are the same failure, and neither may be dereferenced
+     * to find out. */
+    service_dep_t *link = (count == 1 && deps != NULL) ? deps[0] : NULL;  /* identity checks */
+    CHECK(link != NULL);
+    if (count == 1 && deps != NULL && deps[0] != NULL) {
         CHECK(deps[0]->from == a);
         CHECK(deps[0]->to == b);
         CHECK(deps[0]->dep_type == DT_BEFORE);
     }
     free(deps);
+    if (link == NULL) return;
 
     /* PM-A must be inactive: unloading a started service is refused. */
     CHECK(service_set_unload_service(&sset->base, a));
@@ -1044,7 +1049,7 @@ static void case_placeholder_migration(void)
      * below and still leave the target holding a dangling pointer if the rewrite missed. */
     service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
-    if (count == 1 && deps != NULL) {
+    if (count == 1 && deps != NULL && deps[0] != NULL) {
         CHECK(deps[0] == link);
         CHECK(deps[0]->from == ph);
         CHECK(deps[0]->to == b);
@@ -1055,7 +1060,7 @@ static void case_placeholder_migration(void)
     /* The placeholder holds that same object from the other side. */
     service_record_get_dependencies(ph, &deps, &count);
     CHECK(count == 1);
-    if (count == 1 && deps != NULL) {
+    if (count == 1 && deps != NULL && deps[0] != NULL) {
         CHECK(deps[0] == link);
         CHECK(deps[0]->to == b);
     }

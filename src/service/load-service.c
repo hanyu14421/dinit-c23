@@ -215,13 +215,15 @@ static void report_service_error(const char *service_name, const char *fmt, ...)
  * dinit-check, or "<svc>: error loading: <msg>" by the daemon. A description that
  * cannot be read at all is the latter: there is no single line to blame.
  *
- * Only the first message is kept, matching the exception that propagates first. */
-DINIT_PRINTF_FMT(2, 3)
-static void report_service_load_exc(const char *service_name, const char *fmt, ...)
+ * Only the first message is kept, matching the exception that propagates first.
+ *
+ * No service name is taken here on purpose: every caller already knows which service
+ * it was loading and prints "Unable to load service '<name>': <msg>" itself (see
+ * dinit-check.c and dinit.c). An extra parameter would only be assigned and dropped --
+ * which is exactly what the analyzer's dead-store warning was pointing at. */
+DINIT_PRINTF_FMT(1, 2)
+static void report_service_load_exc(const char *fmt, ...)
 {
-    if (service_name == nullptr) {
-        service_name = current_service_name;
-    }
     load_description_errors++;
     load_service_exc_seen = true;
     load_error_was_dep = false;
@@ -1429,8 +1431,14 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                              * reason: upstream abandons the description at the throw, so any
                              * diagnostics from the remaining lines would be messages it never
                              * prints. */
-                            report_service_load_exc(name, "%s: cannot open: %s",
+                            report_service_load_exc("%s: cannot open: %s",
                                     include_name, strerror(err));
+                            /* `break` leaves the line loop, so nothing after the include
+                             * block runs: release this line's allocations here or both
+                             * strings leak on every failed load (the analyzer caught
+                             * exactly this with unix.Malloc). */
+                            free(meta_cmd);
+                            free(include_name);
                             break;
                         }
                     }

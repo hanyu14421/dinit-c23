@@ -1,5 +1,5 @@
 /*
- * dinit socket helpers - C23 conversion.
+ * dinit socket helpers.
  * Linux-only: accept4 / SOCK_NONBLOCK / SOCK_CLOEXEC are always available.
  */
 #ifndef DINIT_SOCKET_H_INCLUDED
@@ -7,10 +7,6 @@
 
 #include <sys/socket.h>
 #include <fcntl.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 static inline int dinit_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 {
@@ -26,9 +22,5 @@ static inline int dinit_socketpair(int domain, int type, int protocol, int socke
 {
     return socketpair(domain, type | flags, protocol, socket_vector);
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

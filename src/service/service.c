@@ -416,7 +416,7 @@ bool service_record_init_with_deps(service_record_t *svc, service_set_t *set, co
 }
 
 /* Destroy a record through its vtable; the vtable implementation owns the
- * memory (equivalent to "delete this" in the C++ original). */
+ * memory (it is the object's own destructor). */
 void service_record_destroy_record(service_record_t *svc)
 {
     if (svc == nullptr) {
@@ -489,8 +489,7 @@ bool service_record_is_marked_active(service_record_t *svc)
 bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_dir)
 {
     /* Copy first, commit afterwards: a failed copy must leave the old directory in place,
-     * and the caller has to be able to refuse the load (upstream's std::string assignment
-     * throws, which aborts the load). */
+     * and the caller has to be able to refuse the load. */
     char *copy = dsc_dir != nullptr ? strdup(dsc_dir) : nullptr;
     if (dsc_dir != nullptr && copy == nullptr) return false;
     free(svc->service_dsc_dir);
@@ -505,9 +504,8 @@ const char *service_record_get_service_dsc_dir(service_record_t *svc)
 
 void service_record_set_environment(service_record_t *svc, const environment_t *env)
 {
-    /* The original C++ code moves the environment object. In C we free the
-     * existing contents and perform a bitwise copy; the caller must not use
-     * the source object afterwards. */
+    /* The environment object is transferred, not shared: free the existing contents and
+     * perform a bitwise copy; the caller must not use the source object afterwards. */
     environment_free(&svc->service_env);
     memcpy(&svc->service_env, env, sizeof(environment_t));
 }
@@ -775,13 +773,12 @@ void service_record_set_dep_depth(service_record_t *svc, unsigned dep_depth)
 
 /* Depth of a service = 1 + depth of its deepest dependency, 0 when it has none. Only
  * "downward" edges count: 'before'/'after' record ordering (a service that merely has to
- * start later is not nested inside us), and counting them - as upstream does - inflates the
+ * start later is not nested inside us), and counting them inflates the
  * depth and can trip MAX_DEP_DEPTH for a graph whose real nesting is shallow.
  *
  * The point of the number is to bound load recursion and dependency-chain walking, so the
- * *longest* path is what matters. (Upstream's daemon uses std::min here while its own
- * dinit-check uses std::max; the two disagree, and min lets a graph whose shallowest branch
- * is short through no matter how deep the rest is.) */
+ * *longest* path is what matters. Taking the shortest branch instead would let a graph whose
+ * shallowest branch is short through no matter how deep the rest is. */
 unsigned service_record_compute_dep_depth(service_record_t *svc)
 {
     unsigned depth = 0;

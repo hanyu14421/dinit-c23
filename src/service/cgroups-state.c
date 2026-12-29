@@ -1,9 +1,7 @@
 /* Shared cgroup state between the daemon main loop and the child-process code.
  *
- * In the C++ original these are file-scope globals in dinit.cc; the child side
- * (run-child-proc.cc) refers to them via extern declarations.  Because the C port
- * splits the daemon across translation units that are also reused by dinit-check,
- * the definitions live in their own unit.
+ * The daemon spans translation units that are also reused by dinit-check, so the definitions
+ * live in their own unit and the child side refers to them via extern declarations.
  */
 #include <stdbool.h>
 #include <stddef.h>

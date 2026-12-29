@@ -5,8 +5,7 @@
 #define _GNU_SOURCE
 #endif
 
-/* This header implements a namespace, bp_sys, which wraps various system calls used by
- * baseproc-service.cc.
+/* The bp_sys function table wraps the system calls used by process services.
  *
  * When running tests, another header is substituted in place of this one. The substitute provides
  * mocks/stubs for the functions, to avoid calling the real functions and thus allow for unit-level
@@ -29,15 +28,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#ifndef __cplusplus
 #include <core/c23_ext.h>
-#endif
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-
 
 /* bp_sys function table. Default entries point to the real system calls. */
 typedef struct bp_sys {
@@ -138,7 +129,6 @@ static inline int bp_close(int fd)
     return bp_sys.close(fd);
 }
 
-#ifndef __cplusplus
 /* RAII close through bp_sys.close (not raw close()), so mocked syscall tables
  * used by the unit tests see the same close as the production code. */
 c23_always_inline void c23_bp_fd_cleanup(void *p)
@@ -149,7 +139,6 @@ c23_always_inline void c23_bp_fd_cleanup(void *p)
     errno = saved_errno;   /* cleanup must not clobber the caller's errno */
 }
 #define _cleanup_bp_fd_ c23_cleanup(c23_bp_fd_cleanup) __attribute__((unused))
-#endif
 
 static inline int bp_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags)
 {
@@ -221,9 +210,5 @@ static inline char ***bp_environ_ptr(void)
 }
 
 #define bp_environ (*bp_environ_ptr())
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif  /* BPSYS_INCLUDED */

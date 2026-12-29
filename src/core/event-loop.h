@@ -3,8 +3,6 @@
 
 /* Linux epoll/signalfd/timerfd-based event loop for dinit-c23.
  *
- * Replaces the original dasynq C++ template event loop.
- *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
  */
@@ -15,10 +13,6 @@
 #include <signal.h>
 
 #include <daemon/dinit.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* dinit_timeval_t and dinit_event_loop are defined in dinit.h. */
 
@@ -112,7 +106,7 @@ bool dinit_event_loop_fd_tag_roundtrips(int fd, int id);
 
 /* Test hook: whether a watcher's descriptor had to be emulated because epoll refused it
  * (EPERM on regular files). An emulated watcher is dispatched once per loop iteration instead
- * of on readiness, which is how upstream dasynq keeps a log file on the event loop. */
+ * of on readiness, which is what keeps a log file on the event loop. */
 bool dinit_event_loop_fd_is_emulated(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher);
 
 /* Test hook (also the allocator used for every watcher kind): hand out the next watcher id from
@@ -135,8 +129,8 @@ dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
         const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user);
 
 /* Same, but the deadline is on CLOCK_REALTIME (a wall-clock deadline, affected by clock
- * steps). The loop keeps a realtime timerfd for it exactly as dasynq does; dinit itself
- * arms only monotonic timers (upstream uses clock_type::MONOTONIC throughout). */
+ * steps). The loop keeps a realtime timerfd for it; dinit itself arms only monotonic
+ * timers. */
 dinit_timer_watcher_t dinit_event_loop_add_timer_system(dinit_event_loop_t *loop,
         const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user);
 
@@ -154,9 +148,5 @@ void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watch
 
 /* Current time from the loop's monotonic clock. */
 void dinit_event_loop_get_time(dinit_event_loop_t *loop, dinit_timeval_t *tv);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

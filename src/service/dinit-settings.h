@@ -1,5 +1,5 @@
 /*
- * Service settings definitions/declarations - C23 conversion.
+ * Service settings definitions/declarations.
  */
 #ifndef DINIT_SETTINGS_H
 #define DINIT_SETTINGS_H 1
@@ -7,10 +7,6 @@
 #include <stdbool.h>
 
 #include "mconfig.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* Authoritative setting name strings. Use these constants instead of literals. */
 #define DINIT_SETTING_TYPE                "type"
@@ -155,9 +151,5 @@ extern setting_details_t all_settings[];
  * all. Every consumer (the parser, the '+=' check, dinit-check) goes through this,
  * so "known name" and "handled name" cannot drift apart. */
 const setting_details_t *lookup_setting(const char *name);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

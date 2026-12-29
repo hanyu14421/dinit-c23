@@ -3,9 +3,8 @@
 
 /* General utility definitions for dinit.
  *
- * This header replaces the C++ string_view, fd_holder, hash containers, path helpers, and numeric
- * conversion utilities from the original with C23 equivalents. std::vector and std::list are
- * replaced by dinit_vector and simple linked lists where appropriate.
+ * String views, owning strings, hash containers, path helpers, numeric conversion, fd holders
+ * and the generic dynamic vector all live here.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -56,10 +55,6 @@
 #include <sys/capability.h>
 #endif
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* ==========================================================================
  * Non-owning string view
  * ========================================================================== */
@@ -77,21 +72,6 @@ static inline dinit_string_view_t dsv_from_parts(const char *s, size_t len)
 static inline dinit_string_view_t dsv_from_cstr(const char *s)
 {
     return (dinit_string_view_t){ s, strlen(s) };
-}
-
-static inline bool dsv_is_empty(const dinit_string_view_t *sv)
-{
-    return sv->len == 0;
-}
-
-static inline size_t dsv_length(const dinit_string_view_t *sv)
-{
-    return sv->len;
-}
-
-static inline const char *dsv_data(const dinit_string_view_t *sv)
-{
-    return sv->s;
 }
 
 static inline bool dsv_equals(const dinit_string_view_t *a, const dinit_string_view_t *b)
@@ -284,11 +264,6 @@ static inline void *dvec_push_back(dinit_vector_t *vec)
 static inline void dvec_pop_back(dinit_vector_t *vec)
 {
     if (vec->count > 0) vec->count--;
-}
-
-static inline void dvec_clear(dinit_vector_t *vec)
-{
-    vec->count = 0;
 }
 
 static inline void dvec_free(dinit_vector_t *vec)
@@ -586,10 +561,6 @@ static inline void cap_iab_wrapper_free(cap_iab_wrapper_t *w)
     }
 }
 
-static inline cap_iab_t cap_iab_wrapper_get(const cap_iab_wrapper_t *w)
-{
-    return w->iab;
-}
 #endif
 
 /* ==========================================================================
@@ -617,11 +588,6 @@ static inline void fd_holder_free(fd_holder_t *fh)
         bp_close(fh->fd);
         fh->fd = -1;
     }
-}
-
-static inline int fd_holder_get(const fd_holder_t *fh)
-{
-    return fh->fd;
 }
 
 static inline int fd_holder_release(fd_holder_t *fh)
@@ -859,7 +825,7 @@ static inline void ha_string_free(ha_string_t *str)
 }
 
 /* A cleared string owns no buffer. Callers treat the result as a C string
- * (strdup, strcmp, printf), and upstream's std::string is never null, so the
+ * (strdup, strcmp, printf), and an owning string is never null, so the
  * empty case is reported as "" rather than NULL. This is the same invariant the
  * line reader needed: "" and "no buffer" are different things, and only the
  * second one may be NULL internally.
@@ -873,19 +839,10 @@ static inline void ha_string_free(ha_string_t *str)
  * on the "" literal look legal -- that is exactly how item 168 aborted glibc, and the type was
  * only kept dishonest with a `(char *)(uintptr_t)` cast so that -Wcast-qual stayed meaningful
  * for the casts that might really be wrong. Callers that write into the buffer must say so by
- * using ha_string_data_mut() instead. */
+ * taking str_data directly. */
 static inline const char *ha_string_cstr(const ha_string_t *str)
 {
     return str->str_data != nullptr ? str->str_data : "";
-}
-
-/* Mutable view for the few callers that rewrite the buffer in place (the parser records offsets
- * into it while building values). Returns the buffer as-is: a cleared string has none, so this
- * is NULL in that case -- a caller that intends to write has to have reserved first. Nothing
- * here can be handed to free(). */
-static inline char *ha_string_data_mut(ha_string_t *str)
-{
-    return str->str_data;
 }
 
 /* Give up ownership of the buffer: the string is left empty and the caller owns the result
@@ -898,16 +855,6 @@ static inline char *ha_string_release(ha_string_t *str)
     str->str_data = nullptr;
     str->str_len = 0;
     return p;
-}
-
-static inline bool ha_string_empty(const ha_string_t *str)
-{
-    return str->str_len == 0;
-}
-
-static inline size_t ha_string_length(const ha_string_t *str)
-{
-    return str->str_len;
 }
 
 static inline bool ha_string_reserve(ha_string_t *str, size_t cap)
@@ -968,9 +915,5 @@ static inline void ha_string_clear(ha_string_t *str)
     if (str->str_data != nullptr) str->str_data[0] = '\0';
     str->str_len = 0;
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

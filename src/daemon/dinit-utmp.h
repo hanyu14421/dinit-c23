@@ -1,5 +1,5 @@
 /*
- * Wrappers for utmp/wtmp & equivalent database access - C23 conversion.
+ * Wrappers for utmp/wtmp & equivalent database access.
  * Linux-only.
  */
 #ifndef DINIT_UTMP_H_INCLUDED
@@ -11,10 +11,6 @@
 #include <utmpx.h>
 
 #include "mconfig.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 #if USE_UTMPX
 
@@ -126,10 +122,6 @@ static inline void clear_utmp_entry(const char *utmp_id, const char *utmp_line)
     (void)utmp_id; (void)utmp_line;
 }
 
-#endif
-
-#ifdef __cplusplus
-}
 #endif
 
 #endif

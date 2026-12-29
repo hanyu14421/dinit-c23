@@ -1,11 +1,9 @@
-/* Environment handling implementation for dinit — idiomatic C23 rewrite.
+/* Environment handling implementation for dinit.
  *
- * Rewritten from the mechanical C++-to-C transcription using the GCC/Clang
- * common-extension toolbox in <core/c23_ext.h>:
+ * Uses the GCC/Clang common-extension toolbox in <core/c23_ext.h>:
  *   - __attribute__((cleanup)) RAII removes manual free on every OOM path and
  *     the cleanup ladder in read_env_file_with_loggers() (no goto at all).
- *   - C23 <stdckdint.h> ckd_add/ckd_mul replaces hand-rolled overflow checks.
- *   - C23 nullptr / static_assert / [[maybe_unused]] / [[gnu::...]] attributes.
+ *   - ckd_add/ckd_mul replace hand-rolled overflow checks.
  *
  * The public API (<env/dinit-env.h>) and observable behaviour are unchanged;
  * tests/unit/envtests.c links against this file unmodified.
@@ -72,7 +70,7 @@ static bool env_map_table_rehash(env_map_table_t *t)
     size_t old_count = t->bucket_count;
     _cleanup_free_ env_map_entry_t *old_buckets = t->buckets;
     size_t new_count;
-    if (c23_unlikely(!c23_grow(old_count, 16, sizeof(env_map_entry_t), &new_count))) {
+    if (c23_unlikely(!dinit_grow_capacity(old_count, 16, sizeof(env_map_entry_t), &new_count))) {
         return false;
     }
     env_map_entry_t *new_buckets = calloc(new_count, sizeof(env_map_entry_t));
@@ -248,7 +246,7 @@ bool environment_get(const environment_t *env, const char *name, char **out)
     #define ENV_GET_FROM_PARENT(val) do { \
             const char *v_ = (val); \
             size_t total; \
-            if (c23_add(&total, name_len, 1 + strlen(v_) + 1)) return false; \
+            if (ckd_add(&total, name_len, 1 + strlen(v_) + 1)) return false; \
             char *buf = malloc(total); \
             if (c23_unlikely(buf == nullptr)) return false; \
             memcpy(buf, name, name_len); \
@@ -297,13 +295,12 @@ bool environment_get(const environment_t *env, const char *name, char **out)
 static bool env_map_append(env_map_t *map, const char *var)
 {
     /* NULL-terminated list: writing entry [count] and terminator [count + 1]
-     * requires capacity >= count + 2 (count + 1 was off by one, since
-     * c23_ensure_cap only guarantees capacity >= need). */
+     * requires capacity >= count + 2. */
     size_t needed;
-    if (c23_add(&needed, map->env_list_count, 2)) return false;
+    if (ckd_add(&needed, map->env_list_count, 2)) return false;
     if (needed > map->env_list_capacity) {
         size_t new_cap = map->env_list_capacity;
-        if (c23_unlikely(!c23_ensure_cap(needed, &new_cap, 16, sizeof(const char *)))) {
+        if (c23_unlikely(!dinit_grow_capacity_to(new_cap, 16, sizeof(const char *), needed, &new_cap))) {
             return false;
         }
         const char **new_list = realloc(map->env_list, new_cap * sizeof(const char *));
@@ -424,7 +421,7 @@ bool environment_set_var_join(environment_t *env, const char *name, const char *
     size_t name_len = strlen(name);
     size_t value_len = strlen(value);
     size_t total;
-    if (c23_add(&total, name_len, 1 + value_len + 1)) return false;
+    if (ckd_add(&total, name_len, 1 + value_len + 1)) return false;
     _cleanup_free_ char *var_and_val = malloc(total);
     if (c23_unlikely(var_and_val == nullptr)) return false;
     memcpy(var_and_val, name, name_len);
@@ -525,10 +522,10 @@ void log_bad_env_cmd(c23_unused const void *ctx, int line_num)
 static bool append_char(char **buf, size_t *len, size_t *cap, char c)
 {
     size_t needed;
-    if (c23_add(&needed, *len, 1)) return false;
+    if (ckd_add(&needed, *len, 1)) return false;
     if (needed >= *cap) {
         size_t new_cap = *cap;
-        if (c23_unlikely(!c23_ensure_cap(needed, &new_cap, 256, 1))) return false;
+        if (c23_unlikely(!dinit_grow_capacity_to(new_cap, 256, 1, needed, &new_cap))) return false;
         char *new_buf = realloc(*buf, new_cap);
         if (c23_unlikely(new_buf == nullptr)) return false;
         *buf = new_buf;
@@ -601,7 +598,7 @@ static env_line_kind_t parse_env_line(const char *line, environment_t *env, char
     size_t name_len = (size_t)(name_end - name_begin);
     size_t value_len = strlen(p);
     size_t total;
-    if (c23_add(&total, name_len, value_len) || c23_add(&total, total, 2)) {
+    if (ckd_add(&total, name_len, value_len) || ckd_add(&total, total, 2)) {
         return ENV_LINE_OOM;
     }
     char *var = malloc(total);

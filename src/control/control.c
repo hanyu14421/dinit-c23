@@ -6,7 +6,6 @@
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
- * Converted from C++ (src/control.cc) to C23 for the dinit-c23 project.
  */
 
 #ifndef _GNU_SOURCE
@@ -578,7 +577,7 @@ bool control_conn_data_ready(control_conn_t *conn)
         }
     }
 
-    if (conn->rbuf.length == cpbuffer_get_size(&conn->rbuf)) {
+    if (conn->rbuf.length == conn->rbuf.capacity) {
         log_parts(DLOG_WARN, "Received too-large control packet; dropping connection", nullptr);
         conn->bad_conn_close = true;
     }

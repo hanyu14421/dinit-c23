@@ -62,7 +62,7 @@ static void case_ostream_basic(void)
     const char msg[] = "This is a test message!\n";
 
     CHECK(dio_ostream_write_cstr(&os, msg));
-    CHECK(cpbuffer_get_length(os.buf) == sizeof(msg) - 1);
+    CHECK(os.buf->length == sizeof(msg) - 1);
 
     char *ptr = cpbuffer_get_ptr(os.buf, 0);
     unsigned len = cpbuffer_get_contiguous_length(os.buf, ptr);
@@ -70,7 +70,7 @@ static void case_ostream_basic(void)
     CHECK(strncmp(ptr, msg, len) == 0);
 
     CHECK(dio_ostream_flush(&os));
-    CHECK(cpbuffer_get_length(os.buf) == 0);
+    CHECK(os.buf->length == 0);
 
     close(fds[1]);
     char out[64];
@@ -98,10 +98,10 @@ static void case_ostream_write_buf(void)
     const char msg[] = "This is a test message!\n";
 
     CHECK(dio_ostream_write_buf(&os, msg, sizeof(msg) - 1) == (ssize_t)(sizeof(msg) - 1));
-    CHECK(cpbuffer_get_length(os.buf) == sizeof(msg) - 1);
+    CHECK(os.buf->length == sizeof(msg) - 1);
 
     CHECK(dio_ostream_flush(&os));
-    CHECK(cpbuffer_get_length(os.buf) == 0);
+    CHECK(os.buf->length == 0);
 
     close(fds[1]);
     char out[64];
@@ -129,10 +129,10 @@ static void case_ostream_int(void)
 
     CHECK(dio_ostream_write_cstr(&os, msg1));
     CHECK(dio_ostream_write_int(&os, 4));
-    CHECK(cpbuffer_get_length(os.buf) == sizeof(msg_full) - 1);
+    CHECK(os.buf->length == sizeof(msg_full) - 1);
 
     CHECK(dio_ostream_flush(&os));
-    CHECK(cpbuffer_get_length(os.buf) == 0);
+    CHECK(os.buf->length == 0);
 
     close(fds[1]);
     char out[64];
@@ -167,7 +167,7 @@ static void case_ostream_large(void)
     msg[msglen] = '\0';
 
     CHECK(dio_ostream_write_buf(&os, msg, msglen) == (ssize_t)msglen);
-    CHECK(cpbuffer_get_length(os.buf) == 0);
+    CHECK(os.buf->length == 0);
 
     close(fds[1]);
     char *out = malloc(msglen + 1);
@@ -309,12 +309,12 @@ static void case_istream_buffer_boundary(void)
     ha_string_t line;
     ha_string_init(&line);
     CHECK(dio_istream_get_line_until_eof(&is, &line, '\n'));
-    CHECK(ha_string_length(&line) == IOSTREAM_BUFSIZE);
+    CHECK(line.str_len == IOSTREAM_BUFSIZE);
 
     /* The remaining 100 bytes are 'b', the rest 'a'. */
     bool content_ok = true;
     const char *d = ha_string_cstr(&line);
-    for (size_t i = 0; d != NULL && i < ha_string_length(&line); i++) {
+    for (size_t i = 0; d != NULL && i < line.str_len; i++) {
         char want = (i >= IOSTREAM_BUFSIZE - 100) ? 'b' : 'a';
         if (d[i] != want) { content_ok = false; break; }
     }

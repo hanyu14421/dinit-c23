@@ -1,14 +1,10 @@
 /*
- * Dinit control command packet types - C23 conversion.
+ * Dinit control command packet types.
  */
 #ifndef DINIT_CONTROL_CMDS_H_INCLUDED
 #define DINIT_CONTROL_CMDS_H_INCLUDED 1
 
 #include "control/control-datatypes.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* Control protocol versions:
  * 1 - dinit 0.16 and prior
@@ -152,9 +148,5 @@ static inline bool cp_cmd_is_info(unsigned char cmd)
      * such as 0xff is not an info packet there - it falls through to "invalid command". */
     return cmd >= CP_INFO_SERVICEEVENT && cmd <= CP_INFO_ENVEVENT;
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

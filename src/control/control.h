@@ -26,10 +26,6 @@
 #include <control/control-datatypes.h>
 #include <core/dinit-ll.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* Output buffer high-water mark. */
 #define OUTBUF_LIMIT 16384
 
@@ -157,9 +153,5 @@ void control_conn_set_watches(control_conn_t *conn);
 
 /* Mark connection for closure due to out-of-memory condition. */
 void control_conn_do_oom_close(control_conn_t *conn);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

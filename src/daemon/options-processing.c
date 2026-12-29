@@ -1,7 +1,5 @@
 /*
- * Service options processing implementation - C23 conversion.
- *
- * Original: dinit/src/options-processing.cc
+ * Service options processing implementation.
  */
 
 #include <string.h>
@@ -65,8 +63,8 @@ static bool add_suffix_dir(service_dir_pathlist_t *list, const char *base,
 {
     size_t suffix_len = strlen(suffix);
     size_t full_len;
-    if (c23_add(&full_len, base_len, suffix_len)
-            || c23_add(&full_len, full_len, 1)) return false;
+    if (ckd_add(&full_len, base_len, suffix_len)
+            || ckd_add(&full_len, full_len, 1)) return false;
     _cleanup_free_ char *service_dir_w = (char *)malloc(full_len);
     if (service_dir_w == nullptr) return false;
     memcpy(service_dir_w, base, base_len);

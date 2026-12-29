@@ -1,5 +1,5 @@
 /*
- * Service options processing - C23 conversion.
+ * Service options processing.
  */
 #ifndef DINIT_OPTIONS_PROCESSING_H
 #define DINIT_OPTIONS_PROCESSING_H 1
@@ -7,10 +7,6 @@
 #include <stdbool.h>
 
 #include "service/service-dir.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 typedef struct service_dir_opt {
     const char **service_dirs;
@@ -32,9 +28,5 @@ static inline service_dir_pathlist_t *service_dir_opt_get_paths(service_dir_opt_
 {
     return &opt->service_dir_paths;
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

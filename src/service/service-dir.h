@@ -13,10 +13,6 @@
 
 #include "core/dinit-util.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef struct dir_entry {
     const char *dir;
     bool dir_dyn_allocd;
@@ -37,11 +33,6 @@ static inline void dir_entry_free(dir_entry_t *entry)
         entry->dir_dyn_allocd = false;
     }
     entry->dir = nullptr;
-}
-
-static inline const char *dir_entry_get_dir(const dir_entry_t *entry)
-{
-    return entry->dir;
 }
 
 typedef struct service_dir_pathlist {
@@ -88,9 +79,5 @@ static inline dir_entry_t *service_dir_pathlist_get(service_dir_pathlist_t *list
     if (index >= list->count) return nullptr;
     return &list->entries[index];
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

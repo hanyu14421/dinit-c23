@@ -1,19 +1,16 @@
 /*
- * dinit-iostream is a specialized library providing input/output wrappers around system I/O interfaces.
- * The purpose is to replace standard library iostreams with something more usable, robust, and
- * lightweight. One of the major issues with stdlib iostreams is the difficulty of obtaining useful
- * error messages in a standardized way. The language spec allows for it, but implementations often
- * map all error conditions to the same unhelpful message. std::ios::failure extends std::system_error
- * but doesn't use errno as the error code. Also, they are heavyweight due to support for different
- * locales (which is unnecessary in dinit).
+ * dinit-iostream is a specialized library providing input/output wrappers around system I/O
+ * interfaces: something more usable, robust and lightweight than a general stream library.
+ * The problem being solved is obtaining useful, standardized error messages -- a general
+ * purpose stream abstraction tends to collapse every error condition into one unhelpful
+ * message and carries weight (locale support, for instance) that dinit does not need.
  *
  * This library provides two stream types for output and input: dio_ostream_t and dio_istream_t.
  *
- * All names are declared with a "dio_" prefix (replacing the original C++ "dio" namespace).
+ * All names are declared with a "dio_" prefix.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
- * Converted from C++ to C23 for the dinit-c23 project.
  */
 
 #ifndef DINIT_IOSTREAM_H_INCLUDED
@@ -27,10 +24,6 @@
 #include <core/dinit-util.h>
 
 #define IOSTREAM_BUFSIZE 16384u /* Size of the buffers */
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* Stream state bits:
  *
@@ -139,9 +132,5 @@ bool dio_istream_get(dio_istream_t *is, char *c);
 bool dio_istream_peek(dio_istream_t *is, char *c);
 bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim);
 bool dio_istream_get_line_until_eof(dio_istream_t *is, ha_string_t *dest, char delim);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* DINIT_IOSTREAM_H_INCLUDED */

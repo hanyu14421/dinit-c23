@@ -24,9 +24,8 @@
 #include <core/dinit-util.h>
 #include <service/baseproc-sys.h>
 
-/* The original implementation is built around an event loop watcher and a
- * circular buffer. The converted C23 version uses synchronous writes and a
- * simple dynamic buffer until the event loop integration is completed. */
+/* Logging uses synchronous writes into a simple dynamic buffer, with the
+ * event loop only signalling write readiness for the buffered data. */
 
 loglevel_t log_level[DLOG_NUM] = { DLOG_NOTICE, DLOG_WARN };
 bool console_service_status = true;
@@ -64,10 +63,9 @@ void log_set_write_hooks(void (*arm)(int fd), void (*disarm)(void))
     log_disarm_hook = disarm;
 }
 
-/* Hooks for the main stream (the log file). Upstream registers that stream with OUT_EVENTS
- * on the event loop too (dinit-log.cc: log_stream[DLOG_MAIN].add_watch(event_loop, fd,
- * dasynq::OUT_EVENTS)), so a blocking write here would diverge: a full log device would
- * stall the daemon instead of leaving the data buffered for a later writable event. */
+/* Hooks for the main stream (the log file). That stream is registered with the event loop
+ * for write readiness as well, so a blocking write here would be wrong: a full log device
+ * would stall the daemon instead of leaving the data buffered for a later writable event. */
 void log_set_main_write_hooks(void (*arm)(int fd), void (*disarm)(void))
 {
     log_main_arm_hook = arm;
@@ -162,9 +160,8 @@ bool log_main_drain(void)
     return log_stream_write_now(&log_stream[DLOG_MAIN]);
 }
 
-/* Buffer and let the event loop write it out. Both streams are event-loop driven, exactly
- * like upstream, where both the console and the main (log-file) stream are registered with
- * dasynq::OUT_EVENTS. */
+/* Buffer and let the event loop write it out. Both streams are event-loop driven: the
+ * console and the main (log-file) stream are each registered for write readiness. */
 static void log_stream_flush(log_stream_t *s)
 {
     if (s->fd == -1 || s->len == 0) return;

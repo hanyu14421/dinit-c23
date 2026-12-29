@@ -9,10 +9,6 @@
 
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef uint32_t dinit_handle_t;
 typedef uint8_t dinit_trigger_val_t;
 typedef uint8_t dinit_cp_cmd_t;
@@ -22,9 +18,5 @@ typedef uint16_t dinit_srvname_len_t;
 typedef uint16_t dinit_envvar_len_t;
 typedef int dinit_sig_num_t;
 typedef uint8_t dinit_srvstate_t;
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

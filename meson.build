@@ -3,7 +3,6 @@ project('dinit-c23', 'c',
   license : '0BSD',
   meson_version : '>=0.60.0',
   default_options : [
-    'c_std=c18',
     'warning_level=2',
     'buildtype=debugoptimized',
     'b_pie=false',
@@ -15,6 +14,28 @@ project('dinit-c23', 'c',
   ])
 
 cc = meson.get_compiler('c')
+
+# ---------------------------------------------------------------------------
+# C23, selected by probing the compiler.
+#
+# Meson only grew the `c23` spelling of the `c_std` option recently, and older
+# releases reject it as an unknown value, so the project option cannot be the
+# mechanism. What is wanted is exactly "the compiler's C23 mode": clang has
+# called it `c23` since 16, gcc spells it `c2x` until 14. An explicit
+# -Dc_std=... still wins, which is how CI pins a specific spelling.
+# ---------------------------------------------------------------------------
+if get_option('c_std') == 'none'
+  c23_flag = ''
+  foreach std : ['c23', 'c2x']
+    if c23_flag == '' and cc.has_argument('-std=' + std)
+      c23_flag = '-std=' + std
+    endif
+  endforeach
+  if c23_flag == ''
+    error('dinit-c23 needs a C23 compiler (gcc >= 13 or clang >= 16).')
+  endif
+  add_project_arguments(c23_flag, language : 'c')
+endif
 
 # ---------------------------------------------------------------------------
 # Scope guard: Linux only, permanently.

@@ -2,7 +2,6 @@
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
- * Converted from C++ to C23 for the dinit-c23 project.
  */
 
 #ifndef _GNU_SOURCE
@@ -442,7 +441,7 @@ static void issue_command(const char *name, const char *value, const char *event
     }
 
     size_t argv_size;
-    if (c23_add(&argv_size, command_part_count, 1)) {
+    if (ckd_add(&argv_size, command_part_count, 1)) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
@@ -603,7 +602,7 @@ static bool issue_var(ha_string_t *envar, const dinit_hashset_t *varset,
     size_t name_len = eq != nullptr ? (size_t)(eq - s) : strlen(s);
 
     size_t name_size;
-    if (c23_add(&name_size, name_len, 1)) {
+    if (ckd_add(&name_size, name_len, 1)) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
@@ -677,7 +676,7 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
             fprintf(stderr, "dinit-monitor: malformed environment data\n");
             exit(1);
         }
-        if (cpbuffer_get_length(rbuffer) == 0) {
+        if (rbuffer->length == 0) {
             fill_some(rbuffer, socknum);
         }
     }

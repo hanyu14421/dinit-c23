@@ -1,14 +1,11 @@
 /*
- * dinit-iostream implementation - C23 conversion.
+ * dinit-iostream implementation.
  *
- * The original C++ implementation provided exception-throwing and non-throwing
- * variants. This C23 version keeps only the non-throwing behaviour: errors are
- * recorded as stream state bits and the caller can inspect them via
- * dio_ostream_get_state()/dio_istream_get_state() and related helpers.
+ * There is no throwing variant: errors are recorded as stream state bits, which the caller
+ * inspects via dio_ostream_get_state()/dio_istream_get_state() and related helpers.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
- * Converted from C++ to C23 for the dinit-c23 project.
  */
 
 #include <string.h>
@@ -86,10 +83,10 @@ static ssize_t ostream_put(dio_ostream_t *os, const char *msg, size_t count)
 
         bufv[0].iov_base = ptr;
         bufv[0].iov_len = cpbuffer_get_contiguous_length(os->buf, ptr);
-        if (cpbuffer_get_length(os->buf) != bufv[0].iov_len) {
+        if (os->buf->length != bufv[0].iov_len) {
             /* buffer's data is split into two parts because of cpbuffer nature. */
-            bufv[1].iov_base = cpbuffer_get_buf_base(os->buf);
-            bufv[1].iov_len = cpbuffer_get_length(os->buf) - bufv[0].iov_len;
+            bufv[1].iov_base = os->buf->buf;
+            bufv[1].iov_len = os->buf->length - bufv[0].iov_len;
         }
         else {
             bufv[1].iov_base = nullptr;
@@ -106,9 +103,9 @@ static ssize_t ostream_put(dio_ostream_t *os, const char *msg, size_t count)
             os->io_error = errno;
             return (count - remaining_bytes > 0) ? (ssize_t)(count - remaining_bytes) : -1;
         }
-        if ((size_t)cur_written_bytes >= cpbuffer_get_length(os->buf)) {
-            cur_written_bytes -= (ssize_t)cpbuffer_get_length(os->buf);
-            cpbuffer_consume(os->buf, cpbuffer_get_length(os->buf));
+        if ((size_t)cur_written_bytes >= os->buf->length) {
+            cur_written_bytes -= (ssize_t)os->buf->length;
+            cpbuffer_consume(os->buf, os->buf->length);
             remaining_bytes -= (size_t)cur_written_bytes;
             if (remaining_bytes == 0) {
                 return (ssize_t)count;
@@ -252,7 +249,7 @@ bool dio_ostream_flush(dio_ostream_t *os)
         return false;
     }
 
-    while (cpbuffer_get_length(os->buf) > 0) {
+    while (os->buf->length > 0) {
         char *ptr = cpbuffer_get_ptr(os->buf, 0);
         unsigned len = cpbuffer_get_contiguous_length(os->buf, ptr);
 
@@ -261,11 +258,11 @@ bool dio_ostream_flush(dio_ostream_t *os)
 
         bufv[0].iov_base = ptr;
         bufv[0].iov_len = len;
-        if (cpbuffer_get_length(os->buf) != len) {
+        if (os->buf->length != len) {
             /* buffer's data is split into two parts because of cpbuffer nature. */
             iovs_to_write = 2;
-            bufv[1].iov_base = cpbuffer_get_buf_base(os->buf);
-            bufv[1].iov_len = cpbuffer_get_length(os->buf) - len;
+            bufv[1].iov_base = os->buf->buf;
+            bufv[1].iov_len = os->buf->length - len;
         }
 
         ssize_t r = writev_unintr(os->fd, bufv, iovs_to_write);
@@ -342,7 +339,7 @@ bool dio_ostream_write_char(dio_ostream_t *os, char c)
 
 bool dio_ostream_write_string_view(dio_ostream_t *os, const dinit_string_view_t *sv)
 {
-    return (ostream_put(os, dsv_data(sv), dsv_length(sv)) == (ssize_t)dsv_length(sv));
+    return (ostream_put(os, sv->s, sv->len) == (ssize_t)sv->len);
 }
 
 bool dio_ostream_write_int(dio_ostream_t *os, long long num)
@@ -580,7 +577,7 @@ bool dio_istream_get(dio_istream_t *is, char *c)
         return false;
     }
 
-    if (cpbuffer_get_length(is->buf) == 0) {
+    if (is->buf->length == 0) {
         int r = istream_load_into_buf(is, 1);
         if (r <= 0) return false;
     }
@@ -596,7 +593,7 @@ bool dio_istream_peek(dio_istream_t *is, char *c)
         return false;
     }
 
-    if (cpbuffer_get_length(is->buf) == 0) {
+    if (is->buf->length == 0) {
         int r = istream_load_into_buf(is, 1);
         if (r <= 0) return false;
     }
@@ -621,8 +618,8 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
         return false;
     }
 
-    if (cpbuffer_get_length(is->buf) == 0) {
-        int r = istream_load_into_buf(is, cpbuffer_get_size(is->buf));
+    if (is->buf->length == 0) {
+        int r = istream_load_into_buf(is, is->buf->capacity);
         if (r <= 0) return false;
     }
 
@@ -644,13 +641,13 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
         }
         cpbuffer_consume(is->buf, len);
 
-        if (cpbuffer_get_length(is->buf) == 0) {
-            int r = istream_load_into_buf(is, cpbuffer_get_size(is->buf));
+        if (is->buf->length == 0) {
+            int r = istream_load_into_buf(is, is->buf->capacity);
             if (r <= 0) {
                 /* End of input without a trailing delimiter: the accumulated text is still a
                  * (final) line. Returning false here silently dropped the last line of any file
                  * that does not end with a newline. */
-                if (ha_string_length(dest) > 0 && !is->string_failed && is->io_error == 0) {
+                if (dest->str_len > 0 && !is->string_failed && is->io_error == 0) {
                     return true;
                 }
                 return false;

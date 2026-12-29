@@ -1,11 +1,9 @@
 #ifndef PROC_SERVICE_H
 #define PROC_SERVICE_H 1
 
-/* Process-based service records declarations (C23 version).
+/* Process-based service records declarations.
  *
- * Replaces the C++ base_process_service, process_service, bgproc_service and
- * scripted_service classes from the original proc-service.h / proc-service.cc /
- * baseproc-service.cc / run-child-proc.cc.
+ * Covers the base process, process, bgprocess and scripted service types.
  *
  * The shared structs (base_process_service, process_service, etc.) and
  * proc_status_t are defined in service.h.  This header declares constructors,
@@ -25,10 +23,6 @@
 #include <service/service.h>
 #include <service/load-service.h>
 #include <core/dinit-util.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ========================================================================
  * Argument separation helper
@@ -249,9 +243,5 @@ bool scripted_service_issue_start_interrupt(service_record_t *svc);
 void scripted_service_bring_down(service_record_t *svc);
 
 extern const service_record_vtable_t scripted_service_vtable;
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

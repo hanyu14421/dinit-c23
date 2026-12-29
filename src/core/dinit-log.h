@@ -3,9 +3,8 @@
 
 /* Logging for Dinit.
  *
- * The C++ variadic template log() is replaced by a C variadic interface that accepts a series of
- * const char* parts, terminated by nullptr. Integer conversions use dec_digits_buf_t helpers from
- * dinit-util.h.
+ * The interface takes a series of const char* parts, terminated by nullptr. Integer
+ * conversions use dec_digits_buf_t helpers from dinit-util.h.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -16,10 +15,6 @@
 #include <stdarg.h>
 
 #include <core/dinit-util.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 struct service_set;
 
@@ -141,9 +136,5 @@ static inline void log_service_stopped_hs(const ha_string_t *str)
 
 /* Variadic log: accepts loglevel_t, then a nullptr-terminated list of const char* parts. */
 void log_parts(loglevel_t lvl, ...);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

@@ -3,8 +3,8 @@
 
 /* Environment handling for dinit.
  *
- * The C++ environment class is replaced by a struct plus associated functions. std::unordered_set
- * is replaced by dinit_hashset_t from dinit-util.h. std::vector is replaced by dinit_vector_t.
+ * An environment is a struct plus associated functions; its variable set and listener set are
+ * dinit_hashset_t / dinit_vector_t from dinit-util.h.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -17,10 +17,6 @@
 
 #include <service/baseproc-sys.h>
 #include <core/dinit-util.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 struct environment;
 
@@ -204,8 +200,8 @@ static inline void environment_remove_listener(environment_t *env, env_listener_
 }
 
 /* Read environment variables from a file.
- * The C++ template overloads and inline parser are replaced by a single non-template function;
- * logging callbacks are supplied via function pointers.
+ * One non-generic function handles every value type; logging callbacks are supplied via
+ * function pointers.
  *
  * TODO: full implementation belongs in a .c file; the signature is retained here. */
 bool read_env_file(const char *file, int resolve_fd, bool log_warnings, environment_t *env,
@@ -220,9 +216,5 @@ void log_bad_env_cmd(const void *ctx, int line_num);
 bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool log_warnings,
         environment_t *env, bool throw_on_no_file, const void *log_ctx,
         log_invalid_setting_fn log_inv_setting, log_bad_command_fn log_bad_cmd);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* DINIT_ENV_H_INCLUDED */

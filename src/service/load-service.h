@@ -3,9 +3,8 @@
 
 /* Functions and definitions related to loading services.
  *
- * The C++ template-based loader is replaced by C23 types and function declarations. The inline
- * helpers that do not depend on templates are converted here; larger functions are declared as
- * extern and implemented in load-service.c.
+ * Small helpers are inline here; larger functions are declared extern and implemented in
+ * load-service.c.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -42,10 +41,6 @@
 
 #if SUPPORT_IOPRIO
 #include <linux/ioprio.h>
-#endif
-
-#ifdef __cplusplus
-extern "C" {
 #endif
 
 enum {
@@ -94,10 +89,6 @@ static inline void securebits_clear(securebits_t *sb)
     sb->value = 0;
 }
 
-static inline unsigned long securebits_get(const securebits_t *sb)
-{
-    return sb->value;
-}
 #endif
 
 /* Resource limits for a particular service & resource. */
@@ -129,24 +120,9 @@ void file_pos_ref_init_from_stack_line(file_pos_ref_t *fpr, struct file_input_st
         unsigned line_num);
 void file_pos_ref_init(file_pos_ref_t *fpr, const char *file_name, unsigned line_num);
 
-static inline unsigned file_pos_ref_get_line_num(const file_pos_ref_t *fpr)
-{
-    return fpr->line_num;
-}
-
-static inline const char *file_pos_ref_get_file_name(const file_pos_ref_t *fpr)
-{
-    return fpr->file_name;
-}
-
 static inline unsigned *file_pos_ref_get_line_num_ref(file_pos_ref_t *fpr)
 {
     return &fpr->line_num;
-}
-
-static inline int file_pos_ref_get_resolve_fd(const file_pos_ref_t *fpr)
-{
-    return fpr->resolve_dir_fd;
 }
 
 /* Owning file position. */
@@ -159,18 +135,8 @@ void file_pos_init_from_ref(file_pos_t *fp, const file_pos_ref_t *fpr);
 void file_pos_init(file_pos_t *fp, const char *file_name, unsigned line_num);
 void file_pos_free(file_pos_t *fp);
 
-static inline unsigned file_pos_get_line_num(const file_pos_t *fp)
-{
-    return fp->line_num;
-}
-
-static inline const char *file_pos_get_file_name(const file_pos_t *fp)
-{
-    return fp->file_name;
-}
-
 /* Service load error information.
- * The C++ exception hierarchy is replaced by an error code plus position info. */
+ * An error code plus position info. */
 typedef enum service_load_error_type {
     SERVICE_LOAD_ERROR_GENERIC = 0,
     SERVICE_LOAD_ERROR_NOT_FOUND,
@@ -274,7 +240,7 @@ static inline const char *find_ws(const char *i, const char *end)
 /* Validate a service name. */
 static inline bool validate_service_name(const dinit_string_view_t *name_str)
 {
-    if (dsv_is_empty(name_str)) return false;
+    if (name_str->len == 0) return false;
     if (dsv_char_at(name_str, 0) == '.') return false;
     if (dsv_char_at(name_str, 0) == '@') return false;
     return true;
@@ -370,7 +336,6 @@ unsigned load_service_description_errors(void);
 /* Whether the most recent load error was caused by a dependency (as opposed to the
  * service description itself). */
 bool load_service_last_error_was_dependency(void);
-
 
 /* --------------------------------------------------------------------------
  * Service description checking (used by dinit-check)
@@ -499,9 +464,5 @@ void load_set_value_pos(file_pos_ref_t pos);
 void value_var_subst(const char *setting_name, ha_string_t *line,
         setting_part_position_t **offsets, resolve_var_fn var_resolve, void *var_resolve_ctx,
         const char *argval);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

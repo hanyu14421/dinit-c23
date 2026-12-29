@@ -3,18 +3,14 @@
 
 /* Interface for listening to services.
  *
- * The C++ abstract class is replaced by a struct holding a function pointer. Listeners embed this
- * struct and provide a callback implementation.
+ * A struct holding a function pointer. Listeners embed this struct and provide a callback
+ * implementation.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
  */
 
 #include <service/service-constants.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 struct service_record;
 
@@ -25,9 +21,5 @@ typedef struct service_listener {
     void (*service_event)(struct service_listener *listener, struct service_record *service,
             service_event_t event);
 } service_listener_t;
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

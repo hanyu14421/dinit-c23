@@ -9,10 +9,6 @@
 #include <stddef.h>
 #include <signal.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef struct signal_name_number_pair {
     const char *name;
     int number;
@@ -23,9 +19,5 @@ extern const size_t signal_to_int_map_count;
 
 /* Convert a signal name to its number. Returns -1 if not found. */
 int signal_name_to_number(const char *signame);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

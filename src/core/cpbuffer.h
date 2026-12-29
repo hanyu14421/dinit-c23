@@ -1,8 +1,8 @@
 /*
- * Control protocol buffer - C23 conversion.
+ * Control protocol buffer.
  *
- * Original dinit (C++) used a fixed-size template class. The C version
- * stores the capacity explicitly and allocates a backing buffer.
+ * Fixed-size once allocated: the capacity is stored explicitly and the backing buffer is
+ * heap-allocated.
  */
 #ifndef CPBUFFER_H
 #define CPBUFFER_H
@@ -12,10 +12,6 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 typedef struct cpbuffer {
     char *buf;
@@ -43,16 +39,6 @@ static inline void cpbuffer_free(cpbuffer_t *pb)
     pb->length = 0;
 }
 
-static inline unsigned cpbuffer_get_size(const cpbuffer_t *pb)
-{
-    return pb->capacity;
-}
-
-static inline unsigned cpbuffer_get_length(const cpbuffer_t *pb)
-{
-    return pb->length;
-}
-
 static inline int cpbuffer_get_free(const cpbuffer_t *pb)
 {
     return (int)(pb->capacity - pb->length);
@@ -63,11 +49,6 @@ static inline char *cpbuffer_get_ptr(const cpbuffer_t *pb, int index)
     unsigned pos = pb->cur_idx + (unsigned)index;
     if (pos >= pb->capacity) pos -= pb->capacity;
     return &pb->buf[pos];
-}
-
-static inline char *cpbuffer_get_buf_base(const cpbuffer_t *pb)
-{
-    return pb->buf;
 }
 
 static inline unsigned cpbuffer_get_contiguous_length(const cpbuffer_t *pb, const char *ptr)
@@ -122,12 +103,6 @@ static inline int cpbuffer_fill_to(cpbuffer_t *pb, int fd, unsigned rlength)
         if (r <= 0) return r;
     }
     return 1;
-}
-
-/* Trim the buffer to the specified length (must be <= current length). */
-static inline void cpbuffer_trim_to(cpbuffer_t *pb, unsigned new_length)
-{
-    pb->length = new_length;
 }
 
 static inline char cpbuffer_get_char(const cpbuffer_t *pb, int idx)
@@ -200,9 +175,5 @@ static inline void cpbuffer_reset(cpbuffer_t *pb)
     pb->cur_idx = 0;
     pb->length = 0;
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

@@ -5,8 +5,8 @@
  * list node. This allows a single item to be a member of several different kinds of list, without
  * requiring dynamic allocation of nodes for the different lists.
  *
- * The C++ original used templates to extract the node from the element. In C23 callers embed the
- * node directly in the element struct and pass the byte offset of the node as node_offset.
+ * Callers embed the node directly in the element struct and pass the byte offset of the
+ * node as node_offset.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -14,10 +14,6 @@
 
 #include <stdbool.h>
 #include <stddef.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* Doubly-linked list node. Embed this in the element struct. */
 typedef struct lld_node {
@@ -217,7 +213,7 @@ static inline void slist_insert(slist_t *list, void *elem, size_t node_offset)
 }
 
 /* Append to the end of a singly-linked list (FIFO order when paired with
- * slist_pop_front). Upstream uses std::list::push_back for its work queues. */
+ * slist_pop_front). Used for work queues. */
 static inline void slist_append(slist_t *list, void *elem, size_t node_offset)
 {
     lls_node_t *node = snode_from_elem(elem, node_offset);
@@ -255,9 +251,5 @@ static inline void *slist_pop_front(slist_t *list, size_t node_offset)
     }
     return r;
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

@@ -3,10 +3,9 @@
 
 /* Service records and service set.
  *
- * This header defines the C23 equivalents of service_record, service_set, and related types.
- * C++ classes are replaced by structs; virtual methods are represented by function pointers in a
- * vtable. std::list is replaced by embedded linked lists using dinit-ll.h. std::unordered_set is
- * replaced by a simple hash set of listener pointers.
+ * Concrete service types share a service_record and differ through a vtable of function
+ * pointers. Dependencies and other variable-length member sets are embedded linked lists
+ * (dinit-ll.h); listeners are kept in a simple hash set of pointers.
  *
  * Many method bodies are intentionally left as declarations to be implemented in service.c.
  *
@@ -35,10 +34,6 @@
 
 #if SUPPORT_CAPABILITIES
 #include <sys/capability.h>
-#endif
-
-#ifdef __cplusplus
-extern "C" {
 #endif
 
 struct service_record;
@@ -76,26 +71,6 @@ static inline void service_dep_init(service_dep_t *dep, struct service_record *f
     dep->dep_type = dep_type;
 }
 
-static inline struct service_record *service_dep_get_from(const service_dep_t *dep)
-{
-    return dep->from;
-}
-
-static inline struct service_record *service_dep_get_to(const service_dep_t *dep)
-{
-    return dep->to;
-}
-
-static inline void service_dep_set_to(service_dep_t *dep, struct service_record *new_to)
-{
-    dep->to = new_to;
-}
-
-static inline void service_dep_set_from(service_dep_t *dep, struct service_record *new_from)
-{
-    dep->from = new_from;
-}
-
 /* Preliminary dependency information. */
 typedef struct prelim_dep {
     struct service_record *to;
@@ -114,7 +89,7 @@ typedef struct service_record service_record_t;
 typedef struct service_set service_set_t;
 typedef struct process_service process_service_t;
 
-/* Service record vtable (replaces C++ virtual functions).
+/* Service record vtable: the operations each concrete service type overrides.
  * Each concrete service type provides an instance. */
 typedef struct service_record_vtable {
     bool (*bring_up)(service_record_t *svc);
@@ -232,7 +207,7 @@ struct service_record {
     lld_node_t stop_queue_node;
 };
 
-/* Process exit status (replaces dasynq::child_proc_watcher::proc_status_t). */
+/* Process exit status. */
 typedef struct proc_status {
     bool did_exit;
     bool was_signalled;
@@ -266,29 +241,9 @@ static inline void proc_status_init_from_siginfo(proc_status_t *ps, int code, in
     }
 }
 
-static inline bool proc_status_did_exit(const proc_status_t *ps)
-{
-    return ps->did_exit;
-}
-
-static inline bool proc_status_was_signalled(const proc_status_t *ps)
-{
-    return ps->was_signalled;
-}
-
 static inline bool proc_status_did_exit_clean(const proc_status_t *ps)
 {
     return ps->did_exit && ps->exit_status == 0;
-}
-
-static inline int proc_status_get_exit_status(const proc_status_t *ps)
-{
-    return ps->exit_status;
-}
-
-static inline int proc_status_get_signal(const proc_status_t *ps)
-{
-    return ps->signal_num;
 }
 
 /* Result of reading a bgprocess pid-file. */
@@ -331,7 +286,7 @@ typedef struct run_proc_err {
     int st_errno;
 } run_proc_err_t;
 
-/* Base process service (replaces C++ base_process_service).
+/* Base process service.
  * Contains a service_record as the first member so that a base_process_service_t *
  * can be cast to service_record_t *. */
 struct base_process_service {
@@ -424,7 +379,7 @@ struct base_process_service {
     run_proc_err_t exec_err_info;
 };
 
-/* Parameters for process execution (replaces C++ run_proc_params). */
+/* Parameters for process execution. */
 typedef struct run_proc_params {
     const char * const *args; /* program arguments including executable (args[0]) */
     const char *working_dir;  /* working directory */
@@ -567,16 +522,6 @@ static inline bool service_record_is_fundamentally_stopped(service_record_t *svc
 static inline bool service_record_can_interrupt_stop(service_record_t *svc)
 {
     return svc->waiting_for_deps && !svc->force_stop;
-}
-
-static inline void service_record_set_state(service_record_t *svc, service_state_t new_state)
-{
-    svc->service_state = new_state;
-}
-
-static inline void service_record_set_target_state(service_record_t *svc, service_state_t new_target)
-{
-    svc->desired_state = new_target;
 }
 
 static inline void service_record_notify_listeners(service_record_t *svc, service_event_t event)
@@ -759,9 +704,5 @@ void dep_depth_updater_destroy(dep_depth_updater_t *updater);
 bool dep_depth_updater_add_potential_update(dep_depth_updater_t *updater, service_record_t *svc);
 bool dep_depth_updater_process_updates(dep_depth_updater_t *updater);
 void dep_depth_updater_commit(dep_depth_updater_t *updater);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

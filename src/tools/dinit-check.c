@@ -5,7 +5,6 @@
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
- * Converted from C++ to C23 for the dinit-c23 project.
  */
 
 #ifndef _GNU_SOURCE
@@ -508,9 +507,9 @@ static char *get_default_socket_path(bool user_dinit)
         }
         if (rundir == nullptr) return nullptr;
         size_t len;
-        if (c23_add(&len, strlen(rundir), 1)
-                || c23_add(&len, len, strlen(sockname))
-                || c23_add(&len, len, 1)) return nullptr;
+        if (ckd_add(&len, strlen(rundir), 1)
+                || ckd_add(&len, len, strlen(sockname))
+                || ckd_add(&len, len, 1)) return nullptr;
         char *r = (char *)malloc(len);
         if (r == nullptr) return nullptr;
         snprintf(r, len, "%s/%s", rundir, sockname);
@@ -955,9 +954,9 @@ int main(int argc, char **argv)
             /* Bound, and why it is services_count + 1 rather than services_count:
              * every service except the root of this traversal is marked visited before it is
              * pushed, so each of those can appear once; the root is deliberately left unmarked
-             * so that a back-edge to it is recognised as a cycle (upstream does the same -- its
-             * chain is a std::vector that simply grows). The root can therefore be pushed one
-             * extra time, which is why both arrays are allocated services_count + 1. Without
+             * so that a back-edge to it is recognised as a cycle. The root can therefore be
+             * pushed one extra time, which is why both arrays are allocated services_count + 1.
+             * Without
              * this trap the invariant lived only in the argument above, and a later edit that
              * forgot to mark a pushed service would corrupt the heap instead of failing here. */
             if (chain_len > services_count) {

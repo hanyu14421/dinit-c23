@@ -1,4 +1,4 @@
-/* Dinit entry point - C23 conversion.
+/* Dinit entry point.
  *
  * SPDX-License-Identifier: 0BSD
  */

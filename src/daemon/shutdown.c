@@ -5,7 +5,6 @@
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
- * Converted from C++ to C23 for the dinit-c23 project.
  */
 
 #ifndef _GNU_SOURCE

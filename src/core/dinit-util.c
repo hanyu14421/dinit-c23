@@ -52,9 +52,9 @@ char *combine_paths_cstr(const char *p1, const char *p2)
     bool need_slash = (p1_len > 0 && p1[p1_len - 1] != '/');
     size_t p2_len = strlen(p2);
     size_t total;
-    if (c23_add(&total, p1_len, need_slash ? 1 : 0)
-            || c23_add(&total, total, p2_len)
-            || c23_add(&total, total, 1)) {
+    if (ckd_add(&total, p1_len, need_slash ? 1 : 0)
+            || ckd_add(&total, total, p2_len)
+            || ckd_add(&total, total, 1)) {
         errno = ENAMETOOLONG;
         return nullptr;
     }
@@ -108,9 +108,10 @@ bool readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_le
         }
         if ((size_t)r >= buf_size) {
             size_t new_size;
-            /* Doubling a size_t buffer size: at the top of the range c23_grow catches the
-             * overflow instead of wrapping to 0 and handing readlinkat() an empty buffer. */
-            if (!c23_grow(buf_size, buf_size, 1, &new_size)) {
+            /* Doubling a size_t buffer size: at the top of the range the growth check
+             * catches the overflow instead of wrapping to 0 and handing readlinkat() an
+             * empty buffer. */
+            if (!dinit_grow_capacity(buf_size, buf_size, 1, &new_size)) {
                 errno = ENAMETOOLONG;
                 return false;
             }
@@ -194,7 +195,7 @@ begin:
             }
 
             size_t needed;
-            if (c23_add(&needed, link_len, 1)) {
+            if (ckd_add(&needed, link_len, 1)) {
                 if (close_parent_dir_fd) bp_close(parent_dir_fd);
                 result.file_fd = -ENAMETOOLONG;
                 return result;

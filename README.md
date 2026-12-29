@@ -25,9 +25,11 @@ The upstream implementation is C++17 with a portable OS abstraction layer
 (dasynq). This port keeps the architecture and the observable behaviour, and
 replaces the language and the platform layer:
 
-- **C23**, with a small C18 compatibility shim (`src/core/dinit-compat.h`) so the
-  tree still builds on older compilers; `-std=c18` is what the CI here uses
-  because the build host has gcc 11.
+- **C23**, using only the extensions gcc and clang share (cleanup attributes,
+  statement expressions, `__builtin_*_overflow`). `meson` probes for `-std=c23`
+  and falls back to gcc's `-std=c2x` spelling on gcc 13; gcc >= 14 and clang >= 16
+  build the sources as strict C23. The only shim left in `src/core/dinit-compat.h`
+  is the `nullptr` keyword for compilers that do not report C23.
 - **Linux only.** epoll / signalfd / timerfd / pidfd-free `waitid` replace the
   dasynq event loop; there is no BSD or macOS support and none is planned.
 - **Meson** instead of the upstream hand-written makefiles. Three variants:

@@ -1,15 +1,7 @@
 /*
- * Dinit main program - C23 conversion.
+ * Dinit main program: the init/service manager daemon.
  *
- * Original: dinit/src/dinit.cc
- *
- * This is the main init/service manager daemon. The C++ original has been
- * converted to C23 as follows:
- *   - C++ classes (event-loop watchers, std::string, std::list, std::vector)
- *     are replaced by C structs/functions from the dinit-c23 project.
- *   - dasynq::event_loop is replaced by dinit_event_loop_t (event-loop.h).
- *   - Exceptions are replaced by error codes / logging / process exit.
- *   - Linux-only; malloc/free are used for dynamic allocation.
+ * Linux-only, single-threaded, event-loop driven; malloc/free for dynamic storage.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -123,10 +115,9 @@ static void log_console_unwatch(void)
     }
 }
 
-/* Main (log file) stream: same asynchronous treatment as the console. Upstream registers
- * the log-file descriptor with the event loop (dinit-log.cc:
- * log_stream[DLOG_MAIN].add_watch(event_loop, fd, dasynq::OUT_EVENTS)), so a blocking write
- * there would diverge -- an unwritable log device (full disk, slow mount) would stall the
+/* Main (log file) stream: same asynchronous treatment as the console. The log-file
+ * descriptor is registered with the event loop for write readiness, so a blocking write
+ * would be wrong -- an unwritable log device (full disk, slow mount) would stall the
  * daemon instead of leaving the line buffered until the descriptor becomes writable. */
 static dinit_fd_watcher_t log_main_watcher = DINIT_WATCHER_INVALID;
 static int log_main_dupfd = -1;
@@ -278,7 +269,7 @@ static char shutdown_exec[sizeof(SBINDIR) + 1 + sizeof(SHUTDOWN_PREFIX) + sizeof
 static char dinit_exec[sizeof(BINDIR) + 1 + sizeof("dinit")];
 
 /* --------------------------------------------------------------------------
- * Simple dynamic string list (replaces std::list<const char *>).
+ * Simple dynamic string list.
  * -------------------------------------------------------------------------- */
 
 typedef struct str_list {
@@ -365,8 +356,8 @@ static struct sockaddr_un *make_unix_addr(const char *path, socklen_t *addr_len)
 {
     size_t len = strlen(path);
     size_t size;
-    if (c23_add(&size, offsetof(struct sockaddr_un, sun_path), len)
-            || c23_add(&size, size, 1)) {
+    if (ckd_add(&size, offsetof(struct sockaddr_un, sun_path), len)
+            || ckd_add(&size, size, 1)) {
         return nullptr;
     }
     struct sockaddr_un *name = (struct sockaddr_un *)malloc(size);
@@ -860,24 +851,22 @@ int dinit_main(int argc, char **argv)
 
     for (size_t sidx = 0; sidx < opts.services_to_start.count; sidx++) {
         const char *svc = opts.services_to_start.items[sidx];
-        /* TODO: The C++ original caught service_not_found / service_description_exc /
-         * service_load_exc / std::bad_alloc here. The C23 load-service API is not yet final;
-         * for now we load and start the service directly and log failures generically. */
+        /* TODO: the load-service API does not yet distinguish a missing service, a
+         * description error and out-of-memory; for now the service is loaded and started
+         * directly and failures are logged generically. */
         unsigned errs_before = load_service_description_errors();
         service_record_t *record = dirload_service_set_load_service(services, svc, nullptr, 0);
         if (record == nullptr) {
-            /* A service-level failure (upstream service_load_exc, e.g. an '@include' that
-             * could not be opened) carries its own message and is reported the way upstream
-             * reports it: "<svc>: error loading: <msg>". The setting-level diagnostics, if
-             * any, have already been logged by the loader itself. */
+            /* A service-level failure (an '@include' that could not be opened, say) carries
+             * its own message and is reported as "<svc>: error loading: <msg>". The
+             * setting-level diagnostics, if any, have already been logged by the loader. */
             _cleanup_free_ char *exc = load_service_take_exc_msg();
             if (exc != nullptr) {
                 log_parts(DLOG_ERROR, svc, ": error loading: ", exc, nullptr);
             }
             else if (load_service_exc_was_seen()) {
                 /* Service-level failure whose message could not be stored (copying it ran
-                 * out of memory). Upstream still reports the failure -- it catches
-                 * std::bad_alloc -- so report a fixed message rather than nothing. */
+                 * out of memory). Report a fixed message rather than nothing. */
                 log_parts(DLOG_ERROR, svc, ": error loading: out of memory", nullptr);
             }
             else if (load_service_description_errors() == errs_before) {
@@ -981,11 +970,9 @@ int dinit_main(int argc, char **argv)
                  * re-start boot sequence. */
                 sync(); 
                 if (auto_recovery) {
-                    /* Upstream calls start_service("recovery") inside a catch(std::exception&), but a
-                     * failed load throws service_not_found/service_load_exc which are *not*
-                     * std exceptions -- they escape to main, which prints "unexpected error during
-                     * initialisation" and exits with status 1. Match that instead of inventing a
-                     * graceful fallback. */
+                    /* A failed recovery load is not recoverable: report it as an unexpected
+                     * error during initialisation and exit with status 1, rather than
+                     * inventing a graceful fallback. */
                     load_service_set_quiet(true);
                     service_record_t *recovery_rec = dirload_service_set_load_service(services,
                             "recovery", nullptr, 0);
@@ -1552,7 +1539,7 @@ static void find_cgroup_path(void)
 
         if (cur_read == cgroup_line_sz) {
             size_t new_sz;
-            if (!c23_grow(cgroup_line_sz, cgroup_line_sz, 1, &new_sz)) {
+            if (!dinit_grow_capacity(cgroup_line_sz, cgroup_line_sz, 1, &new_sz)) {
                 return;
             }
             char *new_line = (char *)realloc(cgroup_line, new_sz);

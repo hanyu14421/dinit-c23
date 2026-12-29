@@ -33,10 +33,10 @@
 #define EVENT_LOOP_INITIAL_SIGNAL_CAPACITY 4
 #define EVENT_LOOP_MAX_EVENTS 64
 
-/* One queue per clock, each driven by its own timerfd. dasynq's timerfd backend creates a
- * CLOCK_MONOTONIC and a CLOCK_REALTIME descriptor per loop and keeps both registered for the
- * loop's lifetime (dasynq/timerfd.h, traits::full_timer_support), whether or not anything is
- * armed on the system clock; mirroring that keeps the descriptor budget identical. */
+/* One queue per clock, each driven by its own timerfd. A CLOCK_MONOTONIC and a
+ * CLOCK_REALTIME descriptor are created per loop and kept registered for the loop's
+ * lifetime, whether or not anything is armed on the system clock, so the descriptor
+ * budget does not depend on what the caller arms. */
 struct timer_entry {
     int id;
     dinit_timeval_t deadline;
@@ -451,8 +451,8 @@ static void signal_dispatch(dinit_event_loop_t *loop, int signo)
  * service that double-forks hands its orphaned grandchild to us: that process becomes our
  * child, but no child watcher was ever registered for it. Reaping only the registered pids left
  * such an orphan as a zombie for the whole life of the daemon -- one per start of every
- * daemonising service, which is how pid exhaustion happens on a long-lived init. Upstream's
- * loop does waitid(P_ALL, ...) for exactly this reason (dasynq childproc.h).
+ * daemonising service, which is how pid exhaustion happens on a long-lived init. Hence
+ * waitid(P_ALL, ...) rather than a pass over the registered pids.
  *
  * waitid(P_ALL) returns the registered pids as well, so this replaces the per-pid loop instead
  * of running alongside it: two loops would compete for the same status, and the loser would see
@@ -686,8 +686,7 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
 {
     /* Process one batch of events and return.  Callers that want to keep running
      * (dinit main loop, shutdown) loop around this; that keeps the "run until no
-     * more active services / until terminated" decision in the caller, matching
-     * the upstream dasynq semantics. */
+     * more active services / until terminated" decision in the caller. */
     loop->running = true;
     loop->exit_requested = false;
 
@@ -713,8 +712,7 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
     }
 
     /* An emulated watcher can never make the descriptor pollable, so the loop must not block
-     * while one is active: use a zero timeout and dispatch it below. dasynq gets the same effect
-     * from requeue_watcher(), which leaves a ready watcher queued and forces the wait to return. */
+     * while one is active: use a zero timeout and dispatch it below. */
     for (size_t i = 0; i < loop->fd_count; ++i) {
         if (loop->fds[i].emulated && loop->fds[i].active) { timeout = 0; break; }
     }
@@ -734,8 +732,8 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
     /* Signals first. A child that exits and closes its readiness pipe makes both the
      * signalfd and the pipe ready in the same epoll round. If the pipe were dispatched
      * first, dinit would report "failed to start" before the exit status was reaped,
-     * and the SERVICEEVENT would carry an empty si_code/si_status - upstream dispatches
-     * SIGCHLD (dasynq) ahead of the readiness fd, so its event always carries the status.
+     * and the SERVICEEVENT would carry an empty si_code/si_status - so SIGCHLD is
+     * dispatched ahead of the readiness fd and the event always carries the status.
      * Marking the entry as handled keeps the loop below from dispatching it twice.
      * (Was a "data.u32 = 0" tombstone; with the 32/32 tag, fd 0 + id 0 also encodes to
      * zero - a watcher on stdin would have been swallowed as "already handled".) */
@@ -771,9 +769,8 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
      * Each emulated watcher is dispatched at most once per iteration. The budget is the number
      * active when the iteration starts, not a count that grows as callbacks add more: a callback
      * that adds a new emulated watcher every time it runs would otherwise spin this loop forever
-     * within one run(). dasynq's requeue_watcher() has the same property, and an unbounded loop
-     * there means run() never returns; the new watcher is dispatched on the next iteration here,
-     * which costs one extra pass and keeps the loop bounded. */
+     * within one run(). An unbounded loop would mean run() never returns; dispatching the new
+     * watcher on the next iteration costs one extra pass and keeps the loop bounded. */
     if (!loop->exit_requested) {
         size_t budget = 0;
         for (size_t i = 0; i < loop->fd_count; ++i) {
@@ -856,13 +853,11 @@ dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, uns
     ev.data.u64 = fd_event_tag(fd, id);
 
     if (epoll_ctl(loop->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
-        /* epoll rejects regular files and some other descriptors with EPERM. Upstream dasynq
-         * does not fail such a watch: fd_watcher::add_watch() calls register_fd(..., emulate =
-         * true) (dasynq.h:1716), which on a false return sets callback->emulatefd and requeues
-         * the watcher (dasynq.h:819-830), so the callback runs once per loop iteration and
-         * re-arms until it reports removal. That is how upstream keeps a log file on the event
-         * loop: the file is written in slices by the loop, never by a blocking write from the
-         * caller. Do the same instead of handing the caller a failure it can only answer with a
+        /* epoll rejects regular files and some other descriptors with EPERM. Such a watch is
+         * still usable: mark the watcher emulated, so the callback runs once per loop iteration
+         * and re-arms until it reports removal. That is what keeps a log file on the event
+         * loop -- the file is written in slices by the loop, never by a blocking write from the
+         * caller. Do that instead of handing the caller a failure it can only answer with a
          * synchronous write. */
         if (errno != EPERM) {
             e->active = false;
@@ -883,8 +878,8 @@ void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
         if (e->active && !e->emulated) {
             epoll_ctl(loop->epoll_fd, EPOLL_CTL_DEL, e->fd, nullptr);
         }
-        /* The descriptor is left open: the watcher only borrows it. Callers that own the fd
-         * close it themselves, which is also what upstream's dasynq watchers do. */
+        /* The descriptor is left open: the watcher only borrows it, and callers that own
+         * the fd close it themselves. */
         fd_entry_remove_at(loop, i);
         return;
     }

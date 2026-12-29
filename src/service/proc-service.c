@@ -1,20 +1,13 @@
-/* Process-based services implementation (C23 version).
+/* Process-based services implementation.
  *
- * This file combines and converts the original C++ sources:
- *   - baseproc-service.cc
- *   - proc-service.cc
- *   - run-child-proc.cc
+ * The service types (base process / process / bgprocess / scripted) are plain structs that
+ * share a service_record and a service_record_vtable_t.
  *
- * The C++ class hierarchy (base_process_service / process_service /
- * bgproc_service / scripted_service) is replaced by plain structs with a
- * service_record_vtable_t for the base service-record interface.
+ * Process spawning uses POSIX fork/exec/pipe/signal calls directly, through the bp_sys
+ * function pointer table and inline wrappers in baseproc-sys.h.
  *
- * Process spawning uses POSIX fork/exec/pipe/signal calls directly.  The
- * bp_sys namespace wrappers from the original are replaced by the C function
- * pointer table and inline wrappers in baseproc-sys.h.
- *
- * dasynq watcher integration has been replaced by the Linux-specific
- * event-loop implementation in event-loop.c (epoll/signalfd/timerfd).
+ * Watchers are the Linux-specific event-loop implementation in event-loop.c
+ * (epoll/signalfd/timerfd).
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -109,10 +102,8 @@ extern void service_record_failed_to_start(service_record_t *svc, bool dep_faile
 extern void service_record_unrecoverable_stop(service_record_t *svc);
 extern void service_record_do_stop(service_record_t *svc, bool with_restart);
 extern bool service_record_stop_check_dependents(service_record_t *svc);
-extern void service_record_set_state(service_record_t *svc, service_state_t new_state);
 extern service_state_t service_record_get_state(const service_record_t *svc);
 extern service_state_t service_record_get_target_state(const service_record_t *svc);
-extern void service_record_set_target_state(service_record_t *svc, service_state_t new_target);
 extern const char *service_record_get_name(const service_record_t *svc);
 
 /* TODO: control connection constructor is not yet exposed in control.h. */
@@ -336,7 +327,7 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
         p = p->next;
     }
     size_t nargs, bytes;
-    if (c23_add(&nargs, count, 1) || c23_mul(&bytes, nargs, sizeof(const char *))) return nullptr;
+    if (ckd_add(&nargs, count, 1) || ckd_mul(&bytes, nargs, sizeof(const char *))) return nullptr;
     const char **r = (const char **)malloc(bytes);
     if (r == nullptr) return nullptr;
 
@@ -344,13 +335,13 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
      * offsets can only be read from. Keeping a separate read base preserves exactly what the
      * old (honest-about-nothing) accessor produced for that case, without ever writing through
      * a pointer that may be NULL. */
-    char *cstr = ha_string_data_mut(s);
+    char *cstr = s->str_data;
     const char *base = (cstr != nullptr) ? cstr : "";
 
     /* First store nul terminator for each part. */
     p = arg_indices;
     while (cstr != nullptr && p != nullptr) {
-        if (p->end < ha_string_length(s)) {
+        if (p->end < s->str_len) {
             cstr[p->end] = 0;
         }
         p = p->next;
@@ -1734,7 +1725,7 @@ bool base_process_service_issue_start_interrupt(service_record_t *svc)
             bps->waiting_stopstart_timer = false;
         }
 
-        service_record_set_state(svc, SS_STOPPING);
+        svc->service_state = SS_STOPPING;
         return false;
     }
 }
@@ -1776,8 +1767,7 @@ void base_process_service_timer_expired(base_process_service_t *bps)
     bps->waiting_restart_timer = false;
 
     if (service_record_get_state(&bps->base) == SS_STOPPING) {
-        /* process_service overrides timer_expired() in the C++ original: kill the stop command
-         * as well as the main process. */
+        /* A process service kills its stop command as well as the main process. */
         if (bps->base.record_type == ST_PROCESS || bps->base.record_type == ST_BGPROCESS) {
             process_service_kill_with_fire(bps);
         }
@@ -2354,21 +2344,21 @@ void process_service_handle_unexpected_termination(process_service_t *ps)
         bps->base.stop_reason = SRD_TERMINATED_FAILED;
     }
     else if (bps->base.failure_conditions == FC_PROCESS_ERR) {
-        if (proc_status_was_signalled(&bps->exit_status)) {
-            int sig = proc_status_get_signal(&bps->exit_status);
+        if (bps->exit_status.was_signalled) {
+            int sig = bps->exit_status.signal_num;
             if (sig != SIGHUP && sig != SIGINT && sig != SIGUSR1 && sig != SIGUSR2 && sig != SIGTERM) {
                 bps->base.stop_reason = SRD_TERMINATED_FAILED;
             }
         }
         else {
-            if (proc_status_get_exit_status(&bps->exit_status) != 0) {
+            if (bps->exit_status.exit_status != 0) {
                 bps->base.stop_reason = SRD_TERMINATED_FAILED;
             }
         }
     }
 
     if (!process_service_check_restart(ps)) {
-        service_record_set_target_state(&bps->base, SS_STOPPED);
+        bps->base.desired_state = SS_STOPPED;
     }
 
     /* Honour chain-to before the stop propagates. Doing it afterwards lets a
@@ -2443,8 +2433,8 @@ void process_service_handle_exit_status(process_service_t *ps)
 {
     base_process_service_t *bps = &ps->base;
 
-    bool did_exit = proc_status_did_exit(&bps->exit_status);
-    bool was_signalled = proc_status_was_signalled(&bps->exit_status);
+    bool did_exit = bps->exit_status.did_exit;
+    bool was_signalled = bps->exit_status.was_signalled;
     service_state_t current_state = service_record_get_state(&bps->base);
 
     if (bps->notification_fd != -1) {
@@ -2456,11 +2446,11 @@ void process_service_handle_exit_status(process_service_t *ps)
     if (!proc_status_did_exit_clean(&bps->exit_status) && current_state != SS_STOPPING) {
         if (did_exit) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " process terminated with exit code ", nullptr });
-            log_msg_end_int(proc_status_get_exit_status(&bps->exit_status));
+            log_msg_end_int(bps->exit_status.exit_status);
         }
         else if (was_signalled) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " terminated due to signal ", nullptr });
-            log_msg_end_int(proc_status_get_signal(&bps->exit_status));
+            log_msg_end_int(bps->exit_status.signal_num);
         }
     }
 
@@ -2739,13 +2729,13 @@ void process_service_handle_stop_exit(process_service_t *ps)
     base_process_service_t *bps = &ps->base;
 
     if (!proc_status_did_exit_clean(&ps->stop_status)) {
-        if (proc_status_did_exit(&ps->stop_status)) {
+        if (ps->stop_status.did_exit) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " stop command terminated with exit code ", nullptr });
-            log_msg_end_int(proc_status_get_exit_status(&ps->stop_status));
+            log_msg_end_int(ps->stop_status.exit_status);
         }
-        else if (proc_status_was_signalled(&ps->stop_status)) {
+        else if (ps->stop_status.was_signalled) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " stop command terminated due to signal ", nullptr });
-            log_msg_end_int(proc_status_get_signal(&ps->stop_status));
+            log_msg_end_int(ps->stop_status.signal_num);
         }
     }
 
@@ -2774,7 +2764,7 @@ bool process_service_check_restart(process_service_t *ps)
             if (bps->restart_interval_count >= bps->max_restart_interval_count) {
                 log_parts(DLOG_ERROR, "Service ", service_record_get_name(&bps->base),
                         " restarting too quickly; stopping.", nullptr);
-                service_record_set_target_state(&bps->base, SS_STOPPED);
+                bps->base.desired_state = SS_STOPPED;
                 return false;
             }
         }
@@ -3019,18 +3009,18 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
     process_service_t *ps = &bs->base;
 
 begin:
-    bool did_exit = proc_status_did_exit(&bps->exit_status);
-    bool was_signalled = proc_status_was_signalled(&bps->exit_status);
+    bool did_exit = bps->exit_status.did_exit;
+    bool was_signalled = bps->exit_status.was_signalled;
     service_state_t current_state = service_record_get_state(&bps->base);
 
     if (!proc_status_did_exit_clean(&bps->exit_status) && current_state != SS_STOPPING) {
         if (did_exit) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " process terminated with exit code ", nullptr });
-            log_msg_end_int(proc_status_get_exit_status(&bps->exit_status));
+            log_msg_end_int(bps->exit_status.exit_status);
         }
         else if (was_signalled) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " terminated due to signal ", nullptr });
-            log_msg_end_int(proc_status_get_signal(&bps->exit_status));
+            log_msg_end_int(bps->exit_status.signal_num);
         }
     }
 
@@ -3043,7 +3033,7 @@ begin:
         ps->doing_smooth_recovery = false;
 
         if (current_state == SS_STOPPING) {
-            if ((did_exit && proc_status_get_exit_status(&bps->exit_status) != 0)
+            if ((did_exit && bps->exit_status.exit_status != 0)
                     || was_signalled) {
                 base_process_service_hard_failure(bps);
             }
@@ -3071,7 +3061,7 @@ begin:
         }
         else {
             bool need_stop = false;
-            if ((did_exit && proc_status_get_exit_status(&bps->exit_status) != 0)
+            if ((did_exit && bps->exit_status.exit_status != 0)
                     || was_signalled) {
                 need_stop = true;
             }
@@ -3220,8 +3210,8 @@ void scripted_service_handle_exit_status(scripted_service_t *ss)
 {
     base_process_service_t *bps = &ss->base;
 
-    bool did_exit = proc_status_did_exit(&bps->exit_status);
-    bool was_signalled = proc_status_was_signalled(&bps->exit_status);
+    bool did_exit = bps->exit_status.did_exit;
+    bool was_signalled = bps->exit_status.was_signalled;
     service_state_t current_state = service_record_get_state(&bps->base);
 
     if (bps->waiting_stopstart_timer) {
@@ -3231,15 +3221,15 @@ void scripted_service_handle_exit_status(scripted_service_t *ss)
 
     if (current_state == SS_STOPPING) {
         if (ss->interrupting_start) {
-            if (did_exit && proc_status_get_exit_status(&bps->exit_status) != 0) {
+            if (did_exit && bps->exit_status.exit_status != 0) {
                 log_msg_begin_multi(DLOG_NOTICE, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " start cancelled; exit code ", nullptr });
-                log_msg_end_int(proc_status_get_exit_status(&bps->exit_status));
+                log_msg_end_int(bps->exit_status.exit_status);
                 service_record_stopped(&bps->base);
             }
             else {
                 if (was_signalled) {
                     log_msg_begin_multi(DLOG_NOTICE, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " start cancelled from signal ", nullptr });
-                    log_msg_end_int(proc_status_get_signal(&bps->exit_status));
+                    log_msg_end_int(bps->exit_status.signal_num);
                 }
                 base_process_service_bring_down(&bps->base);
             }
@@ -3253,13 +3243,13 @@ void scripted_service_handle_exit_status(scripted_service_t *ss)
                 log_msg_begin_multi(DLOG_WARN, (const char *const[]){ "Service ",
                         service_record_get_name(&bps->base),
                         " stop command failed with exit code ", nullptr });
-                log_msg_end_int(proc_status_get_exit_status(&bps->exit_status));
+                log_msg_end_int(bps->exit_status.exit_status);
             }
             else if (was_signalled) {
                 log_msg_begin_multi(DLOG_WARN, (const char *const[]){ "Service ",
                         service_record_get_name(&bps->base),
                         " stop command terminated due to signal ", nullptr });
-                log_msg_end_int(proc_status_get_signal(&bps->exit_status));
+                log_msg_end_int(bps->exit_status.signal_num);
             }
             service_record_stopped(&bps->base);
         }
@@ -3271,7 +3261,7 @@ void scripted_service_handle_exit_status(scripted_service_t *ss)
             service_record_started(&bps->base);
         }
         else if (was_signalled
-                && proc_status_get_signal(&bps->exit_status) == SIGINT
+                && bps->exit_status.signal_num == SIGINT
                 && bps->base.onstart_flags.skippable) {
             bps->base.start_skipped = true;
             service_record_started(&bps->base);
@@ -3281,13 +3271,13 @@ void scripted_service_handle_exit_status(scripted_service_t *ss)
                 log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ",
                         service_record_get_name(&bps->base),
                         " command failed with exit code ", nullptr });
-                log_msg_end_int(proc_status_get_exit_status(&bps->exit_status));
+                log_msg_end_int(bps->exit_status.exit_status);
             }
             else if (was_signalled) {
                 log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ",
                         service_record_get_name(&bps->base),
                         " command terminated due to signal ", nullptr });
-                log_msg_end_int(proc_status_get_signal(&bps->exit_status));
+                log_msg_end_int(bps->exit_status.signal_num);
             }
             bps->base.stop_reason = SRD_FAILED;
             service_record_failed_to_start(&bps->base, false, true);
@@ -3388,7 +3378,7 @@ static bool scripted_service_bring_up(service_record_t *svc)
 {
     scripted_service_t *ss = (scripted_service_t *)svc;
     if (svc->run_once && ss->has_run) {
-        service_record_set_state(svc, SS_STARTING);
+        svc->service_state = SS_STARTING;
         service_record_started(svc);
         return true;
     }

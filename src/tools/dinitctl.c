@@ -4,11 +4,9 @@
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
  *
- * This file was converted from C++ (dinitctl.cc) to C23 as part of the
- * dinit-c23 project.  C++ classes became C structs/functions, exceptions
- * became error codes, and dynamic containers were replaced by the dinit_vector,
- * ha_string and cpbuffer helpers defined below.  Some unconverted loader
- * dependencies are declared extern with TODO markers.
+ * Errors are reported as error codes, and the dynamic containers are the dinit_vector,
+ * ha_string and cpbuffer helpers defined below. Some loader dependencies are declared extern
+ * with TODO markers.
  */
 
 #include <stdio.h>
@@ -106,10 +104,9 @@ static inline void stream_ha_string(FILE *s, ha_string_t *hs)
     if (hs->str_len != 0) fwrite(hs->str_data, 1, hs->str_len, s);
 }
 
-/* Type-generic output. C++ picked the right iostream overload; in C we map the
- * argument type to a small set of helpers via _Generic. Selecting a function
- * (rather than casting in each association) keeps the compiler from warning
- * about casts that are never taken. */
+/* Type-generic output. The argument type is mapped to a small set of helpers via _Generic.
+ * Selecting a function (rather than casting in each association) keeps the compiler from
+ * warning about casts that are never taken. */
 static inline void cout_s(const char *v) { fputs(v, stdout); }
 static inline void cout_c(char v) { fputc((int)v, stdout); }
 static inline void cout_i(long long v) { fprintf(stdout, "%lld", v); }
@@ -317,10 +314,9 @@ int dinitctl_main(int argc, char **argv)
     bool ignore_unstarted = false;
     bool use_passed_cfd = false;
     bool show_siglist = false;
-    // Upstream holds this as std::string, which frees itself on every early return; the C
-    // translation made it a ha_string_t but kept the early returns, leaking the copy each
-    // time. The value is only ever remembered from argv and never modified, and argv outlives
-    // this function, so a borrowed pointer is both equivalent and free of that whole class.
+    // The signal name is only ever remembered from argv and never modified, and argv outlives
+    // this function, so a borrowed pointer avoids owning (and leaking, across the early
+    // returns) a copy.
     const char *sigstr = nullptr;
     sig_num_t sig_num = -1;
 
@@ -962,13 +958,13 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
 
     size_t remaining = namesize;
     while (remaining > 0) {
-        if (cpbuffer_get_length(rbuffer) == 0) {
+        if (rbuffer->length == 0) {
             if (!fill_some(rbuffer, socknum)) {
                 ha_string_free(&name);
                 return nullptr;
             }
         }
-        size_t to_use = cpbuffer_get_length(rbuffer) < remaining ? cpbuffer_get_length(rbuffer) : remaining;
+        size_t to_use = rbuffer->length < remaining ? rbuffer->length : remaining;
         if (!ha_string_append_parts(&name, cpbuffer_get_ptr(rbuffer, 0), to_use)) {
             ha_string_free(&name);
             return nullptr;
@@ -1807,7 +1803,7 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
         ha_string_t name;
         ha_string_init(&name);
         if (!ha_string_assign_parts(&name, name_ptr, clength)
-                || !ha_string_append_parts(&name, cpbuffer_get_buf_base(rbuffer),
+                || !ha_string_append_parts(&name, rbuffer->buf,
                         name_len - clength)) {
             fprintf(stderr, "dinitctl: out of memory\n");
             ha_string_free(&name);
@@ -3177,11 +3173,11 @@ static int cat_service_log(dinit_conn_t *dinit_conn, const char *service_name, b
         bool trailing_nl = false;
         char output_buf[CPBUFFER_SIZE];
         while (bufsize > 0) {
-            unsigned l = cpbuffer_get_length(rbuffer);
+            unsigned l = rbuffer->length;
             if (l == 0) {
                 fill_buffer_to(rbuffer, socknum, 1);
             }
-            l = ((cpbuffer_get_length(rbuffer)) < (bufsize) ? (cpbuffer_get_length(rbuffer)) : (bufsize));
+            l = ((rbuffer->length) < (bufsize) ? (rbuffer->length) : (bufsize));
             cpbuffer_extract(rbuffer, output_buf, 0, l);
             if (write(STDOUT_FILENO, output_buf, l) < 0) {
                 /* Output is going nowhere (closed stdout); nothing to report. */
@@ -3351,9 +3347,9 @@ static char *get_default_socket_path(bool user_dinit)
         }
         if (rundir == nullptr) return nullptr;
         size_t len;
-        if (c23_add(&len, strlen(rundir), 1)
-                || c23_add(&len, len, strlen(sockname))
-                || c23_add(&len, len, 1)) return nullptr;
+        if (ckd_add(&len, strlen(rundir), 1)
+                || ckd_add(&len, len, strlen(sockname))
+                || ckd_add(&len, len, 1)) return nullptr;
         char *r = (char *)malloc(len);
         if (r == nullptr) return nullptr;
         snprintf(r, len, "%s/%s", rundir, sockname);
@@ -3387,7 +3383,7 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
 {
     ha_string_t r;
     ha_string_init(&r);
-    size_t rb_len = cpbuffer_get_length(rbuffer);
+    size_t rb_len = rbuffer->length;
     if (rb_len >= length) {
         if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), length)) {
             ha_string_free(&r);
@@ -3403,10 +3399,10 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
     uint32_t rlen = length - (uint32_t)rb_len;
     uint32_t clen = 0;
     while (rlen > 0) {
-        rbuf_consume(rbuffer, cpbuffer_get_length(rbuffer));
+        rbuf_consume(rbuffer, rbuffer->length);
         if (!fill_some(rbuffer, socknum)) { ha_string_free(&r); return nullptr; }
         char *bptr = cpbuffer_get_ptr(rbuffer, 0);
-        clen = (uint32_t)cpbuffer_get_length(rbuffer);
+        clen = (uint32_t)rbuffer->length;
         if (clen > rlen) clen = rlen;
         if (!ha_string_append_parts(&r, bptr, clen)) {
             ha_string_free(&r);
@@ -3437,7 +3433,7 @@ static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer)
     _cleanup_free_ char *dinit_cwd = read_string_from_buffer(socknum, rbuffer, cwd_len);
     pktsize -= cwd_len;
     while (pktsize > 0) {
-        size_t avail = cpbuffer_get_length(rbuffer);
+        size_t avail = rbuffer->length;
         if (avail >= pktsize) { rbuf_consume(rbuffer, pktsize); pktsize = 0; }
         else {
             pktsize -= (uint32_t)avail;
@@ -3469,10 +3465,10 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
     ha_string_init(&result);
     size_t needed = sdir_len;
     while (needed > 0) {
-        size_t available = cpbuffer_get_length(rbuffer);
+        size_t available = rbuffer->length;
         if (available == 0) {
             if (!fill_some(rbuffer, socknum)) return nullptr;
-            available = cpbuffer_get_length(rbuffer);
+            available = rbuffer->length;
         }
         size_t to_use = available < needed ? available : needed;
         if (!ha_string_append_parts(&result, cpbuffer_get_ptr(rbuffer, 0), to_use)) {
@@ -3481,7 +3477,7 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
         rbuf_consume(rbuffer, to_use);
         needed -= to_use;
     }
-    if (ha_string_empty(&result)) return nullptr;
+    if (result.str_len == 0) return nullptr;
     if (result.str_data[0] != '/') {
         _cleanup_free_ char *dinit_cwd = get_daemon_cwd(socknum, rbuffer);
         if (dinit_cwd == nullptr) return nullptr;
@@ -3508,7 +3504,7 @@ static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
     cpbuffer_extract(rbuffer, &data_size, 1, sizeof(data_size));
     rbuf_consume(rbuffer, allenv_hdr_size);
     if (data_size == 0) return true;
-    if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) return false; }
+    if (rbuffer->length == 0) { if (!fill_some(rbuffer, csfd)) return false; }
     ha_string_t env_var;
     ha_string_init(&env_var);
     while (data_size > 0) {
@@ -3538,7 +3534,7 @@ static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
         rbuf_consume(rbuffer, check_len);
         data_size -= check_len;
         if (data_size == 0) break;
-        if (cpbuffer_get_length(rbuffer) == 0) { if (!fill_some(rbuffer, csfd)) break; }
+        if (rbuffer->length == 0) { if (!fill_some(rbuffer, csfd)) break; }
     }
     ha_string_free(&env_var);
     return true;

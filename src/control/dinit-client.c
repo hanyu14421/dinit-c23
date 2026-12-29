@@ -2,11 +2,9 @@
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
- * Converted from C++ to C23 for the dinit-c23 project.
  *
- * Translation of the relevant parts of dinit-client.h.  Every routine reports failures as a
- * dini_client_result_t instead of throwing (C has no exceptions); callers map the result onto
- * the same diagnostics the reference implementation emits.
+ * Every routine reports failures as a dinit_client_result_t; the callers map the result onto
+ * their own diagnostics.
  */
 
 #ifndef _GNU_SOURCE
@@ -111,7 +109,7 @@ static bool write_all_raw(int fd, const void *buf, size_t count)
 /* Ensure at least one byte is buffered. */
 static dini_client_result_t wait_for_reply(cpbuffer_t *rbuffer, int fd)
 {
-    if (cpbuffer_get_length(rbuffer) == 0) {
+    if (rbuffer->length == 0) {
         if (cpbuffer_fill(rbuffer, fd) == -1) {
             return DINI_CLIENT_ERR_READ;
         }
@@ -191,7 +189,7 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
 
     if (data_size == 0) return DINI_CLIENT_OK;
 
-    if (cpbuffer_get_length(rbuffer) == 0) {
+    if (rbuffer->length == 0) {
         if (cpbuffer_fill(rbuffer, csfd) == -1) return DINI_CLIENT_ERR_READ;
     }
 
@@ -237,7 +235,7 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
             break;
         }
 
-        if (cpbuffer_get_length(rbuffer) == 0) {
+        if (rbuffer->length == 0) {
             if (cpbuffer_fill(rbuffer, csfd) == -1) {
                 return DINI_CLIENT_ERR_READ;
             }
@@ -256,18 +254,18 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
 static char *read_exact_string(int fd, cpbuffer_t *rbuffer, uint32_t n)
 {
     size_t alloc_size;
-    if (c23_add(&alloc_size, (size_t)n, 1)) return nullptr;
+    if (ckd_add(&alloc_size, (size_t)n, 1)) return nullptr;
     _cleanup_free_ char *out = (char *)malloc(alloc_size);
     if (out == nullptr) return nullptr;
 
     uint32_t got = 0;
     while (got < n) {
-        unsigned avail = cpbuffer_get_length(rbuffer);
+        unsigned avail = rbuffer->length;
         if (avail == 0) {
             if (cpbuffer_fill(rbuffer, fd) == -1) {
                 return nullptr;
             }
-            avail = cpbuffer_get_length(rbuffer);
+            avail = rbuffer->length;
         }
         unsigned take = (n - got) < avail ? (n - got) : avail;
         memcpy(out + got, cpbuffer_get_ptr(rbuffer, 0), take);
@@ -324,7 +322,7 @@ dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuff
     _cleanup_strv_ strv_owned_t owned = {0};
     if (path_entries > 0) {
         size_t bytes;
-        if (c23_mul(&bytes, (size_t)path_entries, sizeof(char *))) {
+        if (ckd_mul(&bytes, (size_t)path_entries, sizeof(char *))) {
             return DINI_CLIENT_ERR_NOMEM;
         }
         owned.items = (char **)calloc(1, bytes);

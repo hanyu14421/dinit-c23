@@ -1,7 +1,7 @@
 #ifndef FILE_INPUT_STACK_H_INCLUDED
 #define FILE_INPUT_STACK_H_INCLUDED 1
 
-/* C23 replacement for the C++ file_input_stack class.
+/* Stack of nested file inputs (an '@include' chain), each with a position and a line number.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -35,10 +35,6 @@ typedef struct file_input_stack {
     int stopped_errno;
 } file_input_stack_t;
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 void file_input_stack_init(file_input_stack_t *stk);
 bool file_input_stack_push(file_input_stack_t *stk, const char *file_name,
                             dio_istream_t *stream, int resolve_dir_fd);
@@ -60,9 +56,5 @@ const char *file_input_stack_current_file_name(const file_input_stack_t *stk);
 int file_input_stack_current_resolve_dir(const file_input_stack_t *stk);
 
 void file_input_stack_destroy(file_input_stack_t *stk);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

@@ -3,9 +3,7 @@
  *
  * load-service.c - Service loading implementation.
  *
- * This file contains the C23 conversions of the loading logic from the
- * original dinit src/load-service.cc and the inline helpers from
- * includes/load-service.h.
+ * The service-description parser, the dependency resolver and the include stack.
  */
 
 #include <ctype.h>
@@ -53,9 +51,9 @@ void load_service_set_quiet(bool quiet)
     load_quiet = quiet;
 }
 
-/* Guard every diagnostic in this file. The self-reference below is not re-expanded (C
- * preprocessor rule), so the real function is still called when not quiet. */
-#define log_fmt_unknown(...) do { if (!load_quiet) log_fmt_unknown(__VA_ARGS__); } while (0)
+/* Every diagnostic in this file goes through this rather than log_fmt_unknown()
+ * directly, so a quiet load (dinit-check's syntax pass) can suppress them. */
+#define load_log(...) do { if (!load_quiet) log_fmt_unknown(__VA_ARGS__); } while (0)
 
 #ifndef UID_MAX
 #define UID_MAX ((uid_t)-1)
@@ -487,7 +485,7 @@ static bool part_positions_append_shifted(setting_part_position_t **head,
 /*
  * Read a setting value.
  *
- * Mirrors the C++ original: the whole value (which may span continuation lines and
+ * The whole value (which may span continuation lines and
  * contain comments) is consumed into setting_val with whitespace collapsed to single
  * spaces, quoting and backslash escapes are resolved, and part_positions (when given)
  * receives the [start,end) range of every whitespace-separated part.
@@ -511,7 +509,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
 
     if (operation == SO_PLUSASSIGN) {
         /* Keep appended values separated; for comma-separated settings it matters. */
-        if (ha_string_length(setting_val) != 0
+        if (setting_val->str_len != 0
                 && !ha_string_append_char(setting_val, delimiter)) {
             report_parse_error(input_pos, nullptr, "out of memory");
             return false;
@@ -531,7 +529,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
         if (c == '\'') {
             /* Single quotes: everything up to the closing quote is taken verbatim. */
             if (new_part) {
-                part_start = (unsigned)ha_string_length(setting_val);
+                part_start = (unsigned)setting_val->str_len;
                 new_part = false;
             }
             (*i)++;
@@ -547,7 +545,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
         }
         else if (c == '"') {
             if (new_part) {
-                part_start = (unsigned)ha_string_length(setting_val);
+                part_start = (unsigned)setting_val->str_len;
                 new_part = false;
             }
             (*i)++;
@@ -570,7 +568,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
         }
         else if (c == '\\') {
             if (new_part) {
-                part_start = (unsigned)ha_string_length(setting_val);
+                part_start = (unsigned)setting_val->str_len;
                 new_part = false;
             }
             (*i)++;
@@ -580,7 +578,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
         else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
             if (!new_part && part_positions != nullptr) {
                 if (!part_positions_append(part_positions, part_start,
-                            (unsigned)ha_string_length(setting_val))) {
+                            (unsigned)setting_val->str_len)) {
                     return read_setting_value_oom(input_pos);
                 }
                 new_part = true;
@@ -599,7 +597,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
         }
         else {
             if (new_part) {
-                part_start = (unsigned)ha_string_length(setting_val);
+                part_start = (unsigned)setting_val->str_len;
                 new_part = false;
             }
             if (!ha_string_append_char(setting_val, c)) return read_setting_value_oom(input_pos);
@@ -609,7 +607,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
 
     if (!new_part && part_positions != nullptr) {
         if (!part_positions_append(part_positions, part_start,
-                    (unsigned)ha_string_length(setting_val))) {
+                    (unsigned)setting_val->str_len)) {
             return read_setting_value_oom(input_pos);
         }
     }
@@ -652,7 +650,7 @@ bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_
     errno = 0;
     struct passwd *pw = getpwuid(uid);
     if (pw == nullptr) {
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': could not get password information for uid %u",
+        load_log(DLOG_ERROR, "Service '%s': could not get password information for uid %u",
                 service_name, (unsigned)uid);
         load_description_errors++;
         return false;
@@ -676,7 +674,7 @@ bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_
     if (!environment_set_var_join(env, "GID", buf)) ok = false;
 
     if (!ok) {
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory exporting passwd variables",
+        load_log(DLOG_ERROR, "Service '%s': out of memory exporting passwd variables",
                 service_name);
         load_description_errors++;
         load_error_was_dep = false;
@@ -688,11 +686,10 @@ bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_
  * Numeric / permission / timespec parsing
  * -------------------------------------------------------------------------- */
 
-/* strtoull(s, &end, 0) semantics, which is what upstream's std::stoull(..., 0) does:
- * optional whitespace, optional sign, then decimal, 0x hex or leading-zero octal, and
- * the whole string must be consumed. A sign is accepted and negated, exactly like
- * stoull -- callers that care compare against a range afterwards ("-1" for a uid is a
- * huge unsigned value, so it lands in the range error, same as upstream).
+/* strtoull(s, &end, 0) semantics: optional whitespace, optional sign, then decimal, 0x hex
+ * or leading-zero octal, and the whole string must be consumed. A sign is accepted and
+ * negated -- callers that care compare against a range afterwards ("-1" for a uid is a
+ * huge unsigned value, so it lands in the range error).
  *
  * Base 0 rather than base 10 matters: `stop-timeout = 010` is 8 seconds upstream and
  * would be 10 here, and `nice = 0x10` is 16 there and an error here. Diverging on
@@ -733,8 +730,7 @@ static unsigned long long parse_uint_internal(const char *s, const char *end, bo
         else return 0;
         if (d >= base) return 0;
         if (v > (ULLONG_MAX - (unsigned)d) / (unsigned)base) {
-            /* "Out of range" and "not a number" get different messages upstream (the
-             * former from std::out_of_range, the latter from invalid_argument), so the
+            /* "Out of range" and "not a number" get different messages, so the
              * two cases must stay distinguishable here. */
             if (overflow != nullptr) *overflow = true;
             return 0;
@@ -767,8 +763,8 @@ uid_t parse_uid_param(file_pos_ref_t input_pos, const char *param, const char *s
 
     /* Upstream tries the numeric form first, so that a user who happens to have a numeric
      * name does not shadow the plain id. A value that merely STARTS with a digit but has
-     * trailing junk ("9notanumber") is a malformed id, not a user name - upstream's
-     * std::stoull() consumes the 9 and then rejects the leftover characters. Only a value
+     * trailing junk ("9notanumber") is a malformed id, not a user name -- the 9 is
+     * consumed and then the leftover characters rejected. Only a value
      * with no numeric prefix at all is looked up in the user database. */
     bool looks_numeric = isdigit((unsigned char)*p)
             || ((*p == '+' || *p == '-') && isdigit((unsigned char)p[1]));
@@ -779,9 +775,9 @@ uid_t parse_uid_param(file_pos_ref_t input_pos, const char *param, const char *s
         if (ok && v <= (unsigned long long)UID_MAX) {
             return (uid_t)v;
         }
-        /* Upstream's std::stoull raises out_of_range for a number too large for the
-         * type and that message carries no "<setting>: " prefix; a number that fits
-         * but is beyond uid_t is reported with the prefix. Both are reproduced. */
+        /* A number too large for the type raises a range error whose message carries no
+         * "<setting>: " prefix; a number that fits but is beyond uid_t is reported with
+         * the prefix. Both are reproduced. */
         if (overflow) {
             report_parse_error(input_pos, service_name,
                     "specified user id contains invalid numeric characters or is outside "
@@ -859,9 +855,9 @@ int parse_perms(file_pos_ref_t input_pos, const char *paramval, const char *serv
 {
     if (setting_name == nullptr) setting_name = "permissions";
 
-    /* Upstream: std::stoi(param, &ind, 8). Base 8, no "0" prefix needed, whitespace and a
+    /* Base 8, no "0" prefix needed, whitespace and a
      * sign accepted, and anything beyond int range rejected. The value range is not
-     * restricted to 07777 there -- "076666" is accepted and then masked by the mode the
+     * restricted to 07777 -- "076666" is accepted and then masked by the mode the
      * kernel applies -- so it is not restricted here either; rejecting a value the daemon
      * accepts would make dinit-check refuse a working service file. */
     const char *p = paramval;
@@ -1048,9 +1044,9 @@ service_rlimits_t *find_rlimits(dinit_vector_t *all_rlimits, int resource_id)
 
 /* The largest value a numeric resource limit may name: the maximum representable rlim_t.
  *
- * Upstream compares against std::numeric_limits<rlim_t>::max(). Comparing against RLIM_INFINITY
- * instead -- the earlier form -- conflates two different things: the sentinel that means
- * "unlimited" and the type's upper bound. They are equal on the ABIs we build for, so nothing is
+ * Comparing against RLIM_INFINITY instead -- the earlier form -- conflates two different things:
+ * the sentinel that means "unlimited" and the type's upper bound. They are equal on the ABIs we
+ * build for, so nothing is
  * observable here, but on an ABI where the sentinel sits below the maximum, the numeric form would
  * reject values the unlimited form accepts. Derived from the type, not from the sentinel.
  */
@@ -1287,7 +1283,7 @@ static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *e
         return nullptr;
     }
 
-    setting_part_position_t *offsets = part_position_new(0, (unsigned)ha_string_length(&rval));
+    setting_part_position_t *offsets = part_position_new(0, (unsigned)rval.str_len);
     value_var_subst("include", &rval, &offsets, resolve_var, resolve_var_ctx, argval);
 
     char *result = strdup(ha_string_cstr(&rval));
@@ -1322,7 +1318,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
             ha_string_clear(&line);
             continue;
         }
-        char *c_line = ha_string_data_mut(&line);
+        char *c_line = line.str_data;
 
         size_t linelen = strlen(c_line);
         while (linelen > 0 && c_line[linelen - 1] == '\\') {
@@ -1349,7 +1345,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 report_parse_error(oompos, name, "out of memory");
                 break;
             }
-            c_line = ha_string_data_mut(&line);
+            c_line = line.str_data;
             linelen = strlen(c_line);
 
             ha_string_t nextline;
@@ -1363,7 +1359,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 ha_string_free(&nextline);
                 break;
             }
-            char *j = ha_string_data_mut(&nextline);
+            char *j = nextline.str_data;
             const char *endnext = j + strlen(j);
             unsigned dummy = 0;
             j = skip_ws_ln(j, endnext, &dummy);
@@ -1387,7 +1383,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 break;
             }
             ha_string_free(&nextline);
-            c_line = ha_string_data_mut(&line);
+            c_line = line.str_data;
             linelen = strlen(c_line);
         }
 
@@ -1590,7 +1586,7 @@ static setting_part_position_t *offsets_clone(setting_part_position_t *src)
 
 static size_t find_dollar(const char *s, size_t start, size_t end)
 {
-    /* Bounded by the terminator as well as by 'end'. Callers pass ha_string_length() as 'end',
+    /* Bounded by the terminator as well as by 'end'. Callers pass the string length as 'end',
      * which equals strlen() for a live string; but ha_string_cstr() on an empty string hands back
      * a one-byte literal, and a caller whose length and buffer ever disagree would then read past
      * the terminator. Stopping at '\0' costs one comparison and makes the scan safe for every
@@ -1647,7 +1643,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
         const char *argval)
 {
     const char *orig = ha_string_cstr(line);
-    size_t orig_len = ha_string_length(line);
+    size_t orig_len = line->str_len;
     if (find_dollar(orig, 0, orig_len) == (size_t)-1) return;
 
     if (orig_len > INT_MAX) {
@@ -1672,12 +1668,13 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
     while (cur != nullptr) {
         if (cur->start > src_pos) {
             if (!ha_string_append_parts(&r_line, orig + src_pos, cur->start - src_pos)) {
-                return value_var_subst_oom(setting_name);
+                value_var_subst_oom(setting_name);
+                return;
             }
             src_pos = cur->start;
         }
 
-        size_t new_start = ha_string_length(&r_line);
+        size_t new_start = r_line.str_len;
         size_t tok_orig_end = cur->end;
         bool inhibit_collapse = false;
         bool do_collapse = false;
@@ -1686,14 +1683,16 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
             size_t dindx = find_dollar(orig, src_pos, tok_orig_end);
             if (dindx == (size_t)-1) {
                 if (!ha_string_append_parts(&r_line, orig + src_pos, tok_orig_end - src_pos)) {
-                    return value_var_subst_oom(setting_name);
+                    value_var_subst_oom(setting_name);
+                    return;
                 }
                 src_pos = tok_orig_end;
                 break;
             }
 
             if (!ha_string_append_parts(&r_line, orig + src_pos, dindx - src_pos)) {
-                return value_var_subst_oom(setting_name);
+                value_var_subst_oom(setting_name);
+                return;
             }
 
             size_t vpos = dindx + 1;
@@ -1787,7 +1786,8 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 do_collapse = false;
                 if (resolved_vw.len > 0) {
                     if (!ha_string_append_parts(&r_line, resolved_vw.s, resolved_vw.len)) {
-                        return value_var_subst_oom(setting_name);
+                        value_var_subst_oom(setting_name);
+                        return;
                     }
                 }
             }
@@ -1800,11 +1800,12 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 while (wsp != r_vw_end) {
                     if (wsp != r_vw_beg) {
                         if (!ha_string_append_parts(&r_line, r_vw_beg, (size_t)(wsp - r_vw_beg))) {
-                            return value_var_subst_oom(setting_name);
+                            value_var_subst_oom(setting_name);
+                            return;
                         }
                     }
 
-                    size_t line_len_after = ha_string_length(&r_line);
+                    size_t line_len_after = r_line.str_len;
                     if (new_start == line_len_after && !inhibit_collapse) {
                         r_vw_beg = skip_ws_local(wsp, r_vw_end);
                         wsp = find_ws_local(r_vw_beg, r_vw_end);
@@ -1833,7 +1834,8 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                     if (new_node == nullptr) {
                         /* Without the new part position the offsets no longer describe the
                          * string; fail the load rather than write through a null pointer. */
-                        return value_var_subst_oom(setting_name);
+                        value_var_subst_oom(setting_name);
+                        return;
                     }
                     new_node->next = cur->next;
                     cur->next = new_node;
@@ -1846,7 +1848,8 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
 
                 if (r_vw_beg != r_vw_end) {
                     if (!ha_string_append_parts(&r_line, r_vw_beg, (size_t)(r_vw_end - r_vw_beg))) {
-                        return value_var_subst_oom(setting_name);
+                        value_var_subst_oom(setting_name);
+                        return;
                     }
                 }
                 do_collapse = !inhibit_collapse;
@@ -1856,7 +1859,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
         }
 
         cur->start = (unsigned)new_start;
-        cur->end = (unsigned)ha_string_length(&r_line);
+        cur->end = (unsigned)r_line.str_len;
 
         if (do_collapse && cur->start == cur->end) {
             setting_part_position_t *to_free = cur;
@@ -1879,7 +1882,8 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
 
     if (src_pos < orig_len) {
         if (!ha_string_append_parts(&r_line, orig + src_pos, orig_len - src_pos)) {
-            return value_var_subst_oom(setting_name);
+            value_var_subst_oom(setting_name);
+            return;
         }
     }
 
@@ -2329,7 +2333,7 @@ static bool export_service_name_to(environment_t *env, const char *service_name)
 {
     size_t nlen = strlen(service_name);
     size_t envname_sz;
-    if (c23_add(&envname_sz, sizeof("DINIT_SERVICE="), nlen)) return false;
+    if (ckd_add(&envname_sz, sizeof("DINIT_SERVICE="), nlen)) return false;
     _cleanup_free_ char *envname = (char *)malloc(envname_sz);
     if (envname == nullptr) return false;
     memcpy(envname, "DINIT_SERVICE=", sizeof("DINIT_SERVICE=") - 1);
@@ -2360,8 +2364,8 @@ static bool replace_strdup(char **dst, const char *str, file_pos_ref_t position,
 static bool apply_command_setting(ha_string_t *dst, setting_part_position_t **dst_parts,
         ha_string_t *val, setting_part_position_t **parts, setting_op_t op)
 {
-    if (op == SO_PLUSASSIGN && ha_string_length(dst) != 0) {
-        unsigned offset = (unsigned)ha_string_length(dst) + 1;
+    if (op == SO_PLUSASSIGN && dst->str_len != 0) {
+        unsigned offset = (unsigned)dst->str_len + 1;
         if (!ha_string_append_char(dst, ' ')
                 || !ha_string_append_cstr(dst, ha_string_cstr(val))) {
             return false;
@@ -3016,7 +3020,7 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
     /* 'stop-command' was previously only applied on the reload path (via
      * update_command_and_dependencies()), so a freshly loaded service silently lost its
      * stop command and was stopped with the plain termination signal. */
-    if (ha_string_length(&settings->stop_command) > 0) {
+    if (settings->stop_command.str_len > 0) {
         base_process_service_set_stop_command(bps, &settings->stop_command,
                 settings->stop_command_offsets);
         settings->stop_command_offsets = nullptr;
@@ -3069,14 +3073,14 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
     }
 #endif
 #if SUPPORT_CAPABILITIES
-    if (cap_iab_wrapper_get(&settings->capabilities) != nullptr || settings->secbits != 0) {
+    if (settings->capabilities.iab != nullptr || settings->secbits != 0) {
         /* Hand ownership of the IAB to the service: moving it out (instead of copying the
          * pointer and then freeing the source) is what keeps bps->cap_iab from ending up as
          * a dangling pointer that cap_iab_set_proc() would later read as garbage (EINVAL). */
         cap_iab_wrapper_t moved;
         cap_iab_wrapper_init(&moved);
         cap_iab_wrapper_move(&moved, &settings->capabilities);
-        base_process_service_set_cap(bps, cap_iab_wrapper_get(&moved),
+        base_process_service_set_cap(bps, moved.iab,
                 (unsigned int)settings->secbits);
     }
 #endif
@@ -3128,7 +3132,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
 
     if (settings->service_type == ST_PROCESS || settings->service_type == ST_BGPROCESS
             || settings->service_type == ST_SCRIPTED) {
-        if (ha_string_empty(&settings->command)) {
+        if (settings->command.str_len == 0) {
             if (load_first_error == nullptr) {
                 load_first_error = strdup("'command' setting not specified.");
             }
@@ -3263,7 +3267,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             && rval->record_type != ST_PLACEHOLDER
             && ((base_process_service_t *)rval)->setup_incomplete) {
         service_record_destroy_record(rval);
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", settings->name);
+        load_log(DLOG_ERROR, "Service '%s': out of memory", settings->name);
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         load_description_errors++;
         load_error_was_dep = false;
@@ -3275,7 +3279,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
      * dependency resolution (found by oom-tests, injection points 279-495). */
     if (rval != nullptr && service_record_get_name(rval) == nullptr) {
         service_record_destroy_record(rval);
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", settings->name);
+        load_log(DLOG_ERROR, "Service '%s': out of memory", settings->name);
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         load_description_errors++;
         load_error_was_dep = false;
@@ -3297,7 +3301,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         if (!name_ok) {
             /* 'export-service-name' was asked for and cannot be honoured: refuse the load
              * rather than start the service with a missing variable. */
-            log_fmt_unknown(DLOG_ERROR,
+            load_log(DLOG_ERROR,
                     "%s: error loading: out of memory exporting the service name",
                     settings->name);
             load_description_errors++;
@@ -3311,7 +3315,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
      * dinit eventually execs, not only the load-time substitutions. It is applied last, after
      * the passwd-derived variables, so that the env file takes precedence. */
     if (!environment_merge_from(&rval->service_env, &settings->settings_env)) {
-        log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory merging the environment",
+        load_log(DLOG_ERROR, "%s: error loading: out of memory merging the environment",
                 settings->name);
         load_description_errors++;
         load_error_was_dep = false;
@@ -3331,7 +3335,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
                 settings->socket_perms, settings->socket_uid, settings->socket_gid)) {
             /* Loading without the socket path would start a service whose 'socket-listen' was
              * silently dropped. Upstream throws out of the loader here. */
-            log_fmt_unknown(DLOG_ERROR,
+            load_log(DLOG_ERROR,
                     "%s: error loading: out of memory copying the socket path", settings->name);
             load_description_errors++;
             load_error_was_dep = false;
@@ -3342,7 +3346,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
 
     if (settings->chain_to_name != nullptr) {
         if (!service_record_set_chain_to(rval, settings->chain_to_name)) {
-            log_fmt_unknown(DLOG_ERROR,
+            load_log(DLOG_ERROR,
                     "%s: error loading: out of memory copying the chain-to service name",
                     settings->name);
             load_description_errors++;
@@ -3373,14 +3377,14 @@ static void process_dep_dir(dirload_service_set_t *sset, const char *service_nam
 
     char depdir_path[PATH_MAX];
     if (snprintf(depdir_path, sizeof(depdir_path), "%s.d", service_filename) >= (int)sizeof(depdir_path)) {
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': dependency directory path too long", service_name);
+        load_log(DLOG_ERROR, "Service '%s': dependency directory path too long", service_name);
         return;
     }
 
     DIR *dir = opendir(depdir_path);
     if (dir == nullptr) {
         if (errno != ENOENT) {
-            log_fmt_unknown(DLOG_ERROR, "Service '%s': cannot open dependency directory '%s': %s",
+            load_log(DLOG_ERROR, "Service '%s': cannot open dependency directory '%s': %s",
                     service_name, depdir_path, strerror(errno));
         }
         return;
@@ -3398,7 +3402,7 @@ static void process_dep_dir(dirload_service_set_t *sset, const char *service_nam
         unsigned errs_before = load_description_errors;
         service_record_t *loaded = dirload_service_set_load_service(sset, dn, nullptr, 0);
         if (loaded == nullptr || load_description_errors != errs_before) {
-            log_fmt_unknown(DLOG_WARN, "Service '%s': ignoring unresolved dependency '%s' in"
+            load_log(DLOG_WARN, "Service '%s': ignoring unresolved dependency '%s' in"
                     " dependency directory", service_name, dn);
             continue;
         }
@@ -3429,7 +3433,7 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
     char depdir_path[PATH_MAX];
     if (dirpath[0] == '/') {
         if (snprintf(depdir_path, sizeof(depdir_path), "%s", dirpath) >= (int)sizeof(depdir_path)) {
-            log_fmt_unknown(DLOG_ERROR, "Service '%s': dependency directory path too long",
+            load_log(DLOG_ERROR, "Service '%s': dependency directory path too long",
                     service_name);
             return;
         }
@@ -3443,7 +3447,7 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         else {
             size_t dlen = (size_t)(slash - service_filename) + 1;
             if (dlen >= sizeof(dir_buf)) {
-                log_fmt_unknown(DLOG_ERROR, "Service '%s': dependency directory path too long",
+                load_log(DLOG_ERROR, "Service '%s': dependency directory path too long",
                         service_name);
                 return;
             }
@@ -3452,7 +3456,7 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         }
         if (snprintf(depdir_path, sizeof(depdir_path), "%s%s", dir_buf, dirpath)
                 >= (int)sizeof(depdir_path)) {
-            log_fmt_unknown(DLOG_ERROR, "Service '%s': dependency directory path too long",
+            load_log(DLOG_ERROR, "Service '%s': dependency directory path too long",
                     service_name);
             return;
         }
@@ -3472,7 +3476,7 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
                     dirpath, strerror(dir_errno));
         }
         else {
-            log_fmt_unknown(DLOG_WARN, "Service '%s': could not open dependency directory '%s': %s",
+            load_log(DLOG_WARN, "Service '%s': could not open dependency directory '%s': %s",
                     service_name, depdir_path, strerror(dir_errno));
         }
         return;
@@ -3490,7 +3494,7 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         unsigned errs_before = load_description_errors;
         service_record_t *loaded = dirload_service_set_load_service(sset, dn, nullptr, 0);
         if (loaded == nullptr || load_description_errors != errs_before) {
-            log_fmt_unknown(DLOG_WARN, "Service '%s': ignoring unresolved dependency '%s' in"
+            load_log(DLOG_WARN, "Service '%s': ignoring unresolved dependency '%s' in"
                     " dependency directory '%s'", service_name, dn, depdir_path);
             continue;
         }
@@ -3685,7 +3689,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
             if (bs == nullptr) {
                 /* An ordering target that cannot be loaded is not fatal: the reference logs
                  * it and starts the service all the same. */
-                log_fmt_unknown(DLOG_ERROR, "Service '%s': could not load 'before' service '%s'",
+                load_log(DLOG_ERROR, "Service '%s': could not load 'before' service '%s'",
                         svc_name, *pp);
             }
             before_list[before_n++] = bs;
@@ -3705,7 +3709,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
             char **pp = (char **)dvec_get(&settings->after_svcs, i);
             service_record_t *as = dirload_service_set_load_service(sset, *pp, nullptr, 0);
             if (as == nullptr) {
-                log_fmt_unknown(DLOG_ERROR, "Service '%s': could not load 'after' service '%s'",
+                load_log(DLOG_ERROR, "Service '%s': could not load 'after' service '%s'",
                         svc_name, *pp);
             }
             after_list[after_n++] = as;
@@ -3721,7 +3725,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
     if (old_n > 0) {
         old_deps = (service_dep_t **)malloc(old_n * sizeof(service_dep_t *));
         if (old_deps == nullptr) {
-            log_fmt_unknown(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
+            load_log(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
             free(after_list);
             free(before_list);
             return false;
@@ -3738,7 +3742,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
     if (service->dependents_count > 0) {
         service_record_get_dependents(service, &dependents, &dependents_n);
         if (dependents == nullptr) {
-            log_fmt_unknown(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
+            load_log(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
             free(old_deps);
             free(after_list);
             free(before_list);
@@ -3757,7 +3761,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
             free(old_deps);
             free(after_list);
             free(before_list);
-            log_fmt_unknown(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
+            load_log(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
             return false;
         }
     }
@@ -3857,7 +3861,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         free(dependents);
         free(after_list);
         free(before_list);
-        log_fmt_unknown(DLOG_ERROR, "%s: out of memory adding dependency", svc_name);
+        load_log(DLOG_ERROR, "%s: out of memory adding dependency", svc_name);
         return false;
     }
     /* ---- Phase 2.5: dependency depth ---- */
@@ -3881,7 +3885,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
             for (size_t k = added_n; k > 0; k--) {
                 service_record_rm_dep(service, added[k - 1]->to, added[k - 1]->dep_type);
             }
-            log_fmt_unknown(DLOG_ERROR, "%s: error loading: maximum recursion depth exceeded",
+            load_log(DLOG_ERROR, "%s: error loading: maximum recursion depth exceeded",
                     svc_name);
             if (load_first_error == nullptr) {
                 load_first_error = strdup("maximum recursion depth exceeded");
@@ -3976,7 +3980,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         }
         dep_depth_updater_destroy(&updater);
         if (!ok) {
-            log_fmt_unknown(DLOG_WARN,
+            load_log(DLOG_WARN,
                     "%s: dependency depth not updated (cycle or maximum depth exceeded)",
                     svc_name);
         }
@@ -4001,14 +4005,14 @@ static bool update_command_and_dependencies(base_process_service_t *service,
     }
 
     if (service != nullptr) {
-        if (ha_string_length(&settings->command) > 0) {
+        if (settings->command.str_len > 0) {
             /* set_command takes ownership of the parts array (it becomes bps->exec_arg_parts):
              * freeing it here would leave the record with a dangling argv. */
             const char **cmd_parts = separate_args(&settings->command, settings->command_offsets);
             base_process_service_set_command(service, &settings->command, cmd_parts);
             settings->command_offsets = nullptr;
         }
-        if (ha_string_length(&settings->stop_command) > 0) {
+        if (settings->stop_command.str_len > 0) {
             base_process_service_set_stop_command(service, &settings->stop_command,
                     settings->stop_command_offsets);
             settings->stop_command_offsets = nullptr;
@@ -4171,7 +4175,7 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
 {
     for (size_t i = 0; i < loading_depth; i++) {
         if (strcmp(loading_names[i], fullname) == 0) {
-            log_fmt_unknown(DLOG_ERROR, "%s: error loading: dependency cycle", fullname);
+            load_log(DLOG_ERROR, "%s: error loading: dependency cycle", fullname);
             if (load_first_error == nullptr) {
                 load_first_error = strdup("dependency cycle");
             }
@@ -4234,7 +4238,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             /* The argument is part of this service's own description; a failure to keep it
              * must fail the load and be reported as a description error, not fall through
              * to 'service not found'. */
-            log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", fullname);
+            load_log(DLOG_ERROR, "Service '%s': out of memory", fullname);
             load_description_errors++;
             load_error_was_dep = false;
             if (load_first_error == nullptr) load_first_error = strdup("out of memory");
@@ -4244,7 +4248,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     else if (service_arg != nullptr) {
         argval = strdup(service_arg);
         if (argval == nullptr) {
-            log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", fullname);
+            load_log(DLOG_ERROR, "Service '%s': out of memory", fullname);
             load_description_errors++;
             load_error_was_dep = false;
             if (load_first_error == nullptr) load_first_error = strdup("out of memory");
@@ -4267,7 +4271,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     char full_path[PATH_MAX];
     int found = find_service_file(sset, name, full_path, sizeof(full_path));
     if (found != 0) {
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': could not find service file: %s",
+        load_log(DLOG_ERROR, "Service '%s': could not find service file: %s",
                 fullname, strerror(-found));
         free(argval);
         return nullptr;
@@ -4277,7 +4281,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     /* The record keeps the full name (including any "@arg" part), exactly as upstream does;
      * only the description file lookup uses the base name. */
     if (!daemon_settings_init(&settings, fullname)) {
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory", fullname);
+        load_log(DLOG_ERROR, "Service '%s': out of memory", fullname);
         free(argval);
         load_description_errors++;
         load_error_was_dep = false;
@@ -4290,7 +4294,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     dio_istream_init(&stream);
     int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': cannot open '%s': %s",
+        load_log(DLOG_ERROR, "Service '%s': cannot open '%s': %s",
                 name, full_path, strerror(errno));
         /* The file exists but cannot be read: upstream raises service_load_error, which the
          * control protocol reports as SERVICE_LOAD_ERR rather than as a description error. */
@@ -4304,7 +4308,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
     if (!dio_istream_init_fd(&stream, fd)) {
         bp_close(fd);
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory reading description", name);
+        load_log(DLOG_ERROR, "Service '%s': out of memory reading description", name);
         load_description_errors++;
         load_error_was_dep = false;
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
@@ -4325,7 +4329,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
          * no command, no error. */
         dio_istream_close(&stream);
         if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': out of memory reading description", name);
+        load_log(DLOG_ERROR, "Service '%s': out of memory reading description", name);
         load_description_errors++;
         load_error_was_dep = false;
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
@@ -4407,10 +4411,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         char *err = take_load_first_error();
         if (err != nullptr && strncmp(err, "Error in service description for '", 34) == 0) {
             /* Already carries the full upstream wording (service, file, line). */
-            log_fmt_unknown(DLOG_ERROR, "%s", err);
+            load_log(DLOG_ERROR, "%s", err);
         }
         else {
-            log_fmt_unknown(DLOG_ERROR, "%s: error loading: %s", name,
+            load_log(DLOG_ERROR, "%s: error loading: %s", name,
                     err != nullptr ? err : "service description error");
         }
         free(err);
@@ -4457,7 +4461,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 /* The dependency update rolled itself back and the command update runs after
                  * it, so nothing has been applied: the live record is exactly as it was and
                  * the reload is simply refused. */
-                log_fmt_unknown(DLOG_ERROR, "%s: could not be reloaded: %s", name,
+                load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,
                         load_error_reason(&err));
                 daemon_settings_free(&settings);
                 free(argval);
@@ -4467,7 +4471,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             rval = reload_svc;
         }
         else {
-            log_fmt_unknown(DLOG_ERROR, "%s: could not be reloaded: %s", name,
+            load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,
                     load_error_reason(&err));
         }
         service_load_error_free(&err);
@@ -4479,7 +4483,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 /* The record never entered the set: nothing links to it yet, so it is
                  * destroyed here and the load fails instead of returning a record the set
                  * does not track (it would be unfindable, unfreeable and un-startable). */
-                log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory", name);
+                load_log(DLOG_ERROR, "%s: error loading: out of memory", name);
                 load_description_errors++;
                 load_error_was_dep = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
@@ -4499,7 +4503,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * "error loading service (or dependency of service)"). A dependency failure now
                  * falls through to the generic block below, which keeps the classification
                  * update_depenencies() already made. */
-                log_fmt_unknown(DLOG_ERROR, "%s: error loading: out of memory adding dependencies",
+                load_log(DLOG_ERROR, "%s: error loading: out of memory adding dependencies",
                         name);
                 load_description_errors++;
                 load_error_was_dep = false;
@@ -4528,7 +4532,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 /* The description referenced something that could not be loaded. Undo the
                  * partial load, exactly as upstream does by throwing out of the loader. */
                 char *err = take_load_first_error();
-                log_fmt_unknown(DLOG_ERROR, "%s: error loading: %s", name,
+                load_log(DLOG_ERROR, "%s: error loading: %s", name,
                         err != nullptr ? err : "service description error");
                 free(err);
                 service_set_remove_service(&sset->base, rval);
@@ -4562,7 +4566,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             if (path_copy == nullptr) {
                 /* The directory is what 'dinitctl' shows and what an enable/disable acts on;
                  * loading without it leaves the record looking like it has no description. */
-                log_fmt_unknown(DLOG_ERROR,
+                load_log(DLOG_ERROR,
                         "%s: error loading: out of memory recording the description directory",
                         name);
                 /* Dependency links were established before this point: destroying the record
@@ -4582,7 +4586,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 bool dsc_ok = service_record_set_service_dsc_dir(rval, dir);
                 free(path_copy);
                 if (!dsc_ok) {
-                    log_fmt_unknown(DLOG_ERROR,
+                    load_log(DLOG_ERROR,
                             "%s: error loading: out of memory copying the description directory",
                             name);
                     service_record_prepare_for_unload(rval);
@@ -4630,7 +4634,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                         && settings.log_type == LT_PIPE;
 
                 if (ph_has_consumer && !replacement_can_own_pipe) {
-                    log_fmt_unknown(DLOG_ERROR,
+                    load_log(DLOG_ERROR,
                             "%s: cannot reload: service type or log type changed while it has "
                             "a log consumer", name);
                     load_service_undo_consumer_link(rval, consumer_of_svc);
@@ -4649,7 +4653,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 if (!service_record_absorb_placeholder(absorb_ph, rval)) {
                     /* Nothing was moved out of the placeholder and it still owns the pipe, so
                      * it is kept in place rather than destroyed under the links it holds. */
-                    log_fmt_unknown(DLOG_ERROR,
+                    load_log(DLOG_ERROR,
                             "%s: out of memory absorbing the unloaded record", name);
                     load_service_undo_consumer_link(rval, consumer_of_svc);
                     service_record_prepare_for_unload(rval);
@@ -4672,7 +4676,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         else {
             char *err = take_load_first_error();
             if (err != nullptr) {
-                log_fmt_unknown(DLOG_ERROR, "%s: error loading: %s", name, err);
+                load_log(DLOG_ERROR, "%s: error loading: %s", name, err);
                 free(err);
             }
         }
@@ -4699,7 +4703,7 @@ service_record_t *dirload_service_set_load_service(dirload_service_set_t *sset, 
     }
 
     if (recursion_depth > 100) {
-        log_fmt_unknown(DLOG_ERROR, "Service '%s': dependency recursion too deep", name);
+        load_log(DLOG_ERROR, "Service '%s': dependency recursion too deep", name);
         return nullptr;
     }
 
@@ -4716,7 +4720,7 @@ service_record_t *dirload_service_set_reload_service(dirload_service_set_t *sset
 
 
 /* --------------------------------------------------------------------------
- * service_set load hooks (replacement for the C++ virtual load_service())
+ * service_set load hooks
  * -------------------------------------------------------------------------- */
 
 static service_record_t *dirload_load_fn(service_set_t *sset, const char *name,
@@ -4771,7 +4775,7 @@ void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
     sset->service_dirs.capacity = 0;
     if (pathlist != nullptr) {
         for (size_t i = 0; i < pathlist->count; i++) {
-            const char *dir = dir_entry_get_dir(&pathlist->entries[i]);
+            const char *dir = pathlist->entries[i].dir;
             service_dir_pathlist_add(&sset->service_dirs, dir, false);
         }
     }
@@ -4806,7 +4810,7 @@ int dirload_service_set_get_service_dir_count(dirload_service_set_t *sset)
 const char *dirload_service_set_get_service_dir(dirload_service_set_t *sset, int n)
 {
     if (n < 0 || (size_t)n >= sset->service_dirs.count) return nullptr;
-    return dir_entry_get_dir(&sset->service_dirs.entries[n]);
+    return sset->service_dirs.entries[n].dir;
 }
 
 int dirload_service_set_get_set_type_id(dirload_service_set_t *sset)
@@ -4920,7 +4924,7 @@ static void enable_line_cb(void *ctx, const char *line, file_pos_ref_t position,
                             nullptr);
                 }
                 if (details->setting_id == SETTING_WAITS_FOR_D) {
-                    if (ha_string_length(&val) != 0) c->waits_for_d_count++;
+                    if (val.str_len != 0) c->waits_for_d_count++;
                 }
                 else if (c->target != nullptr && strcmp(ha_string_cstr(&val), c->target) == 0) {
                     c->out->has_fixed_dep = true;
@@ -5209,7 +5213,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     out->kill_all_on_stop = settings.onstart_flags.kill_all_on_stop;
     out->smooth_recovery = settings.smooth_recovery;
 
-    size_t ncmd = ha_string_length(&settings.command);
+    size_t ncmd = settings.command.str_len;
     out->has_command = ncmd > 0;
     if (ncmd > 0) {
         if (settings.command_offsets != nullptr) {
@@ -5221,7 +5225,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
             out->command = dup_substr(settings.command.str_data, strcspn(settings.command.str_data, " "));
         }
     }
-    size_t nstop = ha_string_length(&settings.stop_command);
+    size_t nstop = settings.stop_command.str_len;
     out->has_stop_command = nstop > 0;
     if (nstop > 0 && settings.stop_command_offsets != nullptr) {
         unsigned s0 = settings.stop_command_offsets->start;

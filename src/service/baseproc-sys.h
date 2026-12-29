@@ -11,7 +11,7 @@
  * mocks/stubs for the functions, to avoid calling the real functions and thus allow for unit-level
  * testing.
  *
- * In C23 the namespace is replaced by a struct of function pointers, bp_sys, plus inline wrappers
+ * The system calls sit behind a struct of function pointers, bp_sys, plus inline wrappers
  * that call the real system functions by default. Tests can substitute the function pointers.
  *
  * SPDX-License-Identifier: 0BSD

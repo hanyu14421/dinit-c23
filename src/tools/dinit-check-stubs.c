@@ -31,16 +31,13 @@ __attribute__((weak)) dinit_event_loop_t *dinit_event_loop;
 
 /* Weak: the control-protocol tests link the real src/control.c. */
 __attribute__((weak))
-control_conn_t *control_conn_create(dinit_event_loop_t *loop, service_set_t *services_p, int fd)
+control_conn_t *control_conn_create([[maybe_unused]] dinit_event_loop_t *loop,
+        [[maybe_unused]] service_set_t *services_p, [[maybe_unused]] int fd)
 {
-    (void)loop;
-    (void)services_p;
-    (void)fd;
     return nullptr;
 }
 
 __attribute__((weak))
-void control_conn_free(control_conn_t *conn)
+void control_conn_free([[maybe_unused]] control_conn_t *conn)
 {
-    (void)conn;
 }

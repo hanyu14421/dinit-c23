@@ -5,8 +5,7 @@
  * Copyright (c) 2026 hanyu14421.
  *
  * Errors are reported as error codes, and the dynamic containers are the dinit_vector,
- * ha_string and cpbuffer helpers defined below. Some loader dependencies are declared extern
- * with TODO markers.
+ * ha_string and cpbuffer helpers defined below.
  */
 
 #include <stdio.h>
@@ -2414,9 +2413,8 @@ static void enable_env_bad_command(const void *ctx, int line_num)
 
 /* Problems found while parsing are printed here, in dinitctl's own voice. */
 static void enable_report(const char *service_name, const char *file, unsigned line,
-        const char *msg, bool warning, void *ctx)
+        const char *msg, bool warning, [[maybe_unused]] void *ctx)
 {
-    (void)ctx;
     CERR_CSTR(warning ? DINITCTL_APPNAME ": warning: " : DINITCTL_APPNAME ": ");
     CERR_CSTR("error in service description for '");
     CERR(service_name);

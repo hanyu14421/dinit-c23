@@ -391,19 +391,17 @@ static void timer_queue_dispatch(timer_queue_t *q)
     timer_queue_arm(q);
 }
 
-static dinit_rearm_t timer_fd_callback(int fd, unsigned revents, void *user)
+static dinit_rearm_t timer_fd_callback([[maybe_unused]] int fd,
+        [[maybe_unused]] unsigned revents, void *user)
 {
-    (void)fd;
-    (void)revents;
     dinit_event_loop_t *loop = (dinit_event_loop_t *)user;
     timer_queue_dispatch(&loop->timers_mono);
     return DINIT_REARM_REARM;
 }
 
-static dinit_rearm_t sys_timer_fd_callback(int fd, unsigned revents, void *user)
+static dinit_rearm_t sys_timer_fd_callback([[maybe_unused]] int fd,
+        [[maybe_unused]] unsigned revents, void *user)
 {
-    (void)fd;
-    (void)revents;
     dinit_event_loop_t *loop = (dinit_event_loop_t *)user;
     timer_queue_dispatch(&loop->timers_sys);
     return DINIT_REARM_REARM;
@@ -498,10 +496,9 @@ static void reap_exited_children(dinit_event_loop_t *loop)
     }
 }
 
-static dinit_rearm_t signalfd_callback(int fd, unsigned revents, void *user)
+static dinit_rearm_t signalfd_callback([[maybe_unused]] int fd,
+        [[maybe_unused]] unsigned revents, void *user)
 {
-    (void)fd;
-    (void)revents;
     dinit_event_loop_t *loop = (dinit_event_loop_t *)user;
     struct signalfd_siginfo fdsi;
     for (;;) {
@@ -1112,9 +1109,8 @@ void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watch
     }
 }
 
-void dinit_event_loop_get_time(dinit_event_loop_t *loop, dinit_timeval_t *tv)
+void dinit_event_loop_get_time([[maybe_unused]] dinit_event_loop_t *loop, dinit_timeval_t *tv)
 {
-    (void)loop;
     dinit_timeval_now(tv);
 }
 

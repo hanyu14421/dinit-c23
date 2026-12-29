@@ -351,9 +351,8 @@ __attribute__((unused)) static void free_string(void *s)
  * Command issuing
  * -------------------------------------------------------------------------- */
 
-static void sigchld_handler(int signum)
+static void sigchld_handler([[maybe_unused]] int signum)
 {
-    (void)signum;
 }
 
 /* Expand one notification argument. The returned string is owned by the caller. */

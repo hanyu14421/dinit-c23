@@ -308,14 +308,14 @@ void process_service_file(const char *name, struct file_input_stack *service_inp
         process_meta_fn process_meta, void *process_meta_ctx);
 
 /* Dummy callbacks. */
-static inline void null_process_meta(void *ctx, const char *begin, const char *end)
+static inline void null_process_meta([[maybe_unused]] void *ctx,
+        [[maybe_unused]] const char *begin, [[maybe_unused]] const char *end)
 {
-    (void)ctx; (void)begin; (void)end;
 }
 
-static inline const char *null_resolve_env_var(void *ctx, const char *name)
+static inline const char *null_resolve_env_var([[maybe_unused]] void *ctx,
+        [[maybe_unused]] const char *name)
 {
-    (void)ctx; (void)name;
     return nullptr;
 }
 

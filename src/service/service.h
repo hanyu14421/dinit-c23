@@ -587,8 +587,8 @@ struct service_set {
     const void *vtable; /* for future extensibility */
     service_set_load_fn load_fn;
     service_set_reload_fn reload_fn;
-    /* Mirrors the reference implementation's virtual get_set_type_id(); the base set reports
-     * SSET_TYPE_NONE and the directory-loader set overrides it to SSET_TYPE_DIRLOAD. */
+    /* The base set reports SSET_TYPE_NONE; the directory-loader set replaces this to report
+     * SSET_TYPE_DIRLOAD. */
     int (*set_type_fn)(struct service_set *sset);
     int active_services;
     service_record_t **records;

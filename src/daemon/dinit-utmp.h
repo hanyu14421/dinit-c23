@@ -111,15 +111,15 @@ static inline bool log_boot(void)
     return true;
 }
 
-static inline bool create_utmp_entry(const char *utmp_id, const char *utmp_line, pid_t pid)
+static inline bool create_utmp_entry([[maybe_unused]] const char *utmp_id,
+        [[maybe_unused]] const char *utmp_line, [[maybe_unused]] pid_t pid)
 {
-    (void)utmp_id; (void)utmp_line; (void)pid;
     return true;
 }
 
-static inline void clear_utmp_entry(const char *utmp_id, const char *utmp_line)
+static inline void clear_utmp_entry([[maybe_unused]] const char *utmp_id,
+        [[maybe_unused]] const char *utmp_line)
 {
-    (void)utmp_id; (void)utmp_line;
 }
 
 #endif

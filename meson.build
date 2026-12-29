@@ -194,7 +194,7 @@ if not _auto_restart_values.has_key(_auto_restart_option)
   error('default_auto_restart must be one of never/always/on-failure, got "' + _auto_restart_option + '"')
 endif
 paths_conf.set('DEFAULT_AUTO_RESTART', _auto_restart_values[_auto_restart_option])
-# The remaining values mconfig-gen.cc carries. Upstream takes them from configure, so
+# The remaining configuration values. Upstream takes them from configure, so
 # they are project options here rather than constants buried in a source file: a
 # distribution that packages dinit passes --syscontrolsocket=..., --shutdown-prefix=...
 # and the two timeouts, and a port that cannot accept the same knobs is not equivalent.

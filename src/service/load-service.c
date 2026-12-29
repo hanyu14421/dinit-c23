@@ -2271,8 +2271,8 @@ static bool apply_onstart_flag(service_flags_t *flags, const char *word)
     return true;
 }
 
-static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_op_t op,
-        const char *service_name, file_pos_ref_t position)
+static void handle_onstart_flags(daemon_settings_t *s, const char *val,
+        [[maybe_unused]] setting_op_t op, const char *service_name, file_pos_ref_t position)
 {
     /* Upstream writes each word straight into the record's flags, so 'options' accumulates
      * across lines for both '=' and '+=' and the console exclusivity is decided by the order
@@ -2280,7 +2280,6 @@ static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_
      * (including "options = shares-console" followed by "options += runs-on-console", where
      * '|=' of a separately parsed word mask would have left shares_console set), and keeps
      * the record untouched when a word turns out to be a typo. */
-    (void)op;
     service_flags_t flags = s->onstart_flags;
 
     const char *p = val;
@@ -2362,10 +2361,9 @@ static bool apply_command_setting(ha_string_t *dst, setting_part_position_t **ds
     return true;
 }
 
-static void process_service_line(void *ctx, const char *line, file_pos_ref_t position,
-        const char *setting, setting_op_t op, char *i, const char *end)
+static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
+        file_pos_ref_t position, const char *setting, setting_op_t op, char *i, const char *end)
 {
-    (void)line;
     daemon_settings_t *s = (daemon_settings_t *)ctx;
     const char *service_name = s->name;
 
@@ -3090,9 +3088,8 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
 }
 
 static service_record_t *create_service_from_settings(dirload_service_set_t *sset,
-        daemon_settings_t *settings, const char *service_arg)
+        daemon_settings_t *settings, [[maybe_unused]] const char *service_arg)
 {
-    (void)service_arg;
     service_record_t *rval = nullptr;
 
     /* Upstream validates these in service_settings::finalise(), which the port had not
@@ -3347,9 +3344,8 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
 
 static void process_dep_dir(dirload_service_set_t *sset, const char *service_name,
         const char *service_filename, dinit_vector_t *deplist, dependency_type_t dep_type,
-        bool soft)
+        [[maybe_unused]] bool soft)
 {
-    (void)soft;
     if (service_filename == nullptr) return;
     const char *b = base_name(service_filename);
     size_t base_len = strlen(b);
@@ -4725,9 +4721,8 @@ static service_record_t *dirload_reload_fn(service_set_t *sset, service_record_t
             service, nullptr);
 }
 
-static int dirload_set_type_cb(struct service_set *base)
+static int dirload_set_type_cb([[maybe_unused]] struct service_set *base)
 {
-    (void)base;
     return SSET_TYPE_DIRLOAD;
 }
 
@@ -4793,9 +4788,8 @@ const char *dirload_service_set_get_service_dir(dirload_service_set_t *sset, int
     return sset->service_dirs.entries[n].dir;
 }
 
-int dirload_service_set_get_set_type_id(dirload_service_set_t *sset)
+int dirload_service_set_get_set_type_id([[maybe_unused]] dirload_service_set_t *sset)
 {
-    (void)sset;
     return SSET_TYPE_DIRLOAD;
 }
 

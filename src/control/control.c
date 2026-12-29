@@ -331,10 +331,9 @@ void control_conn_service_event(service_listener_t *listener, service_record_t *
     control_conn_set_watches(conn);
 }
 
-void control_conn_environ_event(env_listener_t *listener, environment_t *env,
+void control_conn_environ_event(env_listener_t *listener, [[maybe_unused]] environment_t *env,
         const char *var_and_val, bool overridden)
 {
-    (void)env;
     /* env_listener is not the first member of control_conn_t (service_listener is), so the
      * listener pointer has to be adjusted back to the containing object. */
     control_conn_t *conn = (control_conn_t *)((char *)listener - offsetof(control_conn_t,
@@ -589,9 +588,8 @@ bool control_conn_data_ready(control_conn_t *conn)
  * Event-loop callback
  * -------------------------------------------------------------------------- */
 
-dinit_rearm_t control_conn_cb(int fd, unsigned revents, void *user)
+dinit_rearm_t control_conn_cb([[maybe_unused]] int fd, unsigned revents, void *user)
 {
-    (void)fd;
     control_conn_t *conn = (control_conn_t *)user;
     bool close_conn = false;
 

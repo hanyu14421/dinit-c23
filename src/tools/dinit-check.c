@@ -189,10 +189,8 @@ static void report_lint(const char *service_name, const char *what)
 }
 
 static void report_parser_problem(const char *service_name, const char *file, unsigned line,
-        const char *msg, bool warning, void *ctx)
+        const char *msg, [[maybe_unused]] bool warning, [[maybe_unused]] void *ctx)
 {
-    (void)warning;
-    (void)ctx;
     if (line != 0 && line != (unsigned)-1) {
         fprintf(stderr, "Service '%s' (%s:%u): %s\n", service_name, file, line, msg);
     }
@@ -345,9 +343,8 @@ static env_map_t check_envmap;
 static bool var_subst_warning_issued;
 static bool offline_operation = true;
 
-static const char *check_resolve_env_var(void *ctx, const char *name)
+static const char *check_resolve_env_var([[maybe_unused]] void *ctx, const char *name)
 {
-    (void)ctx;
     if (offline_operation && !var_subst_warning_issued) {
         fprintf(stderr, CHECK_APPNAME ": warning: variable substitution performed by "
                 CHECK_APPNAME " for file paths may not match dinit daemon (environment may "

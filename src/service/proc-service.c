@@ -91,10 +91,8 @@ static inline int rlimit_arg(int resource_id)
 #define have_cgroups_path cgroups_state_have_path
 #endif
 
-/* TODO: signal mask state from dinit.c. */
 extern sigset_t orig_signal_mask;
 
-/* TODO: service_record internal methods are not yet exposed in service.h. */
 extern void service_record_started(service_record_t *svc);
 extern void service_record_stopped(service_record_t *svc);
 extern void service_record_failed_to_start(service_record_t *svc, bool dep_failed,
@@ -106,7 +104,6 @@ extern service_state_t service_record_get_state(const service_record_t *svc);
 extern service_state_t service_record_get_target_state(const service_record_t *svc);
 extern const char *service_record_get_name(const service_record_t *svc);
 
-/* TODO: control connection constructor is not yet exposed in control.h. */
 extern control_conn_t *control_conn_create(dinit_event_loop_t *loop, service_set_t *services, int fd);
 extern void control_conn_free(control_conn_t *conn);
 
@@ -126,9 +123,9 @@ static void process_timer_callback(void *user)
     base_process_service_timer_expired(bps);
 }
 
-static void process_child_callback(pid_t pid, const dinit_proc_status_t *status, void *user)
+static void process_child_callback([[maybe_unused]] pid_t pid,
+        const dinit_proc_status_t *status, void *user)
 {
-    (void)pid;
     base_process_service_t *bps = (base_process_service_t *)user;
     proc_status_t ps;
     proc_status_init_empty(&ps);
@@ -143,9 +140,9 @@ static void process_child_callback(pid_t pid, const dinit_proc_status_t *status,
     service_child_status_change(bps, ps);
 }
 
-static void stop_child_callback(pid_t pid, const dinit_proc_status_t *status, void *user)
+static void stop_child_callback([[maybe_unused]] pid_t pid,
+        const dinit_proc_status_t *status, void *user)
 {
-    (void)pid;
     process_service_t *ps = (process_service_t *)user;
     proc_status_t pst;
     proc_status_init_empty(&pst);
@@ -160,31 +157,31 @@ static void stop_child_callback(pid_t pid, const dinit_proc_status_t *status, vo
     stop_child_status_change(ps, pst);
 }
 
-static dinit_rearm_t log_output_fd_callback(int fd, unsigned revents, void *user)
+static dinit_rearm_t log_output_fd_callback(int fd, [[maybe_unused]] unsigned revents,
+        void *user)
 {
-    (void)revents;
     base_process_service_t *bps = (base_process_service_t *)user;
     log_output_event(bps, fd);
     return DINIT_REARM_REARM;
 }
 
-static dinit_rearm_t readiness_fd_callback(int fd, unsigned revents, void *user)
+static dinit_rearm_t readiness_fd_callback(int fd, [[maybe_unused]] unsigned revents,
+        void *user)
 {
-    (void)revents;
     ready_notify_event((process_service_t *)user, fd);
     return DINIT_REARM_REARM;
 }
 
-static dinit_rearm_t stop_pipe_fd_callback(int fd, unsigned revents, void *user)
+static dinit_rearm_t stop_pipe_fd_callback(int fd, [[maybe_unused]] unsigned revents,
+        void *user)
 {
-    (void)revents;
     stop_status_pipe_event((process_service_t *)user, fd);
     return DINIT_REARM_REARM;
 }
 
-static dinit_rearm_t child_status_fd_callback(int fd, unsigned revents, void *user)
+static dinit_rearm_t child_status_fd_callback(int fd, [[maybe_unused]] unsigned revents,
+        void *user)
 {
-    (void)revents;
     exec_status_pipe_event((base_process_service_t *)user, fd);
     return DINIT_REARM_REARM;
 }
@@ -414,7 +411,7 @@ static void bps_handle_exit_status(base_process_service_t *bps)
 }
 
 /* ========================================================================
- * Watcher callbacks (TODO: event-loop.c integration)
+ * Watcher callbacks
  * ======================================================================== */
 
 /* exec_status_pipe_watcher::fd_event */
@@ -1182,7 +1179,7 @@ static bool has_dotdot_component(const char *p)
 /* Ask the kernel to kill every process in the service's cgroup. Unlike
  * kill(-pgid) this also reaches descendants that called setsid() or changed
  * their process group, which upstream lists as an open item in its TODO. */
-static void cgroup_kill_all(base_process_service_t *bps)
+static void cgroup_kill_all([[maybe_unused]] base_process_service_t *bps)
 {
 #if SUPPORT_CGROUPS
     if (bps->run_in_cgroup == nullptr || bps->run_in_cgroup[0] == '\0') return;
@@ -1202,8 +1199,6 @@ static void cgroup_kill_all(base_process_service_t *bps)
     if (fd < 0) return;
     if (write(fd, "1", 1) < 0) { /* ignore */ }
     close(fd);
-#else
-    (void)bps;
 #endif
 }
 
@@ -1251,7 +1246,7 @@ bool process_service_get_input_fd(base_process_service_t *bps, int *input_fd);
 bool base_process_service_get_input_fd(base_process_service_t *bps, int *input_fd)
 {
     /* A process service which is the log consumer of another service reads its stdin from
-     * that service's output pipe (upstream makes get_input_fd() virtual). */
+     * that service's output pipe. */
     if (bps->base.record_type == ST_PROCESS) {
         return process_service_get_input_fd(bps, input_fd);
     }
@@ -1680,7 +1675,6 @@ bool base_process_service_issue_start_interrupt(service_record_t *svc)
     if (bps->waiting_restart_timer) {
         proc_timer_stop(&bps->process_timer);
         bps->waiting_restart_timer = false;
-        /* TODO: service_record_issue_start_interrupt() not yet exposed. */
         return true;
     }
     else {
@@ -2863,9 +2857,8 @@ void bgproc_service_destroy(bgproc_service_t *bs)
     process_service_destroy(&bs->base);
 }
 
-void bgproc_service_exec_succeeded(bgproc_service_t *bs)
+void bgproc_service_exec_succeeded([[maybe_unused]] bgproc_service_t *bs)
 {
-    (void)bs;
     /* For bgproc, successful exec doesn't mean much; process must terminate. */
 }
 
@@ -3152,9 +3145,8 @@ void scripted_service_destroy(scripted_service_t *ss)
     base_process_service_destroy(&ss->base);
 }
 
-void scripted_service_exec_succeeded(scripted_service_t *ss)
+void scripted_service_exec_succeeded([[maybe_unused]] scripted_service_t *ss)
 {
-    (void)ss;
     /* For scripted service, this means the start/stop script will now begin. */
 }
 

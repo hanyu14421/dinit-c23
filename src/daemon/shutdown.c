@@ -43,7 +43,7 @@
 #include <control/control-datatypes.h>
 
 /* --------------------------------------------------------------------------
- * Control protocol constants (TODO: share with a converted control-cmds.h)
+ * Control protocol constants
  * -------------------------------------------------------------------------- */
 
 #define CPBUFFER_SIZE 1024
@@ -186,9 +186,8 @@ typedef struct run_process_state {
     bool have_pipe;
 } run_process_state_t;
 
-static dinit_rearm_t run_process_out_cb(int fd, unsigned revents, void *user)
+static dinit_rearm_t run_process_out_cb(int fd, [[maybe_unused]] unsigned revents, void *user)
 {
-    (void)revents;
     run_process_state_t *st = (run_process_state_t *)user;
     subproc_buffer_t *sub_buf = st->sub_buf;
 
@@ -232,9 +231,9 @@ static dinit_rearm_t run_process_out_cb(int fd, unsigned revents, void *user)
     return DINIT_REARM_REARM;
 }
 
-static void run_process_child_cb(pid_t pid, const dinit_proc_status_t *status, void *user)
+static void run_process_child_cb([[maybe_unused]] pid_t pid,
+        const dinit_proc_status_t *status, void *user)
 {
-    (void)pid;
     run_process_state_t *st = (run_process_state_t *)user;
     st->terminated = true;
     st->status = *status;

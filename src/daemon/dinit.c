@@ -66,9 +66,9 @@ static void close_control_socket(void);
 static dinit_fd_watcher_t log_console_watcher = DINIT_WATCHER_INVALID;
 static int log_console_dupfd = -1;
 
-static dinit_rearm_t log_console_watch_cb(int fd, unsigned revents, void *user)
+static dinit_rearm_t log_console_watch_cb([[maybe_unused]] int fd,
+        [[maybe_unused]] unsigned revents, [[maybe_unused]] void *user)
 {
-    (void)fd; (void)revents; (void)user;
     if (log_console_drain()) {
         dinit_event_loop_remove_fd(dinit_event_loop, log_console_watcher);
         log_console_watcher = DINIT_WATCHER_INVALID;
@@ -122,9 +122,9 @@ static void log_console_unwatch(void)
 static dinit_fd_watcher_t log_main_watcher = DINIT_WATCHER_INVALID;
 static int log_main_dupfd = -1;
 
-static dinit_rearm_t log_main_watch_cb(int fd, unsigned revents, void *user)
+static dinit_rearm_t log_main_watch_cb([[maybe_unused]] int fd,
+        [[maybe_unused]] unsigned revents, [[maybe_unused]] void *user)
 {
-    (void)fd; (void)revents; (void)user;
     if (log_main_drain()) {
         dinit_event_loop_remove_fd(dinit_event_loop, log_main_watcher);
         log_main_watcher = DINIT_WATCHER_INVALID;
@@ -618,9 +618,8 @@ static int process_commandline_arg(char **argv, int argc, int *i, struct options
 static dinit_timer_watcher_t shutdown_watch_watcher = DINIT_WATCHER_INVALID;
 static unsigned shutdown_watch_reports = 0;
 
-static void shutdown_watch_cb(void *user)
+static void shutdown_watch_cb([[maybe_unused]] void *user)
 {
-    (void)user;
     shutdown_watch_watcher = DINIT_WATCHER_INVALID;
 
     shutdown_type_t st = service_set_get_shutdown_type(&services->base);
@@ -851,9 +850,6 @@ int dinit_main(int argc, char **argv)
 
     for (size_t sidx = 0; sidx < opts.services_to_start.count; sidx++) {
         const char *svc = opts.services_to_start.items[sidx];
-        /* TODO: the load-service API does not yet distinguish a missing service, a
-         * description error and out-of-memory; for now the service is loaded and started
-         * directly and failures are logged generically. */
         unsigned errs_before = load_service_description_errors();
         service_record_t *record = dirload_service_set_load_service(services, svc, nullptr, 0);
         if (record == nullptr) {
@@ -1194,11 +1190,9 @@ static void do_soft_reboot(char **argv)
  * Callback for control socket
  * -------------------------------------------------------------------------- */
 
-static dinit_rearm_t control_socket_cb(int fd, unsigned revents, void *user)
+static dinit_rearm_t control_socket_cb(int fd, [[maybe_unused]] unsigned revents,
+        [[maybe_unused]] void *user)
 {
-    (void)revents;
-    (void)user;
-
     /* Considered keeping a limit the number of active connections, however, there doesn't
      * seem much to be gained from that. Only root can create connections and not being
      * able to establish a control connection is as much a denial-of-service as is not being
@@ -1426,19 +1420,16 @@ void setup_external_log(void)
  * Log flushing
  * -------------------------------------------------------------------------- */
 
-static dinit_rearm_t console_input_cb(int fd, unsigned revents, void *user)
+static dinit_rearm_t console_input_cb([[maybe_unused]] int fd,
+        [[maybe_unused]] unsigned revents, [[maybe_unused]] void *user)
 {
-    (void)fd;
-    (void)revents;
-    (void)user;
     console_input_ready = true;
     /* Keep the watcher registered; the caller will disable it when done. */
     return DINIT_REARM_REARM;
 }
 
-static void log_flush_timer_cb(void *user)
+static void log_flush_timer_cb([[maybe_unused]] void *user)
 {
-    (void)user;
     log_flush_timer_expired = true;
 }
 
@@ -1675,10 +1666,8 @@ static void emergency_kill_all(void)
     }
 }
 
-static void sigint_reboot_cb(int signo, void *user)
+static void sigint_reboot_cb([[maybe_unused]] int signo, [[maybe_unused]] void *user)
 {
-    (void)signo;
-    (void)user;
     shutdown_type_t st = service_set_get_shutdown_type(&services->base);
     if (st != SDT_NONE && st != SDT_REMAIN
             && service_set_count_active_services(&services->base) != 0) {
@@ -1690,10 +1679,8 @@ static void sigint_reboot_cb(int signo, void *user)
 }
 
 /* handle SIGQUIT (if we are system init) */
-static void sigquit_cb(int signo, void *user)
+static void sigquit_cb([[maybe_unused]] int signo, [[maybe_unused]] void *user)
 {
-    (void)signo;
-    (void)user;
     close_control_socket();
     execl(shutdown_exec, shutdown_exec, "--system", (char *)0);
     log_parts(DLOG_ERROR, "Error executing ", shutdown_exec, ": ", strerror(errno), nullptr);
@@ -1704,10 +1691,8 @@ static void sigquit_cb(int signo, void *user)
 #endif
 }
 
-static void sigterm_cb(int signo, void *user)
+static void sigterm_cb([[maybe_unused]] int signo, [[maybe_unused]] void *user)
 {
-    (void)signo;
-    (void)user;
     shutdown_type_t st = service_set_get_shutdown_type(&services->base);
     if (st != SDT_NONE && st != SDT_REMAIN
             && service_set_count_active_services(&services->base) != 0) {
@@ -1717,9 +1702,7 @@ static void sigterm_cb(int signo, void *user)
     service_set_stop_all_services(&services->base, SDT_HALT);
 }
 
-static void sigusr1_cb(int signo, void *user)
+static void sigusr1_cb([[maybe_unused]] int signo, [[maybe_unused]] void *user)
 {
-    (void)signo;
-    (void)user;
     open_control_socket(true);
 }

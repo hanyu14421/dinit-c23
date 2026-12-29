@@ -57,9 +57,8 @@ static bool ensure_listener_capacity(service_record_t *svc, size_t needed);
 static void remove_dep_at_index(service_record_t *svc, size_t idx);
 static void detach_dep_at_index(service_record_t *svc, size_t idx);
 
-static bool service_record_default_did_exit_clean(service_record_t *svc)
+static bool service_record_default_did_exit_clean([[maybe_unused]] service_record_t *svc)
 {
-    (void)svc;
     return true;
 }
 
@@ -85,40 +84,34 @@ static void service_record_default_bring_down(service_record_t *svc)
     service_record_stopped(svc);
 }
 
-static bool service_record_default_issue_start_interrupt(service_record_t *svc)
+static bool service_record_default_issue_start_interrupt([[maybe_unused]] service_record_t *svc)
 {
-    (void)svc;
     return true;
 }
 
-bool service_record_default_can_interrupt_start(service_record_t *svc)
+bool service_record_default_can_interrupt_start([[maybe_unused]] service_record_t *svc)
 {
-    (void)svc;
     return false;
 }
 
-void service_record_default_becoming_inactive(service_record_t *svc)
+void service_record_default_becoming_inactive([[maybe_unused]] service_record_t *svc)
 {
-    (void)svc;
 }
 
-int service_record_default_get_output_pipe_fd(service_record_t *svc)
+int service_record_default_get_output_pipe_fd([[maybe_unused]] service_record_t *svc)
 {
-    (void)svc;
     return -1;
 }
 
-void service_record_default_transfer_output_pipe(service_record_t *svc, int *read_fd,
-        int *write_fd)
+void service_record_default_transfer_output_pipe([[maybe_unused]] service_record_t *svc,
+        int *read_fd, int *write_fd)
 {
-    (void)svc;
     *read_fd = -1;
     *write_fd = -1;
 }
 
-pid_t service_record_default_get_pid(service_record_t *svc)
+pid_t service_record_default_get_pid([[maybe_unused]] service_record_t *svc)
 {
-    (void)svc;
     return -1;
 }
 
@@ -727,9 +720,8 @@ bool service_record_rm_dep(service_record_t *svc, service_record_t *to,
     return false;
 }
 
-void service_record_start_dep(service_record_t *svc, service_dep_t *dep)
+void service_record_start_dep([[maybe_unused]] service_record_t *svc, service_dep_t *dep)
 {
-    (void)svc;
     if (!dep->holding_acq) {
         service_record_require(dep->to);
         dep->holding_acq = true;
@@ -2482,7 +2474,6 @@ void service_set_pull_console_queue(service_set_t *sset)
 
 void service_set_unqueue_console(service_set_t *sset, service_record_t *service)
 {
-    (void)sset;
     if (dlist_node_is_queued(service, offsetof(service_record_t, console_queue_node))) {
         dlist_unlink(&sset->console_queue, service, offsetof(service_record_t, console_queue_node));
     }
@@ -2493,21 +2484,19 @@ bool service_set_is_console_queue_empty(service_set_t *sset)
     return dlist_is_empty(&sset->console_queue);
 }
 
-bool service_set_is_queued_for_console(service_set_t *sset, service_record_t *service)
+bool service_set_is_queued_for_console([[maybe_unused]] service_set_t *sset,
+        service_record_t *service)
 {
-    (void)sset;
     return dlist_node_is_queued(service, offsetof(service_record_t, console_queue_node));
 }
 
-void service_set_service_active(service_set_t *sset, service_record_t *svc)
+void service_set_service_active(service_set_t *sset, [[maybe_unused]] service_record_t *svc)
 {
-    (void)svc;
     sset->active_services++;
 }
 
-void service_set_service_inactive(service_set_t *sset, service_record_t *svc)
+void service_set_service_inactive(service_set_t *sset, [[maybe_unused]] service_record_t *svc)
 {
-    (void)svc;
     sset->active_services--;
 }
 
@@ -2626,9 +2615,8 @@ bool triggered_service_bring_up(triggered_service_t *svc)
     return true;
 }
 
-bool triggered_service_can_interrupt_start(triggered_service_t *svc)
+bool triggered_service_can_interrupt_start([[maybe_unused]] triggered_service_t *svc)
 {
-    (void)svc;
     return true;
 }
 

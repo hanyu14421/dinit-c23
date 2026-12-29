@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include "core/c23_ext.h"
 #include "core/dinit-util.h"
 #include "service/baseproc-sys.h"
 
@@ -51,9 +52,9 @@ char *combine_paths_cstr(const char *p1, const char *p2)
     bool need_slash = (p1_len > 0 && p1[p1_len - 1] != '/');
     size_t p2_len = strlen(p2);
     size_t total;
-    if (!dinit_checked_add(p1_len, need_slash ? 1 : 0, &total)
-            || !dinit_checked_add(total, p2_len, &total)
-            || !dinit_checked_add(total, 1, &total)) {
+    if (c23_add(&total, p1_len, need_slash ? 1 : 0)
+            || c23_add(&total, total, p2_len)
+            || c23_add(&total, total, 1)) {
         errno = ENAMETOOLONG;
         return nullptr;
     }
@@ -94,7 +95,7 @@ bool readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_le
     }
 
     size_t buf_size = (size_t)sb.st_size + 1;
-    char *buf = (char *)malloc(buf_size);
+    _cleanup_free_ char *buf = (char *)malloc(buf_size);
     if (buf == nullptr) {
         errno = ENOMEM;
         return false;
@@ -103,31 +104,29 @@ bool readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_le
     for (;;) {
         ssize_t r = bp_readlinkat(dirfd, path, buf, buf_size);
         if (r < 0) {
-            free(buf);
             return false;
         }
         if ((size_t)r >= buf_size) {
             size_t new_size;
-            /* Doubling a size_t buffer size: at the top of the range this wraps to 0 and the
-             * next readlinkat() call would be handed a zero-length buffer. */
-            if (!dinit_grow_capacity(buf_size, buf_size, 1, &new_size)) {
-                free(buf);
+            /* Doubling a size_t buffer size: at the top of the range c23_grow catches the
+             * overflow instead of wrapping to 0 and handing readlinkat() an empty buffer. */
+            if (!c23_grow(buf_size, buf_size, 1, &new_size)) {
                 errno = ENAMETOOLONG;
                 return false;
             }
-            buf_size = new_size;
-            char *new_buf = (char *)realloc(buf, buf_size);
+            char *new_buf = (char *)realloc(buf, new_size);
             if (new_buf == nullptr) {
-                free(buf);
                 errno = ENOMEM;
                 return false;
             }
             buf = new_buf;
+            buf_size = new_size;
             continue;
         }
         buf[r] = '\0';
         if (out_len != nullptr) *out_len = (size_t)r;
         *out_str = buf;
+        buf = nullptr;   /* ownership transferred */
         return true;
     }
 }
@@ -136,7 +135,7 @@ open_with_dir_result_t open_with_dir(const char *dirname, const char *basename, 
 {
     open_with_dir_result_t result = { -1, -1 };
 
-    char *path_buf = nullptr;
+    _cleanup_free_ char *path_buf = nullptr;
     size_t path_buf_size = 0;
 
     bool close_resolve_fd = false;
@@ -170,7 +169,6 @@ begin:
         if (close_resolve_fd) bp_close(resolve_fd);
         if (parent_dir_fd == -1) {
             result.file_fd = -errno;
-            free(path_buf);
             return result;
         }
         close_parent_dir_fd = true;
@@ -182,27 +180,23 @@ begin:
             if (link_resolve_times == 0) {
                 if (close_parent_dir_fd) bp_close(parent_dir_fd);
                 result.file_fd = -ELOOP;
-                free(path_buf);
                 return result;
             }
             link_resolve_times--;
 
-            char *link_path = nullptr;
+            _cleanup_free_ char *link_path = nullptr;
             size_t link_len = 0;
             if (!readlink_at_str(parent_dir_fd, cur_basename, &link_path, &link_len)) {
                 int saved_errno = errno;
                 if (close_parent_dir_fd) bp_close(parent_dir_fd);
                 result.file_fd = -saved_errno;
-                free(path_buf);
                 return result;
             }
 
             size_t needed;
-            if (!dinit_checked_add(link_len, 1, &needed)) {
-                free(link_path);
+            if (c23_add(&needed, link_len, 1)) {
                 if (close_parent_dir_fd) bp_close(parent_dir_fd);
                 result.file_fd = -ENAMETOOLONG;
-                free(path_buf);
                 return result;
             }
             /* path_buf is NULL on the first symlink, with path_buf_size == 0 and needed >= 2,
@@ -212,16 +206,13 @@ begin:
                 path_buf_size = needed;
                 char *new_path_buf = (char *)realloc(path_buf, path_buf_size);
                 if (new_path_buf == nullptr) {
-                    free(link_path);
                     if (close_parent_dir_fd) bp_close(parent_dir_fd);
                     result.file_fd = -ENOMEM;
-                    free(path_buf);
                     return result;
                 }
                 path_buf = new_path_buf;
             }
             memcpy(path_buf, link_path, link_len + 1);
-            free(link_path);
 
             cur_dirname = path_buf;
             cur_basename = base_name(cur_dirname);
@@ -231,7 +222,6 @@ begin:
             else if (cur_basename[0] == '\0') {
                 if (close_parent_dir_fd) bp_close(parent_dir_fd);
                 result.file_fd = -ENOENT;
-                free(path_buf);
                 return result;
             }
             else {
@@ -263,7 +253,6 @@ begin:
         int saved_errno = errno;
         if (close_parent_dir_fd) bp_close(parent_dir_fd);
         result.file_fd = -saved_errno;
-        free(path_buf);
         return result;
     }
 
@@ -278,13 +267,11 @@ begin:
             int saved_errno = errno;
             bp_close(file_fd);
             result.file_fd = -saved_errno;
-            free(path_buf);
             return result;
         }
     }
 
     result.parent_fd = parent_dir_fd;
     result.file_fd = file_fd;
-    free(path_buf);
     return result;
 }

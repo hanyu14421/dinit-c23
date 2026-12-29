@@ -25,6 +25,7 @@
 
 #include <mconfig.h>
 #include <env/dinit-env.h>
+#include <core/c23_ext.h>
 #include <core/dinit-util.h>
 #include <service/load-service.h>
 #include <service/service-constants.h>
@@ -98,41 +99,48 @@ static void *check_alloc(void *p)
     return p;
 }
 
+c23_always_inline void c23_check_svc_cleanup(void *p)
+{
+    check_svc_t **pp = (check_svc_t **)p;
+    if (*pp != nullptr) {
+        free((*pp)->name);
+        free(*pp);
+    }
+}
+#define _cleanup_check_svc_ c23_cleanup(c23_check_svc_cleanup) __attribute__((unused))
+static void service_dir_opt_free_cleanup(service_dir_opt_t *opt)
+{
+    service_dir_opt_free(opt);
+}
+#define _cleanup_service_dir_opt_ c23_cleanup(service_dir_opt_free_cleanup) __attribute__((unused))
+
+c23_always_inline void c23_cpbuffer_cleanup(void *p)
+{
+    cpbuffer_free((cpbuffer_t *)p);
+}
+#define _cleanup_cpbuffer_ c23_cleanup(c23_cpbuffer_cleanup) __attribute__((unused))
+
 static check_svc_t *add_svc(const char *name)
 {
-    check_svc_t *svc = calloc(1, sizeof(check_svc_t));
+    _cleanup_check_svc_ check_svc_t *svc = (check_svc_t *)calloc(1, sizeof(check_svc_t));
     if (svc == nullptr) return nullptr;
     svc->name = check_alloc(strdup(name));
 
-    if (services_count == services_cap) {
-        size_t ncap;
-        if (!dinit_grow_capacity(services_cap, 16, sizeof(check_svc_t *), &ncap)) {
-            free(svc->name);
-            free(svc);
-            return nullptr;
-        }
-        check_svc_t **na = realloc(services, ncap * sizeof(check_svc_t *));
-        if (na == nullptr) {
-            free(svc->name);
-            free(svc);
-            return nullptr;
-        }
-        services = na;
-        services_cap = ncap;
+    if (services_count == services_cap
+            && !c23_array_grow(services, services_cap, 16)) {
+        return nullptr;
     }
     services[services_count++] = svc;
-    return svc;
+    check_svc_t *result = svc;
+    svc = nullptr;   /* ownership transferred */
+    return result;
 }
 
 static bool svc_add_dep(check_svc_t *svc, const char *name, dependency_type_t type)
 {
-    if (svc->deps_count == svc->deps_cap) {
-        size_t ncap;
-        if (!dinit_grow_capacity(svc->deps_cap, 8, sizeof(check_edge_t), &ncap)) return false;
-        check_edge_t *ne = realloc(svc->deps, ncap * sizeof(check_edge_t));
-        if (ne == nullptr) return false;
-        svc->deps = ne;
-        svc->deps_cap = ncap;
+    if (svc->deps_count == svc->deps_cap
+            && !c23_array_grow(svc->deps, svc->deps_cap, 8)) {
+        return false;
     }
     svc->deps[svc->deps_count].name = check_alloc(strdup(name));
     svc->deps[svc->deps_count].dep_type = type;
@@ -168,13 +176,9 @@ static void add_service_to_check(const char *name, unsigned dep_depth)
             return;
         }
     }
-    if (pending_count == pending_cap) {
-        size_t ncap;
-        if (!dinit_grow_capacity(pending_cap, 16, sizeof(pending_svc_t), &ncap)) return;
-        pending_svc_t *np = realloc(pending, ncap * sizeof(pending_svc_t));
-        if (np == nullptr) return;
-        pending = np;
-        pending_cap = ncap;
+    if (pending_count == pending_cap
+            && !c23_array_grow(pending, pending_cap, 16)) {
+        return;
     }
     pending[pending_count].name = check_alloc(strdup(name));
     pending[pending_count].dep_depth = dep_depth;
@@ -366,7 +370,7 @@ static const char *check_resolve_env_var(void *ctx, const char *name)
     return resolve_env_var(&check_envmap, name);
 }
 
-/* Returns the record, or NULL if the service could not be loaded. */
+/* Returns the record, or nullptr if the service could not be loaded. */
 static check_svc_t *load_service(const char *name)
 {
     check_svc_t *existing = find_svc(name);
@@ -385,10 +389,9 @@ static check_svc_t *load_service(const char *name)
             /* Service-level failure (upstream service_load_exc): the reason belongs on the
              * "Unable to load" line, not in a setting diagnostic with a file/line. A failure
              * whose message could not be stored can only be an out-of-memory one. */
-            char *msg = load_service_take_exc_msg();
+            _cleanup_free_ char *msg = load_service_take_exc_msg();
             fprintf(stderr, "Unable to load service '%s': %s\n", name,
                     msg != nullptr ? msg : "out of memory");
-            free(msg);
         }
         else if (r == CHECK_LOAD_OUT_OF_MEMORY) {
             fprintf(stderr, CHECK_APPNAME ": out of memory loading service '%s'\n", name);
@@ -490,23 +493,26 @@ static int connect_to_daemon(const char *control_socket_path)
 static char *get_default_socket_path(bool user_dinit)
 {
     const char *sockpath = getenv("DINIT_SOCKET_PATH");
-    if (sockpath != NULL) return strdup(sockpath);
+    if (sockpath != nullptr) return strdup(sockpath);
 
     if (user_dinit) {
         const char *rundir = getenv("XDG_RUNTIME_DIR");
         const char *sockname = "dinitctl";
-        if (rundir == NULL) {
+        if (rundir == nullptr) {
             sockname = ".dinitctl";
             rundir = getenv("HOME");
-            if (rundir == NULL) {
+            if (rundir == nullptr) {
                 struct passwd *pwuid_p = getpwuid(getuid());
-                if (pwuid_p != NULL) rundir = pwuid_p->pw_dir;
+                if (pwuid_p != nullptr) rundir = pwuid_p->pw_dir;
             }
         }
-        if (rundir == NULL) return NULL;
-        size_t len = strlen(rundir) + 1 + strlen(sockname) + 1;
+        if (rundir == nullptr) return nullptr;
+        size_t len;
+        if (c23_add(&len, strlen(rundir), 1)
+                || c23_add(&len, len, strlen(sockname))
+                || c23_add(&len, len, 1)) return nullptr;
         char *r = (char *)malloc(len);
-        if (r == NULL) return NULL;
+        if (r == nullptr) return nullptr;
         snprintf(r, len, "%s/%s", rundir, sockname);
         return r;
     }
@@ -561,12 +567,12 @@ static void env_bad_command(const void *ctx, int line_num)
 
 int main(int argc, char **argv)
 {
-    service_dir_opt_t service_dir_opts;
+    _cleanup_service_dir_opt_ service_dir_opt_t service_dir_opts;
     bool user_dinit = (getuid() != 0);
     const char *env_file = nullptr;
     const char *control_socket_str = nullptr;
     int socknum = -1;
-    cpbuffer_t rbuffer;
+    _cleanup_cpbuffer_ cpbuffer_t rbuffer = {0};
 
     /* Line-buffered output keeps diagnostics in the order they were produced even when stdout
      * and stderr are captured together. */
@@ -657,7 +663,7 @@ int main(int argc, char **argv)
             env_file = "/etc/dinit/environment";
         }
         if (env_file != nullptr) {
-            if (!read_env_file_with_loggers(env_file, AT_FDCWD, true, &main_env, false, NULL,
+            if (!read_env_file_with_loggers(env_file, AT_FDCWD, true, &main_env, false, nullptr,
                     env_invalid_setting, env_bad_command)) {
                 fprintf(stderr, CHECK_APPNAME ": error reading environment file %s: %s\n",
                         env_file, strerror(errno));
@@ -669,7 +675,7 @@ int main(int argc, char **argv)
         /* Online mode: take the service directories and the environment from the running
          * daemon, exactly as `dinit-check --online` does upstream. */
         const char *socket_path = nullptr;
-        char *owned_socket_path = nullptr;
+        _cleanup_free_ char *owned_socket_path = nullptr;
 
         if (control_socket_str != nullptr) {
             socket_path = control_socket_str;
@@ -691,23 +697,23 @@ int main(int argc, char **argv)
         if (socknum == -1) {
             fprintf(stderr, CHECK_APPNAME ": connecting to socket %s: %s\n",
                     socket_path, strerror(errno));
-            free(owned_socket_path);
             return 1;
         }
         free(owned_socket_path);
+        owned_socket_path = nullptr;
 
         if (!cpbuffer_init(&rbuffer, 4096)) {
             fprintf(stderr, CHECK_APPNAME ": out of memory\n");
             return 1;
         }
 
-        dini_client_result_t r = check_protocol_version(1, 7, &rbuffer, socknum, NULL);
+        dini_client_result_t r = check_protocol_version(1, 7, &rbuffer, socknum, nullptr);
         if (r != DINI_CLIENT_OK) {
             report_client_error("protocol version", r);
             return 1;
         }
 
-        char **dirs = nullptr;
+        _cleanup_free_ char **dirs = nullptr;
         size_t dir_count = 0;
         r = get_service_description_dirs(socknum, &rbuffer, &dirs, &dir_count);
         if (r != DINI_CLIENT_OK) {
@@ -718,7 +724,7 @@ int main(int argc, char **argv)
             /* The list takes ownership of the string (dyn_allocd), so it is not freed here. */
             service_dir_pathlist_add(&service_dirs, dirs[i], true);
         }
-        free(dirs);
+        /* strings transferred to path list; cleanup frees the outer dirs array */
 
         environment_clear_no_inherit(&main_env);
         r = get_remote_env(socknum, &rbuffer, &main_env);
@@ -849,8 +855,8 @@ int main(int argc, char **argv)
 
     unsigned current_depth = 0;
 
-    check_svc_t **current = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
-    check_svc_t **next = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
+    _cleanup_free_ check_svc_t **current = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
+    _cleanup_free_ check_svc_t **next = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
     size_t current_count = 0;
 
     for (size_t i = 0; i < services_count; i++) {
@@ -884,15 +890,13 @@ int main(int argc, char **argv)
             }
         }
 
-        check_svc_t **tmp = current;
-        current = next;
-        next = tmp;
+        c23_swap(current, next);
         current_count = next_count;
     }
 
     /* Cycle detection: depth-first traversal of the dependency graph. */
-    check_svc_t **chain = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
-    size_t *chain_index = check_alloc(calloc(services_count + 1, sizeof(size_t)));
+    _cleanup_free_ check_svc_t **chain = check_alloc(calloc(services_count + 1, sizeof(check_svc_t *)));
+    _cleanup_free_ size_t *chain_index = check_alloc(calloc(services_count + 1, sizeof(size_t)));
     size_t chain_len = 0;
 
     for (size_t i = 0; i < num_services_to_check && i < pending_count; i++) {
@@ -1000,13 +1004,6 @@ int main(int argc, char **argv)
         printf("One or more errors/warnings issued.\n");
     }
     fflush(stdout);
-
-    /* The traversal buffers are per-run; the tool may be short-lived, but leaving four
-     * arrays behind on every invocation is not something to ship. */
-    free(current);
-    free(next);
-    free(chain);
-    free(chain_index);
 
     return errors_found ? EXIT_FAILURE : EXIT_SUCCESS;
 }

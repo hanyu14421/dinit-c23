@@ -32,6 +32,7 @@
 #include <control/control.h>
 #include <service/service.h>
 #include <service/proc-service.h>
+#include <core/c23_ext.h>
 #include <core/dinit-log.h>
 #include <core/dinit-util.h>
 #include <service/baseproc-sys.h>
@@ -127,15 +128,8 @@ static bool queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned si
         }
     }
 
-    outbuf_packet_t *op = (outbuf_packet_t *)malloc(sizeof(outbuf_packet_t));
-    if (op == nullptr) {
-        conn->bad_conn_close = true;
-        conn->oom_close = true;
-        return was_empty ? false : true;
-    }
-    op->data = (char *)malloc(size);
-    if (op->data == nullptr) {
-        free(op);
+    _cleanup_free_ outbuf_packet_t *op = (outbuf_packet_t *)malloc(sizeof(outbuf_packet_t));
+    if (op == nullptr || (op->data = (char *)malloc(size)) == nullptr) {
         conn->bad_conn_close = true;
         conn->oom_close = true;
         return was_empty ? false : true;
@@ -146,6 +140,7 @@ static bool queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned si
     dlist_node_init(&op->link);
     dlist_append(&conn->outbuf, op, offsetof(outbuf_packet_t, link));
     conn->outbuf_size += size;
+    op = nullptr;   /* ownership transferred to conn->outbuf */
     return true;
 }
 
@@ -226,44 +221,14 @@ static dinit_handle_t allocate_service_handle(control_conn_t *conn, service_reco
         conn->next_handle++;
     }
 
-    if (conn->service_keys_count == conn->service_keys_capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(conn->service_keys_capacity, 4, sizeof(service_key_entry_t),
-                &new_cap)) {
-            if (!have_service) {
-                service_record_remove_listener(record, &conn->service_listener);
-            }
-            return BAD_SERVICE_HANDLE;
+    if ((conn->service_keys_count == conn->service_keys_capacity &&
+                c23_unlikely(!c23_array_grow(conn->service_keys, conn->service_keys_capacity, 4))) ||
+            (conn->key_services_count == conn->key_services_capacity &&
+                c23_unlikely(!c23_array_grow(conn->key_services, conn->key_services_capacity, 4)))) {
+        if (!have_service) {
+            service_record_remove_listener(record, &conn->service_listener);
         }
-        service_key_entry_t *new_arr = realloc(conn->service_keys, new_cap * sizeof(service_key_entry_t));
-        if (new_arr == nullptr) {
-            if (!have_service) {
-                service_record_remove_listener(record, &conn->service_listener);
-            }
-            return BAD_SERVICE_HANDLE;
-        }
-        conn->service_keys = new_arr;
-        conn->service_keys_capacity = new_cap;
-    }
-
-    if (conn->key_services_count == conn->key_services_capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(conn->key_services_capacity, 4, sizeof(key_service_entry_t),
-                &new_cap)) {
-            if (!have_service) {
-                service_record_remove_listener(record, &conn->service_listener);
-            }
-            return BAD_SERVICE_HANDLE;
-        }
-        key_service_entry_t *new_arr = realloc(conn->key_services, new_cap * sizeof(key_service_entry_t));
-        if (new_arr == nullptr) {
-            if (!have_service) {
-                service_record_remove_listener(record, &conn->service_listener);
-            }
-            return BAD_SERVICE_HANDLE;
-        }
-        conn->key_services = new_arr;
-        conn->key_services_capacity = new_cap;
+        return BAD_SERVICE_HANDLE;
     }
 
     conn->service_keys[conn->service_keys_count++] = (service_key_entry_t){ record, candidate };
@@ -976,21 +941,16 @@ static void fill_status_buffer6(char *buffer, service_record_t *service)
 
 static bool would_create_cycle(service_record_t *start, service_record_t *target)
 {
-    service_record_t **stack = nullptr;
+    _cleanup_free_ service_record_t **stack = nullptr;
     size_t scount = 0, scap = 0;
-    service_record_t **visited = nullptr;
+    _cleanup_free_ service_record_t **visited = nullptr;
     size_t vcount = 0, vcap = 0;
     bool cycle = false;
 
 #define PUSH(s) do { \
-    if (scount == scap) { \
-        size_t ncap; \
-        if (!dinit_grow_capacity(scap, 4, sizeof(*stack), &ncap)) { cycle = true; goto done; } \
-        service_record_t **na = realloc(stack, ncap * sizeof(*stack)); \
-        if (na == nullptr) { cycle = true; goto done; } \
-        stack = na; scap = ncap; \
-    } \
-    stack[scount++] = (s); \
+    if (scount == scap && \
+            c23_unlikely(!c23_array_grow(stack, scap, 4))) { cycle = true; } \
+    else { stack[scount++] = (s); } \
 } while (0)
 
     PUSH(start);
@@ -1009,19 +969,10 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
             continue;
         }
 
-        if (vcount == vcap) {
-            size_t ncap;
-            if (!dinit_grow_capacity(vcap, 4, sizeof(*visited), &ncap)) {
-                cycle = true;
-                goto done;
-            }
-            service_record_t **na = realloc(visited, ncap * sizeof(*visited));
-            if (na == nullptr) {
-                cycle = true;
-                goto done;
-            }
-            visited = na;
-            vcap = ncap;
+        if (vcount == vcap &&
+                c23_unlikely(!c23_array_grow(visited, vcap, 4))) {
+            cycle = true;
+            break;
         }
         visited[vcount++] = sr;
 
@@ -1040,9 +991,6 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
 
 #undef PUSH
 
-done:
-    free(stack);
-    free(visited);
     return cycle;
 }
 
@@ -1181,7 +1129,7 @@ static bool process_close_handle(control_conn_t *conn)
 
 static bool check_dependents(control_conn_t *conn, service_record_t *service, bool *had_dependents)
 {
-    service_dep_t **dependents;
+    _cleanup_free_ service_dep_t **dependents = nullptr;
     size_t count;
     service_record_get_dependents(service, &dependents, &count);
 
@@ -1196,11 +1144,8 @@ static bool check_dependents(control_conn_t *conn, service_record_t *service, bo
     if (num_depts != 0) {
         *had_dependents = true;
         size_t reply_size = 1 + sizeof(size_t) + num_depts * sizeof(dinit_handle_t);
-        char *reply = (char *)malloc(reply_size);
-        if (reply == nullptr) {
-            free(dependents);
-            return false;
-        }
+        _cleanup_free_ char *reply = (char *)malloc(reply_size);
+        if (reply == nullptr) return false;
         reply[0] = (char)CP_RPLY_DEPENDENTS;
         memcpy(reply + 1, &num_depts, sizeof(num_depts));
         size_t pos = 1 + sizeof(num_depts);
@@ -1208,22 +1153,14 @@ static bool check_dependents(control_conn_t *conn, service_record_t *service, bo
             service_dep_t *dep = dependents[i];
             if ((dep->dep_type == DT_REGULAR || dep->dep_type == DT_PREPARED_BY) && dep->holding_acq) {
                 dinit_handle_t h = allocate_service_handle(conn, dep->from);
-                if (h == BAD_SERVICE_HANDLE) {
-                    free(reply);
-                    free(dependents);
-                    return false;
-                }
+                if (h == BAD_SERVICE_HANDLE) return false;
                 memcpy(reply + pos, &h, sizeof(h));
                 pos += sizeof(h);
             }
         }
-        bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
-        free(reply);
-        free(dependents);
-        return ok;
+        return queue_packet_copy(conn, reply, (unsigned)reply_size);
     }
 
-    free(dependents);
     *had_dependents = false;
     return true;
 }
@@ -1662,7 +1599,7 @@ static bool list_services5(control_conn_t *conn)
     cpbuffer_consume(&conn->rbuf, 1);
     conn->chklen = 0;
 
-    service_record_t **records;
+    _cleanup_free_ service_record_t **records = nullptr;
     size_t count;
     service_set_list_services(conn->services, &records, &count);
 
@@ -1679,9 +1616,8 @@ static bool list_services5(control_conn_t *conn)
         }
 
         size_t pkt_size = 2 + STATUS_BUFFER5_SIZE + name_len;
-        char *pkt = (char *)malloc(pkt_size);
+        _cleanup_free_ char *pkt = (char *)malloc(pkt_size);
         if (pkt == nullptr) {
-            free(records);
             control_conn_do_oom_close(conn);
             return true;
         }
@@ -1690,15 +1626,8 @@ static bool list_services5(control_conn_t *conn)
         fill_status_buffer5(pkt + 2, sptr);
         memcpy(pkt + 2 + STATUS_BUFFER5_SIZE, name, name_len);
 
-        bool ok = queue_packet_copy(conn, pkt, (unsigned)pkt_size);
-        free(pkt);
-        if (!ok) {
-            free(records);
-            return false;
-        }
+        if (!queue_packet_copy(conn, pkt, (unsigned)pkt_size)) return false;
     }
-
-    free(records);
 
     char done[1] = { (char)CP_RPLY_LISTDONE };
     return queue_packet_copy(conn, done, 1);
@@ -2091,7 +2020,7 @@ static bool process_query_name(control_conn_t *conn)
     const char *name = service_record_get_name(service);
     uint16_t name_length = (uint16_t)strlen(name);
     size_t reply_size = 2 + sizeof(uint16_t) + name_length;
-    char *reply = (char *)malloc(reply_size);
+    _cleanup_free_ char *reply = (char *)malloc(reply_size);
     if (reply == nullptr) {
         return false;
     }
@@ -2100,9 +2029,18 @@ static bool process_query_name(control_conn_t *conn)
     memcpy(reply + 2, &name_length, sizeof(name_length));
     memcpy(reply + 2 + sizeof(name_length), name, name_length);
 
-    bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
-    free(reply);
-    return ok;
+    return queue_packet_copy(conn, reply, (unsigned)reply_size);
+}
+
+static bool send_badreq(control_conn_t *conn)
+{
+    char bad[1] = { (char)CP_RPLY_BADREQ };
+    if (!queue_packet_copy(conn, bad, 1)) {
+        control_conn_do_oom_close(conn);
+        return false;
+    }
+    conn->bad_conn_close = true;
+    return true;
 }
 
 static bool process_setenv(control_conn_t *conn)
@@ -2115,7 +2053,7 @@ static bool process_setenv(control_conn_t *conn)
     dinit_envvar_len_t envvar_len;
     cpbuffer_extract(&conn->rbuf, &envvar_len, 1, sizeof(envvar_len));
     if (envvar_len == 0 || envvar_len > (1024 - 3)) {
-        goto badreq;
+        return send_badreq(conn);
     }
 
     conn->chklen = (unsigned)(envvar_len + 1 + sizeof(envvar_len));
@@ -2123,7 +2061,7 @@ static bool process_setenv(control_conn_t *conn)
         return true;
     }
 
-    char *envVar = cpbuffer_extract_string(&conn->rbuf, 3, envvar_len);
+    _cleanup_free_ char *envVar = cpbuffer_extract_string(&conn->rbuf, 3, envvar_len);
     if (envVar == nullptr) {
         control_conn_do_oom_close(conn);
         return false;
@@ -2138,11 +2076,9 @@ static bool process_setenv(control_conn_t *conn)
         applied = environment_set_var(&main_env, envVar, true);
     }
     else {
-        free(envVar);
-        goto badreq;
+        return send_badreq(conn);
     }
 
-    free(envVar);
     if (!applied) {
         /* Acknowledging a variable change that did not happen would leave the client
          * believing the daemon's environment changed. Same handling as any other
@@ -2152,23 +2088,12 @@ static bool process_setenv(control_conn_t *conn)
     }
     char ok[1] = { (char)CP_RPLY_ACK };
     if (!queue_packet_copy(conn, ok, 1)) {
-            control_conn_do_oom_close(conn);
+        control_conn_do_oom_close(conn);
         return false;
     }
     cpbuffer_consume(&conn->rbuf, conn->chklen);
     conn->chklen = 0;
     return true;
-
-badreq:
-{
-    char bad[1] = { (char)CP_RPLY_BADREQ };
-    if (!queue_packet_copy(conn, bad, 1)) {
-            control_conn_do_oom_close(conn);
-        return false;
-    }
-    conn->bad_conn_close = true;
-    return true;
-}
 }
 
 static bool process_getallenv(control_conn_t *conn)
@@ -2207,7 +2132,7 @@ static bool process_getallenv(control_conn_t *conn)
     }
 
     size_t reply_size = 1 + sizeof(size_t) + data_size;
-    char *reply = (char *)malloc(reply_size);
+    _cleanup_free_ char *reply = (char *)malloc(reply_size);
     if (reply == nullptr) {
         env_map_free(&env);
         return false;
@@ -2222,9 +2147,7 @@ static bool process_getallenv(control_conn_t *conn)
     }
     env_map_free(&env);
 
-    bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
-    free(reply);
-    return ok;
+    return queue_packet_copy(conn, reply, (unsigned)reply_size);
 }
 
 static bool process_listenenv(control_conn_t *conn)
@@ -2311,7 +2234,7 @@ static bool process_catlog(control_conn_t *conn)
     base_process_service_get_log_buffer(bps, &bufaddr, &buflen);
 
     size_t reply_size = 2 + sizeof(buflen) + buflen;
-    char *reply = (char *)malloc(reply_size);
+    _cleanup_free_ char *reply = (char *)malloc(reply_size);
     if (reply == nullptr) {
         return false;
     }
@@ -2321,7 +2244,6 @@ static bool process_catlog(control_conn_t *conn)
     memcpy(reply + 2 + sizeof(buflen), bufaddr, buflen);
 
     bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
-    free(reply);
     if ((flags & 1) != 0) {
         base_process_service_clear_log_buffer(bps);
     }
@@ -2395,7 +2317,7 @@ static bool process_query_dsc_dir(control_conn_t *conn)
     const char *sdir = service_record_get_service_dsc_dir(service);
     uint32_t sdir_len = (uint32_t)strlen(sdir);
     size_t reply_size = 1 + sizeof(uint32_t) + sdir_len;
-    char *reply = (char *)malloc(reply_size);
+    _cleanup_free_ char *reply = (char *)malloc(reply_size);
     if (reply == nullptr) {
         return false;
     }
@@ -2403,9 +2325,7 @@ static bool process_query_dsc_dir(control_conn_t *conn)
     memcpy(reply + 1, &sdir_len, sizeof(sdir_len));
     memcpy(reply + 1 + sizeof(sdir_len), sdir, sdir_len);
 
-    bool ok = queue_packet_copy(conn, reply, (unsigned)reply_size);
-    free(reply);
-    return ok;
+    return queue_packet_copy(conn, reply, (unsigned)reply_size);
 }
 
 static bool query_load_mech(control_conn_t *conn)

@@ -165,7 +165,7 @@ bool log_main_drain(void)
 /* Buffer and let the event loop write it out. Both streams are event-loop driven, exactly
  * like upstream, where both the console and the main (log-file) stream are registered with
  * dasynq::OUT_EVENTS. */
-static void log_stream_flush_async(log_stream_t *s)
+static void log_stream_flush(log_stream_t *s)
 {
     if (s->fd == -1 || s->len == 0) return;
 
@@ -207,14 +207,9 @@ void log_flush_all(void)
     log_stream_write_now(&log_stream[DLOG_MAIN]);
 }
 
-static void log_stream_flush(log_stream_t *s)
-{
-    log_stream_flush_async(s);
-}
-
 static bool log_stream_append(log_stream_t *s, const char *data, size_t n)
 {
-    if (s->len + n > LOG_BUFFER_SIZE) {
+    if (n > LOG_BUFFER_SIZE - s->len) {
         s->discarded = true;
         return false;
     }
@@ -269,7 +264,7 @@ void setup_main_log(int fd)
     /* Write out anything logged before the log file was opened (see log_stream_write_now).
      * Through the event loop when there is one: the file stream is asynchronous upstream
      * too. */
-    log_stream_flush_async(&log_stream[DLOG_MAIN]);
+    log_stream_flush(&log_stream[DLOG_MAIN]);
 }
 
 bool is_log_flushed(void)
@@ -304,6 +299,33 @@ void discard_console_log_buffer(void)
     log_stream_discard(&log_stream[DLOG_CONS]);
 }
 
+/* Emit the syslog priority mark and/or the "dinit: " prefix shared by the
+ * ordinary log lines and multi-part messages. */
+static void log_stream_append_prefix(log_stream_t *s, loglevel_t lvl,
+        bool syslog_mark, bool dinit_prefix)
+{
+    if (syslog_mark) {
+        int slvl = LOG_DAEMON | log_level_to_syslog_level(lvl);
+        char mark[16];
+        char *wp = mark;
+        *wp++ = '<';
+        wp = to_dec_digits(wp, slvl);
+        *wp++ = '>';
+        *wp = '\0';
+        log_stream_append(s, mark, strlen(mark));
+    }
+    if (dinit_prefix) {
+        log_stream_append(s, "dinit: ", 7);
+    }
+}
+
+static void log_stream_append_parts(log_stream_t *s, const char *const *parts)
+{
+    for (const char *const *p = parts; *p != nullptr; p++) {
+        log_stream_append(s, *p, strlen(*p));
+    }
+}
+
 /* Console-side service status lines ("[  OK  ] svc") carry no "dinit: " prefix upstream,
  * while ordinary messages and everything in the main log do. prefix_cons selects that. */
 static void do_log_parts(loglevel_t lvl, bool to_cons, const char *const *parts,
@@ -318,22 +340,10 @@ static void do_log_parts(loglevel_t lvl, bool to_cons, const char *const *parts,
 
     for (int idx = 0; idx < DLOG_NUM; idx++) {
         if (!log_current_line[idx]) continue;
-        if (idx == DLOG_MAIN && log_format_syslog[DLOG_MAIN]) {
-            int slvl = LOG_DAEMON | log_level_to_syslog_level(lvl);
-            char mark[16];
-            char *wp = mark;
-            *wp++ = '<';
-            wp = to_dec_digits(wp, slvl);
-            *wp++ = '>';
-            *wp = '\0';
-            log_stream_append(&log_stream[idx], mark, strlen(mark));
-        }
-        if (idx == DLOG_MAIN || prefix_cons) {
-            log_stream_append(&log_stream[idx], "dinit: ", 7);
-        }
-        for (const char *const *p = parts; *p != nullptr; p++) {
-            log_stream_append(&log_stream[idx], *p, strlen(*p));
-        }
+        log_stream_append_prefix(&log_stream[idx], lvl,
+                idx == DLOG_MAIN && log_format_syslog[DLOG_MAIN],
+                idx == DLOG_MAIN || prefix_cons);
+        log_stream_append_parts(&log_stream[idx], parts);
         log_stream_append(&log_stream[idx], "\n", 1);
         log_stream_flush(&log_stream[idx]);
     }
@@ -381,20 +391,9 @@ void log_msg_begin_multi(loglevel_t lvl, const char *const *parts)
     for (int i = 0; i < DLOG_NUM; i++) {
         log_msg_mark[i] = log_stream[i].len;
         if (!log_current_line[i]) continue;
-        if (i == DLOG_MAIN && log_format_syslog[DLOG_MAIN]) {
-            int slvl = LOG_DAEMON | log_level_to_syslog_level(lvl);
-            char mark[16];
-            char *wp = mark;
-            *wp++ = '<';
-            wp = to_dec_digits(wp, slvl);
-            *wp++ = '>';
-            *wp = '\0';
-            log_stream_append(&log_stream[i], mark, strlen(mark));
-        }
-        log_stream_append(&log_stream[i], "dinit: ", 7);
-        for (const char *const *p = parts; *p != nullptr; p++) {
-            log_stream_append(&log_stream[i], *p, strlen(*p));
-        }
+        log_stream_append_prefix(&log_stream[i], lvl,
+                i == DLOG_MAIN && log_format_syslog[DLOG_MAIN], true);
+        log_stream_append_parts(&log_stream[i], parts);
     }
 }
 
@@ -406,11 +405,11 @@ void log_msg_begin(loglevel_t lvl, const char *msg)
 
 void log_msg_part(const char *msg)
 {
-    /* msg may be NULL, exactly as for log_msg_end(): a part that is "not there" and a part that
+    /* msg may be nullptr, exactly as for log_msg_end(): a part that is "not there" and a part that
      * is empty are the same thing. log_msg_end() was fixed for this earlier; leaving the same
      * asymmetry in log_msg_part() meant a caller that passed one of its parts conditionally had
-     * to remember which of the three calls tolerates NULL. */
-    if (msg == NULL) msg = "";
+     * to remember which of the three calls tolerates nullptr. */
+    if (msg == nullptr) msg = "";
     for (int i = 0; i < DLOG_NUM; i++) {
         if (!log_current_line[i]) continue;
         if (!log_stream_append(&log_stream[i], msg, strlen(msg))) {
@@ -423,13 +422,14 @@ void log_msg_part(const char *msg)
 
 void log_msg_end(const char *msg)
 {
-    /* msg may be NULL: several error paths end a message that had no trailing part with
+    /* msg may be nullptr: several error paths end a message that had no trailing part with
      * log_msg_end(nullptr), which used to strlen() a null pointer -- the error handler crashed
      * the daemon while reporting an error it had just survived. An empty tail and "no tail" are
      * the same thing, so both are accepted. */
     for (int i = 0; i < DLOG_NUM; i++) {
         if (!log_current_line[i]) continue;
-        log_stream_append(&log_stream[i], msg != NULL ? msg : "", msg != NULL ? strlen(msg) : 0);
+        const char *tail = msg != nullptr ? msg : "";
+        log_stream_append(&log_stream[i], tail, strlen(tail));
         log_stream_append(&log_stream[i], "\n", 1);
         log_stream_flush(&log_stream[i]);
         log_current_line[i] = false;
@@ -449,9 +449,7 @@ static void do_log_cons_line(bool to_cons, const char *const *parts)
     log_current_line[DLOG_CONS] = true;
     log_current_line[DLOG_MAIN] = false;
 
-    for (const char *const *p = parts; *p != nullptr; p++) {
-        log_stream_append(&log_stream[DLOG_CONS], *p, strlen(*p));
-    }
+    log_stream_append_parts(&log_stream[DLOG_CONS], parts);
     log_stream_append(&log_stream[DLOG_CONS], "\n", 1);
     log_stream_flush(&log_stream[DLOG_CONS]);
 }

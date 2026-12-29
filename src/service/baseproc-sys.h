@@ -29,6 +29,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#ifndef __cplusplus
+#include <core/c23_ext.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -133,6 +137,19 @@ static inline int bp_close(int fd)
 {
     return bp_sys.close(fd);
 }
+
+#ifndef __cplusplus
+/* RAII close through bp_sys.close (not raw close()), so mocked syscall tables
+ * used by the unit tests see the same close as the production code. */
+c23_always_inline void c23_bp_fd_cleanup(void *p)
+{
+    int saved_errno = errno;
+    int *fd = (int *)p;
+    if (*fd >= 0) { bp_close(*fd); *fd = -1; }
+    errno = saved_errno;   /* cleanup must not clobber the caller's errno */
+}
+#define _cleanup_bp_fd_ c23_cleanup(c23_bp_fd_cleanup) __attribute__((unused))
+#endif
 
 static inline int bp_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags)
 {

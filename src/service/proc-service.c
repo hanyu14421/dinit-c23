@@ -335,7 +335,9 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
         count++;
         p = p->next;
     }
-    const char **r = (const char **)malloc((count + 1) * sizeof(const char *));
+    size_t nargs, bytes;
+    if (c23_add(&nargs, count, 1) || c23_mul(&bytes, nargs, sizeof(const char *))) return nullptr;
+    const char **r = (const char **)malloc(bytes);
     if (r == nullptr) return nullptr;
 
     /* A cleared command owns no buffer, and there is then nothing to terminate: the recorded
@@ -1139,7 +1141,7 @@ bool base_process_service_open_socket(base_process_service_t *bps)
     unlink(saddrname);
 
     size_t sockaddr_size = offsetof(struct sockaddr_un, sun_path) + strlen(saddrname) + 1;
-    struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
+    _cleanup_free_ struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
     if (name == nullptr) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": opening activation socket: out of memory", nullptr);
@@ -1149,45 +1151,38 @@ bool base_process_service_open_socket(base_process_service_t *bps)
     name->sun_family = AF_UNIX;
     strcpy(name->sun_path, saddrname);
 
-    int sockfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    _cleanup_bp_fd_ int sockfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (sockfd == -1) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": error creating activation socket: ", strerror(errno), nullptr);
-        free(name);
         return false;
     }
 
     if (bind(sockfd, (struct sockaddr *)name, (socklen_t)sockaddr_size) == -1) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": error binding activation socket: ", strerror(errno), nullptr);
-        bp_close(sockfd);
-        free(name);
         return false;
     }
-
-    free(name);
 
     if (chown(saddrname, bps->base.socket_uid, bps->base.socket_gid)) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": error setting activation socket owner/group: ", strerror(errno), nullptr);
-        bp_close(sockfd);
         return false;
     }
 
     if (chmod(saddrname, (mode_t)bps->base.socket_perms) == -1) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": Error setting activation socket permissions: ", strerror(errno), nullptr);
-        bp_close(sockfd);
         return false;
     }
 
     if (listen(sockfd, 128) == -1) {
         log_parts(DLOG_ERROR, ": error listening on activation socket: ", strerror(errno), nullptr);
-        bp_close(sockfd);
         return false;
     }
 
     bps->socket_fd = sockfd;
+    sockfd = -1;   /* ownership transferred to bps->socket_fd */
     return true;
 }
 
@@ -1842,12 +1837,13 @@ static int move_fd(int fd, int dest)
     if (fd == -1) return -1;
     if (fd == dest) return 0;
 
-    if (dup2(fd, dest) == -1) {
-        return -1;
-    }
-
+    int r = dup2(fd, dest);
+    int saved_errno = errno;
+    /* Close the source on both success and failure: a failed dup2 must not
+     * leave an orphan fd behind, and close() must not clobber dup2's errno. */
     close(fd);
-    return 0;
+    errno = saved_errno;
+    return r == -1 ? -1 : 0;
 }
 
 static int move_reserved_fd(int *fd, int min_fd)
@@ -1965,7 +1961,7 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
     if (notify_var != nullptr && notify_var[0] != '\0') {
         err.stage = ES_SET_NOTIFYFD_VAR;
         int req_sz = (int)strlen(notify_var) + 1 + 12 + 1;
-        char *var_str = (char *)malloc((size_t)req_sz);
+        _cleanup_free_ char *var_str = (char *)malloc((size_t)req_sz);
         if (var_str == nullptr) goto failure_out;
         char *bp = var_str;
         bp = buf_print_str(bp, notify_var);
@@ -1975,7 +1971,6 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         /* The variable is how the child reports readiness; a service that starts without
          * it would never be considered ready (or would use a stale fd number). */
         bool var_ok = environment_set_var(&bps->base.service_env, var_str, false);
-        free(var_str);
         if (!var_ok) {
             /* Not a failing system call: environment_set_var() reports allocation failure by
              * returning false, and free() is not obliged to leave errno alone. */

@@ -35,6 +35,7 @@
 #include <control/control-cmds.h>
 #include <control/control.h>
 #include <control/control-datatypes.h>
+#include <core/c23_ext.h>
 #include <core/cpbuffer.h>
 #include <core/dinit-util.h>
 #include <core/dinit-iostream.h>
@@ -217,6 +218,12 @@ static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_
 static int connect_to_daemon(const char *control_socket_path);
 static char *get_default_socket_path(bool user_dinit);
 static int get_passed_cfd(void);
+c23_always_inline void c23_ha_string_cleanup(void *p)
+{
+    ha_string_free((ha_string_t *)p);
+}
+#define _cleanup_ha_string_ c23_cleanup(c23_ha_string_cleanup) __attribute__((unused))
+
 static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer);
 static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
 __attribute__((unused)) static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
@@ -262,6 +269,18 @@ static const char *strip_service_arg(const char *service_name);
 
 
 // Entry point.
+static void dvec_free_cleanup(dinit_vector_t *v)
+{
+    dvec_free(v);
+}
+#define _cleanup_dvec_ c23_cleanup(dvec_free_cleanup) __attribute__((unused))
+
+static void service_dir_opt_free_cleanup(service_dir_opt_t *opt)
+{
+    service_dir_opt_free(opt);
+}
+#define _cleanup_service_dir_opt_ c23_cleanup(service_dir_opt_free_cleanup) __attribute__((unused))
+
 int dinitctl_main(int argc, char **argv)
 {
         
@@ -270,24 +289,25 @@ int dinitctl_main(int argc, char **argv)
     bool show_help = argc < 2; // show help if no arguments
     /* Points straight at the argv string: argv outlives every use, so a heap copy only
      * created exit paths that forgot to free it. */
-    const char *control_socket_arg = NULL;
-    const char *control_socket_path = NULL;
-    char *owned_socket_path = NULL;
+    const char *control_socket_arg = nullptr;
+    const char *control_socket_path = nullptr;
+    _cleanup_free_ char *owned_socket_path = nullptr;
     bool verbose = true;
     bool user_dinit = (getuid() != 0);  // communicate with user daemon
-    service_dir_opt_t service_dir_opts; service_dir_opt_init(&service_dir_opts);
+    _cleanup_service_dir_opt_ service_dir_opt_t service_dir_opts;
+    service_dir_opt_init(&service_dir_opts);
     bool offline = false;
-    const char *env_file = NULL;
+    const char *env_file = nullptr;
 
     // general command options
     ctl_cmd command = CTL_CMD_NONE;
-    dinit_vector_t cmd_args;
+    _cleanup_dvec_ dinit_vector_t cmd_args;
     /* etype=const char * */
     dvec_init(&cmd_args, sizeof(const char *));
 
     // specific command options
-    const char *service_name = NULL;
-    const char *to_service_name = NULL;
+    const char *service_name = nullptr;
+    const char *to_service_name = nullptr;
     dependency_type_t dep_type = DT_AFTER; // avoid maybe-uninitialised warning
     bool dep_type_set = false;
     bool catlog_clear = false;
@@ -301,7 +321,7 @@ int dinitctl_main(int argc, char **argv)
     // translation made it a ha_string_t but kept the early returns, leaking the copy each
     // time. The value is only ever remembered from argv and never modified, and argv outlives
     // this function, so a borrowed pointer is both equivalent and free of that whole class.
-    const char *sigstr = NULL;
+    const char *sigstr = nullptr;
     sig_num_t sig_num = -1;
 
     for (int i = 1; i < argc; i++) {
@@ -512,10 +532,10 @@ int dinitctl_main(int argc, char **argv)
                     }
                     dep_type_set = true;
                 }
-                else if (service_name == NULL) {
+                else if (service_name == nullptr) {
                     service_name = argv[i];
                 }
-                else if (to_service_name == NULL) {
+                else if (to_service_name == nullptr) {
                     to_service_name = argv[i];
                 }
                 else {
@@ -524,7 +544,7 @@ int dinitctl_main(int argc, char **argv)
                 }
             }
             else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
-                if (to_service_name != NULL) {
+                if (to_service_name != nullptr) {
                     cmdline_error = true;
                     break;
                 }
@@ -532,10 +552,10 @@ int dinitctl_main(int argc, char **argv)
             }
             else if (command == CTL_CMD_SIG_SEND) {
                 if (!show_siglist) {
-                    if (sigstr == NULL) {
+                    if (sigstr == nullptr) {
                         sigstr = argv[i];
                     }
-                    else if (service_name == NULL) {
+                    else if (service_name == nullptr) {
                         service_name = argv[i];
                     }
                     else {
@@ -558,7 +578,7 @@ int dinitctl_main(int argc, char **argv)
         cmdline_error = true;
     }
     else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
-        cmdline_error |= (to_service_name == NULL);
+        cmdline_error |= (to_service_name == nullptr);
     }
     else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
         if (cmd_args.count == 0) {
@@ -567,7 +587,7 @@ int dinitctl_main(int argc, char **argv)
     }
     else if (command == CTL_CMD_SIG_SEND) {
         if (show_siglist) {
-            if (sigstr == NULL) {
+            if (sigstr == nullptr) {
                 command = CTL_CMD_SIG_LIST;
             }
             else {
@@ -575,12 +595,12 @@ int dinitctl_main(int argc, char **argv)
             }
         }
         else {
-            if (sigstr == NULL) {
+            if (sigstr == nullptr) {
                 CERR_CSTR(DINITCTL_APPNAME ": signal number/name must be specified\n");
 
                 return 1;
             }
-            if (service_name == NULL) {
+            if (service_name == nullptr) {
                 CERR_CSTR(DINITCTL_APPNAME ": service name must be specified\n");
 
                 return 1;
@@ -611,7 +631,7 @@ int dinitctl_main(int argc, char **argv)
         }
         else {
             if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
-                if (!dep_type_set || service_name == NULL || to_service_name == NULL) {
+                if (!dep_type_set || service_name == nullptr || to_service_name == nullptr) {
                     cmdline_error = true;
                 }
             }
@@ -705,13 +725,13 @@ int dinitctl_main(int argc, char **argv)
             return 1;
         }
 
-        if (env_file == NULL && !user_dinit) {
+        if (env_file == nullptr && !user_dinit) {
             env_file = "/etc/dinit/environment";
         }
 
         if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
             /* No connection: --offline only edits the waits-for.d directory. */
-            return enable_disable_service(NULL, &service_dir_opts, service_name, to_service_name,
+            return enable_disable_service(nullptr, &service_dir_opts, service_name, to_service_name,
                     command == CTL_CMD_ENABLE_SERVICE, env_file, verbose);
         }
     }
@@ -733,14 +753,14 @@ int dinitctl_main(int argc, char **argv)
 
     if (!use_passed_cfd) {
         // Locate control socket
-        if (control_socket_arg != NULL) {
+        if (control_socket_arg != nullptr) {
             control_socket_path = control_socket_arg;
             user_specified_cs_path = true;
         }
         else {
             owned_socket_path = get_default_socket_path(user_dinit);
             control_socket_path = owned_socket_path;
-            if (control_socket_path == NULL) {
+            if (control_socket_path == nullptr) {
                 CERR_CSTR(DINITCTL_APPNAME ": cannot determine control socket directory (set "
                         "XDG_RUNTIME_DIR or HOME, check /etc/passwd file, or specify socket path "
                         "via -p)\n");
@@ -764,17 +784,14 @@ int dinitctl_main(int argc, char **argv)
                  * running in order to control it, so elaborate a little. */
                 CERR_CSTR(DINITCTL_APPNAME ": perhaps no user instance is running?\n");
             }
-            if (!user_specified_cs_path) {
-                free(owned_socket_path);
-            }
             return 1;
         }
         /* The path is no longer needed once connected; releasing it here keeps every later
          * exit out of the picture instead of adding a free to each one. */
         if (!user_specified_cs_path) {
             free(owned_socket_path);
-            owned_socket_path = NULL;
-            control_socket_path = NULL;
+            owned_socket_path = nullptr;
+            control_socket_path = nullptr;
         }
     }
 
@@ -791,8 +808,8 @@ int dinitctl_main(int argc, char **argv)
         // code paths against a current daemon (they are otherwise unreachable).
         int max_cp_version = MAX_CP_VERSION;
         const char *forced_max = getenv("DINITCTL_CP_VERSION_MAX");
-        if (forced_max != NULL) {
-            char *endp = NULL;
+        if (forced_max != nullptr) {
+            char *endp = nullptr;
             long v = strtol(forced_max, &endp, 10);
             if (endp != forced_max && *endp == '\0' && v >= MIN_CP_VERSION && v <= MAX_CP_VERSION) {
                 max_cp_version = (int)v;
@@ -886,7 +903,7 @@ static const char *describe_verb(bool stop)
 static const char *get_exec_stage_descr(unsigned launch_stage)
 {
     if (launch_stage >= ARRAY_SIZE(exec_stage_descriptions)
-            || exec_stage_descriptions[launch_stage] == NULL) {
+            || exec_stage_descriptions[launch_stage] == nullptr) {
         return "Unknown";
     }
     else {
@@ -930,7 +947,7 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
     wait_for_reply(rbuffer, socknum);
 
     if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICENAME) {
-        return NULL;
+        return nullptr;
     }
 
     // 1 byte reserved
@@ -948,13 +965,13 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
         if (cpbuffer_get_length(rbuffer) == 0) {
             if (!fill_some(rbuffer, socknum)) {
                 ha_string_free(&name);
-                return NULL;
+                return nullptr;
             }
         }
         size_t to_use = cpbuffer_get_length(rbuffer) < remaining ? cpbuffer_get_length(rbuffer) : remaining;
         if (!ha_string_append_parts(&name, cpbuffer_get_ptr(rbuffer, 0), to_use)) {
             ha_string_free(&name);
-            return NULL;
+            return nullptr;
         }
         rbuf_consume(rbuffer, to_use);
         remaining -= to_use;
@@ -962,7 +979,7 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
 
     /* ha_string_cstr() hands back the literal "" when the string is empty, and every caller
      * frees what we return -- freeing a string literal aborts. Copy out unconditionally so
-     * the result is always ours (or NULL on OOM), and release the local buffer. */
+     * the result is always ours (or nullptr on OOM), and release the local buffer. */
     char *result = strdup(ha_string_cstr(&name));
     ha_string_free(&name);
     return result;
@@ -1233,18 +1250,17 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
 
         struct stat sdf_statbuf;
 
-        ha_string_t sd_dir;
+        _cleanup_ha_string_ ha_string_t sd_dir;
         ha_string_init(&sd_dir);
-        char *desc_dir = get_service_description_dir(socknum, rbuffer, handle);
+        _cleanup_free_ char *desc_dir = get_service_description_dir(socknum, rbuffer, handle);
         const char *end_name_ptr = strip_service_arg(service_name);
         /* The directory is optional information here (it only decides whether the description
-         * file's mtime is queried), but a NULL reply used to be handed to strlen(). */
+         * file's mtime is queried), but a nullptr reply used to be handed to strlen(). */
         bool have_desc = desc_dir != nullptr
                 && ha_string_assign_cstr(&sd_dir, desc_dir)
                 && ha_string_append_char(&sd_dir, '/')
                 && ha_string_append_parts(&sd_dir, service_name,
                         (size_t)((end_name_ptr) - (service_name)));
-        free(desc_dir);
         if (have_desc && stat(ha_string_cstr(&sd_dir), &sdf_statbuf) == 0) {
 
             // Get modification time via SERVICESTATUS6 request:
@@ -1262,7 +1278,6 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
                 CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
-                ha_string_free(&sd_dir);
                 return 1;
             }
             rbuf_consume(rbuffer, 1);
@@ -1287,7 +1302,6 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
 
             rbuf_consume(rbuffer, STATUS_BUFFER6_SIZE);
         }
-        ha_string_free(&sd_dir);
     }
 
     observed_states_t seen_states;
@@ -1486,7 +1500,7 @@ static int issue_load_service(int socknum, const char *service_name, bool find_o
     srvname_len_t srvname_len = (srvname_len_t)srvname_len_st;
 
     size_t bufsize = 3 + (size_t)srvname_len;
-    char *buf = (char *)malloc(bufsize);
+    _cleanup_free_ char *buf = (char *)malloc(bufsize);
     if (!buf) {
         CERR_CSTR(DINITCTL_APPNAME ": out of memory.\n");
         return 1;
@@ -1498,7 +1512,6 @@ static int issue_load_service(int socknum, const char *service_name, bool find_o
 
     // Issue request:
     write_all_x(socknum, buf, bufsize);
-    free(buf);
     return 0;
 }
 
@@ -1572,7 +1585,7 @@ static int unpin_service(dinit_conn_t *dinit_conn, const char *service_name, boo
 
     handle_t handle;
     
-    if (!load_service(dinit_conn, service_name, &handle, NULL, true)) {
+    if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
         return 1;
     }
     
@@ -1623,7 +1636,7 @@ static int unload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
         return 1;
     }
 
-    if (check_load_reply(dinit_conn, &handle, NULL, true) != 0) {
+    if (check_load_reply(dinit_conn, &handle, nullptr, true) != 0) {
         return 1;
     }
 
@@ -1682,7 +1695,7 @@ static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
 
         wait_for_reply(rbuffer, socknum);
 
-        if (check_load_reply(dinit_conn, &handle, NULL, true) != 0) {
+        if (check_load_reply(dinit_conn, &handle, nullptr, true) != 0) {
             return 1;
         }
 
@@ -1695,7 +1708,7 @@ static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
         return 0;
     }
 
-    if (check_load_reply(dinit_conn, &handle, NULL, true) != 0) {
+    if (check_load_reply(dinit_conn, &handle, nullptr, true) != 0) {
         return 1;
     }
 
@@ -1954,29 +1967,25 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         return 1;
     }
 
-    if (check_load_reply(dinit_conn, &handle, NULL, is_status) != 0) {
+    if (check_load_reply(dinit_conn, &handle, nullptr, is_status) != 0) {
         return 1;
     }
 
     {
         // Determine the service description path
-        ha_string_t sdf_path;
+        _cleanup_ha_string_ ha_string_t sdf_path;
         ha_string_init(&sdf_path);
-        char *desc_dir2 = get_service_description_dir(socknum, rbuffer, handle);
+        _cleanup_free_ char *desc_dir2 = get_service_description_dir(socknum, rbuffer, handle);
         if (desc_dir2 == nullptr
                 || !ha_string_assign_cstr(&sdf_path, desc_dir2)
                 || !ha_string_append_char(&sdf_path, '/')
                 || !ha_string_append_parts(&sdf_path, service_name,
                         (size_t)((strip_service_arg(service_name) - (service_name))))) {
-            /* (desc_dir2 is freed below on both paths.) */
             /* Without the description path the file-change check cannot run; say so instead of
              * stat()ing a truncated path. */
-            free(desc_dir2);
-            ha_string_free(&sdf_path);
             CERR_CSTR(DINITCTL_APPNAME ": cannot determine the service description path\n");
             return 1;
         }
-        free(desc_dir2);
 
         // Issue STATUS request
         char status_req_id = (char)(proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
@@ -1996,7 +2005,6 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
             CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
 
-            ha_string_free(&sdf_path);
             return 1;
         }
         rbuf_consume(rbuffer, 1);
@@ -2076,7 +2084,6 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
             }
             if (command == CTL_CMD_IS_STARTED) {
                 // return 0 (success) for started
-                ha_string_free(&sdf_path);
                 return current != SS_STARTED;
             }
             // IS_FAILED:
@@ -2087,13 +2094,11 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
                 case SRD_FAILED:
                 case SRD_EXECFAILED:
                 case SRD_TIMEDOUT:
-                    ha_string_free(&sdf_path);
                     return 0;
                 default:
                     break;
                 }
             }
-            ha_string_free(&sdf_path);
             return 1;
         default:
             /* status */
@@ -2105,7 +2110,6 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         COUT("\n"
                 "    File: ");
         stream_ha_string(stdout, &sdf_path);
-        ha_string_free(&sdf_path);
 
         if (sdf_has_changed) COUT_CSTR(" (modified since loaded)");
         COUT_CSTR("\n    State: ");
@@ -2280,8 +2284,8 @@ static int add_remove_dependency(dinit_conn_t *dinit_conn, bool add,
     handle_t from_handle;
     handle_t to_handle;
 
-    if (!load_service(dinit_conn, service_from, &from_handle, NULL, true)
-            || !load_service(dinit_conn, service_to, &to_handle, NULL, true)) {
+    if (!load_service(dinit_conn, service_from, &from_handle, nullptr, true)
+            || !load_service(dinit_conn, service_to, &to_handle, nullptr, true)) {
         return 1;
     }
 
@@ -2385,7 +2389,7 @@ static const char *strip_service_arg(const char *service_name)
 
 /* Two functions that existed here as stubs have been removed rather than left disabled:
  * find_service_desc() (always returned ENOENT, superseded by locate_service_desc() below) and
- * get_enable_via() (always returned NULL; '@meta enable-via' is read by the real loader through
+ * get_enable_via() (always returned nullptr; '@meta enable-via' is read by the real loader through
  * enable_meta_cb()). They were compiled but unreachable, and the "TODO: full service-loader
  * integration not yet converted; stubbed" comment that sat above this point had been true only
  * before load_service_for_enable() existed -- it now reads the description with
@@ -2454,7 +2458,7 @@ static void enable_report(const char *service_name, const char *file, unsigned l
  * cannot be loaded - in that case the caller must not touch the file system, because the
  * settings read from it are not trustworthy.
  *
- * `target` is the service being enabled (NULL when scanning the target's own description);
+ * `target` is the service being enabled (nullptr when scanning the target's own description);
  * dinitctl always passes an environment map because it always has one. */
 static bool enable_scan_file(const char *name, const char *path, const char *target,
         resolve_var_fn resolve_var, void *resolve_ctx, enable_lookup_info_t *info)
@@ -2513,16 +2517,15 @@ static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char 
 static bool locate_service_desc_online(dinit_conn_t *dinit_conn, handle_t handle, const char *name,
         char *out_path, size_t out_size)
 {
-    char *dir = get_service_description_dir(dinit_conn->fd, &dinit_conn->buffer, handle);
-    if (dir == NULL) return false;
+    _cleanup_free_ char *dir = get_service_description_dir(dinit_conn->fd, &dinit_conn->buffer, handle);
+    if (dir == nullptr) return false;
 
     /* The argument part of "name@arg" is not part of the file name. */
     const char *at = strchr(name, '@');
-    size_t nlen = (at != NULL) ? (size_t)(at - name) : strlen(name);
+    size_t nlen = (at != nullptr) ? (size_t)(at - name) : strlen(name);
     size_t dlen = strlen(dir);
     bool have_slash = (dlen != 0 && dir[dlen - 1] == '/');
     int n = snprintf(out_path, out_size, "%s%s%.*s", dir, have_slash ? "" : "/", (int)nlen, name);
-    free(dir);
     return n > 0 && (size_t)n < out_size;
 }
 
@@ -2610,13 +2613,13 @@ static int query_service_state(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
 static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *service_dir_opts,
         const char *from, const char *to, bool enable, const char *environment_file, bool verbose)
 {
-    /* dinit_conn is NULL in --offline mode: only the waits-for.d directory is touched and the
+    /* dinit_conn is nullptr in --offline mode: only the waits-for.d directory is touched and the
      * running daemon (if any) is not told about the change. */
-    if (to == NULL) {
+    if (to == nullptr) {
         CERR_CSTR(DINITCTL_APPNAME ": enable/disable requires a service name\n");
         return EXIT_FAILURE;
     }
-    if (from != NULL && strchr(from, '@') != NULL) {
+    if (from != nullptr && strchr(from, '@') != nullptr) {
         CERR_CSTR(DINITCTL_APPNAME ": cannot enable/disable from a service with argument "
                 "(service@arg).\n");
         return EXIT_FAILURE;
@@ -2627,7 +2630,7 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
      * environment file (defaulted to /etc/dinit/environment in system mode by the caller). */
     environment_t ctl_env;
     environment_init(&ctl_env);
-    if (dinit_conn != NULL) {
+    if (dinit_conn != nullptr) {
         environment_clear_no_inherit(&ctl_env);
         if (!get_remote_env(dinit_conn->fd, &dinit_conn->buffer, &ctl_env)) {
             CERR_CSTR(DINITCTL_APPNAME ": cannot read the daemon environment\n");
@@ -2635,7 +2638,7 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
             return EXIT_FAILURE;
         }
     }
-    else if (environment_file != NULL && environment_file[0] != '\0') {
+    else if (environment_file != nullptr && environment_file[0] != '\0') {
         if (!read_env_file_with_loggers(environment_file, AT_FDCWD, true, &ctl_env, false,
                 environment_file, enable_env_invalid_setting, enable_env_bad_command)) {
             CERR_CSTR(DINITCTL_APPNAME ": cannot read environment file '");
@@ -2657,12 +2660,12 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
      * from; offline the local service directories are all there is. Loading first also means a
      * service that the daemon cannot resolve is reported by the daemon (with its own error)
      * instead of being "found" in a directory the daemon never reads. */
-    int socknum = (dinit_conn != NULL) ? dinit_conn->fd : -1;
+    int socknum = (dinit_conn != nullptr) ? dinit_conn->fd : -1;
     handle_t from_handle = 0;
     handle_t to_handle = 0;
     service_state_t from_state = SS_STARTED;
 
-    if (socknum >= 0 && !load_service(dinit_conn, to, &to_handle, NULL, true)) {
+    if (socknum >= 0 && !load_service(dinit_conn, to, &to_handle, nullptr, true)) {
         env_map_free(&ctl_envmap);
         environment_free(&ctl_env);
         return EXIT_FAILURE;
@@ -2683,13 +2686,13 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
 
     /* Which service should the dependency be added to? Unless given explicitly, this is the
      * target's '@meta enable-via' (a hint dinit itself ignores), defaulting to "boot". */
-    char *from_alloc = NULL;
-    if (from == NULL) {
+    _cleanup_free_ char *from_alloc = nullptr;
+    if (from == nullptr) {
         enable_lookup_info_t to_scan;
         memset(&to_scan, 0, sizeof(to_scan));
-        bool ok = enable_scan_file(to, to_path, NULL, resolve_env_var, &ctl_envmap, &to_scan);
-        if (!ok || to_scan.meta_error != NULL) {
-            if (to_scan.meta_error != NULL) {
+        bool ok = enable_scan_file(to, to_path, nullptr, resolve_env_var, &ctl_envmap, &to_scan);
+        if (!ok || to_scan.meta_error != nullptr) {
+            if (to_scan.meta_error != nullptr) {
                 CERR_CSTR(DINITCTL_APPNAME ": error loading ");
                 CERR(to);
                 CERR_CSTR(": ");
@@ -2702,14 +2705,13 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
             return EXIT_FAILURE;
         }
         from_alloc = to_scan.enable_via;   /* ownership moves to from_alloc */
-        to_scan.enable_via = NULL;
+        to_scan.enable_via = nullptr;
         enable_lookup_info_free(&to_scan);
-        if (from_alloc == NULL) {
+        if (from_alloc == nullptr) {
             from_alloc = strdup("boot");
-            if (from_alloc == NULL) {
+            if (from_alloc == nullptr) {
                 /* Without a from-service there is nothing to enable the target via. */
                 fprintf(stderr, "dinitctl: out of memory\n");
-                free(from_alloc);
                 env_map_free(&ctl_envmap);
                 environment_free(&ctl_env);
                 return EXIT_FAILURE;
@@ -2719,7 +2721,6 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     }
 
     if (socknum >= 0 && !load_service(dinit_conn, from, &from_handle, &from_state, true)) {
-        free(from_alloc);
         env_map_free(&ctl_envmap);
         environment_free(&ctl_env);
         return EXIT_FAILURE;
@@ -2737,7 +2738,6 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         CERR_CSTR(DINITCTL_APPNAME ": could not locate service file for service '");
         CERR(from);
         CERR_CSTR("'\n");
-        free(from_alloc);
         env_map_free(&ctl_envmap);
         environment_free(&ctl_env);
         return EXIT_FAILURE;
@@ -2752,7 +2752,6 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
 
     if (!from_ok) {
         enable_lookup_info_free(&from_scan);
-        free(from_alloc);
         return EXIT_FAILURE;
     }
 
@@ -2761,11 +2760,10 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     char to_base[PATH_MAX];
     {
         const char *at = strchr(to, '@');
-        size_t n = (at != NULL) ? (size_t)(at - to) : strlen(to);
+        size_t n = (at != nullptr) ? (size_t)(at - to) : strlen(to);
         if (n >= sizeof(to_base)) {
             CERR_CSTR(DINITCTL_APPNAME ": service name too long\n");
             enable_lookup_info_free(&from_scan);
-            free(from_alloc);
             return EXIT_FAILURE;
         }
         memcpy(to_base, to, n);
@@ -2779,7 +2777,6 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         CERR(from);
         CERR_CSTR("'.\n");
         enable_lookup_info_free(&from_scan);
-        free(from_alloc);
         return EXIT_FAILURE;
     }
 
@@ -2788,26 +2785,23 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         CERR(from);
         CERR_CSTR("' has multiple waits-for.d directories specified in service description\n");
         enable_lookup_info_free(&from_scan);
-        free(from_alloc);
         return EXIT_FAILURE;
     }
 
-    char *waits_for_d = from_scan.waits_for_d;
-    from_scan.waits_for_d = NULL;   /* ownership moves to waits_for_d */
+    _cleanup_free_ char *waits_for_d = from_scan.waits_for_d;
+    from_scan.waits_for_d = nullptr;   /* ownership moves to waits_for_d */
     enable_lookup_info_free(&from_scan);
-    if (waits_for_d == NULL || waits_for_d[0] == '\0') {
+    if (waits_for_d == nullptr || waits_for_d[0] == '\0') {
         CERR_CSTR(DINITCTL_APPNAME ": service '");
         CERR(from);
         CERR_CSTR("' has no waits-for.d directory specified\n");
-        free(waits_for_d);
-        free(from_alloc);
         return EXIT_FAILURE;
     }
 
     char from_dir[PATH_MAX];
     snprintf(from_dir, sizeof(from_dir), "%s", from_path);
     char *slash = strrchr(from_dir, '/');
-    if (slash != NULL) {
+    if (slash != nullptr) {
         *slash = '\0';
     }
     else {
@@ -2837,7 +2831,7 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
      * argument part "@arg" is not part of the file name). */
     char target[PATH_MAX];
     const char *atpos = strchr(to, '@');
-    size_t name_len = (atpos != NULL) ? (size_t)(atpos - to) : strlen(to);
+    size_t name_len = (atpos != nullptr) ? (size_t)(atpos - to) : strlen(to);
     /* "../" + name + NUL must fit. Refuse instead of truncating: dinit keys the dependency off
      * the link *name*, so a truncated target produces a silently broken link that nothing
      * reports. */
@@ -2958,8 +2952,6 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         }
     }
 
-    free(waits_for_d);
-    free(from_alloc);
     return result;
 }
 
@@ -3035,7 +3027,7 @@ static int trigger_service(dinit_conn_t *dinit_conn, const char *service_name, b
     cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
     handle_t handle;
-    if (!load_service(dinit_conn, service_name, &handle, NULL, true)) {
+    if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
         return 1;
     }
 
@@ -3074,7 +3066,7 @@ static int signal_send(dinit_conn_t *dinit_conn, const char *service_name, sig_n
 
     handle_t handle;
 
-    if (!load_service(dinit_conn, service_name, &handle, NULL, true)) {
+    if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
         return 1;
     }
 
@@ -3145,7 +3137,7 @@ static int cat_service_log(dinit_conn_t *dinit_conn, const char *service_name, b
     cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
     handle_t handle;
-    if (!load_service(dinit_conn, service_name, &handle, NULL, true)) {
+    if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
         return 1;
     }
 
@@ -3270,7 +3262,7 @@ static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t han
         unsigned pktlen = (unsigned char)rbuf_char(rbuffer, 1);
         rbuf_consume(rbuffer, 1);
         if (!fill_buffer_to(rbuffer, fd, pktlen)) return false;
-        if ((pkt_type == CP_INFO_SERVICEEVENT || pkt_type == CP_INFO_SERVICEEVENT5) && seen_states != NULL) {
+        if ((pkt_type == CP_INFO_SERVICEEVENT || pkt_type == CP_INFO_SERVICEEVENT5) && seen_states != nullptr) {
 
             if (pktlen < base_pkt_size) return false;
             handle_t ev_handle;
@@ -3333,12 +3325,11 @@ static int connect_to_daemon(const char *control_socket_path)
     int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
     if (socknum == -1) return -1;
     size_t sockaddr_size = offsetof(struct sockaddr_un, sun_path) + strlen(control_socket_path) + 1;
-    struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
-    if (name == NULL) { close(socknum); errno = ENOMEM; return -1; }
+    _cleanup_free_ struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
+    if (name == nullptr) { close(socknum); errno = ENOMEM; return -1; }
     name->sun_family = AF_UNIX;
     strcpy(name->sun_path, control_socket_path);
     int connr = connect(socknum, (struct sockaddr *)name, (socklen_t)sockaddr_size);
-    free(name);
     if (connr == -1) { close(socknum); return -1; }
     return socknum;
 }
@@ -3346,22 +3337,25 @@ static int connect_to_daemon(const char *control_socket_path)
 static char *get_default_socket_path(bool user_dinit)
 {
     const char *sockpath = getenv("DINIT_SOCKET_PATH");
-    if (sockpath != NULL) return strdup(sockpath);
+    if (sockpath != nullptr) return strdup(sockpath);
     if (user_dinit) {
         const char *rundir = getenv("XDG_RUNTIME_DIR");
         const char *sockname = "dinitctl";
-        if (rundir == NULL) {
+        if (rundir == nullptr) {
             sockname = ".dinitctl";
             rundir = getenv("HOME");
-            if (rundir == NULL) {
+            if (rundir == nullptr) {
                 struct passwd *pwuid_p = getpwuid(getuid());
-                if (pwuid_p != NULL) rundir = pwuid_p->pw_dir;
+                if (pwuid_p != nullptr) rundir = pwuid_p->pw_dir;
             }
         }
-        if (rundir == NULL) return NULL;
-        size_t len = strlen(rundir) + 1 + strlen(sockname) + 1;
+        if (rundir == nullptr) return nullptr;
+        size_t len;
+        if (c23_add(&len, strlen(rundir), 1)
+                || c23_add(&len, len, strlen(sockname))
+                || c23_add(&len, len, 1)) return nullptr;
         char *r = (char *)malloc(len);
-        if (r == NULL) return NULL;
+        if (r == nullptr) return nullptr;
         snprintf(r, len, "%s/%s", rundir, sockname);
         return r;
     }
@@ -3372,7 +3366,7 @@ static int get_passed_cfd(void)
 {
     int socknum = -1;
     char *dinit_cs_fd_env = getenv("DINIT_CS_FD");
-    if (dinit_cs_fd_env != NULL) {
+    if (dinit_cs_fd_env != nullptr) {
         char *endptr;
         long int cfdnum = strtol(dinit_cs_fd_env, &endptr, 10);
         if (endptr != dinit_cs_fd_env) {
@@ -3397,26 +3391,26 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
     if (rb_len >= length) {
         if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), length)) {
             ha_string_free(&r);
-            return NULL;
+            return nullptr;
         }
         rbuf_consume(rbuffer, length);
         return ha_string_release(&r);
     }
     if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), rb_len)) {
         ha_string_free(&r);
-        return NULL;
+        return nullptr;
     }
     uint32_t rlen = length - (uint32_t)rb_len;
     uint32_t clen = 0;
     while (rlen > 0) {
         rbuf_consume(rbuffer, cpbuffer_get_length(rbuffer));
-        if (!fill_some(rbuffer, socknum)) { ha_string_free(&r); return NULL; }
+        if (!fill_some(rbuffer, socknum)) { ha_string_free(&r); return nullptr; }
         char *bptr = cpbuffer_get_ptr(rbuffer, 0);
         clen = (uint32_t)cpbuffer_get_length(rbuffer);
         if (clen > rlen) clen = rlen;
         if (!ha_string_append_parts(&r, bptr, clen)) {
             ha_string_free(&r);
-            return NULL;
+            return nullptr;
         }
         rlen -= clen;
     }
@@ -3427,20 +3421,20 @@ static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t 
 static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer)
 {
     char buf[1] = { (char)CP_CMD_QUERY_LOAD_MECH };
-    if (!write_all_x(socknum, buf, 1)) return NULL;
-    if (!wait_for_reply(rbuffer, socknum)) return NULL;
-    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_LOADER_MECH) return NULL;
-    if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t))) return NULL;
-    if (rbuf_char(rbuffer, 1) != SSET_TYPE_DIRLOAD) return NULL;
+    if (!write_all_x(socknum, buf, 1)) return nullptr;
+    if (!wait_for_reply(rbuffer, socknum)) return nullptr;
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_LOADER_MECH) return nullptr;
+    if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t))) return nullptr;
+    if (rbuf_char(rbuffer, 1) != SSET_TYPE_DIRLOAD) return nullptr;
     uint32_t pktsize;
     cpbuffer_extract(rbuffer, &pktsize, 2, sizeof(uint32_t));
-    if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t) * 3)) return NULL;
+    if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t) * 3)) return nullptr;
     uint32_t cwd_len;
     cpbuffer_extract(rbuffer, &cwd_len, 2 + sizeof(uint32_t) * 2, sizeof(uint32_t));
     rbuf_consume(rbuffer, 2 + sizeof(uint32_t) * 3);
     pktsize -= 2 + (uint32_t)(sizeof(uint32_t) * 3);
-    if (cwd_len == 0) return NULL;
-    char *dinit_cwd = read_string_from_buffer(socknum, rbuffer, cwd_len);
+    if (cwd_len == 0) return nullptr;
+    _cleanup_free_ char *dinit_cwd = read_string_from_buffer(socknum, rbuffer, cwd_len);
     pktsize -= cwd_len;
     while (pktsize > 0) {
         size_t avail = cpbuffer_get_length(rbuffer);
@@ -3448,10 +3442,12 @@ static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer)
         else {
             pktsize -= (uint32_t)avail;
             rbuf_consume(rbuffer, avail);
-            if (!fill_some(rbuffer, socknum)) { free(dinit_cwd); return NULL; }
+            if (!fill_some(rbuffer, socknum)) return nullptr;
         }
     }
-    return dinit_cwd;
+    char *result = dinit_cwd;
+    dinit_cwd = nullptr;
+    return result;
 }
 
 static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle)
@@ -3461,46 +3457,40 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
     mb_append_char(&m, (char)CP_CMD_QUERYSERVICEDSCDIR);
     mb_append_char(&m, 0);
     mb_append_handle(&m, service_handle);
-    if (!write_all_x(socknum, m.data, m.len)) return NULL;
-    if (!wait_for_reply(rbuffer, socknum)) return NULL;
-    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SVCDSCDIR) return NULL;
+    if (!write_all_x(socknum, m.data, m.len)) return nullptr;
+    if (!wait_for_reply(rbuffer, socknum)) return nullptr;
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SVCDSCDIR) return nullptr;
     rbuf_consume(rbuffer, 1);
-    if (!fill_buffer_to(rbuffer, socknum, sizeof(uint32_t))) return NULL;
+    if (!fill_buffer_to(rbuffer, socknum, sizeof(uint32_t))) return nullptr;
     uint32_t sdir_len;
     cpbuffer_extract(rbuffer, &sdir_len, 0, sizeof(uint32_t));
     rbuf_consume(rbuffer, sizeof(uint32_t));
-    ha_string_t result;
+    _cleanup_ha_string_ ha_string_t result;
     ha_string_init(&result);
     size_t needed = sdir_len;
     while (needed > 0) {
         size_t available = cpbuffer_get_length(rbuffer);
         if (available == 0) {
-            if (!fill_some(rbuffer, socknum)) { ha_string_free(&result); return NULL; }
+            if (!fill_some(rbuffer, socknum)) return nullptr;
             available = cpbuffer_get_length(rbuffer);
         }
         size_t to_use = available < needed ? available : needed;
         if (!ha_string_append_parts(&result, cpbuffer_get_ptr(rbuffer, 0), to_use)) {
-            ha_string_free(&result);
-            return NULL;
+            return nullptr;
         }
         rbuf_consume(rbuffer, to_use);
         needed -= to_use;
     }
-    if (ha_string_empty(&result)) { ha_string_free(&result); return NULL; }
+    if (ha_string_empty(&result)) return nullptr;
     if (result.str_data[0] != '/') {
-        char *dinit_cwd = get_daemon_cwd(socknum, rbuffer);
-        if (dinit_cwd == NULL) { ha_string_free(&result); return NULL; }
-        char *combined = combine_paths_cstr(dinit_cwd, result.str_data);
-        free(dinit_cwd);
-        ha_string_free(&result);
-        return combined;
+        _cleanup_free_ char *dinit_cwd = get_daemon_cwd(socknum, rbuffer);
+        if (dinit_cwd == nullptr) return nullptr;
+        return combine_paths_cstr(dinit_cwd, result.str_data);
     }
     /* Return an owned copy: the previous version handed out the string's internal pointer and
      * leaked the string itself, and the callers never freed it (they cannot tell which of the
      * two return forms they got). */
-    char *owned = strdup(ha_string_cstr(&result));
-    ha_string_free(&result);
-    return owned;
+    return strdup(ha_string_cstr(&result));
 }
 
 /* Reads the daemon's environment into `menv`. Returns false if the reply could not be read

@@ -10,6 +10,7 @@
 #include <pwd.h>
 #include <unistd.h>
 
+#include "core/c23_ext.h"
 #include "core/dinit-util.h"
 #include "daemon/options-processing.h"
 
@@ -48,17 +49,31 @@ void service_dir_opt_free(service_dir_opt_t *opt)
 
 bool service_dir_opt_add_specified_service_dir(service_dir_opt_t *opt, const char *specified_dir)
 {
-    if (opt->service_dirs_count == opt->service_dirs_capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(opt->service_dirs_capacity, 4, sizeof(const char *), &new_cap)) {
-            return false;
-        }
-        const char **new_dirs = realloc(opt->service_dirs, new_cap * sizeof(const char *));
-        if (new_dirs == nullptr) return false;
-        opt->service_dirs = new_dirs;
-        opt->service_dirs_capacity = new_cap;
+    if (opt->service_dirs_count == opt->service_dirs_capacity
+            && !c23_array_grow(opt->service_dirs, opt->service_dirs_capacity, 4)) {
+        return false;
     }
     opt->service_dirs[opt->service_dirs_count++] = specified_dir;
+    return true;
+}
+
+/* Build "<base><suffix>" and hand ownership to the path list. On failure the
+ * caller's state is untouched: service_dir_pathlist_add() only takes ownership
+ * on success, and the cleanup destructor releases the buffer otherwise. */
+static bool add_suffix_dir(service_dir_pathlist_t *list, const char *base,
+        size_t base_len, const char *suffix)
+{
+    size_t suffix_len = strlen(suffix);
+    size_t full_len;
+    if (c23_add(&full_len, base_len, suffix_len)
+            || c23_add(&full_len, full_len, 1)) return false;
+    _cleanup_free_ char *service_dir_w = (char *)malloc(full_len);
+    if (service_dir_w == nullptr) return false;
+    memcpy(service_dir_w, base, base_len);
+    memcpy(service_dir_w + base_len, suffix, suffix_len);
+    service_dir_w[full_len - 1] = '\0';
+    if (!service_dir_pathlist_add(list, service_dir_w, true)) return false;
+    service_dir_w = nullptr;   /* ownership transferred */
     return true;
 }
 
@@ -75,55 +90,24 @@ void service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
                 if (xdg_config_home[xdg_config_home_len - 1] == '/') {
                     xdg_config_home_len--;
                 }
-                const char suffix[] = "/dinit.d";
-                size_t dinit_d_len = strlen(suffix);
-                size_t full_len = xdg_config_home_len + dinit_d_len + 1;
-                char *service_dir_w = malloc(full_len);
-                if (service_dir_w != nullptr) {
-                    memcpy(service_dir_w, xdg_config_home, xdg_config_home_len);
-                    memcpy(service_dir_w + xdg_config_home_len, suffix, dinit_d_len);
-                    service_dir_w[full_len - 1] = '\0';
-                    /* pathlist_add does not take ownership when it fails, so a failed add
-                     * would leak the string and still mark the home directory as set. */
-                    if (service_dir_pathlist_add(&opt->service_dir_paths, service_dir_w, true)) {
-                        home_service_dir_set = true;
-                    }
-                    else {
-                        free(service_dir_w);
-                    }
-                }
+                home_service_dir_set = add_suffix_dir(&opt->service_dir_paths,
+                        xdg_config_home, xdg_config_home_len, "/dinit.d");
             }
 
             const char *user_home = service_dir_opt_get_user_home();
+            bool xdg_is_user_config = false;
             if (user_home != nullptr && *user_home != '\0') {
                 size_t user_home_len = strlen(user_home);
-                if (xdg_config_home != nullptr && *xdg_config_home != '\0'
+                xdg_is_user_config = xdg_config_home != nullptr && *xdg_config_home != '\0'
                         && xdg_config_home_len == (user_home_len + strlen("/.config"))
                         && strncmp(xdg_config_home, user_home, user_home_len) == 0
-                        && strcmp(xdg_config_home + user_home_len, "/.config") == 0) {
-                    goto done_user_home;
-                }
-
-                const char suffix[] = "/.config/dinit.d";
-                size_t dinit_d_len = strlen(suffix);
-                size_t full_len = user_home_len + dinit_d_len + 1;
-                char *service_dir_w = malloc(full_len);
-                if (service_dir_w != nullptr) {
-                    memcpy(service_dir_w, user_home, user_home_len);
-                    memcpy(service_dir_w + user_home_len, suffix, dinit_d_len);
-                    service_dir_w[full_len - 1] = '\0';
-                    /* Same as above: a failed add does not take over the string. */
-                    if (service_dir_pathlist_add(&opt->service_dir_paths, service_dir_w, true)) {
-                        home_service_dir_set = true;
-                    }
-                    else {
-                        free(service_dir_w);
-                    }
+                        && strcmp(xdg_config_home + user_home_len, "/.config") == 0;
+                if (!xdg_is_user_config) {
+                    home_service_dir_set |= add_suffix_dir(&opt->service_dir_paths,
+                            user_home, user_home_len, "/.config/dinit.d");
                 }
             }
         }
-
-    done_user_home:
 
         if (home_service_dir_set) {
             service_dir_pathlist_add(&opt->service_dir_paths, "/etc/dinit.d/user", false);

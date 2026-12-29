@@ -50,6 +50,7 @@
 #include <control/control.h>
 #include <core/dinit-log.h>
 #include <core/dinit-socket.h>
+#include <core/c23_ext.h>
 #include <daemon/dinit-utmp.h>
 #include <env/dinit-env.h>
 #include <daemon/options-processing.h>
@@ -295,13 +296,9 @@ static void str_list_init(str_list_t *list)
 
 static bool str_list_push(str_list_t *list, const char *item)
 {
-    if (list->count == list->capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(list->capacity, 4, sizeof(const char *), &new_cap)) return false;
-        const char **new_items = realloc(list->items, new_cap * sizeof(const char *));
-        if (new_items == nullptr) return false;
-        list->items = new_items;
-        list->capacity = new_cap;
+    if (list->count == list->capacity
+            && !c23_array_grow(list->items, list->capacity, 4)) {
+        return false;
     }
     list->items[list->count++] = item;
     return true;
@@ -332,6 +329,53 @@ struct options {
     /* list of services to start */
     str_list_t services_to_start;
 };
+
+static void event_loop_ptr_cleanup(dinit_event_loop_t **lp)
+{
+    dinit_event_loop_t *old = *lp;
+    if (old != nullptr) {
+        dinit_event_loop_free(old);
+        *lp = nullptr;
+        if (dinit_event_loop == old) dinit_event_loop = nullptr;
+    }
+}
+#define _cleanup_event_loop_ c23_cleanup(event_loop_ptr_cleanup) __attribute__((unused))
+
+static void dirload_set_ptr_cleanup(dirload_service_set_t **pp)
+{
+    dirload_service_set_t *old = *pp;
+    if (old != nullptr) {
+        dirload_service_set_destroy(old);
+        free(old);
+        *pp = nullptr;
+        if (services == old) services = nullptr;
+    }
+}
+#define _cleanup_dirload_set_ c23_cleanup(dirload_set_ptr_cleanup) __attribute__((unused))
+
+static void options_cleanup(struct options *opts)
+{
+    service_dir_opt_free(&opts->service_dir_opts);
+    str_list_free(&opts->services_to_start);
+}
+#define _cleanup_options_ c23_cleanup(options_cleanup) __attribute__((unused))
+
+/* Build a heap-allocated sockaddr_un for a Unix socket path. */
+static struct sockaddr_un *make_unix_addr(const char *path, socklen_t *addr_len)
+{
+    size_t len = strlen(path);
+    size_t size;
+    if (c23_add(&size, offsetof(struct sockaddr_un, sun_path), len)
+            || c23_add(&size, size, 1)) {
+        return nullptr;
+    }
+    struct sockaddr_un *name = (struct sockaddr_un *)malloc(size);
+    if (name == nullptr) return nullptr;
+    name->sun_family = AF_UNIX;
+    memcpy(name->sun_path, path, len + 1);
+    *addr_len = (socklen_t)size;
+    return name;
+}
 
 static int arg_to_loglevel(char **argv, int argc, int *i, const char *option_name,
         loglevel_t *wanted_level)
@@ -590,7 +634,7 @@ static void shutdown_watch_cb(void *user)
 
     shutdown_type_t st = service_set_get_shutdown_type(&services->base);
     if (st != SDT_NONE) {
-        service_record_t **recs = nullptr;
+        _cleanup_free_ service_record_t **recs = nullptr;
         size_t count = 0;
         service_set_list_services(&services->base, &recs, &count);
         size_t pending = 0;
@@ -611,7 +655,6 @@ static void shutdown_watch_cb(void *user)
             flush_log();
             shutdown_watch_reports++;
         }
-        free(recs);
     }
 
     dinit_timeval_t deadline;
@@ -640,28 +683,17 @@ int dinit_main(int argc, char **argv)
     /* The daemon environment inherits the parent environment by default (upstream semantics). */
     environment_init(&main_env);
 
-    struct options opts;
-    opts.env_file = nullptr;
-    opts.control_socket_path_set = false;
-    opts.env_file_set = false;
-    opts.log_specified = false;
-    opts.process_sys_args = am_system_mgr && am_system_init;
+    _cleanup_options_ struct options opts = {
+        .process_sys_args = am_system_mgr && am_system_init,
+    };
     service_dir_opt_init(&opts.service_dir_opts);
     str_list_init(&opts.services_to_start);
 
     for (int i = 1; i < argc; i++) {
-        int p = process_commandline_arg(argv, argc, &i, &opts);
-        if (p == -1) {
-            /* clean exit */
-            service_dir_opt_free(&opts.service_dir_opts);
-            str_list_free(&opts.services_to_start);
-            return 0;
-        }
-        if (p == 1) {
-            /* error exit */
-            service_dir_opt_free(&opts.service_dir_opts);
-            str_list_free(&opts.services_to_start);
-            return 1;
+        int r = process_commandline_arg(argv, argc, &i, &opts);
+        if (r != 0) {
+            /* -1: clean exit; 1: error exit */
+            return r == -1 ? EXIT_SUCCESS : EXIT_FAILURE;
         }
     }
 
@@ -713,10 +745,10 @@ int dinit_main(int argc, char **argv)
 
     signal(SIGPIPE, SIG_IGN);
 
-    dinit_event_loop = dinit_event_loop_new();
-    if (dinit_event_loop == nullptr) {
+    _cleanup_event_loop_ dinit_event_loop_t *loop = dinit_event_loop_new();
+    dinit_event_loop = loop;
+    if (loop == nullptr) {
         fprintf(stderr, "dinit: failed to create event loop\n");
-        str_list_free(&opts.services_to_start);
         return EXIT_FAILURE;
     }
     log_set_write_hooks(log_console_watch, log_console_unwatch);
@@ -735,10 +767,6 @@ int dinit_main(int argc, char **argv)
                     || !ha_string_append_char(&control_socket_str, '/')
                     || !ha_string_append_cstr(&control_socket_str, sockname)) {
                 fprintf(stderr, "dinit: out of memory\n");
-                dinit_event_loop_free(dinit_event_loop);
-                dinit_event_loop = nullptr;
-                service_dir_opt_free(&opts.service_dir_opts);
-                str_list_free(&opts.services_to_start);
                 return EXIT_FAILURE;
             }
             control_socket_path = ha_string_cstr(&control_socket_str);
@@ -748,10 +776,6 @@ int dinit_main(int argc, char **argv)
     if (opts.services_to_start.count == 0) {
         if (!str_list_push(&opts.services_to_start, "boot")) {
             fprintf(stderr, "dinit: out of memory\n");
-            dinit_event_loop_free(dinit_event_loop);
-            dinit_event_loop = nullptr;
-            service_dir_opt_free(&opts.service_dir_opts);
-            str_list_free(&opts.services_to_start);
             return EXIT_FAILURE;
         }
     }
@@ -785,10 +809,6 @@ int dinit_main(int argc, char **argv)
 
     if (!open_control_socket(!am_system_init)) {
         flush_log();
-        dinit_event_loop_free(dinit_event_loop);
-        dinit_event_loop = nullptr;
-        service_dir_opt_free(&opts.service_dir_opts);
-        str_list_free(&opts.services_to_start);
         return EXIT_FAILURE;
     }
 
@@ -805,16 +825,14 @@ int dinit_main(int argc, char **argv)
     service_dir_opt_build_paths(&opts.service_dir_opts, am_system_init);
 
     /* Start requested services */
-    services = (dirload_service_set_t *)malloc(sizeof(dirload_service_set_t));
-    if (services == nullptr) {
+    _cleanup_dirload_set_ dirload_service_set_t *svc_set =
+            (dirload_service_set_t *)malloc(sizeof(*svc_set));
+    if (svc_set == nullptr) {
         dinit_log(DLOG_ERROR, "Out of memory creating service set.");
         flush_log();
-        dinit_event_loop_free(dinit_event_loop);
-        dinit_event_loop = nullptr;
-        service_dir_opt_free(&opts.service_dir_opts);
-        str_list_free(&opts.services_to_start);
         return EXIT_FAILURE;
     }
+    services = svc_set;
     dirload_service_set_init_with_paths(services, service_dir_opt_get_paths(&opts.service_dir_opts));
 
     if (am_system_mgr) {
@@ -825,12 +843,6 @@ int dinit_main(int argc, char **argv)
         setup_external_log();
         if (!am_system_mgr && !external_log_open) {
             flush_log();
-            dinit_event_loop_free(dinit_event_loop);
-            dinit_event_loop = nullptr;
-            service_dir_opt_free(&opts.service_dir_opts);
-            str_list_free(&opts.services_to_start);
-            free(services);
-            services = nullptr;
             return EXIT_FAILURE;
         }
     }
@@ -841,13 +853,6 @@ int dinit_main(int argc, char **argv)
                     strerror(errno), nullptr);
             if (!am_system_mgr) {
                 flush_log();
-                dinit_event_loop_free(dinit_event_loop);
-                dinit_event_loop = nullptr;
-                service_dir_opt_free(&opts.service_dir_opts);
-                str_list_free(&opts.services_to_start);
-                dirload_service_set_destroy(services);
-                free(services);
-                services = nullptr;
                 return EXIT_FAILURE;
             }
         }
@@ -865,10 +870,9 @@ int dinit_main(int argc, char **argv)
              * could not be opened) carries its own message and is reported the way upstream
              * reports it: "<svc>: error loading: <msg>". The setting-level diagnostics, if
              * any, have already been logged by the loader itself. */
-            char *exc = load_service_take_exc_msg();
+            _cleanup_free_ char *exc = load_service_take_exc_msg();
             if (exc != nullptr) {
                 log_parts(DLOG_ERROR, svc, ": error loading: ", exc, nullptr);
-                free(exc);
             }
             else if (load_service_exc_was_seen()) {
                 /* Service-level failure whose message could not be stored (copying it ran
@@ -911,162 +915,163 @@ int dinit_main(int argc, char **argv)
         }
     }
 
-run_event_loop:
-
-    /* Process events until all services have terminated.
-     * TODO: The current event-loop.c implementation loops inside dinit_event_loop_run()
-     * until exit is requested. The intended semantics for dinit are that run() returns
-     * when the loop becomes idle (no enabled watchers/timers); adjust once the event-loop
-     * implementation is finalised. */
-    while (service_set_count_active_services(&services->base) != 0) {
-        dinit_event_loop_run(dinit_event_loop);
-    }
-
-    shutdown_type_t shutdown_type = service_set_get_shutdown_type(&services->base);
-    if (shutdown_type == SDT_REMAIN) {
-        goto run_event_loop;
-    }
-
-    /* Every service has stopped, so there is nothing left to report on; leaving the stall
-     * timer armed would keep a watcher alive past the end of the event loop (and this is the
-     * only place its handle is needed at all). */
-    if (shutdown_watch_watcher != DINIT_WATCHER_INVALID) {
-        dinit_event_loop_remove_timer(dinit_event_loop, shutdown_watch_watcher);
-        shutdown_watch_watcher = DINIT_WATCHER_INVALID;
-    }
-
-    if (am_system_mgr) {
-        log_msg_begin(DLOG_NOTICE, "No more active services.");
-
-        if (shutdown_type == SDT_REBOOT) {
-            log_msg_end(" Will reboot.");
-        }
-        if (shutdown_type == SDT_SOFTREBOOT) {
-            log_msg_end(" Will soft-reboot.");
-        }
-        else if (shutdown_type == SDT_HALT) {
-            log_msg_end(" Will halt.");
-        }
-        else if (shutdown_type == SDT_POWEROFF) {
-            log_msg_end(" Will power down.");
-        }
-        else if (shutdown_type == SDT_KEXEC) {
-            log_msg_end(" Will kexec.");
-        }
-        else if (shutdown_type == SDT_NONE) {
-            log_msg_end(" Will handle boot failure.");
-        }
-    }
-
-    flush_log();
-    bool need_log_flush = false;
-    close_control_socket();
-
-    if (am_system_mgr) {
-        if (shutdown_type == SDT_SOFTREBOOT) {
-            do_soft_reboot(argv);
-
-            dinit_log(DLOG_ERROR, "Could not soft-reboot. Will attempt reboot.");
-            shutdown_type = SDT_REBOOT;
-            need_log_flush = true;
+    /* Boot/restart state machine: `continue` replaces the three former
+     * `run_event_loop` label jumps (REMAIN, recovery started, boot restarted). */
+    for (;;) {
+        /* Process events until all services have terminated.
+         * TODO: The current event-loop.c implementation loops inside dinit_event_loop_run()
+         * until exit is requested. The intended semantics for dinit are that run() returns
+         * when the loop becomes idle (no enabled watchers/timers); adjust once the event-loop
+         * implementation is finalised. */
+        while (service_set_count_active_services(&services->base) != 0) {
+            dinit_event_loop_run(dinit_event_loop);
         }
 
-        if (shutdown_type == SDT_NONE) {
-            /* Services all stopped but there was no shutdown issued. Inform user, wait for ack, and
-             * re-start boot sequence. */
-            sync(); 
-            if (auto_recovery) {
-                /* Upstream calls start_service("recovery") inside a catch(std::exception&), but a
-                 * failed load throws service_not_found/service_load_exc which are *not*
-                 * std exceptions -- they escape to main, which prints "unexpected error during
-                 * initialisation" and exits with status 1. Match that instead of inventing a
-                 * graceful fallback. */
-                load_service_set_quiet(true);
-                service_record_t *recovery_rec = dirload_service_set_load_service(services,
-                        "recovery", nullptr, 0);
-                load_service_set_quiet(false);
-                if (recovery_rec == nullptr) {
-                    printf("dinit: unexpected error during initialisation\n");
-                    fflush(stdout);
-                    return EXIT_FAILURE;
-                }
-                service_set_start_service(&services->base, recovery_rec);
+        shutdown_type_t shutdown_type = service_set_get_shutdown_type(&services->base);
+        if (shutdown_type == SDT_REMAIN) {
+            continue;
+        }
+
+        /* Every service has stopped, so there is nothing left to report on; leaving the stall
+         * timer armed would keep a watcher alive past the end of the event loop (and this is the
+         * only place its handle is needed at all). */
+        if (shutdown_watch_watcher != DINIT_WATCHER_INVALID) {
+            dinit_event_loop_remove_timer(dinit_event_loop, shutdown_watch_watcher);
+            shutdown_watch_watcher = DINIT_WATCHER_INVALID;
+        }
+
+        if (am_system_mgr) {
+            log_msg_begin(DLOG_NOTICE, "No more active services.");
+
+            if (shutdown_type == SDT_REBOOT) {
+                log_msg_end(" Will reboot.");
             }
-            confirm_restart_boot();
-            if (service_set_count_active_services(&services->base) != 0) {
-                /* Recovery service started */
-                goto run_event_loop;
+            if (shutdown_type == SDT_SOFTREBOOT) {
+                log_msg_end(" Will soft-reboot.");
             }
-            shutdown_type = service_set_get_shutdown_type(&services->base);
+            else if (shutdown_type == SDT_HALT) {
+                log_msg_end(" Will halt.");
+            }
+            else if (shutdown_type == SDT_POWEROFF) {
+                log_msg_end(" Will power down.");
+            }
+            else if (shutdown_type == SDT_KEXEC) {
+                log_msg_end(" Will kexec.");
+            }
+            else if (shutdown_type == SDT_NONE) {
+                log_msg_end(" Will handle boot failure.");
+            }
+        }
+
+        flush_log();
+        bool need_log_flush = false;
+        close_control_socket();
+
+        if (am_system_mgr) {
+            if (shutdown_type == SDT_SOFTREBOOT) {
+                do_soft_reboot(argv);
+
+                dinit_log(DLOG_ERROR, "Could not soft-reboot. Will attempt reboot.");
+                shutdown_type = SDT_REBOOT;
+                need_log_flush = true;
+            }
+
             if (shutdown_type == SDT_NONE) {
-                load_service_set_quiet(true);
-                service_record_t *boot_rec = dirload_service_set_load_service(services,
-                        "boot", nullptr, 0);
-                load_service_set_quiet(false);
-                if (boot_rec != nullptr) {
-                    service_set_start_service(&services->base, boot_rec);
-                    goto run_event_loop; /* yes, the "evil" goto */
+                /* Services all stopped but there was no shutdown issued. Inform user, wait for ack, and
+                 * re-start boot sequence. */
+                sync(); 
+                if (auto_recovery) {
+                    /* Upstream calls start_service("recovery") inside a catch(std::exception&), but a
+                     * failed load throws service_not_found/service_load_exc which are *not*
+                     * std exceptions -- they escape to main, which prints "unexpected error during
+                     * initialisation" and exits with status 1. Match that instead of inventing a
+                     * graceful fallback. */
+                    load_service_set_quiet(true);
+                    service_record_t *recovery_rec = dirload_service_set_load_service(services,
+                            "recovery", nullptr, 0);
+                    load_service_set_quiet(false);
+                    if (recovery_rec == nullptr) {
+                        printf("dinit: unexpected error during initialisation\n");
+                        fflush(stdout);
+                        return EXIT_FAILURE;
+                    }
+                    service_set_start_service(&services->base, recovery_rec);
                 }
-                else {
+                confirm_restart_boot();
+                if (service_set_count_active_services(&services->base) != 0) {
+                    /* Recovery service started */
+                    continue;
+                }
+                shutdown_type = service_set_get_shutdown_type(&services->base);
+                if (shutdown_type == SDT_NONE) {
+                    load_service_set_quiet(true);
+                    service_record_t *boot_rec = dirload_service_set_load_service(services,
+                            "boot", nullptr, 0);
+                    load_service_set_quiet(false);
+                    if (boot_rec != nullptr) {
+                        service_set_start_service(&services->base, boot_rec);
+                        continue;
+                    }
                     dinit_log(DLOG_ERROR, "Could not start 'boot' service. Will attempt reboot.");
                     need_log_flush = true;
                     shutdown_type = SDT_REBOOT;
                 }
             }
-        }
 
-        if (need_log_flush) {
+            if (need_log_flush) {
+                flush_log();
+            }
+
+            const char *cmd_arg;
+            if (shutdown_type == SDT_HALT) {
+                cmd_arg = "-h";
+            }
+            else if (shutdown_type == SDT_REBOOT) {
+                cmd_arg = "-r";
+            }
+            else if (shutdown_type == SDT_KEXEC) {
+                cmd_arg = "-k";
+            }
+            else {
+                /* power off. */
+                cmd_arg = "-p";
+            }
+
+            /* Execute the shutdown binary, which performs the actual shutdown/reboot. */
+            log_flush_all();
+            control_conn_close_all();
+            execl(shutdown_exec, shutdown_exec, "--system", cmd_arg, nullptr);
+
+            /* Failed to exec shutdown. This is the last line of defence for PID 1, so do what
+             * can still be done without it: push dirty pages to disk, and on Linux hand the
+             * ctrl+alt+del key combination back to the kernel (dinit had taken it over, so
+             * otherwise the one remaining way out of a dead box is a hard reset).
+             * Mirrors upstream ece7ff6. */
+            log_parts(DLOG_ERROR, "Error executing ", shutdown_exec, ": ", strerror(errno), nullptr);
             flush_log();
-        }
-
-        const char *cmd_arg;
-        if (shutdown_type == SDT_HALT) {
-            cmd_arg = "-h";
-        }
-        else if (shutdown_type == SDT_REBOOT) {
-            cmd_arg = "-r";
-        }
-        else if (shutdown_type == SDT_KEXEC) {
-            cmd_arg = "-k";
-        }
-        else {
-            /* power off. */
-            cmd_arg = "-p";
-        }
-
-        /* Execute the shutdown binary, which performs the actual shutdown/reboot. */
-        log_flush_all();
-        control_conn_close_all();
-        execl(shutdown_exec, shutdown_exec, "--system", cmd_arg, nullptr);
-
-        /* Failed to exec shutdown. This is the last line of defence for PID 1, so do what
-         * can still be done without it: push dirty pages to disk, and on Linux hand the
-         * ctrl+alt+del key combination back to the kernel (dinit had taken it over, so
-         * otherwise the one remaining way out of a dead box is a hard reset).
-         * Mirrors upstream ece7ff6. */
-        log_parts(DLOG_ERROR, "Error executing ", shutdown_exec, ": ", strerror(errno), nullptr);
-        flush_log();
-        sync();
+            sync();
 #ifdef __linux__
-        /* reboot(2)'s wrapper declares the magic value as int; RB_ENABLE_CAD is defined unsigned. */
-        reboot((int)RB_ENABLE_CAD);
+            /* reboot(2)'s wrapper declares the magic value as int; RB_ENABLE_CAD is defined unsigned. */
+            reboot((int)RB_ENABLE_CAD);
 #endif
 
-        /* PID 1 must not exit: keeping the event loop alive avoids a kernel panic. */
-        while (true) {
-            dinit_event_loop_run(dinit_event_loop);
+            /* PID 1 must not exit: keeping the event loop alive avoids a kernel panic. */
+            while (true) {
+                dinit_event_loop_run(dinit_event_loop);
+            }
         }
-    }
-    else if (shutdown_type == SDT_REBOOT) {
-        sigset_t sigwait_set_int;
-        sigemptyset(&sigwait_set_int);
-        sigaddset(&sigwait_set_int, SIGINT);
-        raise(SIGINT);
-        sigprocmask(SIG_UNBLOCK, &sigwait_set_int, nullptr);
-    }
+        else if (shutdown_type == SDT_REBOOT) {
+            sigset_t sigwait_set_int;
+            sigemptyset(&sigwait_set_int);
+            sigaddset(&sigwait_set_int, SIGINT);
+            raise(SIGINT);
+            sigprocmask(SIG_UNBLOCK, &sigwait_set_int, nullptr);
+        }
 
-    service_dir_opt_free(&opts.service_dir_opts);
-    str_list_free(&opts.services_to_start);
+        /* Non-system manager falls out here; system manager never leaves the
+         * block above except via `continue` back to the top of the loop. */
+        break;
+    }
 
     return EXIT_SUCCESS;
 }
@@ -1098,50 +1103,60 @@ static void confirm_restart_boot(void)
     int orig_flags = fcntl(STDIN_FILENO, F_GETFL);
     fcntl(STDIN_FILENO, F_SETFL, orig_flags | O_NONBLOCK);
 
-do_prompt:
-    printf("Choose: (r)eboot, r(e)covery, re(s)tart boot sequence, (p)ower off? ");
-    fflush(stdout);
+    for (;;) {
+        printf("Choose: (r)eboot, r(e)covery, re(s)tart boot sequence, (p)ower off? ");
+        fflush(stdout);
 
-    console_input_ready = false;
-    dinit_event_loop_enable_fd(dinit_event_loop, console_input_watcher, DINIT_EV_READ);
-    do {
-        dinit_event_loop_run(dinit_event_loop);
-    } while (!console_input_ready && service_set_get_shutdown_type(&services->base) == SDT_NONE);
-    dinit_event_loop_disable_fd(dinit_event_loop, console_input_watcher);
-
-    if (console_input_ready) {
         console_input_ready = false;
-        char buf[1];
-        ssize_t r = read(STDIN_FILENO, buf, 1);  
-        if (r == 1) {
-            printf("\n"); /* force new line after input */
-            if (buf[0] == 'r' || buf[0] == 'R') {
-                service_set_stop_all_services(&services->base, SDT_REBOOT);
-            }
-            else if (buf[0] == 'e' || buf[0] == 'E') {
-                /* The loader's own diagnostics must not leak here: upstream catches every
-                 * exception from start_service() and prints exactly one line. */
-                load_service_set_quiet(true);
-                service_record_t *recovery_rec = dirload_service_set_load_service(services,
-                        "recovery", nullptr, 0);
-                load_service_set_quiet(false);
-                if (recovery_rec == nullptr) {
-                    printf("Unable to start recovery service.\n");
-                    goto do_prompt;
+        dinit_event_loop_enable_fd(dinit_event_loop, console_input_watcher, DINIT_EV_READ);
+        do {
+            dinit_event_loop_run(dinit_event_loop);
+        } while (!console_input_ready && service_set_get_shutdown_type(&services->base) == SDT_NONE);
+        dinit_event_loop_disable_fd(dinit_event_loop, console_input_watcher);
+
+        bool retry_prompt = false;
+        if (console_input_ready) {
+            console_input_ready = false;
+            char buf[1];
+            ssize_t r = read(STDIN_FILENO, buf, 1);
+            if (r == 1) {
+                printf("\n"); /* force new line after input */
+                if (buf[0] == 'r' || buf[0] == 'R') {
+                    service_set_stop_all_services(&services->base, SDT_REBOOT);
                 }
-                service_set_start_service(&services->base, recovery_rec);
+                else if (buf[0] == 'e' || buf[0] == 'E') {
+                    /* The loader's own diagnostics must not leak here: upstream catches every
+                     * exception from start_service() and prints exactly one line. */
+                    load_service_set_quiet(true);
+                    service_record_t *recovery_rec = dirload_service_set_load_service(services,
+                            "recovery", nullptr, 0);
+                    load_service_set_quiet(false);
+                    if (recovery_rec == nullptr) {
+                        printf("Unable to start recovery service.\n");
+                        retry_prompt = true;
+                    }
+                    else {
+                        service_set_start_service(&services->base, recovery_rec);
+                    }
+                }
+                else if (buf[0] == 's' || buf[0] == 'S') {
+                    /* nothing - leave no shutdown type */
+                }
+                else if (buf[0] == 'p' || buf[0] == 'P') {
+                    service_set_stop_all_services(&services->base, SDT_POWEROFF);
+                }
+                else {
+                    retry_prompt = true;
+                }
             }
-            else if (buf[0] == 's' || buf[0] == 'S') {
-                /* nothing - leave no shutdown type */
-            }
-            else if (buf[0] == 'p' || buf[0] == 'P') {
-                service_set_stop_all_services(&services->base, SDT_POWEROFF);
-            }
-            else {
-                goto do_prompt;
+            /* Upstream's jump back to the prompt on retry skips this flush so any
+             * remaining queued input is offered to the next prompt immediately. */
+            if (!retry_prompt) {
+                tcflush(STDIN_FILENO, TCIFLUSH); /* discard the rest of input */
             }
         }
-        tcflush(STDIN_FILENO, TCIFLUSH); /* discard the rest of input */
+
+        if (!retry_prompt) break;
     }
 
     term_attr.c_lflag |= ICANON;
@@ -1282,18 +1297,12 @@ static bool open_control_socket(bool report_ro_failure)
 
     if (!control_socket_open) {
         const char *saddrname = control_socket_path;
-        size_t saddrname_len = strlen(saddrname);
-        unsigned sockaddr_size = (unsigned)(offsetof(struct sockaddr_un, sun_path)
-                + saddrname_len + 1);
-
-        struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
+        socklen_t sockaddr_size;
+        _cleanup_free_ struct sockaddr_un *name = make_unix_addr(saddrname, &sockaddr_size);
         if (name == nullptr) {
             dinit_log(DLOG_ERROR, "Opening control socket: out of memory");
             return false;
         }
-
-        name->sun_family = AF_UNIX;
-        memcpy(name->sun_path, saddrname, saddrname_len + 1);
 
         int sockfd = dinit_socket(AF_UNIX, SOCK_STREAM, 0, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (sockfd == -1) {
@@ -1313,8 +1322,6 @@ static bool open_control_socket(bool report_ro_failure)
 
             close(connr);
             close(sockfd);
-            free(name);
-
             return false;
         }
 
@@ -1333,11 +1340,8 @@ static bool open_control_socket(bool report_ro_failure)
                 log_parts(DLOG_ERROR, "Error binding control socket: ", strerror(errno), nullptr);
             }
             close(sockfd);
-            free(name);
             return !have_error;
         }
-
-        free(name);
 
         /* No connections can be made until we listen, so it is fine to change the permissions now
          * (and anyway there is no way to atomically create the socket and set permissions): */
@@ -1392,23 +1396,16 @@ void setup_external_log(void)
     if (!external_log_open) {
         if (log_is_syslog) {
             const char *saddrname = log_path;
-            size_t saddrname_len = strlen(saddrname);
-            unsigned sockaddr_size = (unsigned)(offsetof(struct sockaddr_un, sun_path)
-                    + saddrname_len + 1);
-
-            struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
+            socklen_t sockaddr_size;
+            _cleanup_free_ struct sockaddr_un *name = make_unix_addr(saddrname, &sockaddr_size);
             if (name == nullptr) {
                 dinit_log(DLOG_ERROR, "Connecting to log socket: out of memory");
                 return;
             }
 
-            name->sun_family = AF_UNIX;
-            memcpy(name->sun_path, saddrname, saddrname_len + 1);
-
             int sockfd = dinit_socket(AF_UNIX, SOCK_DGRAM, 0, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (sockfd == -1) {
                 log_parts(DLOG_ERROR, "Error creating log socket: ", strerror(errno), nullptr);
-                free(name);
                 return;
             }
 
@@ -1425,8 +1422,6 @@ void setup_external_log(void)
                  * have started yet. */
                 close(sockfd);
             }
-
-            free(name);
         }
         else {
             /* log to file: */
@@ -1495,7 +1490,7 @@ static void find_cgroup_path(void)
         return;
     }
 
-    int pfd = open("/proc/self/cgroup", O_RDONLY);
+    _cleanup_fd_ int pfd = open("/proc/self/cgroup", O_RDONLY);
     if (pfd == -1) {
         return;
     }
@@ -1506,9 +1501,8 @@ static void find_cgroup_path(void)
     size_t colon_count = 0; /* how many colons have we seen? */
     size_t second_colon_pos = 0;
     bool stale_v1_lines = !cgroup_v1_is_usable();
-    char *cgroup_line = (char *)malloc(cgroup_line_sz);
+    _cleanup_free_ char *cgroup_line = (char *)malloc(cgroup_line_sz);
     if (cgroup_line == nullptr) {
-        close(pfd);
         dinit_log(DLOG_WARN, "Out-of-memory reading cgroup root path");
         return;
     }
@@ -1522,12 +1516,11 @@ static void find_cgroup_path(void)
             break;
         }
         if (r == -1) {
-            close(pfd);
-            free(cgroup_line);
             return;
         }
 
         size_t rr = (size_t)r;
+        bool first_line_only = false;
         for (size_t i = 0; i < rr; ++i) {
             if (cgroup_line[cur_read + i] == '\n') {
                 line_end_pos = cur_read + i;
@@ -1537,12 +1530,12 @@ static void find_cgroup_path(void)
                  * v2 line; otherwise stay conservative and warn as before. */
                 if (stale_v1_lines && cgroup_line[0] == '0') {
                     /* v1 entries are not mounted here; the first line is the
-                     * v2 one and is all we need. */
-                    goto first_line_only;
+                     * v2 one and is all we need. Break the inner scan loop; line_end_pos
+                     * is already set so the outer read loop breaks right below. */
+                    first_line_only = true;
+                    break;
                 }
                 dinit_log(DLOG_WARN, "In multiple cgroups, cannot determine cgroup root path");
-                close(pfd);
-                free(cgroup_line);
                 return;
             }
             else if (cgroup_line[cur_read + i] == ':') {
@@ -1553,31 +1546,25 @@ static void find_cgroup_path(void)
         }
 
         cur_read += rr;
-        if (line_end_pos != (size_t)-1) {
+        if (first_line_only || line_end_pos != (size_t)-1) {
             break;
         }
 
         if (cur_read == cgroup_line_sz) {
             size_t new_sz;
-            if (!dinit_grow_capacity(cgroup_line_sz, cgroup_line_sz, 1, &new_sz)) {
-                close(pfd);
-                free(cgroup_line);
+            if (!c23_grow(cgroup_line_sz, cgroup_line_sz, 1, &new_sz)) {
                 return;
             }
             char *new_line = (char *)realloc(cgroup_line, new_sz);
             if (new_line == nullptr) {
-                close(pfd);
-                free(cgroup_line);
                 dinit_log(DLOG_WARN, "Out-of-memory reading cgroup root path");
                 return;
             }
             cgroup_line = new_line;
             cgroup_line_sz = new_sz;
         }
-    };
+    }
 
-first_line_only:
-    close(pfd);
 
     /* Now extract the path
      * The group line should look something like:
@@ -1589,14 +1576,12 @@ first_line_only:
             || cgroup_line[second_colon_pos + 1] != '/') {
         /* path is from 2nd colon to end */
         dinit_log(DLOG_WARN, "Could not determine cgroup root path");
-        free(cgroup_line);
         return;
     }
 
     /* A root cgroup shows up as "0::/", i.e. an empty relative path. */
     if (line_end_pos < second_colon_pos + 2) {
         dinit_log(DLOG_WARN, "Could not determine cgroup root path");
-        free(cgroup_line);
         return;
     }
 
@@ -1605,21 +1590,19 @@ first_line_only:
     size_t root_path_len = line_end_pos - first_char_pos;
     if (!ha_string_append_parts(&cgroups_path_str, cgroup_line + first_char_pos, root_path_len)) {
         dinit_log(DLOG_WARN, "Out-of-memory reading cgroup root path");
-        free(cgroup_line);
         return;
     }
     /* Copy first: freeing the old path before a strdup that can fail would leave the daemon
      * with neither the old path nor a new one. */
-    char *new_state_path = strdup(ha_string_cstr(&cgroups_path_str));
+    _cleanup_free_ char *new_state_path = strdup(ha_string_cstr(&cgroups_path_str));
     if (new_state_path == nullptr) {
         dinit_log(DLOG_WARN, "Out-of-memory reading cgroup root path");
-        free(cgroup_line);
         return;
     }
     have_cgroups_path = true;
     free(cgroups_state_path);
     cgroups_state_path = new_state_path;
-    free(cgroup_line);
+    new_state_path = nullptr;   /* ownership transferred */
 }
 
 #endif /* SUPPORT_CGROUPS */
@@ -1685,7 +1668,7 @@ static void print_version(void)
  * machine waiting out the full stop-timeout of every stuck service. */
 static void emergency_kill_all(void)
 {
-    service_record_t **recs = nullptr;
+    _cleanup_free_ service_record_t **recs = nullptr;
     size_t count = 0;
     service_set_list_services(&services->base, &recs, &count);
 
@@ -1698,7 +1681,6 @@ static void emergency_kill_all(void)
         kill(pid, SIGKILL);
         killed++;
     }
-    free(recs);
 
     if (killed != 0) {
         char numbuf[24];

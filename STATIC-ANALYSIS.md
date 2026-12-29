@@ -1,0 +1,311 @@
+# 原版 dinit（C++ 上游）静态分析与行为清单
+
+分析对象：`/home/agent/WorkBuddy/2026-12-28-15-17-04/dinit`（`./configure && make`，gcc 16.1.1 / clang 23.1.7）
+约束：`-j2`、每次编译单独跑、不跑 test 套件。
+
+## 1. 各分析器结果总览
+
+| 分析器 | 命令要点 | 结果 |
+|---|---|---|
+| gcc 默认 | `-std=c++11 -Wall -Os -fno-plt -fno-rtti -flto` | 0 警告 |
+| clang++ 默认 | 同上（CXX=clang++） | 0 警告 |
+| gcc 增强警告 | `-Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wnull-dereference -Wdouble-promotion -Wformat=2` | 2892 条，全为风格噪声 |
+| **clang scan-build** | `scan-build make -j2` | **4 个 bug（去重 2 类）** |
+| **gcc -fanalyzer** | `CXXFLAGS_EXTRA=-fanalyzer make -j2` | 0 诊断（C++ 后端覆盖有限） |
+
+增强警告分类（无实质行为缺陷）：
+- `-Wsign-conversion` 1330、`-Wshadow` 562、`-Wunused-parameter` 372、`-Wconversion` 338、`-Wpedantic` 210
+
+gcc `-fanalyzer` 有效性交叉验证：同一工具对 C 程序能正常报 `possible-null-dereference` / `malloc-leak`，说明工具正常，0 诊断是 GCC analyzer 对 C++ 函数体覆盖有限所致，非源码干净。
+
+## 2. clang scan-build 的 4 个 bug：逐条吃明白
+
+### Bug 类 1 — `unix.StdCLibraryFunctions`：`close(-100)`（3 处）
+位置：`src/includes/dinit-util.h:472 / 486 / 538`（`open_with_dir()` 内）
+
+- `-100` 就是 `AT_FDCWD`（`/usr/include/fcntl.h:149`），是 `open_with_dir()` 的默认 `resolve_fd` 参数，不是真实 fd。
+- 触发路径：`open_with_dir` 用 `close_resolve_fd` / `close_parent_dir_fd` 两个 bool 跟踪打开目录 fd 的所有权，并靠 `goto begin` 手动展开符号链接。clang 的路径分析推断出存在「`parent_dir_fd == AT_FDCWD` 且 `close_parent_dir_fd == true`」的组合，于是 `bp_sys::close(parent_dir_fd)` 变成 `close(AT_FDCWD)`。
+- 真实行为：`close(AT_FDCWD)` 只返回 `EBADF`，不产生资源泄漏或 UB；且正常路径中 `close_parent_dir_fd` 仅在 `parent_dir_fd` 为新建 `openat` fd 或继承 `close_resolve_fd=true`（此时 `resolve_fd` 已被赋值为真实 fd）时才为真。所以这是**所有权布尔跟踪不够精确带来的保守误报**，但契约上确实应保证「永不 close AT_FDCWD」。
+- **转 C23 要保留/补的行为**：`open_with_dir` 的返回值约定（`AT_FDCWD` 作为调用方默认锚点；`close_*_fd` 只 close 真实 fd）；C23 版在 `if (!close_parent_dir_fd)` 分支显式加了 `if (parent_dir_fd == AT_FDCWD) parent_dir_fd = bp_open(".", ...)`，比原版更严谨；close 路径的 `close_parent_dir_fd` 不变式需继续守住。
+
+### Bug 类 2 — `unix.BlockInCriticalSection`：临界区内 `read(sigfd,...)`（1 处）
+位置：`dasynq/include/dasynq/epoll.h:140`（`process_events()` 内，持 `std::lock_guard<Base::lock>`）
+
+- `sigfd` 由 `signalfd(sigfd, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC)` 创建（epoll.h:335），**非阻塞**；`read` 在 `while(true)` 里读到 `EAGAIN` 即 `break`，不会真正阻塞持锁线程。
+- 这是 clang 无法从跨函数 `signalfd(..., SFD_NONBLOCK)` 传播非阻塞属性导致的**误报**。
+- **转 C23 要保留的行为**：signalfd 必须带 `SFD_NONBLOCK`，read 循环必须处理 `EAGAIN/EWOULDBLOCK`（及 `EINTR`），且持锁期间不调用阻塞式 IO。C23 版 `src/core/event-loop.c:601` 用 `SFD_CLOEXEC | SFD_NONBLOCK` 创建，read 循环（`event-loop.c:521-531`）显式处理 `EAGAIN/EWOULDBLOCK/EINTR`，行为一致且更明确。
+
+## 3. 隐含行为约束清单（转 C23 逐模块对照）
+
+1. `open_with_dir(dirname, basename, resolve_fd=AT_FDCWD)`：手动逐级解析符号链接避免 TOCTOU；`O_PATH|O_DIRECTORY` 打开父目录；`close_resolve_fd`/`close_parent_dir_fd` 所有权布尔；失败返回 `{-1, errno}`。C23 版已保留并补强 `AT_FDCWD` 分支。
+2. `signalfd`：`SFD_NONBLOCK|SFD_CLOEXEC`；事件循环持锁读信号时非阻塞、读到 `EAGAIN` 退出；`sigdelset` 与 `signalfd` 更新 sigmask 同步。
+3. 原版默认编译零告警，因此**不能靠编译器警告发现行为差异**，必须靠差分测试 + 静态分析 + 逐行行为核对。
+
+## 4. 结论
+原版 dinit 在默认 `-Wall` 下零警告；两套静态分析共揪出 2 类本质行为约束（`AT_FDCWD` 所有权、signalfd 非阻塞），均为保守误报但揭示了转 C23 时必须守住的不变式。C23 移植版对这两处均已正确覆盖，无需补改。后续转 C23 时以本清单为行为基准逐模块核对。
+
+---
+
+## 5. C23 地道化后的静态分析复检（2026-12-29）
+
+对象：本仓库当前 C23 源码，gcc 16.1.1 / clang 23.1.7，Meson `-std=c23 -Wall -Wextra -Werror`，
+`-j2` 分开构建，**不跑 test 套件**。
+
+| 分析器 | 命令要点 | 结果 |
+|---|---|---|
+| gcc 严格 | `ninja -C build-c23-strict -j2` | 0 警告 / 0 错误 |
+| clang 严格 | `ninja -C build-clang -j2` | 0 警告 / 0 错误 |
+| **clang scan-build（已订正）** | 旧写法 `scan-build --use-cc=clang ... ninja -C build-analyze-clang ...` **对 ninja 注入失效**（见下方重要订正），此前历次“No bugs found”均为未执行分析的无效结论。正确方式：新建 `build-scan-clang`（`CC=/usr/lib/clang/ccc-analyzer`，使 `build.ninja` 固定调用 `ccc-analyzer`）后 `scan-build --use-cc=clang -plist-html ... ninja -C build-scan-clang -j2 ...` | **真跑后 53 条，全部为 `unix.Malloc` 泄漏误报**（Clang CSA 在 `return` 路径不执行 `cleanup` 回调 + 5 处别名/游标指针误报，逐条核验见下）；过程中揪出并修复了 3 处工具/RAII 泄漏与 1 处堆越界写 |
+| **gcc -fanalyzer** | `-Dc_args=-fanalyzer -Doptimization=0`，同上 5 个主程序目标（全量 clean 复检） | 12 条 → 补强后 2 条 → 5/11 条 → `dinitctl.c`/`dinit-check.c` 后 6/12 条 → 本轮 `daemon/dinit.c` 后 **8 条去重 / 14 条总数**：新增 `leak of 'name'` 与 fd leak `'pfd'` 两条，均确认为 cleanup 回调内联展开后的 GCC 状态跟踪误报（见下） |
+
+### gcc -fanalyzer 逐条吃明白
+
+1. `dinit-env.c:534` `(*buf)[(*len)++] = c` 疑似 NULL 解引用 —— analyzer 走了一条
+   `buf==NULL` 但 `needed < cap` 的矛盾状态（`buf_cap` 恒从 0 起，任何 `needed>=1`
+   必进 grow 分支）。已在 `append_char()` 增加 `if (c23_unlikely(*buf == nullptr))
+   return false;` 防御不变式，把契约违背变成干净的失败而非 NULL deref，诊断消除。
+2. `core/c23_ext.h:64` `leak of 'envVar'`（`control.c:2064 process_setenv`）、
+   `leak of 'dependents'`（`service.c dep_depth_updater_process_updates`）、
+   `leak of 'dinit_cwd'`（`dinitctl.c get_daemon_cwd` 的 `fill_some` 失败路径）——
+   GCC analyzer 不识别 `__attribute__((cleanup))` 回调的已知局限（最后一例已内联
+   `c23_free_cleanup`，仍在 `*pp = nullptr` 处误判泄漏）。【订正】此前写“clang scan-build
+   理解 cleanup，0 报告，交叉确认无泄漏”不成立：当时 `scan-build` 对 ninja 根本没执行分析；
+   真跑 clang CSA 后它同样会在 `return` 路径漏建模 `cleanup`（见下），交叉确认无泄漏应以
+   C 语言 `cleanup` 保证与 Valgrind 实测为准（本轮 Valgrind 实测相关返回路径均 0 泄漏）。
+3. `core/dinit-util.h:921` `leak of 'new_data'`（`tools/dinit-monitor.c:625
+   read_var_and_issue`）—— 232 步长路径后 analyzer 丢失堆状态；实际 `enval` 在
+   `dinit-monitor.c:1071` 释放，OOM/格式错误路径直接 `exit(1)`，属误报。
+4. `proc-service.c:1840/1983` 与补强后的 `proc-service.c:1846/1984`（fd leak）——
+   均为 `exec_child_proc()` 中 `dup2(bps->socket_fd, 3)`（及 `move_fd` 的 dup2）在
+   `goto failure_out` 路径上未显式 `close` 的保守报告；`failure_out` 紧接
+   `write(wpipefd,...); _exit(0);`，子进程退出时内核回收全部 fd，不是进程级泄漏。
+   顺手把 `move_fd()` 改为无论 dup2 成败都 `close(fd)` 并保存/恢复 errno，使 fd
+   生命周期更严谨；剩余 2 条为 `_exit` 路径的固有误报。
+
+### 本轮 C23 地道化要点
+
+- `core/c23_ext.h`：GCC∩Clang 扩展工具箱（`_cleanup_free_`/`_cleanup_fd_`、
+  `c23_add`/`c23_mul` 基于 `<stdckdint.h>`、`c23_array_grow`、`c23_ensure_array_capacity`、
+  `typeof` min/max/swap）。
+- `service/baseproc-sys.h`：新增 `_cleanup_bp_fd_`，经 `bp_sys.close` 关闭以兼容测试桩。
+- `src/env/dinit-env.c`、`core/event-loop.c`、`control/control.c`、`service/load-service.c`、
+  `service/proc-service.c`：OOM cleanup ladder 改 RAII，显式 free/goto 大幅下降。
+  其中 `load-service.c` 的 `goto` 从 53 → 0（实际代码）、显式 malloc/free 从 186 → 149，
+  并修复 `apply_command_setting` 中 `ha_string_clear` 未释放旧 command 缓冲的泄漏；
+  `load_service_for_check_res` 的 `daemon_settings_init` 失败路径也由 RAII 补上清理。
+- `src/service/service.c`（2855 → 2793 行）：新增 `c23_ensure_array_capacity()` 后，
+  三个同构的 `ensure_*_capacity` 各压成一行；`service_set_add_service` 与
+  `dep_depth_updater_add_potential_update` 的 `dinit_grow_capacity + realloc` 折叠为
+  `c23_array_grow`；`create_placeholder`、`dep_depth_updater_process_updates` 的
+  `dependents`、`prepare_for_unload` 的 `snapshot` 全部 `_cleanup_free_` RAII
+  （`create_placeholder` 失败分支区分"仅 service_record_destroy 后由 cleanup 释放 shell"
+  与"vtable destroy 自释放，先置 ph=nullptr 避免双重释放"）。显式 malloc/free 37 → 28，
+  `dinit_grow_capacity*` 5 → 0，goto 保持 0。机械版备份 `/tmp/service.mechanical.c`。
+- `core/dinit-iostream.c`（704 → 684 行）：`alloc_streambuf()` 统一吸收 `ENOMEM`/
+  `cpbuffer_init` errno 上报（在 `free()` 之前捕获 errno）并用 `_cleanup_free_` 托管
+  shell；`dio_ostream_open`/`dio_istream_open` 用 `_cleanup_fd_` 自动关闭失败的
+  `newfd`，彻底消除两组重复的 `malloc+cpbuffer_init+free+close`；`dio_ostream_write_cstr`
+  折叠为 `dio_ostream_write`；`open_flags`/`open_mode` 的 `io_error` 语义保持原样。
+  显式 malloc/free 8 → 4，`_cleanup_` 0 → 3，NULL 31 → 0。机械版备份 `/tmp/dinit-iostream.mechanical.c`。
+- `core/dinit-log.c`（508 → 506 行）：抽出 `log_stream_append_prefix`（syslog 优先级标记 +
+  `dinit: `）与 `log_stream_append_parts`，消除 `do_log_parts`/`log_msg_begin_multi`/
+  `do_log_cons_line` 三处重复；删掉 `log_stream_flush` 的一层转发包装；
+  `log_stream_append` 的容量判断改为 `n > LOG_BUFFER_SIZE - s->len` 避免理论溢出；
+  `NULL` 5 → 0。零分配、零 goto，全为等价简化。机械版备份 `/tmp/dinit-log.mechanical.c`。
+- `control/dinit-client.c`（359 → 356 行）：新增 `_cleanup_ha_string_` 与 `strv_owned_t` +
+  `_cleanup_strv_`（按显式 count 释放非 NULL 结尾的字符串数组）；`get_remote_env` 的 6 处
+  `ha_string_free` 全部由 RAII 接管；`read_exact_string` 用 `c23_add` 校验分配字节数并用
+  `_cleanup_free_`；`get_service_description_dirs` 的 `cwd`/`rel`/`paths` 全部 RAII 化，
+  `c23_mul` 校验 `calloc` 字节数，整个 `result` + `break` + 手动释放循环消失。显式
+  malloc/free 10 → 5，`_cleanup_` 0 → 7。机械版备份 `/tmp/dinit-client.mechanical.c`。
+- `core/dinit-util.c`（290 → 277 行）：`combine_paths_cstr` 与 `open_with_dir` 的
+  `dinit_checked_add` 全换 `c23_add`；`readlink_at_str` 的 `buf` 用 `_cleanup_free_` +
+  `c23_grow`（溢出与 OOM 分别报 `ENAMETOOLONG` / `ENOMEM`）；`open_with_dir` 的
+  `path_buf`（跨 `goto begin` 循环）与块内 `link_path` 均 `_cleanup_free_`，
+  9 处手动 `free(path_buf)` 与 3 处 `free(link_path)` 清零。显式 malloc/free 19 → 4，
+  `dinit_checked_add`/`dinit_grow_capacity` 5 → 0，`_cleanup_` 0 → 3；
+  唯一保留的 `goto begin` 是符号链接逐级重试的控制流。机械版备份 `/tmp/dinit-util.mechanical.c`。
+- `daemon/options-processing.c`（145 → 129 行）：`dinit_grow_capacity + realloc` 折叠为
+  `c23_array_grow`；抽出 `add_suffix_dir()` 合并两段同构的 `<home><suffix>` 拼接与
+  pathlist 加入（用 `c23_add` 校验长度、`_cleanup_free_` 托管失败路径的分配），
+  `goto done_user_home` 改为布尔 `xdg_is_user_config` 条件。显式 malloc/free 6 → 2，
+  goto 1 → 0，`_cleanup_` 0 → 1。机械版备份 `/tmp/options-processing.mechanical.c`。
+- `daemon/shutdown.c`（906 → 836 行）：删掉本地 90 行重复的 `cpbuffer_t` 与 `cpb_*`
+  实现，改用项目共用的 `<core/cpbuffer.h>`；`fill_buffer_to` 保留 `EINTR` 重试并映射
+  到 `cpbuffer_fill_to`；`main` 的接收缓冲用 `_cleanup_cpbuffer_` 托管 `cpbuffer_init`。
+  `cpb_*` 调用 21 → 0，`_cleanup_` 0 → 2。机械版备份 `/tmp/shutdown.mechanical.c`。
+- `tools/dinit-check.c`（1011 → 1002 行）：三处 `dinit_grow_capacity + realloc` 折叠为
+  `c23_array_grow`（`add_svc`/`svc_add_dep`/`add_service_to_check`）；`add_svc` 用
+  `_cleanup_check_svc_`（同时释放 `name` 与 shell）；`main` 的 `rbuffer`、`owned_socket_path`、
+  `dirs`、`current`/`next`/`chain`/`chain_index` 全部 RAII，`current`/`next` 交换改用
+  `c23_swap`；`load_service` 的 `msg` 与 `get_default_socket_path` 的 `len` 分别用
+  `_cleanup_free_` 和 `c23_add`。显式 malloc/free 23 → 10，`dinit_grow_capacity` 3 → 0，
+  `_cleanup_` 0 → 11，`NULL` 9 → 0。机械版备份 `/tmp/dinit-check.mechanical.c`。
+- `tools/dinitctl.c`（3556 → 3532 行）：新增 `_cleanup_ha_string_`；`main` 的
+  `owned_socket_path`、`sd_dir`/`desc_dir`、`sdf_path`/`desc_dir2`、`issue_load_service`
+  的 `buf`、`locate_service_desc_online` 的 `dir`、`connect_to_daemon` 的 `name`、
+  `get_daemon_cwd` 的 `dinit_cwd`、`get_service_description_dir` 的 `result`/`dinit_cwd`
+  全部 RAII；enable/disable 长函数里 `from_alloc` 与 `waits_for_d` 的 11 处手动释放
+  改为 RAII（去掉整条 cleanup ladder）；两处 `get_default_socket_path` 的长度加法用
+  `c23_add`。显式 malloc/free 28 → 7，`_cleanup_` 0 → 14，`NULL` 94 → 0。
+  机械版备份 `/tmp/dinitctl.mechanical.c`。
+
+### 5.1 重要订正：`scan-build` 对 `ninja` 的注入此前从未生效
+
+`daemon/dinit.c` 重构期间核查“为什么同一文件手动 clang 分析报泄漏、scan-build 却报 0”时发现根因：
+
+- `/usr/bin/scan-build` 的 `RunBuildCommand` 只在构建命令匹配 `make`/`gmake` 时追加
+  `CC=$CCAnalyzer`；遇到 `ninja` 只设置 `CCC_ANALYZER_*` 环境变量后原样执行 `ninja`。
+- meson 生成的 `build-analyze-clang/build.ninja` 写死 `command = clang $ARGS ...`，
+  ninja 不读 `CC` 环境变量，因此编译的是普通 clang 命令，**没有任何进程跑过静态分析器**，
+  报告目录为空即被删除并打印 `No bugs found`。日志中只有 `[n/m] Compiling` 与链接行，没有分析器输出。
+- 注：第 1 节原版 C++ 的 `scan-build make -j2` 走的是 make 分支，`CC` 注入有效，4 bug / 2 类误报的结论仍然有效；
+  但上文 C23 阶段所有 `build-analyze-clang` + `scan-build ... ninja` 的 `No bugs found` 均作废，以本节真跑结果为准。
+
+**正确可复现方法**（新增 `build-scan-clang` 构建目录，不改动原有构建目录）：
+
+```sh
+mkdir -p /tmp/scan-sanity
+CC=/usr/lib/clang/ccc-analyzer CCC_CC=clang CLANG=/usr/bin/clang-23 \
+CCC_ANALYZER_HTML=/tmp/scan-sanity CCC_ANALYZER_OUTPUT_FORMAT=plist \
+  meson setup build-scan-clang -Dc_std=c23 -Dwerror=true -Dwarning_level=2 -Db_lto=false
+# 确认 build.ninja 的 rule c_COMPILER 为 command = /usr/lib/clang/ccc-analyzer ...
+ninja -C build-scan-clang -t clean
+LC_ALL=C scan-build --use-cc=clang -plist-html -o /tmp/scan-out \
+  ninja -C build-scan-clang -j2 dinit dinitctl dinit-check dinit-monitor shutdown
+```
+
+### 5.2 真跑 `scan-build` 的 53 条报告：逐类逐条核验
+
+最终结果：**53 bugs，全部 `unix.Malloc`（Memory leak），无其他 checker 类别**。
+`scan-build` 去重后恰好 53 份 HTML 报告（原始各编译单元 plist 有 64 份，含跨目标重复）。
+
+**核心证据（最小复现）**：Clang 23 静态分析器对 `__attribute__((cleanup))` 的建模存在明确缺口——
+**正常落到块尾 `}` 会执行 cleanup，但在 `return` 语句路径上不执行 cleanup 回调**。用 15 行最小复现验证：
+
+```c
+static void free_cb(void *p) { free(*(void **)p); }
+void test_ret(int x) {
+    void *p __attribute__((cleanup(free_cb))) = malloc(16);
+    if (p == 0) return;
+    if (x) return;   // Clang --analyze 在此处报 Potential leak of 'p'
+    free(p);
+}
+```
+
+而 C 标准与 GCC/Clang 实际编译保证：局部变量的 `cleanup` 回调在该作用域的**每一条正常退出路径**
+（包括所有 `return`）都会执行。53 条报告按此与所有权归属逐条核对：
+
+- **48 条直接落在 `_cleanup_*` 变量（或已托管结构体的字段 `.str_data`/`.items`）上**：
+  所有 `return` 在真实编译代码中均由 cleanup 释放（例如 `_cleanup_ha_string_` 释放 `str_data`、
+  `c23_strv_cleanup` 逐个释放并释放 `items`、`options_cleanup` 释放 `opts.services_to_start.items`、
+  `_cleanup_dvec_` 调用 `dvec_free` 释放 `cmd_args.data`）。分析器因跳过 return 上的 cleanup 而误报。
+- **另外 5 条（去重后 5 个变量，共 5 条报告）落在 RAII 所有物的别名/游标上**：
+  1. `core/dinit-util.c:223 cur_dirname`：指向 `_cleanup_free_` 的 `path_buf`（或被改为字面量 `""`/`"/"` 的游标），覆盖 `cur_dirname` 指针不影响 `path_buf` 本身在返回时由 cleanup 释放。
+  2. `service/load-service.c:1675 cur`：遍历 `offs` 链表的游标；`offs` 是 `_cleanup_part_positions_`，其析构 `part_positions_clear` 逐个 `free` 所有节点。
+  3. `tools/dinit-check.c:700 socket_path`：局部借用指针，指向 `_cleanup_free_` 的 `owned_socket_path`。
+  4. `tools/dinitctl.c:779 control_socket_path`：同上，借用 `owned_socket_path`（`connect` 失败返回路径已由 Valgrind 实测 0 泄漏）。
+  5. `tools/dinitctl.c:2740 from`：参数借用指针，此处指向 `_cleanup_free_` 的 `from_alloc`（返回时由 `from_alloc` 的 cleanup 释放）。
+
+53 条完整清单（按文件分组，合计 53）：
+
+- `control/control.c`（9 条）：133 `op`（queue_packet_copy）；974 `stack`（would_create_cycle）；994 `visited`（would_create_cycle）；1156 `reply`（check_dependents）；1629 `pkt`（list_services5）；2032 `reply`（process_query_name）；2150 `reply`（process_getallenv）；2246 `reply`（process_catlog）；2328 `reply`（process_query_dsc_dir）
+- `control/dinit-client.c`（4 条）：216 `env_var.str_data`（get_remote_env）；233 `env_var.str_data`（get_remote_env）；268 `out`（read_exact_string）；336 `owned.items`（get_service_description_dirs）
+- `core/dinit-iostream.c`（1 条）：51 `b`（alloc_streambuf）
+- `core/dinit-util.c`（1 条）：223 `cur_dirname`（open_with_dir）
+- `core/event-loop.c`（1 条）：588 `loop`（dinit_event_loop_new）
+- `daemon/dinit.c`（3 条）：811 `opts.services_to_start.items`（dinit_main）；1320 `name`（open_control_socket）；1408 `name`（setup_external_log）
+- `daemon/options-processing.c`（1 条）：75 `service_dir_w`（add_suffix_dir）
+- `env/dinit-env.c`（8 条）：191 `name_z`（env_map_lookup）；433 `var_and_val`（environment_set_var_join）；447 `name`（environment_set_var）；454 `copy`（environment_set_var）；484 `copy`（environment_import_parent_var）；501 `copy`（environment_undefine_var）；625 `var`（apply_env_line）；713 `buf`（read_env_file_with_loggers）
+- `service/load-service.c`（11 条）：1675 `cur`（value_var_subst）；1675 `r_line.str_data`（value_var_subst）；1696 `r_line.str_data`（value_var_subst）；1696 `r_line.str_data`（value_var_subst）；1702 `r_line.str_data`（value_var_subst）；1820 `r_line.str_data`（value_var_subst）；1836 `r_line.str_data`（value_var_subst）；2337 `envname`（export_service_name_to）；2546 `dn`（process_service_line）；5104 `argval`（load_service_for_check_res）；5104 `argval`（load_service_for_check_res）
+- `service/proc-service.c`（1 条）：1156 `name`（base_process_service_open_socket）
+- `service/service.c`（1 条）：2782 `dependents`（dep_depth_updater_process_updates）
+- `tools/dinit-check.c`（6 条）：131 `svc`（add_svc）；700 `socket_path`（main）；898 `current`（main）；898 `current`（main）；998 `chain`（main）；998 `chain_index`（main）
+- `tools/dinitctl.c`（6 条）：703 `cmd_args.data`（dinitctl_main）；779 `control_socket_path`（dinitctl_main）；1515 `buf`（issue_load_service）；2740 `from`（enable_disable_service）；3332 `name`（connect_to_daemon）；3493 `result.str_data`（get_service_description_dir）
+
+### 5.3 真跑分析与 Valgrind 揪出的真缺陷（全部已修复并实测闭环）
+
+有效的静态分析与 Valgrind 动态验证交叉配合下，共揪出并修复了以下**真实问题**（机械版备份均未覆盖）：
+
+1. **前几轮 RAII 化引入的 `owned_socket_path` 提前置空泄漏（2 处，我们引入的回归）**
+   - `tools/dinitctl.c` 连接成功后的“释放路径缓冲”代码改成了 `owned_socket_path = nullptr`，
+     删掉了 `free`，导致 cleanup 被解除、缓冲泄漏；恢复为 `free(owned_socket_path); owned_socket_path = nullptr;`。
+   - `tools/dinit-check.c` 同样问题，同样恢复显式 `free` + 置空（失败返回路径仍由 RAII 兜底）。
+   - 同函数审计所有 `_cleanup_` 变量手动 `= nullptr` 处：`tools/dinit-check.c` 的 `dirs` 在字符串移交
+     path list 后原本也会冗余置空（原版外层数组本身就没释放）；改为不置空，由 cleanup 正常释放外层指针数组。
+     其余 `= nullptr` 全部核对为合法所有权移交。
+2. **存量内存泄漏（机械原版就有）**
+   - `tools/dinitctl.c` 的 `cmd_args`（`dinit_vector_t`）全函数从未调用 `dvec_free`：新增 `_cleanup_dvec_` 接管。
+   - `tools/dinitctl.c` 的 `service_dir_opts` 全文件从未调用 `service_dir_opt_free`，在 `connect` 失败等返回路径
+     泄漏 92 字节（64 直接 + 28 间接，Valgrind 抓出）：新增 `_cleanup_service_dir_opt_` 接管。
+   - `tools/dinit-check.c` 的局部 `service_dir_opts` 同样从未释放（Valgrind 抓到 64 字节直接泄漏）：
+     加 `_cleanup_service_dir_opt_` 接管（`service_dirs` 为全局静态列表，进程退出时其引用全局仍可达，
+     Valgrind 只将其中元素列为 still reachable，无双重释放）。
+3. **`env/dinit-env.c` `env_map_append` 堆缓冲区溢出写 8 字节（真实内存安全 bug）**
+   - `env_list` 是 NULL 结尾数组，追加一项写 `env_list[count]` 与 `env_list[count+1]`，需要 `capacity >= count + 2`。
+   - 机械原版用 `while (new_cap <= needed)` 循环倍增（`needed = count + 1`），保证严格大于；此前折叠为
+     `c23_ensure_cap(needed, ...)` 时变成了保证 `capacity >= needed`，配合外层 `if (needed >= capacity)`
+     在 `count = 15, capacity = 16` 等边界提前返回 cap=16，随后把 NULL 写到 `env_list[16]`，越界写 8 字节
+     （每块 16/32/64… 指针容量的倍增边界都会触发一次）。
+   - 修复：`needed = count + 2`（`c23_add` 防溢出）且 `if (needed > map->env_list_capacity)` 再增长。
+   - 同仓其余 `c23_ensure_cap`/`c23_ensure_array_capacity` 调用点全部核查：写最大下标均为 `< needed`（无尾 NULL 额外槽位），无同类问题。
+4. **Valgrind 动态实测（非 test 套件，只跑真实二进制的普通退出路径）**
+   - 修复前 `dinit-check nonexistent-service-xyz`：Valgrind 报 `Invalid write of size 8`（128 字节块尾后写）
+     与 64 字节 `definitely lost`。
+   - 修复后对环境变量个数 `n ∈ {14, 15, 16, 17, 31, 32, 63, 64, 65}` 做边界扫描，9 组全部：
+     **0 Invalid write、`definitely lost: 0 bytes in 0 blocks`、`ERROR SUMMARY: 0 errors`**，退出码正常为 1（服务不存在）。
+   - `dinitctl` 在 `DINIT_SOCKET_PATH=/tmp/nonexistent-dinit-sock` 下执行 `start nonexistent-service` 走 connect 失败路径：
+     **`in use at exit: 0 bytes`，`All heap blocks were freed`**。
+   - `dinit --user -p ... -l ... -e /nonexistent/envfile`（event loop、`opts`、service set 全部创建后的深层失败返回）：
+     **`in use at exit: 0 bytes`，0 错误**；`dinit` 控制 socket 创建失败路径同样 0 字节残留；`--help`/`--version`/非法参数退出均干净。
+     （注：失败返回时 socket 文件本身未 unlink 是原版既有语义，本次未改，测试产生的临时文件已清理。）
+
+### 5.4 `daemon/dinit.c` 地道化与 6 个 `goto` 逐条吃明白
+
+机械版备份：`/tmp/dinit.mechanical.c`。行数 **1759 → 1741**，`goto` 语句 **6 → 0**，`_cleanup_` **0 → 14**，
+`dinit_grow_capacity` **2 → 0**，`malloc(` **4 → 3**，`realloc(` **2 → 1**，`free(` **48 → 8**。
+
+6 个 `goto` 分三组，性质与去向：
+
+1. **`goto run_event_loop` 3 处（L927 / L998 / L1008）—— 主循环的“重启/恢复状态机回边”，属于控制流而非清理**：
+   - 第 1 处：`shutdown_type == SDT_REMAIN`（`service-constants.h` 定义为 “Continue running with no services”，即保留现状继续运行事件循环），跳回标签继续跑 `while (active != 0) run`。
+   - 第 2 处：开机失败且 `auto_recovery` 拉起 recovery 后，经 `confirm_restart_boot` 确认当前有活跃服务（`count_active_services() != 0`），跳回标签等待这批服务退出。
+   - 第 3 处：用户在提示界面选 `(s) restart`（或交互后类型仍为 `SDT_NONE`）成功加载并启动 `boot` 服务，跳回标签继续跑下一轮。
+   - 处理：外层包 `for (;;)` 状态机循环，3 处全部改为 `continue`（循环末尾 `break` 是非系统管理器的正常出口；
+     系统管理器走 `execl(shutdown)` 或无限事件循环不返回）。与标签回边控制流 1:1 等价，且消除了标签穿透。
+2. **`goto do_prompt` 2 处（L1130 / L1141）—— 交互确认重试**：
+   - 选 `(e) recovery` 但加载 recovery 失败（打印 `Unable to start recovery service.`），或输入非 `r/e/s/p` 字符时跳回重新提示。
+   - **关键细节（对照上游 `dinit.cc` 核实）**：上游这两处 `goto do_prompt` **刻意跳过 `tcflush(STDIN_FILENO, TCIFLUSH)`**，
+     让终端缓冲里剩余的字符留给下一次提示；只有接受输入（或无需输入直接结束）时才 `tcflush` 并恢复 `termios` 与 `O_NONBLOCK` 标志。
+   - 处理：改为 `for (;;) { ... bool retry_prompt ... if (!retry_prompt) tcflush(...); if (!retry_prompt) break; }`，
+     用 `retry_prompt` 显式保留“重试不 flush、退出才 flush”的行为，代码注释说明原因。
+3. **`goto first_line_only` 1 处（L1541，`find_cgroup_path`）—— 嵌套循环提前 break，纯机械转换痕迹**：
+   - 标签紧挨在外层 `while` 结束后、立即 `close(pfd)`，所以该 `goto` 唯一作用只是跳出内层字符扫描 `for` 再跳出外层读取 `while`。
+   - 处理：内层置局部 `first_line_only = true; break;`，外层用 `if (first_line_only || line_end_pos != (size_t)-1) break;`
+     正常退出（此时 `line_end_pos` 已保证有值，解析逻辑完全不变）。
+
+同步 RAII / C23 化：
+- 新增 `_cleanup_options_`（栈结构体 `struct options *`，析构同时 `service_dir_opt_free` + `str_list_free`）、
+  `_cleanup_event_loop_`（销毁 `loop` 并在等于全局指针时同步 `dinit_event_loop = nullptr`）、
+  `_cleanup_dirload_set_`（`dirload_service_set_destroy` + `free` 并同步全局 `services = nullptr`）。
+  `dinit_main` 中 6 组重复的手动失败清理阶梯（约 45 行重复释放代码）全部删除，所有失败 `return` 自动清理；
+  cleanup 顺序保证 `services` 先于事件循环析构（声明顺序决定）。
+- `str_list_push` 的 `dinit_grow_capacity + realloc` 改 `c23_array_grow`。
+- 抽 `make_unix_addr(path, &sockaddr_size)`（`c23_add` 校验长度 + 一次 `malloc`）合并 `open_control_socket` 与
+  `setup_external_log` 两段重复 `sockaddr_un` 构造；两者 `name` 全部 `_cleanup_free_`，消掉 6 处 `free(name)`。
+- `find_cgroup_path`：`pfd` 改纯 `_cleanup_fd_`（去掉全部 6 处手动 `close(pfd)`），`cgroup_line` 与 `new_state_path`
+  用 `_cleanup_free_`，realloc 增长用 `c23_grow` 并保留溢出/ OOM 的不同日志分支，消掉 9 处 `free(cgroup_line)`。
+- `shutdown_watch_cb` 与 `emergency_kill_all` 的 `recs` 列表快照改 `_cleanup_free_`；加载失败的 `exc` 用 `_cleanup_free_`。
+- 注意：栈结构体 cleanup 形参是 `struct options *`（收到 `&opts`），指针变量 cleanup 形参才是 `T **`；fd 0/1/2 等
+  不能关的路径（`onefd`/`twofd`/`sockfd` 所有权移交路径）未盲套 `_cleanup_fd_`。
+
+GCC `-fanalyzer` 新增 2 条（去重 6 → 8、总数 12 → 14）逐条确认：
+
+1. `core/c23_ext.h:64 leak of 'name'`（唯一实例：`setup_external_log` 中 `make_unix_addr` 返回后 `sockfd == -1` 分支）：
+   事件 25 明确为 `inlined call to c23_free_cleanup`，随后却在 `c23_free_cleanup` 内部最后一行 `*pp = nullptr`
+   （c23_ext.h:64）报 `'name' leaks here`——典型的 GCC 内联 cleanup 后把“已 free 并将指针清零”的赋值当成丢失指针的误报。
+   `open_control_socket` 中同一写法的 `name` 未被报。C 语义保证 `return false` 必执行 `c23_free_cleanup` 的 `free(*pp)`。
+2. `src/daemon/dinit.c:1490:9 leak of file descriptor 'pfd'`（`find_cgroup_path`）：
+   路径事件 10 显示进入内联 `c23_fd_cleanup`，事件 11 在 `if (*fd >= 0)` 走了 **false 分支**——而这条路径上 `pfd` 已判过
+   `!= -1` 且尚未被修改，本不可能 `< 0`；分析器跨循环合并状态错乱后又跳到另一处 `return`（L1490）报 fd 泄漏。
+   测试去掉手动 close 改纯 `_cleanup_fd_` 后仍存在，确认为 `_cleanup_fd_` 内联状态跟踪误报（`c23_fd_cleanup` 内 close 真实打开 fd）。

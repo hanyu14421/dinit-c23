@@ -32,6 +32,7 @@
 
 #include "service/load-service.h"
 
+#include "core/c23_ext.h"
 #include "core/dinit-log.h"
 #include "core/dinit-util.h"
 #include "service/baseproc-sys.h"
@@ -383,6 +384,21 @@ static void part_positions_clear(setting_part_position_t **list)
     }
 }
 
+/* RAII destructors for the loader's two compound local types. Together with
+ * _cleanup_free_ from <core/c23_ext.h>, these let every OOM / early-return path
+ * simply `return` instead of threading a `goto cleanup` ladder through the
+ * parser. */
+c23_always_inline void c23_ha_string_cleanup(void *p)
+{
+    ha_string_free((ha_string_t *)p);
+}
+c23_always_inline void c23_part_positions_cleanup(void *p)
+{
+    part_positions_clear((setting_part_position_t **)p);
+}
+#define _cleanup_ha_string_     c23_cleanup(c23_ha_string_cleanup)      __attribute__((unused))
+#define _cleanup_part_positions_ c23_cleanup(c23_part_positions_cleanup) __attribute__((unused))
+
 /* --------------------------------------------------------------------------
  * read_config_name
  * -------------------------------------------------------------------------- */
@@ -478,6 +494,14 @@ static bool part_positions_append_shifted(setting_part_position_t **head,
  *
  * `delimiter` is only used to separate values on plus-assignment ("next = ..." appends).
  */
+/* Report an allocation failure and produce the false return value in one
+ * expression, so each OOM site is a plain `return` rather than a `goto oom`. */
+static bool read_setting_value_oom(file_pos_ref_t input_pos)
+{
+    report_parse_error(input_pos, nullptr, "out of memory");
+    return false;
+}
+
 bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_pos_ref_t input_pos,
         char **i, const char *end, setting_part_position_t **part_positions, char delimiter)
 {
@@ -512,7 +536,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
             }
             (*i)++;
             while (*i != end && **i != '\'') {
-                if (!ha_string_append_char(setting_val, **i)) goto oom;
+                if (!ha_string_append_char(setting_val, **i)) return read_setting_value_oom(input_pos);
                 (*i)++;
             }
             if (*i == end) {
@@ -535,7 +559,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
                     if (*i == end) break;
                     c = **i;
                 }
-                if (!ha_string_append_char(setting_val, c)) goto oom;
+                if (!ha_string_append_char(setting_val, c)) return read_setting_value_oom(input_pos);
                 (*i)++;
             }
             if (*i == end) {
@@ -551,19 +575,19 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
             }
             (*i)++;
             if (*i == end) break;
-            if (!ha_string_append_char(setting_val, **i)) goto oom;
+            if (!ha_string_append_char(setting_val, **i)) return read_setting_value_oom(input_pos);
         }
         else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
             if (!new_part && part_positions != nullptr) {
                 if (!part_positions_append(part_positions, part_start,
                             (unsigned)ha_string_length(setting_val))) {
-                    goto oom;
+                    return read_setting_value_oom(input_pos);
                 }
                 new_part = true;
             }
             *i = skip_comment(*i, end, &line_num);
             if (*i == end) break;
-            if (!ha_string_append_char(setting_val, ' ')) goto oom;
+            if (!ha_string_append_char(setting_val, ' ')) return read_setting_value_oom(input_pos);
             continue;
         }
         else if (c == '#') {
@@ -578,7 +602,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
                 part_start = (unsigned)ha_string_length(setting_val);
                 new_part = false;
             }
-            if (!ha_string_append_char(setting_val, c)) goto oom;
+            if (!ha_string_append_char(setting_val, c)) return read_setting_value_oom(input_pos);
         }
         (*i)++;
     }
@@ -586,16 +610,12 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
     if (!new_part && part_positions != nullptr) {
         if (!part_positions_append(part_positions, part_start,
                     (unsigned)ha_string_length(setting_val))) {
-            goto oom;
+            return read_setting_value_oom(input_pos);
         }
     }
 
     input_pos.line_num = line_num;
     return true;
-
-oom:
-    report_parse_error(input_pos, nullptr, "out of memory");
-    return false;
 }
 
 ha_string_t read_setting_value_direct(file_pos_ref_t input_pos, char **i, const char *end,
@@ -1615,6 +1635,13 @@ void load_set_value_pos(file_pos_ref_t pos)
     current_value_pos = pos;
 }
 
+/* Report substitution OOM as a void-returning expression. With the destructors
+ * above, failure paths need no `goto subst_cleanup` ladder. */
+static void value_var_subst_oom(const char *setting_name)
+{
+    report_parse_error(current_value_pos, nullptr, "%s: out of memory", setting_name);
+}
+
 void value_var_subst(const char *setting_name, ha_string_t *line,
         setting_part_position_t **offsets, resolve_var_fn var_resolve, void *var_resolve_ctx,
         const char *argval)
@@ -1631,13 +1658,13 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
 
     /* Skipping the substitution would leave "$FOO" literally in the command line, which the
      * service would then run as an argument. Report it instead: the description fails to parse. */
-    setting_part_position_t *offs = offsets_clone(*offsets);
+    _cleanup_part_positions_ setting_part_position_t *offs = offsets_clone(*offsets);
     if (offs == nullptr) {
         report_parse_error(current_value_pos, nullptr, "%s: out of memory", setting_name);
         return;
     }
 
-    ha_string_t r_line;
+    _cleanup_ha_string_ ha_string_t r_line;
     ha_string_init(&r_line);
     size_t src_pos = 0;
 
@@ -1645,7 +1672,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
     while (cur != nullptr) {
         if (cur->start > src_pos) {
             if (!ha_string_append_parts(&r_line, orig + src_pos, cur->start - src_pos)) {
-                goto subst_oom;
+                return value_var_subst_oom(setting_name);
             }
             src_pos = cur->start;
         }
@@ -1659,14 +1686,14 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
             size_t dindx = find_dollar(orig, src_pos, tok_orig_end);
             if (dindx == (size_t)-1) {
                 if (!ha_string_append_parts(&r_line, orig + src_pos, tok_orig_end - src_pos)) {
-                    goto subst_oom;
+                    return value_var_subst_oom(setting_name);
                 }
                 src_pos = tok_orig_end;
                 break;
             }
 
             if (!ha_string_append_parts(&r_line, orig + src_pos, dindx - src_pos)) {
-                goto subst_oom;
+                return value_var_subst_oom(setting_name);
             }
 
             size_t vpos = dindx + 1;
@@ -1674,7 +1701,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 if (!ha_string_append_char(&r_line, '$')) {
                     report_parse_error(current_value_pos, nullptr, "%s: out of memory",
                             setting_name);
-                    goto subst_cleanup;
+                    return;
                 }
                 src_pos = vpos + 1;
                 continue;
@@ -1696,18 +1723,16 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
             char *name_i = (char *)(uintptr_t)orig + vpos;
             const char *name_end = orig + tok_orig_end;
             bool is_arg = false;
-            char *name = read_config_name(&name_i, name_end, true, &is_arg);
+            _cleanup_free_ char *name = read_config_name(&name_i, name_end, true, &is_arg);
             if (name == nullptr || name[0] == '\0') {
-                free(name);
                 report_parse_error(current_value_pos, nullptr,
                         "%s: invalid/missing variable name after '$'", setting_name);
-                goto subst_cleanup;
+                return;
             }
             if (is_arg && strcmp(name, "1") != 0) {
-                free(name);
                 report_parse_error(current_value_pos, nullptr,
                         "%s: only one service argument may be present", setting_name);
-                goto subst_cleanup;
+                return;
             }
 
             char altmode = '\0';
@@ -1726,10 +1751,9 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                     altend = name_i;
                 }
                 if (name_i == name_end || *name_i != '}') {
-                    free(name);
                     report_parse_error(current_value_pos, nullptr,
                             "%s: unmatched '{' in variable substitution", setting_name);
-                    goto subst_cleanup;
+                    return;
                 }
                 name_i++;
             }
@@ -1753,10 +1777,9 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 }
             }
             else if (is_arg && argval == nullptr) {
-                free(name);
                 report_parse_error(current_value_pos, nullptr,
                         "%s: missing value in argument substitution", setting_name);
-                goto subst_cleanup;
+                return;
             }
 
             if (!wsplit) {
@@ -1764,8 +1787,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 do_collapse = false;
                 if (resolved_vw.len > 0) {
                     if (!ha_string_append_parts(&r_line, resolved_vw.s, resolved_vw.len)) {
-                        free(name);
-                        goto subst_oom;
+                        return value_var_subst_oom(setting_name);
                     }
                 }
             }
@@ -1778,8 +1800,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 while (wsp != r_vw_end) {
                     if (wsp != r_vw_beg) {
                         if (!ha_string_append_parts(&r_line, r_vw_beg, (size_t)(wsp - r_vw_beg))) {
-                            free(name);
-                            goto subst_oom;
+                            return value_var_subst_oom(setting_name);
                         }
                     }
 
@@ -1796,17 +1817,15 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                     cur->start = (unsigned)new_start;
                     cur->end = (unsigned)line_len_after;
                     if (!ha_string_append_char(&r_line, ' ')) {
-                        free(name);
                         report_parse_error(current_value_pos, nullptr, "%s: out of memory",
                                 setting_name);
-                        goto subst_cleanup;
+                        return;
                     }
                     line_len_after++;
                     if (line_len_after > INT_MAX) {
-                        free(name);
                         report_parse_error(current_value_pos, nullptr,
                                 "%s: value too long (after substitution)", setting_name);
-                        goto subst_cleanup;
+                        return;
                     }
 
                     setting_part_position_t *new_node = part_position_new(
@@ -1814,8 +1833,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                     if (new_node == nullptr) {
                         /* Without the new part position the offsets no longer describe the
                          * string; fail the load rather than write through a null pointer. */
-                        free(name);
-                        goto subst_oom;
+                        return value_var_subst_oom(setting_name);
                     }
                     new_node->next = cur->next;
                     cur->next = new_node;
@@ -1828,15 +1846,13 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
 
                 if (r_vw_beg != r_vw_end) {
                     if (!ha_string_append_parts(&r_line, r_vw_beg, (size_t)(r_vw_end - r_vw_beg))) {
-                        free(name);
-                        goto subst_oom;
+                        return value_var_subst_oom(setting_name);
                     }
                 }
                 do_collapse = !inhibit_collapse;
             }
 
             src_pos = xpos;
-            free(name);
         }
 
         cur->start = (unsigned)new_start;
@@ -1863,23 +1879,17 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
 
     if (src_pos < orig_len) {
         if (!ha_string_append_parts(&r_line, orig + src_pos, orig_len - src_pos)) {
-            goto subst_oom;
+            return value_var_subst_oom(setting_name);
         }
     }
 
-    free(line->str_data);
-    line->str_data = r_line.str_data;
-    line->str_len = r_line.str_len;
+    size_t r_line_len = r_line.str_len;
+    line->str_data = ha_string_release(&r_line);
+    line->str_len = r_line_len;
 
     part_positions_clear(offsets);
     *offsets = offs;
-    return;
-
-subst_oom:
-    report_parse_error(current_value_pos, nullptr, "%s: out of memory", setting_name);
-subst_cleanup:
-    ha_string_free(&r_line);
-    part_positions_clear(&offs);
+    offs = nullptr;   /* ownership transferred to *offsets */
 }
 
 
@@ -2111,6 +2121,12 @@ static void daemon_settings_free(daemon_settings_t *s)
     env_map_free(&s->settings_envmap);
 }
 
+c23_always_inline void c23_daemon_settings_cleanup(void *p)
+{
+    daemon_settings_free((daemon_settings_t *)p);
+}
+#define _cleanup_daemon_settings_ c23_cleanup(c23_daemon_settings_cleanup) __attribute__((unused))
+
 static bool add_prelim_dep(dinit_vector_t *vec, char *name, dependency_type_t type)
 {
     prelim_dep_t dep;
@@ -2307,6 +2323,61 @@ static void handle_onstart_flags(daemon_settings_t *s, const char *val, setting_
     s->onstart_flags = flags;
 }
 
+/* Publish "DINIT_SERVICE=<name>" into env. environment_set_var() copies the
+ * string, so the constructed buffer is RAII-owned here. */
+static bool export_service_name_to(environment_t *env, const char *service_name)
+{
+    size_t nlen = strlen(service_name);
+    size_t envname_sz;
+    if (c23_add(&envname_sz, sizeof("DINIT_SERVICE="), nlen)) return false;
+    _cleanup_free_ char *envname = (char *)malloc(envname_sz);
+    if (envname == nullptr) return false;
+    memcpy(envname, "DINIT_SERVICE=", sizeof("DINIT_SERVICE=") - 1);
+    memcpy(envname + sizeof("DINIT_SERVICE=") - 1, service_name, nlen + 1);
+    return environment_set_var(env, envname, false);
+}
+
+/* Replace *dst with a fresh copy of str. On OOM the old value stays intact
+ * (no half-written state in a description we are about to abandon) and the
+ * parse error is reported with the original message. */
+static bool replace_strdup(char **dst, const char *str, file_pos_ref_t position,
+        const char *service_name)
+{
+    char *copy = strdup(str);
+    if (copy == nullptr) {
+        report_oom_in_description(position, service_name);
+        return false;
+    }
+    free(*dst);
+    *dst = copy;
+    return true;
+}
+
+/* Apply a command setting. `+=` extends an existing command while keeping the
+ * earlier part positions aligned; `=` replaces both the value and the parts.
+ * Note ha_string_free() (not ha_string_clear()) before stealing val's buffer:
+ * clear only NUL-terminates and would leak the previous command buffer. */
+static bool apply_command_setting(ha_string_t *dst, setting_part_position_t **dst_parts,
+        ha_string_t *val, setting_part_position_t **parts, setting_op_t op)
+{
+    if (op == SO_PLUSASSIGN && ha_string_length(dst) != 0) {
+        unsigned offset = (unsigned)ha_string_length(dst) + 1;
+        if (!ha_string_append_char(dst, ' ')
+                || !ha_string_append_cstr(dst, ha_string_cstr(val))) {
+            return false;
+        }
+        return part_positions_append_shifted(dst_parts, *parts, offset);
+    }
+    ha_string_free(dst);
+    part_positions_clear(dst_parts);
+    *dst = *val;
+    val->str_data = nullptr;
+    val->str_len = 0;
+    *dst_parts = *parts;
+    *parts = nullptr;
+    return true;
+}
+
 static void process_service_line(void *ctx, const char *line, file_pos_ref_t position,
         const char *setting, setting_op_t op, char *i, const char *end)
 {
@@ -2314,16 +2385,13 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
     daemon_settings_t *s = (daemon_settings_t *)ctx;
     const char *service_name = s->name;
 
-    ha_string_t val;
+    _cleanup_ha_string_ ha_string_t val;
     ha_string_init(&val);
-    setting_part_position_t *parts = nullptr;
+    _cleanup_part_positions_ setting_part_position_t *parts = nullptr;
     if (!read_setting_value(&val, op, position, &i, end, &parts, ' ')) {
         /* The value was malformed (reported already); upstream abandons the line, so the
          * setting must not take effect: a dependency must not be registered from a value
          * that failed to parse. */
-        ha_string_free(&val);
-        part_positions_clear(&parts);
-        return;
     }
 
     /* Which setting this line is, and what may be done with it, both come from
@@ -2338,17 +2406,11 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
      * everywhere else before the value is even looked at. */
     if (op == SO_PLUSASSIGN && details != nullptr && !details->supp_plus_assign) {
         report_parse_error(position, service_name, "cannot use '+=' with setting '%s'", setting);
-        ha_string_free(&val);
-        part_positions_clear(&parts);
-        return;
     }
 
     if (s->env_only_pass && sid != SETTING_LOAD_OPTIONS && sid != SETTING_ENV_FILE) {
         /* Pre-pass: only the settings which define the substitution environment matter
          * here; the value has been consumed so that parsing continues in step. */
-        ha_string_free(&val);
-        part_positions_clear(&parts);
-        return;
     }
 
     /* Resolve $VAR / ${VAR...} / $/word-split / $$ references. Upstream does this
@@ -2367,17 +2429,11 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
          * substitution failed is stored. Continuing anyway was storing the literal "$"
          * and then reporting a second, unrelated error about it. Other errors in the file
          * are still collected; it is the line that is abandoned, not the parse. */
-        ha_string_free(&val);
-        part_positions_clear(&parts);
-        return;
     }
 
     /* Names get validated before anything is stored, from the table's name_kind
      * rather than from per-case checks. This is the one place the rule lives. */
     if (!validate_name_setting(details, ha_string_cstr(&val), service_name, position)) {
-        ha_string_free(&val);
-        part_positions_clear(&parts);
-        return;
     }
 
     switch (sid) {
@@ -2385,72 +2441,24 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         handle_service_type(s, ha_string_cstr(&val), position);
     } break;
     case SETTING_COMMAND: {
-        if (op == SO_PLUSASSIGN && ha_string_length(&s->command) != 0) {
-            /* Upstream's read_setting_value() appends the delimiter and then the new
-             * value, keeping the earlier part positions, so several `command += ...`
-             * lines extend one command line. */
-            unsigned offset = (unsigned)ha_string_length(&s->command) + 1;
-            if (!ha_string_append_char(&s->command, ' ')
-                    || !ha_string_append_cstr(&s->command, ha_string_cstr(&val))) {
-                report_oom_in_description(position, service_name);
-                goto cleanup;
-            }
-            if (!part_positions_append_shifted(&s->command_offsets, parts, offset)) {
-                report_oom_in_description(position, service_name);
-                goto cleanup;
-            }
-            part_positions_clear(&parts);
-            break;
+        if (!apply_command_setting(&s->command, &s->command_offsets, &val, &parts, op)) {
+            report_oom_in_description(position, service_name);
+            return;
         }
-        ha_string_clear(&s->command);
-        part_positions_clear(&s->command_offsets);
-        s->command = val;
-        val.str_data = nullptr;
-        val.str_len = 0;
-        s->command_offsets = parts;
-        parts = nullptr;
     } break;
     case SETTING_STOP_COMMAND: {
-        if (op == SO_PLUSASSIGN && ha_string_length(&s->stop_command) != 0) {
-            /* Upstream's read_setting_value() appends the delimiter and then the new
-             * value, keeping the earlier part positions, so several `stop command += ...`
-             * lines extend one command line. */
-            unsigned offset = (unsigned)ha_string_length(&s->stop_command) + 1;
-            if (!ha_string_append_char(&s->stop_command, ' ')
-                    || !ha_string_append_cstr(&s->stop_command, ha_string_cstr(&val))) {
-                report_oom_in_description(position, service_name);
-                goto cleanup;
-            }
-            if (!part_positions_append_shifted(&s->stop_command_offsets, parts, offset)) {
-                report_oom_in_description(position, service_name);
-                goto cleanup;
-            }
-            part_positions_clear(&parts);
-            break;
+        if (!apply_command_setting(&s->stop_command, &s->stop_command_offsets, &val, &parts, op)) {
+            report_oom_in_description(position, service_name);
+            return;
         }
-        ha_string_clear(&s->stop_command);
-        part_positions_clear(&s->stop_command_offsets);
-        s->stop_command = val;
-        val.str_data = nullptr;
-        val.str_len = 0;
-        s->stop_command_offsets = parts;
-        parts = nullptr;
     } break;
     case SETTING_WORKING_DIR: {
-        free(s->working_dir);
-        s->working_dir = strdup(ha_string_cstr(&val));
-        if (s->working_dir == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->working_dir, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
     case SETTING_PID_FILE: {
-        free(s->pid_file);
-        s->pid_file = strdup(ha_string_cstr(&val));
-        if (s->pid_file == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->pid_file, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
     case SETTING_LOAD_OPTIONS: {
         for (setting_part_position_t *p = parts; p != nullptr; p = p->next) {
@@ -2462,19 +2470,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             else if (len == 19 && strncmp(opt, "export-service-name", 19) == 0) {
                 s->export_service_name = true;
                 /* Make the name visible to '$DINIT_SERVICE' substitution in this file. */
-                size_t nlen = strlen(service_name);
-                size_t envname_sz;
-                char *envname = nullptr;
-                if (dinit_checked_add(sizeof("DINIT_SERVICE="), nlen, &envname_sz)) {
-                    envname = (char *)malloc(envname_sz);
-                }
-                bool name_ok = false;
-                if (envname != nullptr) {
-                    memcpy(envname, "DINIT_SERVICE=", sizeof("DINIT_SERVICE=") - 1);
-                    memcpy(envname + sizeof("DINIT_SERVICE=") - 1, service_name, nlen + 1);
-                    name_ok = environment_set_var(&s->settings_env, envname, false);
-                    free(envname);
-                }
+                bool name_ok = export_service_name_to(&s->settings_env, service_name);
                 if (!name_ok) {
                     report_parse_error(position, service_name,
                             "out of memory exporting the service name");
@@ -2489,7 +2485,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 memcpy(optbuf, opt, n);
                 optbuf[n] = '\0';
                 report_parse_error(position, service_name, "unknown load option: %s", optbuf);
-                goto cleanup;
+                return;
             }
         }
     } break;
@@ -2502,12 +2498,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             s->env_file = nullptr;
             break;
         }
-        free(s->env_file);
-        s->env_file = strdup(ha_string_cstr(&val));
-        if (s->env_file == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->env_file, ha_string_cstr(&val), position, service_name))
+            return;
         /* Variables from the env file take part in substitution of settings that
          * follow it, layered over the daemon environment. */
         if (read_env_file(ha_string_cstr(&val), s->env_file_dir_fd, true, &s->settings_env,
@@ -2517,7 +2509,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);
                 if (env_map_failed(&s->settings_envmap)) {
                     report_service_error(service_name, "out of memory building the environment");
-                    goto cleanup;
+                    return;
                 }
             }
         }
@@ -2530,12 +2522,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         }
     } break;
     case SETTING_SOCKET_LISTEN: {
-        free(s->socket_path);
-        s->socket_path = strdup(ha_string_cstr(&val));
-        if (s->socket_path == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->socket_path, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
     case SETTING_SOCKET_PERMISSIONS: {
         s->socket_perms = parse_perms(position, ha_string_cstr(&val), service_name,
@@ -2553,110 +2541,88 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         /* One dependency per setting. Upstream does not split the value on
          * whitespace: a list written on one line is a single (invalid) name.
          * The name has already been validated against the table's SV_DEP_NAME. */
-        char *dn = strdup(ha_string_cstr(&val));
+        _cleanup_free_ char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_REGULAR)) {
-            free(dn);
             report_oom_in_description(position, service_name);
-            goto cleanup;
+            return;
         }
     } break;
     case SETTING_DEPENDS_MS: {
         /* One dependency per setting. Upstream does not split the value on
          * whitespace: a list written on one line is a single (invalid) name.
          * The name has already been validated against the table's SV_DEP_NAME. */
-        char *dn = strdup(ha_string_cstr(&val));
+        _cleanup_free_ char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_MILESTONE)) {
-            free(dn);
             report_oom_in_description(position, service_name);
-            goto cleanup;
+            return;
         }
     } break;
     case SETTING_WAITS_FOR: {
         /* One dependency per setting. Upstream does not split the value on
          * whitespace: a list written on one line is a single (invalid) name.
          * The name has already been validated against the table's SV_DEP_NAME. */
-        char *dn = strdup(ha_string_cstr(&val));
+        _cleanup_free_ char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_WAITS_FOR)) {
-            free(dn);
             report_oom_in_description(position, service_name);
-            goto cleanup;
+            return;
         }
     } break;
     case SETTING_WAITS_FOR_D: {
-        free(s->waits_for_d);
-        s->waits_for_d = strdup(ha_string_cstr(&val));
-        if (s->waits_for_d == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->waits_for_d, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
     case SETTING_DEPENDS_ON_D: {
-        free(s->depends_on_d);
-        s->depends_on_d = strdup(ha_string_cstr(&val));
-        if (s->depends_on_d == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->depends_on_d, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
     case SETTING_DEPENDS_MS_D: {
-        free(s->depends_ms_d);
-        s->depends_ms_d = strdup(ha_string_cstr(&val));
-        if (s->depends_ms_d == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->depends_ms_d, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
     case SETTING_BEFORE: {
         /* Same rule as the dependency settings: the whole value is one name. */
-        char *dn = strdup(ha_string_cstr(&val));
+        _cleanup_free_ char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr) {
             report_oom_in_description(position, service_name);
-            goto cleanup;
+            return;
         }
         char **slot = (char **)dvec_push_back(&s->before_svcs);
         if (slot == nullptr) {
             /* Reserve the slot after the copy: growing first would leave a NULL entry
              * behind in a vector the load is about to abandon anyway, but the order
              * keeps the failure path free of half-written state. */
-            free(dn);
             report_oom_in_description(position, service_name);
-            goto cleanup;
+            return;
         }
         *slot = dn;
     } break;
     case SETTING_AFTER: {
         /* Same rule as the dependency settings: the whole value is one name. */
-        char *dn = strdup(ha_string_cstr(&val));
+        _cleanup_free_ char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr) {
             report_oom_in_description(position, service_name);
-            goto cleanup;
+            return;
         }
         char **slot = (char **)dvec_push_back(&s->after_svcs);
         if (slot == nullptr) {
             /* Reserve the slot after the copy: growing first would leave a NULL entry
              * behind in a vector the load is about to abandon anyway, but the order
              * keeps the failure path free of half-written state. */
-            free(dn);
             report_oom_in_description(position, service_name);
-            goto cleanup;
+            return;
         }
         *slot = dn;
     } break;
     case SETTING_PREPARED_BY: {
-        char *dn = strdup(ha_string_cstr(&val));
+        _cleanup_free_ char *dn = strdup(ha_string_cstr(&val));
         if (dn == nullptr || !daemon_settings_add_dep(s, dn, DT_PREPARED_BY)) {
-            free(dn);
             report_oom_in_description(position, service_name);
-            goto cleanup;
+            return;
         }
     } break;
     case SETTING_CHAIN_TO: {
-        free(s->chain_to_name);
-        s->chain_to_name = strdup(ha_string_cstr(&val));
-        if (s->chain_to_name == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->chain_to_name, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
     case SETTING_CONSUMER_OF: {
         const char *v = ha_string_cstr(&val);
@@ -2668,7 +2634,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             s->consumer_of_name = strdup(v);
             if (s->consumer_of_name == nullptr) {
                 report_oom_in_description(position, service_name);
-                goto cleanup;
+                return;
             }
         }
     } break;
@@ -2676,13 +2642,8 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         handle_log_type(s, ha_string_cstr(&val), position);
     } break;
     case SETTING_LOGFILE: {
-        free(s->logfile);
-        s->logfile = strdup(ha_string_cstr(&val));
-        if (s->logfile == nullptr) {
-            /* The next line dereferences it; a failed copy used to be a NULL deref. */
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->logfile, ha_string_cstr(&val), position, service_name))
+            return;
         /* Upstream: naming a log file implicitly selects file logging unless log-type gave
          * an explicit mode. */
         if (s->logfile[0] != '\0' && s->log_type == LT_NONE) s->log_type = LT_LOGFILE;
@@ -2826,7 +2787,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 s->readiness_var = strdup(v + 8);
                 if (s->readiness_var == nullptr) {
                     report_oom_in_description(position, service_name);
-                    goto cleanup;
+                    return;
                 }
             }
         }
@@ -2839,21 +2800,13 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
                 INT_MAX);
     } break;
     case SETTING_READY_NOTIFICATION_VAR: {
-        free(s->readiness_var);
-        s->readiness_var = strdup(ha_string_cstr(&val));
-        if (s->readiness_var == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->readiness_var, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
 #if SUPPORT_CGROUPS
     case SETTING_RUN_IN_CGROUP: {
-        free(s->run_in_cgroup);
-        s->run_in_cgroup = strdup(ha_string_cstr(&val));
-        if (s->run_in_cgroup == nullptr) {
-            report_oom_in_description(position, service_name);
-            goto cleanup;
-        }
+        if (!replace_strdup(&s->run_in_cgroup, ha_string_cstr(&val), position, service_name))
+            return;
     } break;
 #endif
 #if SUPPORT_CAPABILITIES
@@ -2884,10 +2837,9 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             else if (plen == 13 && strncmp(ptxt, "noroot-locked", 13) == 0)
                 bit = SECBIT_NOROOT_LOCKED;
             else {
-                char *tmp = strndup(ptxt, plen);
+                _cleanup_free_ char *tmp = strndup(ptxt, plen);
                 report_parse_error(position, service_name, "unknown securebits flag: %s",
                         tmp != nullptr ? tmp : "?");
-                free(tmp);
                 /* Upstream throws service_description_exc at the first unknown flag, which
                  * abandons the rest of this setting's word list. Keep the bits accepted so
                  * far and stop scanning, otherwise a description with two bad flags reports
@@ -2955,7 +2907,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             s->inittab_id = strdup(v);
             if (s->inittab_id == nullptr) {
                 report_oom_in_description(position, service_name);
-                goto cleanup;
+                return;
             }
         }
 #endif
@@ -2971,7 +2923,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             s->inittab_line = strdup(v);
             if (s->inittab_line == nullptr) {
                 report_oom_in_description(position, service_name);
-                goto cleanup;
+                return;
             }
         }
 #endif
@@ -2982,9 +2934,6 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
 
     }
 
-cleanup:
-    ha_string_free(&val);
-    part_positions_clear(&parts);
 }
 
 /* --------------------------------------------------------------------------
@@ -3333,19 +3282,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         }
     }
     if (settings->export_service_name) {
-        size_t nlen = strlen(settings->name);
-        size_t envname_sz;
-        char *envname = nullptr;
-        if (dinit_checked_add(sizeof("DINIT_SERVICE="), nlen, &envname_sz)) {
-            envname = (char *)malloc(envname_sz);
-        }
-        bool name_ok = false;
-        if (envname != nullptr) {
-            memcpy(envname, "DINIT_SERVICE=", sizeof("DINIT_SERVICE=") - 1);
-            memcpy(envname + sizeof("DINIT_SERVICE=") - 1, settings->name, nlen + 1);
-            name_ok = environment_set_var(&rval->service_env, envname, false);
-            free(envname);
-        }
+        bool name_ok = export_service_name_to(&rval->service_env, settings->name);
         if (!name_ok) {
             /* 'export-service-name' was asked for and cannot be honoured: refuse the load
              * rather than start the service with a missing variable. */
@@ -5128,7 +5065,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
 
     const char *base = fullname;
     char base_buf[PATH_MAX];
-    char *argval = nullptr;
+    _cleanup_free_ char *argval = nullptr;
 
     const char *argsep = strchr(fullname, '@');
     if (argsep != nullptr) {
@@ -5164,20 +5101,18 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     }
 
     if (!found) {
-        free(argval);
         return CHECK_LOAD_NOT_FOUND;
     }
 
-    daemon_settings_t settings;
+    _cleanup_daemon_settings_ daemon_settings_t settings = {0};
     if (!daemon_settings_init(&settings, fullname)) {
-        free(argval);
         return CHECK_LOAD_NOT_FOUND;
     }
     settings.argval = argval;
     settings.res_ctx = res_ctx;
     settings.res_fn = res_fn;
 
-    int svc_dir_fd = open_parent_dir_fd(full_path);
+    _cleanup_bp_fd_ int svc_dir_fd = open_parent_dir_fd(full_path);
     settings.env_file_dir_fd = (svc_dir_fd >= 0) ? dup(svc_dir_fd) : -1;
 
     /* First pass: collect 'load-options' / 'env-file' so that variable substitution sees the
@@ -5213,8 +5148,6 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
     if (env_map_failed(&settings.settings_envmap)) {
         report_service_error(fullname, "out of memory building the environment");
-        daemon_settings_free(&settings);
-        free(argval);
         return CHECK_LOAD_READ_ERROR;
     }
 
@@ -5224,8 +5157,6 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
     if (fd2 < 0 || !dio_istream_init_fd(&stream2, fd2)) {
         if (fd2 >= 0) bp_close(fd2);
-        daemon_settings_free(&settings);
-        free(argval);
         return CHECK_LOAD_READ_ERROR;
     }
 
@@ -5245,9 +5176,6 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
          * export the half-parsed settings as if they described a service. Testing the flag
          * rather than the message also keeps an out-of-memory description from being
          * exported as a successfully loaded (but empty) service. */
-        daemon_settings_free(&settings);
-        if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
-        free(argval);
         return CHECK_LOAD_EXC;
     }
 
@@ -5316,7 +5244,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
                  * load is reported as out of memory rather than as a good description. */
                 out->deps[k].dep_type = pd->dep_type;
                 out->deps_count = k + 1;
-                goto export_failed;
+                return CHECK_LOAD_OUT_OF_MEMORY;
             }
             out->deps[k].dep_type = pd->dep_type;
             k++;
@@ -5327,19 +5255,12 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     copy_name_list(&settings.before_svcs, &out->before_svcs, &out->before_count);
     copy_name_list(&settings.after_svcs, &out->after_svcs, &out->after_count);
 
-    daemon_settings_free(&settings);
-    if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
 
 
-    free(argval);
     if (out->name == nullptr || (ndeps != 0 && out->deps == nullptr)) {
         /* Nothing usable was produced: report the allocation failure instead of handing the
          * caller a record with no name (which every name lookup would then walk into). */
         return CHECK_LOAD_OUT_OF_MEMORY;
     }
     return CHECK_LOAD_OK;
-
-export_failed:
-    free(argval);
-    return CHECK_LOAD_OUT_OF_MEMORY;
 }

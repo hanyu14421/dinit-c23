@@ -33,6 +33,8 @@
 
 #include <mconfig.h>
 #include <daemon/dinit.h>
+#include <core/c23_ext.h>
+#include <core/cpbuffer.h>
 #include <core/dinit-util.h>
 #include <service/baseproc-sys.h>
 #include <core/event-loop.h>
@@ -44,6 +46,14 @@
 /* --------------------------------------------------------------------------
  * Control protocol constants (TODO: share with a converted control-cmds.h)
  * -------------------------------------------------------------------------- */
+
+#define CPBUFFER_SIZE 1024
+
+c23_always_inline void c23_cpbuffer_cleanup(void *p)
+{
+    cpbuffer_free((cpbuffer_t *)p);
+}
+#define _cleanup_cpbuffer_ c23_cleanup(c23_cpbuffer_cleanup) __attribute__((unused))
 
 enum {
     CP_QUERYVERSION = 0,
@@ -61,95 +71,8 @@ enum {
 };
 
 /* --------------------------------------------------------------------------
- * Minimal circular buffer (cpbuffer replacement for this translation unit)
+ * Control socket helpers (TODO: share with a converted dinit-client.h)
  * -------------------------------------------------------------------------- */
-
-#define CPBUFFER_SIZE 1024
-
-typedef struct cpbuffer {
-    char buf[CPBUFFER_SIZE];
-    int len;
-    int pos;
-} cpbuffer_t;
-
-static void cpb_init(cpbuffer_t *b)
-{
-    b->len = 0;
-    b->pos = 0;
-}
-
-__attribute__((unused)) static int cpb_get_length(const cpbuffer_t *b)
-{
-    return b->len;
-}
-
-__attribute__((unused)) static int cpb_get_free(const cpbuffer_t *b)
-{
-    return CPBUFFER_SIZE - b->len;
-}
-
-__attribute__((unused)) static char *cpb_get_ptr(cpbuffer_t *b, int index)
-{
-    int p = (b->pos + index) % CPBUFFER_SIZE;
-    return &b->buf[p];
-}
-
-static char cpb_get(const cpbuffer_t *b, int index)
-{
-    return b->buf[(b->pos + index) % CPBUFFER_SIZE];
-}
-
-__attribute__((unused)) static int cpb_get_contiguous_length(const cpbuffer_t *b, const char *ptr)
-{
-    int offset = (int)(ptr - b->buf);
-    if (offset < 0 || offset >= CPBUFFER_SIZE) return 0;
-    if (offset + b->len <= CPBUFFER_SIZE) return b->len;
-    return CPBUFFER_SIZE - offset;
-}
-
-__attribute__((unused)) static void cpb_append(cpbuffer_t *b, const char *data, int n)
-{
-    for (int i = 0; i < n; i++) {
-        int p = (b->pos + b->len) % CPBUFFER_SIZE;
-        b->buf[p] = data[i];
-        b->len++;
-    }
-}
-
-static void cpb_extract(const cpbuffer_t *b, void *out, int index, int n)
-{
-    char *dst = (char *)out;
-    for (int i = 0; i < n; i++) {
-        dst[i] = b->buf[(b->pos + index + i) % CPBUFFER_SIZE];
-    }
-}
-
-static void cpb_consume(cpbuffer_t *b, int n)
-{
-    if (n > b->len) n = b->len;
-    b->pos = (b->pos + n) % CPBUFFER_SIZE;
-    b->len -= n;
-}
-
-/* Returns: 1 on success, 0 on EOF, -1 on error (errno set). */
-static int cpb_fill_to(cpbuffer_t *b, int fd, int rlength)
-{
-    while (b->len < rlength) {
-        int p = (b->pos + b->len) % CPBUFFER_SIZE;
-        int space = CPBUFFER_SIZE - b->len;
-        int to_end = CPBUFFER_SIZE - p;
-        int n = (space < to_end) ? space : to_end;
-        if (n == 0) return -1;
-        ssize_t r = read(fd, b->buf + p, (size_t)n);
-        if (r == 0) return 0;
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        b->len += (int)r;
-    }
-    return 1;
-}
 
 /* --------------------------------------------------------------------------
  * Control socket helpers (TODO: share with a converted dinit-client.h)
@@ -180,28 +103,32 @@ static void write_all_x(int fd, const void *buf, int count)
     }
 }
 
-static void fill_buffer_to(cpbuffer_t *b, int fd, int rlength)
+static void fill_buffer_to(cpbuffer_t *b, int fd, unsigned rlength)
 {
-    int r = cpb_fill_to(b, fd, rlength);
-    if (r <= 0) {
-        if (r == 0) {
-            fprintf(stderr, "shutdown: control socket read failure or protocol error\n");
-        } else {
-            fprintf(stderr, "shutdown: control socket read failure: %s\n", strerror(errno));
+    for (;;) {
+        int r = cpbuffer_fill_to(b, fd, rlength);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            if (r == 0) {
+                fprintf(stderr, "shutdown: control socket read failure or protocol error\n");
+            } else {
+                fprintf(stderr, "shutdown: control socket read failure: %s\n", strerror(errno));
+            }
+            exit(1);
         }
-        exit(1);
+        return;
     }
 }
 
 static void wait_for_reply(cpbuffer_t *rbuffer, int fd)
 {
     fill_buffer_to(rbuffer, fd, 1);
-    while ((unsigned char)cpb_get(rbuffer, 0) >= 100) {
+    while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
         fill_buffer_to(rbuffer, fd, 2);
-        int pktlen = (unsigned char)cpb_get(rbuffer, 1);
-        cpb_consume(rbuffer, 1);
+        int pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
+        cpbuffer_consume(rbuffer, 1);
         fill_buffer_to(rbuffer, fd, pktlen);
-        cpb_consume(rbuffer, pktlen - 1);
+        cpbuffer_consume(rbuffer, pktlen - 1);
     }
 }
 
@@ -211,7 +138,7 @@ static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_
     write_all_x(fd, buf, 1);
 
     wait_for_reply(rbuffer, fd);
-    if ((unsigned char)cpb_get(rbuffer, 0) != CP_CPVERSION) {
+    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_CPVERSION) {
         fprintf(stderr, "shutdown: control socket protocol error\n");
         exit(1);
     }
@@ -221,9 +148,9 @@ static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_
 
     uint16_t rminversion;
     uint16_t cpversion;
-    cpb_extract(rbuffer, &rminversion, 1, sizeof(uint16_t));
-    cpb_extract(rbuffer, &cpversion, 1 + sizeof(uint16_t), sizeof(uint16_t));
-    cpb_consume(rbuffer, rbufsize);
+    cpbuffer_extract(rbuffer, &rminversion, 1, sizeof(uint16_t));
+    cpbuffer_extract(rbuffer, &cpversion, 1 + sizeof(uint16_t), sizeof(uint16_t));
+    cpbuffer_consume(rbuffer, rbufsize);
 
     if (rminversion > (uint16_t)maxversion) {
         fprintf(stderr, "shutdown: too old (server reports newer protocol version)\n");
@@ -879,8 +806,11 @@ int main(int argc, char **argv)
         }
     }
 
-    cpbuffer_t rbuffer;
-    cpb_init(&rbuffer);
+    _cleanup_cpbuffer_ cpbuffer_t rbuffer;
+    if (!cpbuffer_init(&rbuffer, CPBUFFER_SIZE)) {
+        fprintf(stderr, "shutdown: out of memory\n");
+        return 1;
+    }
 
     check_protocol_version(1, 5, &rbuffer, socknum);
 
@@ -893,7 +823,7 @@ int main(int argc, char **argv)
 
     wait_for_reply(&rbuffer, socknum);
 
-    if ((unsigned char)cpb_get(&rbuffer, 0) != CP_ACK) {
+    if ((unsigned char)cpbuffer_get_char(&rbuffer, 0) != CP_ACK) {
         fprintf(stderr, "shutdown: control socket protocol error\n");
         return 1;
     }

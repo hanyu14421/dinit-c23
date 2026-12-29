@@ -19,6 +19,7 @@
 
 #include "daemon/dinit.h"
 #include "service/service.h"
+#include "core/c23_ext.h"
 #include "core/dinit-log.h"
 #include <stdio.h>
 #include "core/dinit-util.h"
@@ -237,62 +238,17 @@ static void call_becoming_inactive(service_record_t *svc)
 
 static bool ensure_dep_capacity(service_record_t *svc, size_t needed)
 {
-    if (svc->depends_on_capacity >= needed) {
-        return true;
-    }
-
-    size_t new_cap;
-    if (!dinit_grow_capacity_to(svc->depends_on_capacity, 4, sizeof(service_dep_t *), needed,
-            &new_cap)) {
-        return false;
-    }
-
-    service_dep_t **new_deps = realloc(svc->depends_on, new_cap * sizeof(service_dep_t *));
-    if (new_deps == nullptr) {
-        return false;
-    }
-
-    svc->depends_on = new_deps;
-    svc->depends_on_capacity = new_cap;
-    return true;
+    return c23_ensure_array_capacity(svc->depends_on, svc->depends_on_capacity, 4, needed);
 }
 
 static bool ensure_dependent_capacity(service_record_t *svc, size_t needed)
 {
-    if (svc->dependents_capacity >= needed) {
-        return true;
-    }
-    size_t new_cap;
-    if (!dinit_grow_capacity_to(svc->dependents_capacity, 4, sizeof(service_dep_t *), needed,
-            &new_cap)) {
-        return false;
-    }
-    service_dep_t **new_deps = realloc(svc->dependents, new_cap * sizeof(service_dep_t *));
-    if (new_deps == nullptr) {
-        return false;
-    }
-    svc->dependents = new_deps;
-    svc->dependents_capacity = new_cap;
-    return true;
+    return c23_ensure_array_capacity(svc->dependents, svc->dependents_capacity, 4, needed);
 }
 
 static bool ensure_listener_capacity(service_record_t *svc, size_t needed)
 {
-    if (svc->listener_capacity >= needed) {
-        return true;
-    }
-    size_t new_cap;
-    if (!dinit_grow_capacity_to(svc->listener_capacity, 4, sizeof(service_listener_t *), needed,
-            &new_cap)) {
-        return false;
-    }
-    service_listener_t **new_listeners = realloc(svc->listeners, new_cap * sizeof(service_listener_t *));
-    if (new_listeners == nullptr) {
-        return false;
-    }
-    svc->listeners = new_listeners;
-    svc->listener_capacity = new_cap;
-    return true;
+    return c23_ensure_array_capacity(svc->listeners, svc->listener_capacity, 4, needed);
 }
 
 static void remove_dep_at_index(service_record_t *svc, size_t idx)
@@ -1070,7 +1026,7 @@ void service_record_prepare_for_unload(service_record_t *svc)
      * dependency lists of services on the far side of the graph -- including this one. Iterating
      * live indices across a call that may re-enter would let the loop skip a link or read past
      * the shrunk array. Taking the array out of the record makes the loop's view immutable. */
-    service_dep_t **snapshot = svc->dependents;
+    _cleanup_free_ service_dep_t **snapshot = svc->dependents;
     size_t n_snapshot = svc->dependents_count;
     svc->dependents = nullptr;
     svc->dependents_count = 0;
@@ -1120,7 +1076,6 @@ void service_record_prepare_for_unload(service_record_t *svc)
             service_record_destroy_record(before_svc);   /* frees the record itself too */
         }
     }
-    free(snapshot);
 }
 
 /* --------------------------------------------------------------------------
@@ -2136,21 +2091,10 @@ void service_set_start_service_by_name(service_set_t *sset, const char *name)
 
 bool service_set_add_service(service_set_t *sset, service_record_t *svc)
 {
-    if (sset->records_count == sset->records_capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(sset->records_capacity, 4, sizeof(service_record_t *),
-                &new_cap)) {
-            log_simple(DLOG_ERROR, "Out of memory adding service to set");
-            return false;
-        }
-        service_record_t **new_records = realloc(sset->records,
-                new_cap * sizeof(service_record_t *));
-        if (new_records == nullptr) {
-            log_simple(DLOG_ERROR, "Out of memory adding service to set");
-            return false;
-        }
-        sset->records = new_records;
-        sset->records_capacity = new_cap;
+    if (sset->records_count == sset->records_capacity
+            && !c23_array_grow(sset->records, sset->records_capacity, 4)) {
+        log_simple(DLOG_ERROR, "Out of memory adding service to set");
+        return false;
     }
     sset->records[sset->records_count++] = svc;
     return true;
@@ -2181,7 +2125,7 @@ void service_set_replace_service(service_set_t *sset, service_record_t *orig,
 
 static placeholder_service_t *create_placeholder(service_set_t *sset, const char *name)
 {
-    placeholder_service_t *ph = malloc(sizeof(placeholder_service_t));
+    _cleanup_free_ placeholder_service_t *ph = malloc(sizeof(placeholder_service_t));
     if (ph == nullptr) {
         return nullptr;
     }
@@ -2190,18 +2134,21 @@ static placeholder_service_t *create_placeholder(service_set_t *sset, const char
         /* The placeholder has to be found by name (the next load adopts it), so a record
          * without one is useless and must never enter the set. */
         service_record_destroy(&ph->base);
-        free(ph);
-        return nullptr;
+        return nullptr;   /* cleanup frees the shell */
     }
 
     /* A placeholder the set does not track would never be found again nor freed, and
      * would keep pointing at migrated dependencies. */
     if (!service_set_add_service(sset, &ph->base)) {
         log_simple(DLOG_ERROR, "Out of memory adding placeholder to service set");
-        service_record_destroy_record(&ph->base);
+        placeholder_service_t *owned = ph;
+        ph = nullptr;   /* vtable destroy owns the release (frees the record itself) */
+        service_record_destroy_record(&owned->base);
         return nullptr;
     }
-    return ph;
+    placeholder_service_t *result = ph;
+    ph = nullptr;   /* ownership transferred to the service set */
+    return result;
 }
 
 void service_record_count_ordering_links(service_record_t *svc, size_t *n_after, size_t *n_before)
@@ -2777,17 +2724,10 @@ static bool dep_depth_updater_contains(dep_depth_updater_t *updater, service_rec
 bool dep_depth_updater_add_potential_update(dep_depth_updater_t *updater, service_record_t *svc)
 {
     if (dep_depth_updater_contains(updater, svc)) return true;
-    if (updater->count == updater->capacity) {
-        size_t new_capacity;
-        if (!dinit_grow_capacity(updater->capacity, DEP_DEPTH_UPDATER_INITIAL_CAPACITY,
-                sizeof(svc_depth_update_t), &new_capacity)) {
-            return false;
-        }
-        svc_depth_update_t *new_updates = realloc(updater->updates,
-                new_capacity * sizeof(*new_updates));
-        if (new_updates == nullptr) return false;
-        updater->updates = new_updates;
-        updater->capacity = new_capacity;
+    if (updater->count == updater->capacity
+            && !c23_array_grow(updater->updates, updater->capacity,
+                    DEP_DEPTH_UPDATER_INITIAL_CAPACITY)) {
+        return false;
     }
     updater->updates[updater->count].service = svc;
     updater->updates[updater->count].orig_depth = service_record_get_dep_depth(svc);
@@ -2833,17 +2773,15 @@ bool dep_depth_updater_process_updates(dep_depth_updater_t *updater)
             }
             changed = true;
 
-            service_dep_t **dependents = nullptr;
+            _cleanup_free_ service_dep_t **dependents = nullptr;
             size_t dependent_count = 0;
             service_record_get_dependents(svc, &dependents, &dependent_count);
             for (size_t d = 0; d < dependent_count; d++) {
                 service_record_t *dept_from = dependents[d]->from;
                 if (!dep_depth_updater_add_potential_update(updater, dept_from)) {
-                    free(dependents);
                     return false;
                 }
             }
-            free(dependents);
         }
     }
     return true;

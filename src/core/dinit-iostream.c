@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <sys/uio.h>
 
+#include <core/c23_ext.h>
 #include <core/dinit-util.h>
 #include <service/baseproc-sys.h>
 #include <core/cpbuffer.h>
@@ -34,23 +35,31 @@ static ssize_t writev_unintr(int fd, struct iovec *vec, int vec_count)
     return r;
 }
 
-/* Allocate and initialise a stream buffer. On failure the stream's buf pointer
- * is left NULL (buffer_fail_bit will be set). */
-static bool alloc_streambuf(dio_streambuf_t **bufp)
+/* Allocate and initialise a stream buffer. On failure *bufp is left nullptr
+ * (buffer_fail_bit will be set) and, if err != nullptr, the failure reason is
+ * recorded there: ENOMEM for malloc, the cpbuffer_init errno otherwise.
+ * Capturing errno immediately after cpbuffer_init keeps the value independent
+ * of what free() might do to it. */
+static bool alloc_streambuf(dio_streambuf_t **bufp, int *err)
 {
-    dio_streambuf_t *b = (dio_streambuf_t *)malloc(sizeof(dio_streambuf_t));
-    if (b == NULL) return false;
+    _cleanup_free_ dio_streambuf_t *b = (dio_streambuf_t *)malloc(sizeof(dio_streambuf_t));
+    if (b == nullptr) {
+        if (err != nullptr) *err = ENOMEM;
+        return false;
+    }
     if (!cpbuffer_init(b, IOSTREAM_BUFSIZE)) {
-        free(b);
+        int saved_errno = errno;
+        if (err != nullptr) *err = (saved_errno != 0 ? saved_errno : ENOMEM);
         return false;
     }
     *bufp = b;
+    b = nullptr;   /* ownership transferred */
     return true;
 }
 
 static void free_streambuf(dio_streambuf_t *buf)
 {
-    if (buf != NULL) {
+    if (buf != nullptr) {
         cpbuffer_free(buf);
         free(buf);
     }
@@ -62,7 +71,7 @@ static void free_streambuf(dio_streambuf_t *buf)
 
 static ssize_t ostream_put(dio_ostream_t *os, const char *msg, size_t count)
 {
-    if (!dio_ostream_good(os) || os->buf == NULL) {
+    if (!dio_ostream_good(os) || os->buf == nullptr) {
         return -1;
     }
 
@@ -83,7 +92,7 @@ static ssize_t ostream_put(dio_ostream_t *os, const char *msg, size_t count)
             bufv[1].iov_len = cpbuffer_get_length(os->buf) - bufv[0].iov_len;
         }
         else {
-            bufv[1].iov_base = NULL;
+            bufv[1].iov_base = nullptr;
             bufv[1].iov_len = 0;
         }
         /* writev() does not modify the buffers, but iovec has no const form. Cast through
@@ -122,7 +131,7 @@ static ssize_t ostream_put(dio_ostream_t *os, const char *msg, size_t count)
 void dio_ostream_init(dio_ostream_t *os)
 {
     os->fd = -1;
-    os->buf = NULL;
+    os->buf = nullptr;
     os->io_error = 0;
 }
 
@@ -138,15 +147,15 @@ bool dio_ostream_init_with_buf(dio_ostream_t *os, int fd, dio_streambuf_t *buf)
     os->fd = fd;
     os->buf = buf;
     os->io_error = 0;
-    return (buf != NULL);
+    return (buf != nullptr);
 }
 
 void dio_ostream_set_fd(dio_ostream_t *os, int newfd)
 {
     os->io_error = 0;
     os->fd = newfd;
-    if (os->buf == NULL) {
-        alloc_streambuf(&os->buf);
+    if (os->buf == nullptr) {
+        alloc_streambuf(&os->buf, nullptr);
     }
 }
 
@@ -162,42 +171,26 @@ bool dio_ostream_is_open(const dio_ostream_t *os)
 
 bool dio_ostream_open(dio_ostream_t *os, const char *path)
 {
-    int newfd = open(path, O_WRONLY);
+    _cleanup_fd_ int newfd = open(path, O_WRONLY);
     if (newfd < 0) {
         os->io_error = errno;
         return false;
     }
 
-    if (os->buf == NULL) {
-        dio_streambuf_t *b = (dio_streambuf_t *)malloc(sizeof(dio_streambuf_t));
-        if (b == NULL) {
-            /* No errno to read here: malloc failed, and the previous value belongs to an
-             * unrelated call. */
-            close(newfd);
-            os->io_error = ENOMEM;
-            return false;
-        }
-        if (!cpbuffer_init(b, IOSTREAM_BUFSIZE)) {
-            /* Read errno once, immediately after the failure, instead of evaluating an
-             * expression that reads it twice and depends on its prior value. */
-            int saved_errno = errno;
-            free(b);
-            close(newfd);
-            os->io_error = (saved_errno != 0 ? saved_errno : ENOMEM);
-            return false;
-        }
-        os->buf = b;
+    if (os->buf == nullptr && !alloc_streambuf(&os->buf, &os->io_error)) {
+        return false;
     }
 
     os->fd = newfd;
+    newfd = -1;   /* ownership transferred */
     os->io_error = 0;
     return true;
 }
 
 bool dio_ostream_open_flags(dio_ostream_t *os, const char *path, int flags)
 {
-    if (os->buf == NULL) {
-        if (!alloc_streambuf(&os->buf)) return false;
+    if (os->buf == nullptr) {
+        if (!alloc_streambuf(&os->buf, nullptr)) return false;
     }
 
     int newfd = open(path, O_WRONLY | flags);
@@ -213,8 +206,8 @@ bool dio_ostream_open_flags(dio_ostream_t *os, const char *path, int flags)
 
 bool dio_ostream_open_mode(dio_ostream_t *os, const char *path, int flags, mode_t mode)
 {
-    if (os->buf == NULL) {
-        if (!alloc_streambuf(&os->buf)) return false;
+    if (os->buf == nullptr) {
+        if (!alloc_streambuf(&os->buf, nullptr)) return false;
     }
 
     int newfd = open(path, O_WRONLY | flags, mode);
@@ -241,7 +234,7 @@ bool dio_ostream_close(dio_ostream_t *os)
     bool flush_ok = dio_ostream_flush(os);
 
     free_streambuf(os->buf);
-    os->buf = NULL;
+    os->buf = nullptr;
 
     if (close(os->fd) < 0) {
         os->io_error = errno;
@@ -255,7 +248,7 @@ bool dio_ostream_close(dio_ostream_t *os)
 
 bool dio_ostream_flush(dio_ostream_t *os)
 {
-    if (!dio_ostream_good(os) || os->buf == NULL) {
+    if (!dio_ostream_good(os) || os->buf == nullptr) {
         return false;
     }
 
@@ -289,7 +282,7 @@ bool dio_ostream_flush(dio_ostream_t *os)
 int dio_ostream_get_state(const dio_ostream_t *os)
 {
     int bits = 0;
-    if (os->buf == NULL) bits |= DIO_BUFFER_FAIL_BIT;
+    if (os->buf == nullptr) bits |= DIO_BUFFER_FAIL_BIT;
     if (os->io_error != 0) bits |= DIO_IO_FAIL_BIT;
     return bits;
 }
@@ -318,7 +311,7 @@ bool dio_ostream_bad(const dio_ostream_t *os)
 
 bool dio_ostream_buffer_failure(const dio_ostream_t *os)
 {
-    return (os->buf == NULL);
+    return (os->buf == nullptr);
 }
 
 int dio_ostream_error(const dio_ostream_t *os)
@@ -339,8 +332,7 @@ bool dio_ostream_write(dio_ostream_t *os, const char *msg)
 
 bool dio_ostream_write_cstr(dio_ostream_t *os, const char *msg)
 {
-    size_t len = strlen(msg);
-    return (ostream_put(os, msg, len) == (ssize_t)len);
+    return dio_ostream_write(os, msg);
 }
 
 bool dio_ostream_write_char(dio_ostream_t *os, char c)
@@ -409,7 +401,7 @@ static int istream_load_into_buf(dio_istream_t *is, unsigned len)
 void dio_istream_init(dio_istream_t *is)
 {
     is->fd = -1;
-    is->buf = NULL;
+    is->buf = nullptr;
     is->io_error = 0;
     is->eof_state = false;
     is->string_failed = false;
@@ -429,7 +421,7 @@ bool dio_istream_init_with_buf(dio_istream_t *is, int fd, dio_streambuf_t *buf)
     is->io_error = 0;
     is->eof_state = false;
     is->string_failed = false;
-    return (buf != NULL);
+    return (buf != nullptr);
 }
 
 void dio_istream_set_fd(dio_istream_t *is, int newfd)
@@ -438,8 +430,8 @@ void dio_istream_set_fd(dio_istream_t *is, int newfd)
     is->fd = newfd;
     is->eof_state = false;
     is->string_failed = false;
-    if (is->buf == NULL) {
-        alloc_streambuf(&is->buf);
+    if (is->buf == nullptr) {
+        alloc_streambuf(&is->buf, nullptr);
     }
 }
 
@@ -455,38 +447,26 @@ bool dio_istream_is_open(const dio_istream_t *is)
 
 bool dio_istream_open(dio_istream_t *is, const char *path)
 {
-    int newfd = open(path, O_RDONLY);
+    _cleanup_fd_ int newfd = open(path, O_RDONLY);
     if (newfd < 0) {
         is->io_error = errno;
         return false;
     }
 
-    if (is->buf == NULL) {
-        dio_streambuf_t *b = (dio_streambuf_t *)malloc(sizeof(dio_streambuf_t));
-        if (b == NULL) {
-            close(newfd);
-            is->io_error = ENOMEM;
-            return false;
-        }
-        if (!cpbuffer_init(b, IOSTREAM_BUFSIZE)) {
-            int saved_errno = errno;
-            free(b);
-            close(newfd);
-            is->io_error = (saved_errno != 0 ? saved_errno : ENOMEM);
-            return false;
-        }
-        is->buf = b;
+    if (is->buf == nullptr && !alloc_streambuf(&is->buf, &is->io_error)) {
+        return false;
     }
 
     is->fd = newfd;
+    newfd = -1;   /* ownership transferred */
     is->io_error = 0;
     return true;
 }
 
 bool dio_istream_open_flags(dio_istream_t *is, const char *path, int flags)
 {
-    if (is->buf == NULL) {
-        if (!alloc_streambuf(&is->buf)) return false;
+    if (is->buf == nullptr) {
+        if (!alloc_streambuf(&is->buf, nullptr)) return false;
     }
 
     int newfd = open(path, O_RDONLY | flags);
@@ -502,8 +482,8 @@ bool dio_istream_open_flags(dio_istream_t *is, const char *path, int flags)
 
 bool dio_istream_open_mode(dio_istream_t *is, const char *path, int flags, mode_t mode)
 {
-    if (is->buf == NULL) {
-        if (!alloc_streambuf(&is->buf)) return false;
+    if (is->buf == nullptr) {
+        if (!alloc_streambuf(&is->buf, nullptr)) return false;
     }
 
     int newfd = open(path, O_RDONLY | flags, mode);
@@ -528,7 +508,7 @@ bool dio_istream_close(dio_istream_t *is)
     }
 
     free_streambuf(is->buf);
-    is->buf = NULL;
+    is->buf = nullptr;
 
     if (close(is->fd) < 0) {
         is->io_error = errno;
@@ -544,7 +524,7 @@ int dio_istream_get_state(const dio_istream_t *is)
 {
     int bits = 0;
     if (is->eof_state) bits |= DIO_EOF_BIT;
-    if (is->buf == NULL) bits |= DIO_BUFFER_FAIL_BIT;
+    if (is->buf == nullptr) bits |= DIO_BUFFER_FAIL_BIT;
     if (is->string_failed) bits |= DIO_INPUT_FAIL_BIT;
     if (is->io_error != 0) bits |= DIO_IO_FAIL_BIT;
     return bits;
@@ -581,7 +561,7 @@ bool dio_istream_eof(const dio_istream_t *is)
 
 bool dio_istream_buffer_failure(const dio_istream_t *is)
 {
-    return (is->buf == NULL);
+    return (is->buf == nullptr);
 }
 
 bool dio_istream_input_failure(const dio_istream_t *is)
@@ -596,7 +576,7 @@ int dio_istream_error(const dio_istream_t *is)
 
 bool dio_istream_get(dio_istream_t *is, char *c)
 {
-    if (!dio_istream_good(is) || is->buf == NULL) {
+    if (!dio_istream_good(is) || is->buf == nullptr) {
         return false;
     }
 
@@ -612,7 +592,7 @@ bool dio_istream_get(dio_istream_t *is, char *c)
 
 bool dio_istream_peek(dio_istream_t *is, char *c)
 {
-    if (!dio_istream_good(is) || is->buf == NULL) {
+    if (!dio_istream_good(is) || is->buf == nullptr) {
         return false;
     }
 
@@ -627,13 +607,13 @@ bool dio_istream_peek(dio_istream_t *is, char *c)
 
 bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
 {
-    if (!dio_istream_good(is) || is->buf == NULL) {
+    if (!dio_istream_good(is) || is->buf == nullptr) {
         return false;
     }
 
     ha_string_clear(dest);
     /* Make sure the destination is a valid empty string even if no character is appended (an
-     * empty line, or EOF): callers treat a NULL cstr() as an error. */
+     * empty line, or EOF): callers treat a nullptr cstr() as an error. */
     if (!ha_string_append_parts(dest, "", 0)) {
         /* Without this the caller sees a plain "no more lines" and accepts a description that
          * was cut in half. */
@@ -656,7 +636,7 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
         return true;
     }
 
-    while (eptr == NULL) {
+    while (eptr == nullptr) {
         /* No delimiter found yet: append the entire contiguous chunk and refill. */
         if (!ha_string_append_parts(dest, ptr, len)) {
             is->string_failed = true;

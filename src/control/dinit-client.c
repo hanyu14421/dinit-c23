@@ -27,6 +27,7 @@
 #include <sys/un.h>
 
 #include <mconfig.h>
+#include <core/c23_ext.h>
 #include <core/cpbuffer.h>
 #include <core/dinit-util.h>
 #include <env/dinit-env.h>
@@ -35,6 +36,28 @@
 #include <control/control-cmds.h>
 
 
+
+/* RAII destructors for the two compound locals below. */
+c23_always_inline void c23_ha_string_cleanup(void *p)
+{
+    ha_string_free((ha_string_t *)p);
+}
+#define _cleanup_ha_string_ c23_cleanup(c23_ha_string_cleanup) __attribute__((unused))
+
+/* An owned NUL-terminated string vector with an explicit element count (the
+ * array is calloc'd to path_entries and not nullptr-terminated). */
+typedef struct strv_owned {
+    char **items;
+    size_t count;
+} strv_owned_t;
+
+c23_always_inline void c23_strv_cleanup(void *p)
+{
+    strv_owned_t *v = (strv_owned_t *)p;
+    for (size_t k = 0; k < v->count; k++) free(v->items[k]);
+    free(v->items);
+}
+#define _cleanup_strv_ c23_cleanup(c23_strv_cleanup) __attribute__((unused))
 
 /* --------------------------------------------------------------------------
  * Result codes
@@ -134,7 +157,7 @@ dini_client_result_t check_protocol_version(int minversion, int maxversion, cpbu
         return DINI_CLIENT_ERR_TOO_OLD_SERVER;
     }
 
-    if (out_version != NULL) *out_version = cpversion;
+    if (out_version != nullptr) *out_version = cpversion;
     return DINI_CLIENT_OK;
 }
 
@@ -172,7 +195,7 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
         if (cpbuffer_fill(rbuffer, csfd) == -1) return DINI_CLIENT_ERR_READ;
     }
 
-    ha_string_t env_var;
+    _cleanup_ha_string_ ha_string_t env_var;
     ha_string_init(&env_var);
 
     while (data_size > 0) {
@@ -184,14 +207,12 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
         for (unsigned i = 0; i < check_len; i++) {
             if (base[i] == '\0') {
                 if (!ha_string_append_parts(&env_var, base, i)) {
-                    ha_string_free(&env_var);
                     return DINI_CLIENT_ERR_NOMEM;
                 }
                 cpbuffer_consume(rbuffer, i + 1);
                 data_size -= i + 1;
 
                 if (!environment_set_var(menv, ha_string_cstr(&env_var), false)) {
-                    ha_string_free(&env_var);
                     return DINI_CLIENT_ERR_NOMEM;
                 }
                 ha_string_clear(&env_var);
@@ -202,7 +223,6 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
 
         if (!found) {
             if (!ha_string_append_parts(&env_var, base, check_len)) {
-                ha_string_free(&env_var);
                 return DINI_CLIENT_ERR_NOMEM;
             }
             cpbuffer_consume(rbuffer, check_len);
@@ -210,7 +230,6 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
 
             if (data_size == 0) {
                 /* Variable longer than the advertised data size: malformed packet. */
-                ha_string_free(&env_var);
                 return DINI_CLIENT_ERR_PROTOCOL;
             }
         }
@@ -220,13 +239,11 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
 
         if (cpbuffer_get_length(rbuffer) == 0) {
             if (cpbuffer_fill(rbuffer, csfd) == -1) {
-                ha_string_free(&env_var);
                 return DINI_CLIENT_ERR_READ;
             }
         }
     }
 
-    ha_string_free(&env_var);
     return DINI_CLIENT_OK;
 }
 
@@ -238,16 +255,17 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
  * smaller than a path, so this loops). */
 static char *read_exact_string(int fd, cpbuffer_t *rbuffer, uint32_t n)
 {
-    char *out = (char *)malloc((size_t)n + 1);
-    if (out == NULL) return NULL;
+    size_t alloc_size;
+    if (c23_add(&alloc_size, (size_t)n, 1)) return nullptr;
+    _cleanup_free_ char *out = (char *)malloc(alloc_size);
+    if (out == nullptr) return nullptr;
 
     uint32_t got = 0;
     while (got < n) {
         unsigned avail = cpbuffer_get_length(rbuffer);
         if (avail == 0) {
             if (cpbuffer_fill(rbuffer, fd) == -1) {
-                free(out);
-                return NULL;
+                return nullptr;
             }
             avail = cpbuffer_get_length(rbuffer);
         }
@@ -257,7 +275,9 @@ static char *read_exact_string(int fd, cpbuffer_t *rbuffer, uint32_t n)
         got += take;
     }
     out[n] = '\0';
-    return out;
+    char *result = out;
+    out = nullptr;   /* ownership transferred */
+    return result;
 }
 
 /* Ask the daemon which service description directories it uses.  On success *out_paths holds
@@ -298,63 +318,40 @@ dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuff
     cpbuffer_extract(rbuffer, &cwd_len, 2 + sizeof(uint32_t) * 2, sizeof(uint32_t));
     cpbuffer_consume(rbuffer, 2 + sizeof(uint32_t) * 3);
 
-    char *cwd = read_exact_string(socknum, rbuffer, cwd_len);
-    if (cwd == NULL) return DINI_CLIENT_ERR_NOMEM;
+    _cleanup_free_ char *cwd = read_exact_string(socknum, rbuffer, cwd_len);
+    if (cwd == nullptr) return DINI_CLIENT_ERR_NOMEM;
 
-    char **paths = NULL;
+    _cleanup_strv_ strv_owned_t owned = {0};
     if (path_entries > 0) {
-        paths = (char **)calloc(path_entries, sizeof(char *));
-        if (paths == NULL) {
-            free(cwd);
+        size_t bytes;
+        if (c23_mul(&bytes, (size_t)path_entries, sizeof(char *))) {
             return DINI_CLIENT_ERR_NOMEM;
         }
+        owned.items = (char **)calloc(1, bytes);
+        if (owned.items == nullptr) return DINI_CLIENT_ERR_NOMEM;
     }
-
-    dini_client_result_t result = DINI_CLIENT_OK;
-    size_t count = 0;
 
     for (uint32_t i = 0; i < path_entries; i++) {
         if (cpbuffer_fill_to(rbuffer, socknum, sizeof(uint32_t)) == -1) {
-            result = DINI_CLIENT_ERR_READ;
-            break;
+            return DINI_CLIENT_ERR_READ;
         }
         uint32_t plen;
         cpbuffer_extract(rbuffer, &plen, 0, sizeof(uint32_t));
         cpbuffer_consume(rbuffer, sizeof(uint32_t));
 
-        char *rel = read_exact_string(socknum, rbuffer, plen);
-        if (rel == NULL) {
-            result = DINI_CLIENT_ERR_NOMEM;
-            break;
-        }
-        if (rel[0] == '\0') {
-            free(rel);
-            result = DINI_CLIENT_ERR_PROTOCOL;
-            break;
-        }
-        if (rel[0] != '/' && cwd[0] == '\0') {
-            free(rel);
-            result = DINI_CLIENT_ERR_UNKNOWN_SD_CONF;
-            break;
-        }
-        paths[count] = combine_paths_cstr(cwd, rel);
-        free(rel);
-        if (paths[count] == NULL) {
-            result = DINI_CLIENT_ERR_NOMEM;
-            break;
-        }
-        count++;
+        _cleanup_free_ char *rel = read_exact_string(socknum, rbuffer, plen);
+        if (rel == nullptr) return DINI_CLIENT_ERR_NOMEM;
+        if (rel[0] == '\0') return DINI_CLIENT_ERR_PROTOCOL;
+        if (rel[0] != '/' && cwd[0] == '\0') return DINI_CLIENT_ERR_UNKNOWN_SD_CONF;
+
+        char *full = combine_paths_cstr(cwd, rel);
+        if (full == nullptr) return DINI_CLIENT_ERR_NOMEM;
+        owned.items[owned.count++] = full;
     }
 
-    free(cwd);
-
-    if (result != DINI_CLIENT_OK) {
-        for (size_t k = 0; k < count; k++) free(paths[k]);
-        free(paths);
-        return result;
-    }
-
-    *out_paths = paths;
-    *out_count = count;
+    *out_paths = owned.items;
+    *out_count = owned.count;
+    owned.items = nullptr;   /* ownership transferred */
+    owned.count = 0;
     return DINI_CLIENT_OK;
 }

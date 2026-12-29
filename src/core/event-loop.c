@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "core/c23_ext.h"
 #include "core/dinit-log.h"
 #include "core/event-loop.h"
 #include "core/dinit-ll.h"
@@ -118,7 +119,7 @@ struct dinit_event_loop {
 };
 
 /* Local logging helper; forwards to dinit-log.h API. */
-__attribute__((unused)) static void log_err(const char *msg)
+c23_unused static void log_err(const char *msg)
 {
     log_msg_begin(DLOG_ERROR, msg);
     log_msg_end(nullptr);
@@ -126,7 +127,7 @@ __attribute__((unused)) static void log_err(const char *msg)
 
 /* ---------- time helpers ---------- */
 
-__attribute__((unused)) static void timeval_to_timespec(const dinit_timeval_t *tv, struct timespec *ts)
+c23_unused static void timeval_to_timespec(const dinit_timeval_t *tv, struct timespec *ts)
 {
     ts->tv_sec = (time_t)tv->sec;
     ts->tv_nsec = tv->nsec;
@@ -199,16 +200,10 @@ static bool fd_id_taken(void *ctx, int id)
 
 static int fd_entry_alloc(dinit_event_loop_t *loop)
 {
-    if (loop->fd_count == loop->fd_capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(loop->fd_capacity, EVENT_LOOP_INITIAL_FD_CAPACITY,
-                sizeof(*loop->fds), &new_cap)) {
-            return -1;
-        }
-        struct fd_entry *new_fds = realloc(loop->fds, new_cap * sizeof(*new_fds));
-        if (!new_fds) return -1;
-        loop->fds = new_fds;
-        loop->fd_capacity = new_cap;
+    if (loop->fd_count == loop->fd_capacity &&
+            c23_unlikely(!c23_array_grow(loop->fds, loop->fd_capacity,
+                    EVENT_LOOP_INITIAL_FD_CAPACITY))) {
+        return -1;
     }
     int id = dinit_event_loop_alloc_watcher_id(&loop->fd_next_id, loop->fd_count,
             fd_id_taken, loop);
@@ -312,16 +307,7 @@ static int timer_entry_next_id(dinit_event_loop_t *loop)
 static bool timer_queue_reserve(timer_queue_t *q)
 {
     if (q->count < q->capacity) return true;
-    size_t new_cap;
-    if (!dinit_grow_capacity(q->capacity, EVENT_LOOP_INITIAL_TIMER_CAPACITY,
-            sizeof(*q->entries), &new_cap)) {
-        return false;
-    }
-    struct timer_entry *new_entries = realloc(q->entries, new_cap * sizeof(*new_entries));
-    if (!new_entries) return false;
-    q->entries = new_entries;
-    q->capacity = new_cap;
-    return true;
+    return c23_array_grow(q->entries, q->capacity, EVENT_LOOP_INITIAL_TIMER_CAPACITY);
 }
 
 /* Arm q's timerfd for the earliest deadline on its clock. */
@@ -552,7 +538,7 @@ static void fd_dispatch_id(dinit_event_loop_t *loop, int id, int fd, unsigned re
     }
 }
 
-__attribute__((unused)) static void fd_dispatch(dinit_event_loop_t *loop, int fd, unsigned revents)
+c23_unused static void fd_dispatch(dinit_event_loop_t *loop, int fd, unsigned revents)
 {
     /* Find entry by fd. */
     for (size_t i = 0; i < loop->fd_count; ++i) {
@@ -570,9 +556,20 @@ __attribute__((unused)) static void fd_dispatch(dinit_event_loop_t *loop, int fd
 
 /* ---------- public API ---------- */
 
+/* Destructor for a local dinit_event_loop_t* under c23_cleanup: on any early
+ * return the whole loop (fds + arrays) is torn down exactly as dinit_event_loop_free
+ * does; on success we clear the pointer to transfer ownership to the caller. */
+static void event_loop_ptr_cleanup(void *p)
+{
+    dinit_event_loop_t **lp = (dinit_event_loop_t **)p;
+    dinit_event_loop_free(*lp);
+    *lp = nullptr;
+}
+#define _cleanup_event_loop_ c23_cleanup(event_loop_ptr_cleanup) __attribute__((unused))
+
 dinit_event_loop_t *dinit_event_loop_new(void)
 {
-    dinit_event_loop_t *loop = calloc(1, sizeof(*loop));
+    _cleanup_event_loop_ dinit_event_loop_t *loop = calloc(1, sizeof(*loop));
     if (!loop) return nullptr;
 
     loop->epoll_fd = -1;
@@ -588,37 +585,35 @@ dinit_event_loop_t *dinit_event_loop_new(void)
     loop->signal_next_seq = 1;
 
     loop->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-    if (loop->epoll_fd < 0) goto fail;
+    if (loop->epoll_fd < 0) return nullptr;
 
     loop->timers_mono.fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-    if (loop->timers_mono.fd < 0) goto fail;
+    if (loop->timers_mono.fd < 0) return nullptr;
 
     loop->timers_sys.fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
-    if (loop->timers_sys.fd < 0) goto fail;
+    if (loop->timers_sys.fd < 0) return nullptr;
 
     sigemptyset(&loop->signal_mask);
 
     loop->signalfd_fd = signalfd(-1, &loop->signal_mask, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (loop->signalfd_fd < 0) goto fail;
+    if (loop->signalfd_fd < 0) return nullptr;
 
     /* Internal watchers for the two timerfds and signalfd. */
     loop->timer_fd_watcher = dinit_event_loop_add_fd(loop, loop->timers_mono.fd,
             DINIT_EV_READ, timer_fd_callback, loop);
-    if (loop->timer_fd_watcher == DINIT_WATCHER_INVALID) goto fail;
+    if (loop->timer_fd_watcher == DINIT_WATCHER_INVALID) return nullptr;
 
     loop->sys_timer_fd_watcher = dinit_event_loop_add_fd(loop, loop->timers_sys.fd,
             DINIT_EV_READ, sys_timer_fd_callback, loop);
-    if (loop->sys_timer_fd_watcher == DINIT_WATCHER_INVALID) goto fail;
+    if (loop->sys_timer_fd_watcher == DINIT_WATCHER_INVALID) return nullptr;
 
     loop->signalfd_watcher = dinit_event_loop_add_fd(loop, loop->signalfd_fd,
             DINIT_EV_READ, signalfd_callback, loop);
-    if (loop->signalfd_watcher == DINIT_WATCHER_INVALID) goto fail;
+    if (loop->signalfd_watcher == DINIT_WATCHER_INVALID) return nullptr;
 
-    return loop;
-
-fail:
-    dinit_event_loop_free(loop);
-    return nullptr;
+    dinit_event_loop_t *result = loop;
+    loop = nullptr;   /* ownership transferred; cleanup becomes a no-op */
+    return result;
 }
 
 void dinit_event_loop_free(dinit_event_loop_t *loop)
@@ -1012,16 +1007,10 @@ dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t
 {
     if (pid <= 0 || !cb) return DINIT_WATCHER_INVALID;
 
-    if (loop->child_count == loop->child_capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(loop->child_capacity, EVENT_LOOP_INITIAL_CHILD_CAPACITY,
-                sizeof(*loop->children), &new_cap)) {
-            return DINIT_WATCHER_INVALID;
-        }
-        struct child_entry *new_children = realloc(loop->children, new_cap * sizeof(*new_children));
-        if (!new_children) return DINIT_WATCHER_INVALID;
-        loop->children = new_children;
-        loop->child_capacity = new_cap;
+    if (loop->child_count == loop->child_capacity &&
+            c23_unlikely(!c23_array_grow(loop->children, loop->child_capacity,
+                    EVENT_LOOP_INITIAL_CHILD_CAPACITY))) {
+        return DINIT_WATCHER_INVALID;
     }
 
     int id = dinit_event_loop_alloc_watcher_id(&loop->child_next_id, loop->child_count,
@@ -1082,16 +1071,10 @@ dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int
 {
     if (signo <= 0 || !cb) return DINIT_WATCHER_INVALID;
 
-    if (loop->signal_count == loop->signal_capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(loop->signal_capacity, EVENT_LOOP_INITIAL_SIGNAL_CAPACITY,
-                sizeof(*loop->signals), &new_cap)) {
-            return DINIT_WATCHER_INVALID;
-        }
-        struct signal_entry *new_signals = realloc(loop->signals, new_cap * sizeof(*new_signals));
-        if (!new_signals) return DINIT_WATCHER_INVALID;
-        loop->signals = new_signals;
-        loop->signal_capacity = new_cap;
+    if (loop->signal_count == loop->signal_capacity &&
+            c23_unlikely(!c23_array_grow(loop->signals, loop->signal_capacity,
+                    EVENT_LOOP_INITIAL_SIGNAL_CAPACITY))) {
+        return DINIT_WATCHER_INVALID;
     }
 
     int id = dinit_event_loop_alloc_watcher_id(&loop->signal_next_id, loop->signal_count,

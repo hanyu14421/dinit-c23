@@ -55,8 +55,8 @@ gcc `-fanalyzer` 有效性交叉验证：同一工具对 C 程序能正常报 `p
 |---|---|---|
 | gcc 严格 | `ninja -C build-c23-strict -j2` | 0 警告 / 0 错误 |
 | clang 严格 | `ninja -C build-clang -j2` | 0 警告 / 0 错误 |
-| **clang scan-build（已订正）** | 旧写法 `scan-build --use-cc=clang ... ninja -C build-analyze-clang ...` **对 ninja 注入失效**（见下方重要订正），此前历次“No bugs found”均为未执行分析的无效结论。正确方式：新建 `build-scan-clang`（`CC=/usr/lib/clang/ccc-analyzer`，使 `build.ninja` 固定调用 `ccc-analyzer`）后 `scan-build --use-cc=clang -plist-html ... ninja -C build-scan-clang -j2 ...` | **真跑后 53 条，全部为 `unix.Malloc` 泄漏误报**（Clang CSA 在 `return` 路径不执行 `cleanup` 回调 + 5 处别名/游标指针误报，逐条核验见下）；过程中揪出并修复了 3 处工具/RAII 泄漏与 1 处堆越界写 |
-| **gcc -fanalyzer** | `-Dc_args=-fanalyzer -Doptimization=0`，同上 5 个主程序目标（全量 clean 复检） | 12 条 → 补强后 2 条 → 5/11 条 → `dinitctl.c`/`dinit-check.c` 后 6/12 条 → 本轮 `daemon/dinit.c` 后 **8 条去重 / 14 条总数**：新增 `leak of 'name'` 与 fd leak `'pfd'` 两条，均确认为 cleanup 回调内联展开后的 GCC 状态跟踪误报（见下） |
+| **clang scan-build（已订正）** | 旧写法 `scan-build --use-cc=clang ... ninja -C build-analyze-clang ...` **对 ninja 注入失效**（见下方重要订正），此前历次“No bugs found”均为未执行分析的无效结论。正确方式：新建 `build-scan-clang`（`CC=/usr/lib/clang/ccc-analyzer`，使 `build.ninja` 固定调用 `ccc-analyzer`）后 `scan-build --use-cc=clang -plist-html ... ninja -C build-scan-clang -j2 ...` | `dinit-monitor.c` 前真跑 **53 条**，本轮后 **65 条**，全部为 `unix.Malloc` 泄漏误报：Clang CSA 在 `return` 路径不执行 `cleanup` 回调、RAII 所有物的别名/游标，以及子进程 `_exit` 的固有报告；新增 12 条逐项见 5.5，非 monitor 报告无变化。过程中揪出并修复了 3 处工具/RAII 泄漏与 1 处堆越界写 |
+| **gcc -fanalyzer** | `-Dc_args=-fanalyzer -Doptimization=0`，同上 5 个主程序目标（全量 clean 复检） | 12 条 → 补强后 2 条 → 5/11 条 → `dinitctl.c`/`dinit-check.c` 后 6/12 条 → `daemon/dinit.c` 后 8/14 条 → `dinit-monitor.c` 后 **7 条去重 / 13 条总数**：无新增；原 `issue_command` 的 `new_data` 误报随展开函数结构化而消失，其余均为已知 cleanup 内联状态跟踪或 `_exit` 前 fd 保守报告 |
 
 ### gcc -fanalyzer 逐条吃明白
 
@@ -309,3 +309,85 @@ GCC `-fanalyzer` 新增 2 条（去重 6 → 8、总数 12 → 14）逐条确认
    路径事件 10 显示进入内联 `c23_fd_cleanup`，事件 11 在 `if (*fd >= 0)` 走了 **false 分支**——而这条路径上 `pfd` 已判过
    `!= -1` 且尚未被修改，本不可能 `< 0`；分析器跨循环合并状态错乱后又跳到另一处 `return`（L1490）报 fd 泄漏。
    测试去掉手动 close 改纯 `_cleanup_fd_` 后仍存在，确认为 `_cleanup_fd_` 内联状态跟踪误报（`c23_fd_cleanup` 内 close 真实打开 fd）。
+
+### 5.5 `tools/dinit-monitor.c`：18 个 `goto` 全部消除
+
+机械版备份：`/tmp/dinit-monitor.mechanical.c`。行数 **1081 → 1061**，`goto` **18 → 0**，
+`realloc(` **3 → 0**，`free(` **51 → 16**，`dinit_grow_capacity` **3 → 0**，`_cleanup_` **0 → 19**。
+
+18 个跳转分两组处理：
+
+1. **`issue_command` 的 6 个 `goto expanded_oom`**：全部只是当前参数展开失败后的统一 OOM 出口。
+   抽出 `expand_command_part()`，用 `_cleanup_ha_string_` 接管展开缓冲，失败直接 `return nullptr`；
+   `%n`、`%v`、`%s`、未知 specifier、引号消费和尾部 `%` 的规则逐行保留。
+   新增 `command_argv_t` + `_cleanup_command_argv_`，同时释放每个字符串和外层数组；
+   数组仍由 `calloc` 分配，因此最后一个 NULL 元素不依赖手工补写。子进程 `execvp` 失败仍 `_exit(1)`。
+2. **`main` 的 12 个 `goto finished`**：全部跳到同一个资源清理块。为 `services`、`command_parts`、
+   `socket_path_alloc`、`socknum`、`rbuffer`、`service_map`、`init_states`、`environ_set`、`enval`
+   配上对应 cleanup 后，12 处均改为 `return rc`，删除统一清理标签。
+   `service_map`、`init_states` 的扩容改用 `c23_array_grow`，`split_command` 同样 RAII 化并在成功时置空移交。
+   保留退出语义：`--exit` 首次成功发出命令后返回 0；协议错误、加载失败和连接关闭返回 1。
+
+真实 `scan-build` 全量 clean 复检为 **65 条**：原 53 条逐项不变，新增 12 条全部位于本文件：
+
+- `expanded.str_data` 6 条（`expand_command_part`）：`return nullptr` / `return strdup(...)` 时 Clang CSA
+  未执行 `_cleanup_ha_string_`，与 15 行最小复现所证的 cleanup-on-return 局限一致。
+- `services` 1 条、`name` 1 条、`init_states.entries` 1 条、`service_map.entries` 1 条：分别由
+  `_cleanup_free_`、`_cleanup_sis_list_`、`_cleanup_handle_map_` 在所有 return 路径释放，同属该局限。
+- `control_socket_path` 1 条：这是 `_cleanup_free_ socket_path_alloc` 的别名，不是另一块独立所有物；
+  显式传 `-p` 时它指向 `argv`，也不应由本函数释放。
+- `cargv.items` 1 条：报告点是 `execvp` 失败后的 `_exit(1)`，子进程退出由内核回收全部内存；
+  父进程正常路径由 `_cleanup_command_argv_` 释放。这是有意 `_exit` 的固有保守报告，不是持续存活进程的泄漏。
+
+GCC `-fanalyzer` 全量 clean 复检为 **7 条去重 / 13 条总数**（前值 8/14），没有新增 monitor 报告；
+原 `issue_command` 中 `ha_string_reserve` 的 `new_data` 长路径误报消失。其余 7 类与上一基线相同。
+
+Valgrind 动态验证（非 test 套件）：
+
+- `dinit-monitor --version`、`--help`、缺少 command、`DINIT_SOCKET_PATH=/tmp/nonexistent-monitor.sock`
+  下 connect 失败：4 条真实返回路径均 **0 字节残留、0 错误**。
+- 独立 harness 直接调用本文件静态函数：10 个命令参数跨越初始容量 8，覆盖 `%n/%s/%v/%x`、
+  引号和尾部 `%`，连续执行两次 `/bin/true` 通知命令；`split_command`、参数展开、`fork/exec/wait`
+  和 cargv cleanup 正常路径合计 **0 字节残留、0 错误**。
+
+### 5.6 测试套件验证：`load-service.c` 两处重构回归修复
+
+本次按用户要求放开"不跑 test"限制，用上游 C++ `dinit` 套件 + 本项目套件做行为验证，结果与修复如下。
+
+上游 C++ 套件（`/home/agent/.../dinit`，本次未改其源码）：
+
+- `make -j2 check`：上游 `tests/Makefile` 默认带 `-fsanitize=address,undefined`；本机 data-segment 硬限制
+  16 GiB，ASan 预留 48 GiB shadow 必然失败（`ReserveShadowMemoryRange failed`）。改为
+  `TEST_CXXFLAGS='-std=c++11 -Wall -Os -fno-plt -fno-rtti' TEST_LDFLAGS=''` 重建测试二进制后，
+  `tests` / `proctests` / `loadtests` / `envtests` / `iostreamtests` / `cptests` 全部 PASSED（0 失败）。
+- `make -j2 check-igr`：30 个集成场景 `Passed: 30, Failed: 0`。
+
+本项目 C23 套件（`build-b`，短路径避免 `sun_path` 108 字节上限；清空 `BASH_ENV`/safe-delete 包装使测试的
+`rm -rf` 正常清理输出目录）：
+
+- `meson test -C build-b`：27 项中 **24 OK、1 SKIP、2 FAIL**。
+  - SKIP：`qemu-pid1-tests`（无 sysroot，原有环境限制）。
+  - FAIL 1：`monitor-tests` 仅 `cli/version` 差 `Dinit version 0.23.1.`（上游参考）vs `0.23.1pre.`（本项目
+    `meson.build` 写死）。基线提交 `6cb987e` 的 `meson.build` 同样为 `0.23.1pre`，属既有版本号差异，与本次重构无关；
+    其余 19 项 monitor 运行时差分全部通过。
+  - FAIL 2：`console-tests` 的 `console/depfail` 仅在并行跑全量测试时偶发：新守护进程把 `dinitctl start p1`
+    合并进 boot 的 `waits-for` 自动启动失败（只打印 1 次 `[FAILED] p1`），参考实现则先完成自动启动失败、
+    再处理显式 start（打印 2 次）。单独跑 `tests/console-tests.sh` 连续 3 次全过；手工给 start 前加 0.3s 延迟时
+    参考/基线/新实现均稳定打印 2 次。该竞态是测试夹具的时序竞争，基线 `6cb987e` 同样存在，不是本次行为回归。
+- 差分脚本 `tests/run.sh`、`run2.sh`、`run3.sh`、`run4.sh`、`run5.sh`（对照参考构建）：分别 15/13/10/2/5
+  共 45 个用例全部 PASS、0 失败。
+
+测试暴露并已修复的两个**真实重构回归**（均在本轮 `load-service.c` 改动中，机械版 `/tmp/load-service.mechanical.c` 对照确认）：
+
+1. **`process_service_line` 漏掉 5 处 `return`**：把 `goto cleanup` 改成 RAII 早退时，`read_setting_value`
+   失败、非法 `+=`、`env_only_pass` 跳过、变量替换失败、名称校验失败这 5 个分支只剩注释/空块，行没有被放弃，
+   继续落到 `switch` 把错误值/半成品写进设置。已全部补回 `return;`（cleanup 变量自动释放）。
+2. **依赖名字所有权未移交**：`SETTING_DEPENDS_ON` / `DEPENDS_MS` / `WAITS_FOR` / `PREPARED_BY` 用
+   `_cleanup_free_ char *dn` 包住 `strdup` 后，`daemon_settings_add_dep()` 成功时把 `dn` 指针直接存入
+   `prelim_dep_t.to`（不复制），但 `dn` 未置空，函数返回即被 cleanup 释放，`daemon_settings` 持有悬垂指针；
+   `SETTING_BEFORE` / `AFTER` 的 `*slot = dn` 同样漏置空。表现为 `load-tests` 堆破坏 `double free or corruption`、
+   `dinit-check` 打印乱码服务名（`Checking service: 0¼H\`...`）。已在所有权移交成功后补 `dn = nullptr;`。
+
+回归验证：`build-b/load-tests` 476 checks / 0 failures，Valgrind `0 errors`；`service-lookup-tests`、
+`prepared-by-check-tests`、`check-tests`、`dinitctl-enable-tests`、`settings-matrix`、`oom-tests`（235s）、
+`longrun-tests`（137s）全部由 FAIL 转 OK；GCC/Clang 严格 C23 构建均 0 警告。

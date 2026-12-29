@@ -2392,6 +2392,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
         /* The value was malformed (reported already); upstream abandons the line, so the
          * setting must not take effect: a dependency must not be registered from a value
          * that failed to parse. */
+        return;
     }
 
     /* Which setting this line is, and what may be done with it, both come from
@@ -2406,11 +2407,13 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
      * everywhere else before the value is even looked at. */
     if (op == SO_PLUSASSIGN && details != nullptr && !details->supp_plus_assign) {
         report_parse_error(position, service_name, "cannot use '+=' with setting '%s'", setting);
+        return;
     }
 
     if (s->env_only_pass && sid != SETTING_LOAD_OPTIONS && sid != SETTING_ENV_FILE) {
         /* Pre-pass: only the settings which define the substitution environment matter
          * here; the value has been consumed so that parsing continues in step. */
+        return;
     }
 
     /* Resolve $VAR / ${VAR...} / $/word-split / $$ references. Upstream does this
@@ -2429,11 +2432,13 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
          * substitution failed is stored. Continuing anyway was storing the literal "$"
          * and then reporting a second, unrelated error about it. Other errors in the file
          * are still collected; it is the line that is abandoned, not the parse. */
+        return;
     }
 
     /* Names get validated before anything is stored, from the table's name_kind
      * rather than from per-case checks. This is the one place the rule lives. */
     if (!validate_name_setting(details, ha_string_cstr(&val), service_name, position)) {
+        return;
     }
 
     switch (sid) {
@@ -2546,6 +2551,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             report_oom_in_description(position, service_name);
             return;
         }
+        dn = nullptr;  /* ownership moved into s->depends */
     } break;
     case SETTING_DEPENDS_MS: {
         /* One dependency per setting. Upstream does not split the value on
@@ -2556,6 +2562,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             report_oom_in_description(position, service_name);
             return;
         }
+        dn = nullptr;  /* ownership moved into s->depends */
     } break;
     case SETTING_WAITS_FOR: {
         /* One dependency per setting. Upstream does not split the value on
@@ -2566,6 +2573,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             report_oom_in_description(position, service_name);
             return;
         }
+        dn = nullptr;  /* ownership moved into s->waits_for */
     } break;
     case SETTING_WAITS_FOR_D: {
         if (!replace_strdup(&s->waits_for_d, ha_string_cstr(&val), position, service_name))
@@ -2595,6 +2603,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             return;
         }
         *slot = dn;
+        dn = nullptr;  /* ownership moved into s->before_svcs */
     } break;
     case SETTING_AFTER: {
         /* Same rule as the dependency settings: the whole value is one name. */
@@ -2612,6 +2621,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             return;
         }
         *slot = dn;
+        dn = nullptr;  /* ownership moved into s->after_svcs */
     } break;
     case SETTING_PREPARED_BY: {
         _cleanup_free_ char *dn = strdup(ha_string_cstr(&val));
@@ -2619,6 +2629,7 @@ static void process_service_line(void *ctx, const char *line, file_pos_ref_t pos
             report_oom_in_description(position, service_name);
             return;
         }
+        dn = nullptr;  /* ownership moved into s->depends */
     } break;
     case SETTING_CHAIN_TO: {
         if (!replace_strdup(&s->chain_to_name, ha_string_cstr(&val), position, service_name))

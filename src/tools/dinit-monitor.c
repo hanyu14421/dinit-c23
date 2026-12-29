@@ -33,6 +33,25 @@
 #include <control/control-datatypes.h>
 #include <control/control-cmds.h>
 #include <core/cpbuffer.h>
+#include <core/c23_ext.h>
+
+static void monitor_ha_string_cleanup(ha_string_t *str)
+{
+    ha_string_free(str);
+}
+#define _cleanup_ha_string_ c23_cleanup(monitor_ha_string_cleanup) __attribute__((unused))
+
+static void monitor_cpbuffer_cleanup(cpbuffer_t *buffer)
+{
+    cpbuffer_free(buffer);
+}
+#define _cleanup_cpbuffer_ c23_cleanup(monitor_cpbuffer_cleanup) __attribute__((unused))
+
+static void monitor_hashset_cleanup(dinit_hashset_t *set)
+{
+    dinit_hashset_free(set);
+}
+#define _cleanup_hashset_ c23_cleanup(monitor_hashset_cleanup) __attribute__((unused))
 
 /* --------------------------------------------------------------------------
  * Control protocol buffer
@@ -187,19 +206,9 @@ static void handle_map_insert(handle_map_t *map, dinit_handle_t handle, const ch
         }
     }
 
-    if (map->count == map->capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(map->capacity, 16, sizeof(handle_map_entry_t), &new_cap)) {
-            fprintf(stderr, "dinit-monitor: out of memory\n");
-            exit(1);
-        }
-        handle_map_entry_t *new_entries = realloc(map->entries, new_cap * sizeof(*new_entries));
-        if (new_entries == nullptr) {
-            fprintf(stderr, "dinit-monitor: out of memory\n");
-            exit(1);
-        }
-        map->entries = new_entries;
-        map->capacity = new_cap;
+    if (map->count == map->capacity && !c23_array_grow(map->entries, map->capacity, 16)) {
+        fprintf(stderr, "dinit-monitor: out of memory\n");
+        exit(1);
     }
 
     map->entries[map->count].handle = handle;
@@ -210,6 +219,12 @@ static void handle_map_insert(handle_map_t *map, dinit_handle_t handle, const ch
     }
     map->count++;
 }
+
+static void handle_map_cleanup(handle_map_t *map)
+{
+    handle_map_free(map);
+}
+#define _cleanup_handle_map_ c23_cleanup(handle_map_cleanup) __attribute__((unused))
 
 static const char *handle_map_lookup(const handle_map_t *map, dinit_handle_t handle)
 {
@@ -255,6 +270,12 @@ static void sis_list_free(service_init_state_list_t *list)
     list->capacity = 0;
 }
 
+static void sis_list_cleanup(service_init_state_list_t *list)
+{
+    sis_list_free(list);
+}
+#define _cleanup_sis_list_ c23_cleanup(sis_list_cleanup) __attribute__((unused))
+
 static service_init_state_t *sis_list_find(service_init_state_list_t *list, const char *name)
 {
     for (size_t i = 0; i < list->count; i++) {
@@ -273,19 +294,9 @@ static void sis_list_add(service_init_state_list_t *list, const char *name, serv
         return;
     }
 
-    if (list->count == list->capacity) {
-        size_t new_cap;
-        if (!dinit_grow_capacity(list->capacity, 16, sizeof(service_init_state_t), &new_cap)) {
-            fprintf(stderr, "dinit-monitor: out of memory\n");
-            exit(1);
-        }
-        service_init_state_t *new_entries = realloc(list->entries, new_cap * sizeof(*new_entries));
-        if (new_entries == nullptr) {
-            fprintf(stderr, "dinit-monitor: out of memory\n");
-            exit(1);
-        }
-        list->entries = new_entries;
-        list->capacity = new_cap;
+    if (list->count == list->capacity && !c23_array_grow(list->entries, list->capacity, 16)) {
+        fprintf(stderr, "dinit-monitor: out of memory\n");
+        exit(1);
     }
 
     list->entries[list->count].name = strdup(name);
@@ -311,7 +322,7 @@ static size_t split_command(const char *command, stringview_t **parts_out)
 {
     size_t count = 0;
     size_t cap = 8;
-    stringview_t *parts = malloc(cap * sizeof(*parts));
+    _cleanup_free_ stringview_t *parts = malloc(cap * sizeof(*parts));
     if (parts == nullptr) return 0;
 
     const char *p = command;
@@ -326,19 +337,8 @@ static size_t split_command(const char *command, stringview_t **parts_out)
             p++;
         }
 
-        if (count == cap) {
-            size_t new_cap;
-            if (!dinit_grow_capacity(cap, 8, sizeof(*parts), &new_cap)) {
-                free(parts);
-                return 0;
-            }
-            cap = new_cap;
-            stringview_t *new_parts = realloc(parts, cap * sizeof(*parts));
-            if (new_parts == nullptr) {
-                free(parts);
-                return 0;
-            }
-            parts = new_parts;
+        if (count == cap && !c23_array_grow(parts, cap, 8)) {
+            return 0;
         }
         parts[count].data = start;
         parts[count].len = (size_t)(p - start);
@@ -346,6 +346,7 @@ static size_t split_command(const char *command, stringview_t **parts_out)
     }
 
     *parts_out = parts;
+    parts = nullptr; /* ownership transferred to the caller */
     return count;
 }
 
@@ -368,6 +369,68 @@ static void sigchld_handler(int signum)
     (void)signum;
 }
 
+/* Expand one notification argument. The returned string is owned by the caller. */
+static char *expand_command_part(const stringview_t *part, const char *name,
+        const char *value, const char *event)
+{
+    _cleanup_ha_string_ ha_string_t expanded;
+    ha_string_init(&expanded);
+
+    for (size_t j = 0; j < part->len; j++) {
+        char ch = part->data[j];
+        if (ch == '%') {
+            ++j;
+            if (j >= part->len) {
+                /* trailing '%': output literally */
+                if (!ha_string_append_char(&expanded, '%')) return nullptr;
+                break;
+            }
+            char spec = part->data[j];
+            if (spec == 'n') {
+                /* These three carry the actual event data: a notification command missing
+                 * them would run with the wrong arguments, so a failure here is fatal. */
+                if (name != nullptr && !ha_string_append_cstr(&expanded, name)) {
+                    return nullptr;
+                }
+            } else if (spec == 'v') {
+                if (value != nullptr && !ha_string_append_cstr(&expanded, value)) {
+                    return nullptr;
+                }
+            } else if (spec == 's') {
+                if (event != nullptr && !ha_string_append_cstr(&expanded, event)) {
+                    return nullptr;
+                }
+            } else {
+                /* unknown specifier: output as-is */
+                if (!ha_string_append_char(&expanded, '%')
+                        || !ha_string_append_char(&expanded, spec)) {
+                    return nullptr;
+                }
+            }
+        } else if (ch == '"') {
+            /* quotes are consumed */
+        } else {
+            if (!ha_string_append_char(&expanded, ch)) return nullptr;
+        }
+    }
+
+    return strdup(ha_string_cstr(&expanded));
+}
+
+typedef struct command_argv {
+    char **items;
+    size_t count;
+} command_argv_t;
+
+static void command_argv_cleanup(command_argv_t *argv)
+{
+    for (size_t i = 0; i < argv->count; i++) {
+        free(argv->items[i]);
+    }
+    free(argv->items);
+}
+#define _cleanup_command_argv_ c23_cleanup(command_argv_cleanup) __attribute__((unused))
+
 /* Execute the notification command for a single event.
  * `name` is the service name (or variable name), `value` the variable value (env events only),
  * `event` the status text substituted for %s. */
@@ -378,75 +441,33 @@ static void issue_command(const char *name, const char *value, const char *event
         return;
     }
 
-    char **cargv = calloc(command_part_count + 1, sizeof(char *));
-    if (cargv == nullptr) {
+    size_t argv_size;
+    if (c23_add(&argv_size, command_part_count, 1)) {
+        fprintf(stderr, "dinit-monitor: out of memory\n");
+        exit(1);
+    }
+    _cleanup_command_argv_ command_argv_t cargv = {
+        .items = calloc(argv_size, sizeof(*cargv.items)),
+    };
+    if (cargv.items == nullptr) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
 
     for (size_t i = 0; i < command_part_count; i++) {
-        const stringview_t *part = &command_parts[i];
-        ha_string_t expanded;
-        ha_string_init(&expanded);
-
-        for (size_t j = 0; j < part->len; j++) {
-            char ch = part->data[j];
-            if (ch == '%') {
-                ++j;
-                if (j >= part->len) {
-                    /* trailing '%': output literally */
-                    if (!ha_string_append_char(&expanded, '%')) goto expanded_oom;
-                    break;
-                }
-                char spec = part->data[j];
-                if (spec == 'n') {
-                    /* These three carry the actual event data: a notification command missing
-                     * them would run with the wrong arguments, so a failure here is fatal. */
-                    if (name != nullptr && !ha_string_append_cstr(&expanded, name)) {
-                        goto expanded_oom;
-                    }
-                } else if (spec == 'v') {
-                    if (value != nullptr && !ha_string_append_cstr(&expanded, value)) {
-                        goto expanded_oom;
-                    }
-                } else if (spec == 's') {
-                    if (event != nullptr && !ha_string_append_cstr(&expanded, event)) {
-                        goto expanded_oom;
-                    }
-                } else {
-                    /* unknown specifier: output as-is */
-                    if (!ha_string_append_char(&expanded, '%')
-                            || !ha_string_append_char(&expanded, spec)) {
-                        goto expanded_oom;
-                    }
-                }
-            } else if (ch == '"') {
-                /* quotes are consumed */
-            } else {
-                if (!ha_string_append_char(&expanded, ch)) goto expanded_oom;
-            }
-        }
-
-        const char *expanded_str = ha_string_cstr(&expanded);
-        cargv[i] = strdup(expanded_str != nullptr ? expanded_str : "");
-        ha_string_free(&expanded);
-        if (cargv[i] == nullptr) {
+        cargv.items[i] = expand_command_part(&command_parts[i], name, value, event);
+        if (cargv.items[i] == nullptr) {
+            /* A notification command built from a truncated argument would run the wrong thing. */
             fprintf(stderr, "dinit-monitor: out of memory\n");
             exit(1);
         }
-        continue;
-expanded_oom:
-        /* A notification command built from a truncated argument would run the wrong thing. */
-        ha_string_free(&expanded);
-        fprintf(stderr, "dinit-monitor: out of memory\n");
-        exit(1);
+        cargv.count++;
     }
-    cargv[command_part_count] = nullptr;
 
     pid_t child_pid = fork();
     if (child_pid == 0) {
         /* child */
-        execvp(cargv[0], cargv);
+        execvp(cargv.items[0], cargv.items);
         perror("dinit-monitor: exec");
         _exit(1);
     } else if (child_pid == -1) {
@@ -466,11 +487,6 @@ expanded_oom:
             }
         }
     }
-
-    for (size_t i = 0; i < command_part_count; i++) {
-        free(cargv[i]);
-    }
-    free(cargv);
 }
 
 static int issue_load_service(int socknum, const char *name)
@@ -586,7 +602,12 @@ static bool issue_var(ha_string_t *envar, const dinit_hashset_t *varset,
     const char *eq = strchr(s, '=');
     size_t name_len = eq != nullptr ? (size_t)(eq - s) : strlen(s);
 
-    char *name = malloc(name_len + 1);
+    size_t name_size;
+    if (c23_add(&name_size, name_len, 1)) {
+        fprintf(stderr, "dinit-monitor: out of memory\n");
+        exit(1);
+    }
+    _cleanup_free_ char *name = malloc(name_size);
     if (name == nullptr) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
@@ -616,7 +637,6 @@ static bool issue_var(ha_string_t *envar, const dinit_hashset_t *varset,
         issued = true;
     }
 
-    free(name);
     return issued;
 }
 
@@ -737,11 +757,11 @@ int main(int argc, char **argv)
     const char *str_set = "set";
     const char *str_unset = "unset";
     const char *command_str = nullptr;
-    const char **services = nullptr;
     size_t services_count = 0;
     int rc = 0;
 
-    services = calloc((size_t)(argc > 1 ? argc : 2), sizeof(char *));
+    _cleanup_free_ const char **services =
+            calloc((size_t)(argc > 1 ? argc : 2), sizeof(*services));
     if (services == nullptr) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         return 1;
@@ -754,7 +774,6 @@ int main(int argc, char **argv)
                 break;
             } else if (strcmp(argv[i], "--version") == 0) {
                 printf("Dinit version %s.\n", DINIT_VERSION);
-                free(services);
                 return 0;
             } else if (strcmp(argv[i], "--exit") == 0 || strcmp(argv[i], "-e") == 0) {
                 exit_after = true;
@@ -770,7 +789,6 @@ int main(int argc, char **argv)
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --socket-path/-p should be followed by socket path\n");
-                    free(services);
                     return 1;
                 }
                 control_socket_str = argv[i];
@@ -778,7 +796,6 @@ int main(int argc, char **argv)
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-started should be followed by an argument\n");
-                    free(services);
                     return 1;
                 }
                 str_started = argv[i];
@@ -786,7 +803,6 @@ int main(int argc, char **argv)
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-stopped should be followed by an argument\n");
-                    free(services);
                     return 1;
                 }
                 str_stopped = argv[i];
@@ -794,7 +810,6 @@ int main(int argc, char **argv)
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-failed should be followed by an argument\n");
-                    free(services);
                     return 1;
                 }
                 str_failed = argv[i];
@@ -802,7 +817,6 @@ int main(int argc, char **argv)
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-set should be followed by an argument\n");
-                    free(services);
                     return 1;
                 }
                 str_set = argv[i];
@@ -810,7 +824,6 @@ int main(int argc, char **argv)
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-unset should be followed by an argument\n");
-                    free(services);
                     return 1;
                 }
                 str_unset = argv[i];
@@ -818,7 +831,6 @@ int main(int argc, char **argv)
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --command/-c should be followed by command\n");
-                    free(services);
                     return 1;
                 }
                 command_str = argv[i];
@@ -831,28 +843,23 @@ int main(int argc, char **argv)
 
     if (show_help) {
         print_help();
-        free(services);
         return 1;
     }
 
     if (services_count == 0 && !use_environ) {
         fprintf(stderr, "dinit-monitor: specify at least one service name\n");
-        free(services);
         return 1;
     }
 
     if (command_str == nullptr) {
         fprintf(stderr, "dinit-monitor: command must specified\n");
-        free(services);
         return 1;
     }
 
-    stringview_t *command_parts = nullptr;
+    _cleanup_free_ stringview_t *command_parts = nullptr;
     size_t command_part_count = split_command(command_str, &command_parts);
     if (command_part_count == 0) {
         fprintf(stderr, "dinit-monitor: specified command is empty\n");
-        free(command_parts);
-        free(services);
         return 1;
     }
 
@@ -865,7 +872,7 @@ int main(int argc, char **argv)
     signal(SIGCHLD, sigchld_handler);
 
     /* Locate the control socket. */
-    char *socket_path_alloc = nullptr;
+    _cleanup_free_ char *socket_path_alloc = nullptr;
     const char *control_socket_path;
     if (control_socket_str != nullptr) {
         control_socket_path = control_socket_str;
@@ -875,18 +882,13 @@ int main(int argc, char **argv)
         if (control_socket_path == nullptr) {
             fprintf(stderr, "dinit-monitor: cannot locate user home directory (set XDG_RUNTIME_DIR, "
                     "HOME, check /etc/passwd file, or specify socket path via -p)\n");
-            free(command_parts);
-            free(services);
             return 1;
         }
     }
 
-    int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
+    _cleanup_fd_ int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
     if (socknum == -1) {
         fprintf(stderr, "dinit-monitor: opening socket: %s\n", strerror(errno));
-        free(socket_path_alloc);
-        free(command_parts);
-        free(services);
         return 1;
     }
 
@@ -895,10 +897,6 @@ int main(int argc, char **argv)
     addr.sun_family = AF_UNIX;
     if (strlen(control_socket_path) >= sizeof(addr.sun_path)) {
         fprintf(stderr, "dinit-monitor: socket path too long\n");
-        close(socknum);
-        free(socket_path_alloc);
-        free(command_parts);
-        free(services);
         return 1;
     }
     strcpy(addr.sun_path, control_socket_path);
@@ -907,33 +905,25 @@ int main(int argc, char **argv)
             (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(control_socket_path) + 1)) == -1) {
         fprintf(stderr, "dinit-monitor: connecting to socket %s: %s\n",
                 control_socket_path, strerror(errno));
-        close(socknum);
-        free(socket_path_alloc);
-        free(command_parts);
-        free(services);
         return 1;
     }
 
-    cpbuffer_t rbuffer;
+    _cleanup_cpbuffer_ cpbuffer_t rbuffer = {0};
     if (!cpbuffer_init(&rbuffer, CPBUFFER_SIZE)) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
-        close(socknum);
-        free(socket_path_alloc);
-        free(command_parts);
-        free(services);
         return 1;
     }
 
     uint16_t proto_version = check_protocol_version(1, 7, &rbuffer, socknum);
 
-    handle_map_t service_map;
+    _cleanup_handle_map_ handle_map_t service_map;
     handle_map_init(&service_map);
-    service_init_state_list_t init_states;
+    _cleanup_sis_list_ service_init_state_list_t init_states;
     sis_list_init(&init_states);
-    dinit_hashset_t environ_set;
+    _cleanup_hashset_ dinit_hashset_t environ_set;
     dinit_hashset_init(&environ_set);
-    /* Declared up here so every early exit below can go through `finished`, which frees it. */
-    ha_string_t enval;
+    /* Reused while decoding environment events; cleanup covers every early return below. */
+    _cleanup_ha_string_ ha_string_t enval;
     ha_string_init(&enval);
 
     /* Load services (or collect environment variable names). */
@@ -945,7 +935,7 @@ int main(int argc, char **argv)
             if (dup == nullptr) {
                 fprintf(stderr, "dinit-monitor: out of memory\n");
                 rc = 1;
-                goto finished;
+                return rc;
             }
             if (!dinit_hashset_insert(&environ_set, dup)) {
                 free(dup);
@@ -958,7 +948,7 @@ int main(int argc, char **argv)
         if (!load_service(socknum, &rbuffer, service_name, &handle, &state)) {
             fprintf(stderr, "dinit-monitor: cannot load service: %s\n", service_name);
             rc = 1;
-            goto finished;
+            return rc;
         }
         handle_map_insert(&service_map, handle, service_name);
         sis_list_add(&init_states, service_name, state);
@@ -973,7 +963,7 @@ int main(int argc, char **argv)
                 envsz = read_var_and_issue(socknum, &rbuffer, envsz, &environ_set, &enval,
                         command_parts, command_part_count, &issued, str_set, str_unset);
                 if (issued && exit_after) {
-                    goto finished;
+                    return rc;
                 }
             }
         }
@@ -982,10 +972,10 @@ int main(int argc, char **argv)
             service_init_state_t *st = &init_states.entries[si];
             if (st->state == SS_STARTED) {
                 issue_command(st->name, nullptr, str_started, command_parts, command_part_count);
-                if (exit_after) goto finished;
+                if (exit_after) return rc;
             } else if (st->state == SS_STOPPED) {
                 issue_command(st->name, nullptr, str_stopped, command_parts, command_part_count);
-                if (exit_after) goto finished;
+                if (exit_after) return rc;
             }
         }
     }
@@ -998,14 +988,14 @@ int main(int argc, char **argv)
             if (pkt_type < 100) {
                 fprintf(stderr, "dinit-monitor: protocol error\n");
                 rc = 1;
-                goto finished;
+                return rc;
             }
 
             int pktlen = (unsigned char)cpbuffer_get_char(&rbuffer, 1);
             if (pktlen < 2) {
                 fprintf(stderr, "dinit-monitor: protocol error\n");
                 rc = 1;
-                goto finished;
+                return rc;
             }
             fill_buffer_to(&rbuffer, socknum, (unsigned)pktlen);
 
@@ -1015,7 +1005,7 @@ int main(int argc, char **argv)
                 if (pktlen < 3 + (int)sizeof(envln)) {
                     fprintf(stderr, "dinit-monitor: protocol error\n");
                     rc = 1;
-                    goto finished;
+                    return rc;
                 }
                 cpbuffer_extract(&rbuffer, &envln, 3, sizeof(envln));
                 cpbuffer_consume(&rbuffer, (unsigned)pktlen);
@@ -1023,12 +1013,12 @@ int main(int argc, char **argv)
                 bool issued = false;
                 read_var_and_issue(socknum, &rbuffer, (size_t)envln, &environ_set, &enval,
                         command_parts, command_part_count, &issued, str_set, str_unset);
-                if (issued && exit_after) goto finished;
+                if (issued && exit_after) return rc;
             } else if (!use_environ && pkt_type == CP_INFO_SERVICEEVENT) {
                 if (pktlen < 3 + (int)sizeof(dinit_handle_t)) {
                     fprintf(stderr, "dinit-monitor: protocol error\n");
                     rc = 1;
-                    goto finished;
+                    return rc;
                 }
                 dinit_handle_t ev_handle;
                 cpbuffer_extract(&rbuffer, &ev_handle, 2, sizeof(ev_handle));
@@ -1048,7 +1038,7 @@ int main(int argc, char **argv)
 
                 if (event_str != nullptr) {
                     issue_command(service_name, nullptr, event_str, command_parts, command_part_count);
-                    if (exit_after) goto finished;
+                    if (exit_after) return rc;
                 }
             } else {
                 /* Not interesting (e.g. the v5 status variant): drop it. */
@@ -1064,18 +1054,8 @@ int main(int argc, char **argv)
             fprintf(stderr, "dinit-monitor: connection closed by server\n");
         }
         rc = 1;
-        goto finished;
+        return rc;
     }
 
-finished:
-    ha_string_free(&enval);
-    handle_map_free(&service_map);
-    sis_list_free(&init_states);
-    dinit_hashset_free(&environ_set);
-    cpbuffer_free(&rbuffer);
-    close(socknum);
-    free(socket_path_alloc);
-    free(command_parts);
-    free(services);
     return rc;
 }

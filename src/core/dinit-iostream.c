@@ -156,10 +156,6 @@ void dio_ostream_set_fd(dio_ostream_t *os, int newfd)
     }
 }
 
-int dio_ostream_get_fd(const dio_ostream_t *os)
-{
-    return os->fd;
-}
 
 bool dio_ostream_is_open(const dio_ostream_t *os)
 {
@@ -291,10 +287,6 @@ void dio_ostream_setstate(dio_ostream_t *os, int bits)
     }
 }
 
-void dio_ostream_clear(dio_ostream_t *os)
-{
-    os->io_error = 0;
-}
 
 bool dio_ostream_good(const dio_ostream_t *os)
 {
@@ -311,10 +303,6 @@ bool dio_ostream_buffer_failure(const dio_ostream_t *os)
     return (os->buf == nullptr);
 }
 
-int dio_ostream_error(const dio_ostream_t *os)
-{
-    return os->io_error;
-}
 
 ssize_t dio_ostream_write_buf(dio_ostream_t *os, const char *msg, size_t len)
 {
@@ -566,10 +554,6 @@ bool dio_istream_input_failure(const dio_istream_t *is)
     return is->string_failed;
 }
 
-int dio_istream_error(const dio_istream_t *is)
-{
-    return is->io_error;
-}
 
 bool dio_istream_get(dio_istream_t *is, char *c)
 {

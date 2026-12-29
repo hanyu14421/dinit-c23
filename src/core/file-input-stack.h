@@ -47,9 +47,6 @@ bool file_input_stack_getline_same_file(file_input_stack_t *stk, ha_string_t *rl
 
 /* True when getline stopped before the end of the input rather than reaching it:
  * the description must then be treated as unread, not as complete. */
-bool file_input_stack_stopped_early(const file_input_stack_t *stk);
-bool file_input_stack_stopped_for_memory(const file_input_stack_t *stk);
-int file_input_stack_stopped_errno(const file_input_stack_t *stk);
 
 unsigned file_input_stack_current_line(const file_input_stack_t *stk);
 const char *file_input_stack_current_file_name(const file_input_stack_t *stk);

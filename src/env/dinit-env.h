@@ -201,9 +201,7 @@ static inline void environment_remove_listener(environment_t *env, env_listener_
 
 /* Read environment variables from a file.
  * One non-generic function handles every value type; logging callbacks are supplied via
- * function pointers.
- *
- * TODO: full implementation belongs in a .c file; the signature is retained here. */
+ * function pointers. Implemented in dinit-env.c. */
 bool read_env_file(const char *file, int resolve_fd, bool log_warnings, environment_t *env,
         bool throw_on_open_failure);
 

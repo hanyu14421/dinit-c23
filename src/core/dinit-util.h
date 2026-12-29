@@ -13,6 +13,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <core/c23_ext.h>
+
 /* `nullptr` comes from src/core/dinit-compat.h, which is force-included into every translation
  * unit and maps it only when the language does not provide the keyword. This header used to
  * carry a second copy of that mapping (and file-input-stack.h a third), which is what made
@@ -823,6 +825,14 @@ static inline void ha_string_free(ha_string_t *str)
     str->str_data = nullptr;
     str->str_len = 0;
 }
+
+/* RAII: release an owning string at scope exit. Defined once here; the loader,
+ * dinitctl and the control client all own ha_string_t locals. */
+c23_always_inline void c23_ha_string_cleanup(void *p)
+{
+    ha_string_free((ha_string_t *)p);
+}
+#define _cleanup_ha_string_ c23_cleanup(c23_ha_string_cleanup) c23_unused
 
 /* A cleared string owns no buffer. Callers treat the result as a C string
  * (strdup, strcmp, printf), and an owning string is never null, so the

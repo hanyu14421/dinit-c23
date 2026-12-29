@@ -252,8 +252,7 @@ char *read_config_name(char **i, const char *end, bool env, bool *num);
 
 /* Read a setting value.
  * setting_val is an in/out ha_string; it is modified by the call.
- * part_positions is a list of [start,end) pairs for each setting value part, or nullptr.
- * TODO: full implementation in load-service.c. */
+ * part_positions is a list of [start,end) pairs for each setting value part, or nullptr. */
 typedef struct setting_part_position {
     unsigned start;
     unsigned end;
@@ -302,8 +301,7 @@ typedef void (*process_meta_fn)(void *ctx, const char *begin, const char *end);
 typedef void (*process_line_fn)(void *ctx, const char *line, file_pos_ref_t position,
         const char *setting, setting_op_t op, char *i, const char *end);
 
-/* Process a service file line by line.
- * TODO: move the full implementation to load-service.c; this header provides the declaration. */
+/* Process a service file line by line. */
 void process_service_file(const char *name, struct file_input_stack *service_input,
         process_line_fn process_line_func, void *process_line_ctx, const char *argval,
         resolve_var_fn resolve_var, void *resolve_var_ctx,
@@ -328,8 +326,6 @@ static inline const char *resolve_env_var(void *ctx, const char *name)
     return env_map_lookup(envmap, &sv);
 }
 
-/* Substitute variable references in a value.
- * TODO: full implementation in load-service.c. */
 /* Count of service-description errors reported by the loader so far. */
 unsigned load_service_description_errors(void);
 

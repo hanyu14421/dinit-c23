@@ -215,12 +215,6 @@ static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_
 static int connect_to_daemon(const char *control_socket_path);
 static char *get_default_socket_path(bool user_dinit);
 static int get_passed_cfd(void);
-c23_always_inline void c23_ha_string_cleanup(void *p)
-{
-    ha_string_free((ha_string_t *)p);
-}
-#define _cleanup_ha_string_ c23_cleanup(c23_ha_string_cleanup) __attribute__((unused))
-
 static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer);
 static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
 __attribute__((unused)) static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
@@ -271,12 +265,6 @@ static void dvec_free_cleanup(dinit_vector_t *v)
     dvec_free(v);
 }
 #define _cleanup_dvec_ c23_cleanup(dvec_free_cleanup) __attribute__((unused))
-
-static void service_dir_opt_free_cleanup(service_dir_opt_t *opt)
-{
-    service_dir_opt_free(opt);
-}
-#define _cleanup_service_dir_opt_ c23_cleanup(service_dir_opt_free_cleanup) __attribute__((unused))
 
 int dinitctl_main(int argc, char **argv)
 {

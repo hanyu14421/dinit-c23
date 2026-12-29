@@ -16,7 +16,7 @@ src/
 ├── mconfig.h            构建期能力开关（SUPPORT_CGROUPS / USE_UTMPX / ...）
 ├── core/                基础设施，不依赖服务模型
 │   ├── dinit-util.{c,h}     ha_string、分词、文件读写、位运算等工具
-│   ├── dinit-compat.h       C18 兼容层（nullptr / static_assert / alignas），强制 include
+│   ├── dinit-compat.h       语言兼容层（仅 nullptr），强制 include
 │   ├── dinit-ll.h           侵入式链表
 │   ├── cpbuffer.h           环形字节缓冲（控制协议用）
 │   ├── dinit-socket.h       socket 辅助

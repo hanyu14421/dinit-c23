@@ -35,12 +35,7 @@
 
 
 
-/* RAII destructors for the two compound locals below. */
-c23_always_inline void c23_ha_string_cleanup(void *p)
-{
-    ha_string_free((ha_string_t *)p);
-}
-#define _cleanup_ha_string_ c23_cleanup(c23_ha_string_cleanup) __attribute__((unused))
+/* RAII destructor for the compound local below. */
 
 /* An owned NUL-terminated string vector with an explicit element count (the
  * array is calloc'd to path_entries and not nullptr-terminated). */

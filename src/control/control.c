@@ -820,7 +820,7 @@ static bool control_validate_service_name(const char *name)
 
 static char get_stop_reason_code(service_record_t *service)
 {
-    stopped_reason_t reason = service_record_get_stop_reason(service);
+    stopped_reason_t reason = service->stop_reason;
     if (reason == SRD_TERMINATED_FAILED) {
         reason = SRD_TERMINATED;
     }
@@ -934,7 +934,7 @@ static void fill_status_buffer5(char *buffer, service_record_t *service)
 static void fill_status_buffer6(char *buffer, service_record_t *service)
 {
     fill_status_buffer5(buffer, service);
-    struct timespec mod_time = service_record_get_file_mod_time(service);
+    struct timespec mod_time = service->sdf_mod_time;
     memcpy(buffer + 6 + 2 * sizeof(int), &mod_time, sizeof(mod_time));
 }
 
@@ -2313,7 +2313,7 @@ static bool process_query_dsc_dir(control_conn_t *conn)
         return queue_packet_copy(conn, nak, 1);
     }
 
-    const char *sdir = service_record_get_service_dsc_dir(service);
+    const char *sdir = service->service_dsc_dir;
     uint32_t sdir_len = (uint32_t)strlen(sdir);
     size_t reply_size = 1 + sizeof(uint32_t) + sdir_len;
     _cleanup_free_ char *reply = (char *)malloc(reply_size);

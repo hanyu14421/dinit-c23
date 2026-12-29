@@ -340,7 +340,7 @@ struct base_process_service {
     char *run_in_cgroup;
 #endif
 
-    /* Watchers (TODO: event-loop.c integration). */
+    /* Watchers, registered with the event loop while the process is running. */
     proc_child_watcher_t child_listener;
     proc_fd_watcher_t child_status_listener;
     proc_timer_t process_timer;
@@ -446,12 +446,10 @@ service_state_t service_record_get_target_state(const service_record_t *svc);
 pid_t service_record_get_pid(service_record_t *svc);
 bool service_record_is_marked_active(service_record_t *svc);
 bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_dir);
-const char *service_record_get_service_dsc_dir(service_record_t *svc);
 void service_record_set_environment(service_record_t *svc, const environment_t *env);
 void service_record_set_auto_restart(service_record_t *svc, auto_restart_mode_t auto_restart);
 void service_record_set_smooth_recovery(service_record_t *svc, bool smooth_recovery);
 void service_record_set_flags(service_record_t *svc, const service_flags_t *flags);
-service_flags_t service_record_get_flags(service_record_t *svc);
 bool service_record_set_socket_details(service_record_t *svc, const char *socket_path,
         int socket_perms, uid_t socket_uid, gid_t socket_gid);
 bool service_record_set_chain_to(service_record_t *svc, const char *chain_to);
@@ -471,8 +469,6 @@ void service_record_require(service_record_t *svc);
 void service_record_release(service_record_t *svc, bool issue_stop);
 bool service_record_is_start_pinned(service_record_t *svc);
 bool service_record_is_stop_pinned(service_record_t *svc);
-bool service_record_check_is_loading(service_record_t *svc);
-bool service_record_did_start_fail(service_record_t *svc);
 bool service_record_was_start_skipped(service_record_t *svc);
 bool service_record_add_listener(service_record_t *svc, service_listener_t *listener);
 void service_record_remove_listener(service_record_t *svc, service_listener_t *listener);
@@ -485,11 +481,8 @@ void service_record_count_ordering_links(service_record_t *svc, size_t *n_after,
 /* Internal: exported so the short-reservation rollback path can be tested. */
 bool service_record_migrate_ordering_links(service_record_t *svc, service_record_t *ph,
         size_t reserve_after, size_t reserve_before);
-stopped_reason_t service_record_get_stop_reason(service_record_t *svc);
 bool service_record_is_waiting_for_console(service_record_t *svc);
 bool service_record_has_console(service_record_t *svc);
-void service_record_set_file_mod_time(service_record_t *svc, struct timespec load_time);
-struct timespec service_record_get_file_mod_time(service_record_t *svc);
 void service_record_get_dependencies(service_record_t *svc, service_dep_t ***out_deps, size_t *out_count);
 void service_record_get_dependents(service_record_t *svc, service_dep_t ***out_dependents, size_t *out_count);
 

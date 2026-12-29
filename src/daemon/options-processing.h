@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 
+#include <core/c23_ext.h>
 #include "service/service-dir.h"
 
 typedef struct service_dir_opt {
@@ -17,6 +18,14 @@ typedef struct service_dir_opt {
 
 void service_dir_opt_init(service_dir_opt_t *opt);
 void service_dir_opt_free(service_dir_opt_t *opt);
+
+/* RAII: release a service_dir_opt_t at scope exit. Defined once here; both tools
+ * that build a service directory list own one. */
+c23_always_inline void service_dir_opt_free_cleanup(service_dir_opt_t *opt)
+{
+    service_dir_opt_free(opt);
+}
+#define _cleanup_service_dir_opt_ c23_cleanup(service_dir_opt_free_cleanup) c23_unused
 
 const char *service_dir_opt_get_user_home(void);
 

@@ -54,7 +54,6 @@ void base_process_service_set_stop_command_parts(base_process_service_t *bps, ha
         const char **stop_command_parts);
 void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,
         int logfile_perms, uid_t logfile_uid, gid_t logfile_gid);
-void base_process_service_set_log_buf_max(base_process_service_t *bps, unsigned max_size);
 void base_process_service_set_log_mode(base_process_service_t *bps, log_type_id_t log_type);
 log_type_id_t base_process_service_get_log_mode(const base_process_service_t *bps);
 void base_process_service_set_output_pipe_fds(base_process_service_t *bps, int read_fd, int write_fd);
@@ -72,7 +71,6 @@ void base_process_service_set_cap(base_process_service_t *bps, cap_iab_t iab, un
 #endif
 void base_process_service_set_nice(base_process_service_t *bps, int nice_v, bool is_set);
 #if SUPPORT_IOPRIO
-void base_process_service_set_ioprio(base_process_service_t *bps, int ioprio_v);
 #endif
 #if SUPPORT_OOM_ADJ
 void base_process_service_set_oom_adj(base_process_service_t *bps, short oom_adj_v, bool is_set);
@@ -86,7 +84,6 @@ void base_process_service_set_stop_timeout(base_process_service_t *bps,
         const struct timespec *timeout);
 void base_process_service_set_start_timeout(base_process_service_t *bps,
         const struct timespec *timeout);
-void base_process_service_set_extra_termination_signal(base_process_service_t *bps, int signo);
 void base_process_service_set_run_as_uid_gid(base_process_service_t *bps, uid_t uid, gid_t gid);
 void base_process_service_set_working_dir(base_process_service_t *bps, char *working_dir_p);
 void base_process_service_set_notification_fd(base_process_service_t *bps, int fd);
@@ -183,13 +180,10 @@ bool process_service_get_input_fd(base_process_service_t *bps, int *input_fd);
 void process_service_kill_with_fire(base_process_service_t *bps);
 
 void process_service_set_consumer_for(process_service_t *ps, service_record_t *consumed);
-service_record_t *process_service_get_consumed(const process_service_t *ps);
 
 #if USE_UTMPX
 void process_service_set_utmp_id(process_service_t *ps, const char *id);
 void process_service_set_utmp_line(process_service_t *ps, const char *line);
-const char *process_service_get_utmp_id(const process_service_t *ps);
-const char *process_service_get_utmp_line(const process_service_t *ps);
 #endif
 
 extern const service_record_vtable_t process_service_vtable;
@@ -217,7 +211,6 @@ void bgproc_service_exec_succeeded(bgproc_service_t *bs);
 pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *exit_status);
 
 void bgproc_service_set_pid_file(bgproc_service_t *bs, char *pid_file);
-const char *bgproc_service_get_pid_file(const bgproc_service_t *bs);
 
 extern const service_record_vtable_t bgproc_service_vtable;
 

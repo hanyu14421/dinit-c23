@@ -34,18 +34,6 @@
 #include <core/cpbuffer.h>
 #include <core/c23_ext.h>
 
-static void monitor_ha_string_cleanup(ha_string_t *str)
-{
-    ha_string_free(str);
-}
-#define _cleanup_ha_string_ c23_cleanup(monitor_ha_string_cleanup) __attribute__((unused))
-
-static void monitor_cpbuffer_cleanup(cpbuffer_t *buffer)
-{
-    cpbuffer_free(buffer);
-}
-#define _cleanup_cpbuffer_ c23_cleanup(monitor_cpbuffer_cleanup) __attribute__((unused))
-
 static void monitor_hashset_cleanup(dinit_hashset_t *set)
 {
     dinit_hashset_free(set);

@@ -907,11 +907,8 @@ int dinit_main(int argc, char **argv)
     /* Boot/restart state machine: `continue` replaces the three former
      * `run_event_loop` label jumps (REMAIN, recovery started, boot restarted). */
     for (;;) {
-        /* Process events until all services have terminated.
-         * TODO: The current event-loop.c implementation loops inside dinit_event_loop_run()
-         * until exit is requested. The intended semantics for dinit are that run() returns
-         * when the loop becomes idle (no enabled watchers/timers); adjust once the event-loop
-         * implementation is finalised. */
+        /* Process events until all services have terminated. dinit_event_loop_run() handles
+         * one batch and returns, so this loop is what decides when the daemon stops. */
         while (service_set_count_active_services(&services->base) != 0) {
             dinit_event_loop_run(dinit_event_loop);
         }

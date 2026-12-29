@@ -48,12 +48,6 @@
 
 #define CPBUFFER_SIZE 1024
 
-c23_always_inline void c23_cpbuffer_cleanup(void *p)
-{
-    cpbuffer_free((cpbuffer_t *)p);
-}
-#define _cleanup_cpbuffer_ c23_cleanup(c23_cpbuffer_cleanup) __attribute__((unused))
-
 enum {
     CP_QUERYVERSION = 0,
     CP_SHUTDOWN     = 10
@@ -70,11 +64,7 @@ enum {
 };
 
 /* --------------------------------------------------------------------------
- * Control socket helpers (TODO: share with a converted dinit-client.h)
- * -------------------------------------------------------------------------- */
-
-/* --------------------------------------------------------------------------
- * Control socket helpers (TODO: share with a converted dinit-client.h)
+ * Control socket helpers
  * -------------------------------------------------------------------------- */
 
 static int write_all(int fd, const void *buf, int count)

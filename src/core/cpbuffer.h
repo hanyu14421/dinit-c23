@@ -9,6 +9,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <core/c23_ext.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -38,6 +39,14 @@ static inline void cpbuffer_free(cpbuffer_t *pb)
     pb->cur_idx = 0;
     pb->length = 0;
 }
+
+/* RAII: free a cpbuffer_t at scope exit. Defined once here; the daemon, the
+ * tools and the control client all own cpbuffers. */
+c23_always_inline void c23_cpbuffer_cleanup(void *p)
+{
+    cpbuffer_free((cpbuffer_t *)p);
+}
+#define _cleanup_cpbuffer_ c23_cleanup(c23_cpbuffer_cleanup) c23_unused
 
 static inline int cpbuffer_get_free(const cpbuffer_t *pb)
 {

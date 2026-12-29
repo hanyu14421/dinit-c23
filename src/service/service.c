@@ -497,11 +497,6 @@ bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_d
     return true;
 }
 
-const char *service_record_get_service_dsc_dir(service_record_t *svc)
-{
-    return svc->service_dsc_dir;
-}
-
 void service_record_set_environment(service_record_t *svc, const environment_t *env)
 {
     /* The environment object is transferred, not shared: free the existing contents and
@@ -523,11 +518,6 @@ void service_record_set_smooth_recovery(service_record_t *svc, bool smooth_recov
 void service_record_set_flags(service_record_t *svc, const service_flags_t *flags)
 {
     svc->onstart_flags = *flags;
-}
-
-service_flags_t service_record_get_flags(service_record_t *svc)
-{
-    return svc->onstart_flags;
 }
 
 bool service_record_set_socket_details(service_record_t *svc, const char *socket_path,
@@ -582,11 +572,6 @@ service_state_t service_record_get_state(const service_record_t *svc)
     return svc->service_state;
 }
 
-stopped_reason_t service_record_get_stop_reason(service_record_t *svc)
-{
-    return svc->stop_reason;
-}
-
 bool service_record_is_waiting_for_console(service_record_t *svc)
 {
     return svc->waiting_for_console;
@@ -595,16 +580,6 @@ bool service_record_is_waiting_for_console(service_record_t *svc)
 bool service_record_has_console(service_record_t *svc)
 {
     return svc->have_console;
-}
-
-void service_record_set_file_mod_time(service_record_t *svc, struct timespec load_time)
-{
-    svc->sdf_mod_time = load_time;
-}
-
-struct timespec service_record_get_file_mod_time(service_record_t *svc)
-{
-    return svc->sdf_mod_time;
 }
 
 void service_record_get_dependencies(service_record_t *svc, service_dep_t ***out_deps,
@@ -1219,15 +1194,7 @@ bool service_record_is_stop_pinned(service_record_t *svc)
     return svc->pinned_stopped;
 }
 
-bool service_record_check_is_loading(service_record_t *svc)
-{
-    return svc->is_loading;
-}
 
-bool service_record_did_start_fail(service_record_t *svc)
-{
-    return svc->start_failed;
-}
 
 bool service_record_was_start_skipped(service_record_t *svc)
 {

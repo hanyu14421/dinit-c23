@@ -869,11 +869,6 @@ void base_process_service_set_logfile_details(base_process_service_t *bps, char 
     bps->logfile_gid = logfile_gid;
 }
 
-void base_process_service_set_log_buf_max(base_process_service_t *bps, unsigned max_size)
-{
-    bps->log_buf_max = max_size;
-}
-
 void base_process_service_set_log_mode(base_process_service_t *bps, log_type_id_t log_type)
 {
     if (bps->log_type == log_type) return;
@@ -993,10 +988,6 @@ void base_process_service_set_nice(base_process_service_t *bps, int nice_v, bool
 }
 
 #if SUPPORT_IOPRIO
-void base_process_service_set_ioprio(base_process_service_t *bps, int ioprio_v)
-{
-    bps->ioprio = ioprio_v;
-}
 #endif
 
 #if SUPPORT_OOM_ADJ
@@ -1037,11 +1028,6 @@ void base_process_service_set_start_timeout(base_process_service_t *bps,
         const struct timespec *timeout)
 {
     dinit_timeval_from_timespec(&bps->start_timeout, timeout);
-}
-
-void base_process_service_set_extra_termination_signal(base_process_service_t *bps, int signo)
-{
-    bps->base.term_signal = signo;
 }
 
 void base_process_service_set_run_as_uid_gid(base_process_service_t *bps, uid_t uid, gid_t gid)
@@ -2833,10 +2819,6 @@ void process_service_set_consumer_for(process_service_t *ps, service_record_t *c
     ps->consumer_for = consumed;
 }
 
-service_record_t *process_service_get_consumed(const process_service_t *ps)
-{
-    return ps->consumer_for;
-}
 
 #if USE_UTMPX
 void process_service_set_utmp_id(process_service_t *ps, const char *id)
@@ -2859,15 +2841,7 @@ void process_service_set_utmp_line(process_service_t *ps, const char *line)
     }
 }
 
-const char *process_service_get_utmp_id(const process_service_t *ps)
-{
-    return ps->inittab_id;
-}
 
-const char *process_service_get_utmp_line(const process_service_t *ps)
-{
-    return ps->inittab_line;
-}
 #endif
 
 /* ========================================================================
@@ -3150,11 +3124,6 @@ void bgproc_service_set_pid_file(bgproc_service_t *bs, char *pid_file)
 {
     free(bs->pid_file);
     bs->pid_file = pid_file;
-}
-
-const char *bgproc_service_get_pid_file(const bgproc_service_t *bs)
-{
-    return bs->pid_file;
 }
 
 /* ========================================================================

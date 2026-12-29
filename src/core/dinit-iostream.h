@@ -64,7 +64,6 @@ bool dio_ostream_init_fd(dio_ostream_t *os, int fd);
 bool dio_ostream_init_with_buf(dio_ostream_t *os, int fd, dio_streambuf_t *buf);
 
 void dio_ostream_set_fd(dio_ostream_t *os, int newfd);
-int  dio_ostream_get_fd(const dio_ostream_t *os);
 bool dio_ostream_is_open(const dio_ostream_t *os);
 
 bool dio_ostream_open(dio_ostream_t *os, const char *path);
@@ -76,11 +75,9 @@ bool dio_ostream_flush(dio_ostream_t *os);
 
 int  dio_ostream_get_state(const dio_ostream_t *os);
 void dio_ostream_setstate(dio_ostream_t *os, int bits);
-void dio_ostream_clear(dio_ostream_t *os);
 bool dio_ostream_good(const dio_ostream_t *os);
 bool dio_ostream_bad(const dio_ostream_t *os);
 bool dio_ostream_buffer_failure(const dio_ostream_t *os);
-int  dio_ostream_error(const dio_ostream_t *os);
 
 ssize_t dio_ostream_write_buf(dio_ostream_t *os, const char *msg, size_t len);
 bool dio_ostream_write(dio_ostream_t *os, const char *msg);
@@ -126,7 +123,6 @@ bool dio_istream_bad(const dio_istream_t *is);
 bool dio_istream_eof(const dio_istream_t *is);
 bool dio_istream_buffer_failure(const dio_istream_t *is);
 bool dio_istream_input_failure(const dio_istream_t *is);
-int  dio_istream_error(const dio_istream_t *is);
 
 bool dio_istream_get(dio_istream_t *is, char *c);
 bool dio_istream_peek(dio_istream_t *is, char *c);

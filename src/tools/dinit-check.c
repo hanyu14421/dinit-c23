@@ -107,18 +107,6 @@ c23_always_inline void c23_check_svc_cleanup(void *p)
     }
 }
 #define _cleanup_check_svc_ c23_cleanup(c23_check_svc_cleanup) __attribute__((unused))
-static void service_dir_opt_free_cleanup(service_dir_opt_t *opt)
-{
-    service_dir_opt_free(opt);
-}
-#define _cleanup_service_dir_opt_ c23_cleanup(service_dir_opt_free_cleanup) __attribute__((unused))
-
-c23_always_inline void c23_cpbuffer_cleanup(void *p)
-{
-    cpbuffer_free((cpbuffer_t *)p);
-}
-#define _cleanup_cpbuffer_ c23_cleanup(c23_cpbuffer_cleanup) __attribute__((unused))
-
 static check_svc_t *add_svc(const char *name)
 {
     _cleanup_check_svc_ check_svc_t *svc = (check_svc_t *)calloc(1, sizeof(check_svc_t));

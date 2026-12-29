@@ -386,15 +386,10 @@ static void part_positions_clear(setting_part_position_t **list)
  * _cleanup_free_ from <core/c23_ext.h>, these let every OOM / early-return path
  * simply `return` instead of threading a `goto cleanup` ladder through the
  * parser. */
-c23_always_inline void c23_ha_string_cleanup(void *p)
-{
-    ha_string_free((ha_string_t *)p);
-}
 c23_always_inline void c23_part_positions_cleanup(void *p)
 {
     part_positions_clear((setting_part_position_t **)p);
 }
-#define _cleanup_ha_string_     c23_cleanup(c23_ha_string_cleanup)      __attribute__((unused))
 #define _cleanup_part_positions_ c23_cleanup(c23_part_positions_cleanup) __attribute__((unused))
 
 /* --------------------------------------------------------------------------
@@ -1164,21 +1159,6 @@ static void file_input_note_stop(file_input_stack_t *s, const dio_istream_t *str
     }
 }
 
-bool file_input_stack_stopped_early(const file_input_stack_t *s)
-{
-    return s->stopped_early;
-}
-
-bool file_input_stack_stopped_for_memory(const file_input_stack_t *s)
-{
-    return s->stopped_for_memory;
-}
-
-int file_input_stack_stopped_errno(const file_input_stack_t *s)
-{
-    return s->stopped_errno;
-}
-
 bool file_input_stack_push(file_input_stack_t *s, const char *file_name,
         dio_istream_t *stream, int resolve_dir_fd)
 {
@@ -1549,13 +1529,13 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
      * accepting the settings read so far is exactly how a service ends up without the
      * dependencies its author wrote down. getline() cannot distinguish this from EOF, so
      * the stack records it and the load fails here. */
-    if (file_input_stack_stopped_early(service_input)) {
-        if (file_input_stack_stopped_for_memory(service_input)) {
+    if (service_input->stopped_early) {
+        if (service_input->stopped_for_memory) {
             report_service_error(name, "out of memory reading service description");
         }
         else {
             report_service_error(name, "cannot read service description: %s",
-                    strerror(file_input_stack_stopped_errno(service_input)));
+                    strerror(service_input->stopped_errno));
         }
     }
 
@@ -3086,7 +3066,7 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
 #endif
 #if SUPPORT_IOPRIO
     if (settings->ioprio > 0) {
-        base_process_service_set_ioprio(bps, settings->ioprio);
+        bps->ioprio = settings->ioprio;
     }
 #endif
 #if SUPPORT_OOM_ADJ
@@ -3100,13 +3080,13 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
         settings->logfile = nullptr;
     }
     base_process_service_set_log_mode(bps, settings->log_type);
-    base_process_service_set_log_buf_max(bps, settings->max_log_buffer_sz);
+    bps->log_buf_max = settings->max_log_buffer_sz;
     base_process_service_set_restart_interval(bps, &settings->restart_interval,
             settings->max_restarts);
     base_process_service_set_restart_delay(bps, &settings->restart_delay);
     base_process_service_set_stop_timeout(bps, &settings->stop_timeout);
     base_process_service_set_start_timeout(bps, &settings->start_timeout);
-    base_process_service_set_extra_termination_signal(bps, settings->term_signal);
+    bps->base.term_signal = settings->term_signal;
 }
 
 static service_record_t *create_service_from_settings(dirload_service_set_t *sset,
@@ -4103,7 +4083,7 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
      * these; without the check the new value is accepted and then silently dropped, because
      * the in-place update only rewrites the command, stop-command, working directory and
      * dependencies. */
-    service_flags_t cur_flags = service_record_get_flags(service);
+    service_flags_t cur_flags = service->onstart_flags;
     if (cur_flags.starts_on_console != settings->onstart_flags.starts_on_console
             || cur_flags.shares_console != settings->onstart_flags.shares_console) {
         service_load_error_init(err, name, nullptr, 0,
@@ -4112,7 +4092,7 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
     }
 
     if (service->record_type == ST_BGPROCESS) {
-        const char *cur_pid_file = bgproc_service_get_pid_file((bgproc_service_t *)service);
+        const char *cur_pid_file = ((const bgproc_service_t *)service)->pid_file;
         if (!nullable_str_equal(cur_pid_file, settings->pid_file)) {
             service_load_error_init(err, name, nullptr, 0,
                     SERVICE_LOAD_ERROR_DESCRIPTION);
@@ -4602,7 +4582,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             }
             /* Remember the description file modification time, so that clients can
              * tell whether the on-disk description differs from the loaded one. */
-            service_record_set_file_mod_time(rval, get_file_mod_time(full_path));
+            rval->sdf_mod_time = get_file_mod_time(full_path);
             /* Connect the "consumer-of" relationship (a process service reads its stdin from
              * the output pipe of the service it consumes). This is not a dependency: the
              * consumed service can be started and stopped independently. */

@@ -3264,54 +3264,19 @@ static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handl
     return strdup(ha_string_cstr(&result));
 }
 
-/* Reads the daemon's environment into `menv`. Returns false if the reply could not be read
- * or a variable could not be stored: the caller resolves description variables against this
- * environment, so a partial copy would substitute wrongly rather than not at all. */
+/* Reads the daemon's environment into `menv`. The daemon's copy is authoritative: dinitctl
+ * resolves description variables against it exactly as the daemon would, so a partial or
+ * malformed reply must fail rather than substitute wrongly -- which is what the shared
+ * routine enforces. */
 static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
 {
-    char buf[2] = { (char)CP_CMD_GETALLENV, 0 };
-    if (!write_all_x(csfd, buf, 2)) return false;
-    if (!wait_for_reply(rbuffer, csfd)) return false;
-    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ALLENV) return false;
-    const size_t allenv_hdr_size = 1 + sizeof(size_t);
-    if (!fill_buffer_to(rbuffer, csfd, allenv_hdr_size)) return false;
-    size_t data_size;
-    cpbuffer_extract(rbuffer, &data_size, 1, sizeof(data_size));
-    rbuf_consume(rbuffer, allenv_hdr_size);
-    if (data_size == 0) return true;
-    if (rbuffer->length == 0) { if (!fill_some(rbuffer, csfd)) return false; }
-    ha_string_t env_var;
-    ha_string_init(&env_var);
-    while (data_size > 0) {
-        size_t contig_len = cpbuffer_get_contiguous_length(rbuffer, cpbuffer_get_ptr(rbuffer, 0));
-        size_t check_len = contig_len < data_size ? contig_len : data_size;
-        bool found_nul = false;
-        for (size_t i = 0; i < check_len; i++) {
-            if (rbuf_char(rbuffer, i) == '\0') {
-                if (!ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), i)) {
-                    ha_string_free(&env_var);
-                    return false;
-                }
-                rbuf_consume(rbuffer, i + 1);
-                data_size -= (i + 1);
-                bool stored = environment_set_var(menv, ha_string_cstr(&env_var), true);
-                ha_string_clear(&env_var);
-                if (!stored) { ha_string_free(&env_var); return false; }
-                found_nul = true;
-                break;
-            }
-        }
-        if (found_nul) { if (data_size == 0) break; continue; }
-        if (!ha_string_append_parts(&env_var, cpbuffer_get_ptr(rbuffer, 0), check_len)) {
-            ha_string_free(&env_var);
-            return false;
-        }
-        rbuf_consume(rbuffer, check_len);
-        data_size -= check_len;
-        if (data_size == 0) break;
-        if (rbuffer->length == 0) { if (!fill_some(rbuffer, csfd)) break; }
+    dinit_client_result_t r = dinit_client_get_remote_env(csfd, rbuffer, menv);
+    if (r == DINIT_CLIENT_OK) {
+        return true;
     }
-    ha_string_free(&env_var);
-    return true;
+    if (r == DINIT_CLIENT_ERR_NOMEM) {
+        fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
+    }
+    return false;
 }
 

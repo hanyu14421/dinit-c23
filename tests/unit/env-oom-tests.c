@@ -101,7 +101,7 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
      * has 16 slots and grows at 3/4 load, so 40 entries go through two rehashes (issue #21: the
      * old array must stay owned by the table until the new one exists). */
     for (int i = 0; i < extra_vars; i++) {
-        char var[32];
+        char var[64];
         snprintf(var, sizeof var, "PMANY%02d=value-%d", i, i);
         environment_set_var(&env, var, false);
     }

@@ -330,8 +330,12 @@ void control_conn_environ_event(env_listener_t *listener, [[maybe_unused]] envir
             env_listener));
 
     size_t len = strlen(var_and_val) + 1;
-    if (len > 252) {
-        len = 252; /* keep total info-packet length <= 255. */
+    if (len > UINT16_MAX) {
+        /* The length field is 16 bits wide. A value that does not fit cannot be described at
+         * all, and cutting it short would drop the terminating NUL that the reader uses to find
+         * the end of the value -- so the reader would reject the rest of the stream. Dropping
+         * the event loses one notification; truncating it breaks the whole subscription. */
+        return;
     }
     unsigned pktsize = 3 + sizeof(dinit_envvar_len_t) + (unsigned)len;
 
@@ -341,8 +345,10 @@ void control_conn_environ_event(env_listener_t *listener, [[maybe_unused]] envir
         return;
     }
     pkt[0] = (char)CP_INFO_ENVEVENT;
-    /* The length byte counts only the fixed part of the packet (3 + the length field), exactly
-     * as upstream does; the variable-length payload follows. */
+    /* The length byte counts only the fixed part of the packet (type, length, overridden flag,
+     * length field), exactly as upstream does; the NAME=VALUE payload follows, NUL included, and
+     * its size is the field below. The payload is therefore not bounded by 255 bytes and must
+     * not be truncated to fit that: upstream does not truncate either. */
     pkt[1] = (char)(3 + sizeof(dinit_envvar_len_t));
     pkt[2] = overridden ? 1 : 0;
     dinit_envvar_len_t ln = (dinit_envvar_len_t)len;

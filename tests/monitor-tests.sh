@@ -141,6 +141,18 @@ run_body() {
         "$ctl" -p "$dir/sock" unsetenv FOO >/dev/null 2>&1; sleep 0.5
         kill $m 2>/dev/null; wait $m 2>/dev/null
         ;;
+    env_long)
+        # A value longer than 251 bytes. The event's payload is sized by the length field inside
+        # its fixed part, so nothing in the protocol caps it at 255 bytes; a daemon that trims it
+        # to fit drops the terminating NUL, and the monitor then reports "malformed environment
+        # data" and exits instead of reporting the change.
+        "$mon" -u -E -i -p "$dir/sock" -c "sh -c \"echo %n:%s >> $ev\"" LONGVAR > "$dir/mon.out" 2>&1 &
+        local m=$!; sleep 0.4
+        local val
+        val=$(printf 'x%.0s' $(seq 1 400))
+        "$ctl" -p "$dir/sock" setenv "LONGVAR=$val" >/dev/null 2>&1; sleep 0.5
+        kill $m 2>/dev/null; wait $m 2>/dev/null
+        ;;
     cmd_fail)
         # Notification command exits non-zero / is killed by a signal: message text must match.
         "$mon" -u -p "$dir/sock" -c "false" svc1 > "$dir/mon.out" 2>&1 &
@@ -212,7 +224,7 @@ run_cli_case strarg2 foo -c true --str-started
 run_cli_case badsocket foo -c true -p /nonexistent/sock
 
 printf '== monitor runtime ==\n'
-for c in basic failed initial exit_after strings subst env cmd_fail conn_closed; do
+for c in basic failed initial exit_after strings subst env env_long cmd_fail conn_closed; do
     run_case "$c"
 done
 

@@ -68,7 +68,7 @@ static bool env_name_is(const char *var, const char *name)
  *
  * Returns the number of entries the built map ended up with, or -1 if it is inconsistent. */
 static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_vars,
-        long *build_allocs)
+        int extra_vars, long *build_allocs)
 {
     /* Every scenario starts from an empty environ so that "empty parent" is really empty and a
      * variable set by an earlier scenario cannot leak in. */
@@ -96,6 +96,14 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
     if (with_set_vars) {
         environment_set_var(&env, "PSET=from-set", false);
         environment_set_var(&env, "PSET2=second", false);
+    }
+    /* Enough variables to force more than one rehash of the name index: the first bucket array
+     * has 16 slots and grows at 3/4 load, so 40 entries go through two rehashes (issue #21: the
+     * old array must stay owned by the table until the new one exists). */
+    for (int i = 0; i < extra_vars; i++) {
+        char var[32];
+        snprintf(var, sizeof var, "PMANY%02d=value-%d", i, i);
+        environment_set_var(&env, var, false);
     }
 
     env_map_t map = environment_build_from_parent(&env, &parent);
@@ -394,13 +402,15 @@ struct scenario {
     bool undefine;
     bool set_vars;
     bool parent_vars;
+    int extra_vars;
 };
 
 static const struct scenario scenarios[] = {
-    { "undefine only, empty parent (issue #2 path a)", true,  false, false },
-    { "set_vars only, empty parent (issue #2 path b)", false, true,  false },
-    { "undefine + set_vars, empty parent",             true,  true,  false },
-    { "undefine + set_vars, parent contributes",       true,  true,  true  },
+    { "undefine only, empty parent (issue #2 path a)", true,  false, false, 0 },
+    { "set_vars only, empty parent (issue #2 path b)", false, true,  false, 0 },
+    { "undefine + set_vars, empty parent",             true,  true,  false, 0 },
+    { "undefine + set_vars, parent contributes",       true,  true,  true,  0 },
+    { "enough variables to rehash twice (issue #21)",  false, false, false, 40 },
 };
 
 #define NUM_SCENARIOS (sizeof(scenarios) / sizeof(scenarios[0]))
@@ -476,7 +486,7 @@ int main(int argc, char **argv)
         /* Count the allocations of one uninjected run, so the arm sweep covers exactly them. */
         long allocations = 0;
         shim_arm(0x7fffffffL); /* arm without firing: just reset the allocation counter */
-        int baseline = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, &allocations);
+        int baseline = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, sc->extra_vars, &allocations);
         shim_disarm();
 
         CHECK(baseline >= 0, "%s: uninjected build must be consistent", sc->name);
@@ -490,7 +500,7 @@ int main(int argc, char **argv)
             if (single_arm >= 0 && k != single_arm) continue;
             bool old = verbose;
             shim_arm(k);
-            int built = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, NULL);
+            int built = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, sc->extra_vars, NULL);
             if (old && built < 0) {
                 printf("  arm=%ld produced an inconsistent map\n", k);
             }
@@ -508,7 +518,7 @@ int main(int argc, char **argv)
             for (long k = 1; k <= allocations; k++) {
                 for (long gap = 1; gap <= 3 && k + gap <= allocations; gap++) {
                     shim_arm2(k, k + gap);
-                    int built = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, NULL);
+                    int built = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, sc->extra_vars, NULL);
                     CHECK(built >= 0,
                             "%s: arm2=(%ld,%ld) left an entry that no lookup can find",
                             sc->name, k, k + gap);

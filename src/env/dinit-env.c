@@ -68,7 +68,11 @@ static size_t env_map_find_slot(const env_map_table_t *t, const char *name)
 static bool env_map_table_rehash(env_map_table_t *t)
 {
     size_t old_count = t->bucket_count;
-    _cleanup_free_ env_map_entry_t *old_buckets = t->buckets;
+    /* Still owned by the table: the replacement is published only once it exists, so a failure
+     * here leaves t->buckets pointing at a live array. Handing it to a cleanup attribute while
+     * t->buckets still referred to it made every caller's env_map_free()/env_map_fail() touch
+     * freed memory. */
+    env_map_entry_t *old_buckets = t->buckets;
     size_t new_count;
     if (c23_unlikely(!dinit_grow_capacity(old_count, 16, sizeof(env_map_entry_t), &new_count))) {
         return false;
@@ -89,7 +93,8 @@ static bool env_map_table_rehash(env_map_table_t *t)
             t->size++;
         }
     }
-    /* Old bucket array (not the strings it pointed to) freed by cleanup. */
+    /* Only the old bucket array: the strings it pointed to now belong to the new one. */
+    free(old_buckets);
     return true;
 }
 

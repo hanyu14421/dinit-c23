@@ -3174,16 +3174,24 @@ static bool write_all_x(int fd, const void *buf, size_t count)
 
 static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength)
 {
-    int r = cpbuffer_fill_to(buf, fd, (unsigned)rlength);
-    if (r <= 0) { if (r == 0) errno = 0; return false; }
-    return true;
+    for (;;) {
+        int r = cpbuffer_fill_to(buf, fd, (unsigned)rlength);
+        if (r > 0) return true;
+        if (r < 0 && errno == EINTR) continue;   /* a signal is not a read failure */
+        if (r == 0) errno = 0;
+        return false;
+    }
 }
 
 static bool fill_some(cpbuffer_t *buf, int fd)
 {
-    int r = cpbuffer_fill(buf, fd);
-    if (r <= 0) { if (r == 0) errno = 0; return false; }
-    return true;
+    for (;;) {
+        int r = cpbuffer_fill(buf, fd);
+        if (r > 0) return true;
+        if (r < 0 && errno == EINTR) continue;
+        if (r == 0) errno = 0;
+        return false;
+    }
 }
 
 static bool wait_for_reply(cpbuffer_t *rbuffer, int fd)

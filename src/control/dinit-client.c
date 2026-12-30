@@ -101,11 +101,30 @@ static bool write_all_raw(int fd, const void *buf, size_t count)
     return true;
 }
 
+/* cpbuffer's fill helpers pass the read() result through, so a signal arriving mid-read shows
+ * up as -1/EINTR. A signal is not a transport failure; retry instead of reporting the daemon as
+ * gone. */
+static int fill_retry(cpbuffer_t *buf, int fd)
+{
+    for (;;) {
+        int r = cpbuffer_fill(buf, fd);
+        if (r != -1 || errno != EINTR) return r;
+    }
+}
+
+static int fill_to_retry(cpbuffer_t *buf, int fd, unsigned rlength)
+{
+    for (;;) {
+        int r = cpbuffer_fill_to(buf, fd, rlength);
+        if (r != -1 || errno != EINTR) return r;
+    }
+}
+
 /* Ensure at least one byte is buffered. */
 static dini_client_result_t wait_for_reply(cpbuffer_t *rbuffer, int fd)
 {
     if (rbuffer->length == 0) {
-        if (cpbuffer_fill(rbuffer, fd) == -1) {
+        if (fill_retry(rbuffer, fd) == -1) {
             return DINI_CLIENT_ERR_READ;
         }
     }
@@ -133,7 +152,7 @@ dini_client_result_t check_protocol_version(int minversion, int maxversion, cpbu
     }
 
     const unsigned rbufsize = 1 + 2 * sizeof(uint16_t);
-    if (cpbuffer_fill_to(rbuffer, fd, rbufsize) == -1) {
+    if (fill_to_retry(rbuffer, fd, rbufsize) == -1) {
         return DINI_CLIENT_ERR_READ;
     }
 
@@ -174,7 +193,7 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
     }
 
     const unsigned allenv_hdr_size = 1 + sizeof(size_t);
-    if (cpbuffer_fill_to(rbuffer, csfd, allenv_hdr_size) == -1) {
+    if (fill_to_retry(rbuffer, csfd, allenv_hdr_size) == -1) {
         return DINI_CLIENT_ERR_READ;
     }
 
@@ -185,7 +204,7 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
     if (data_size == 0) return DINI_CLIENT_OK;
 
     if (rbuffer->length == 0) {
-        if (cpbuffer_fill(rbuffer, csfd) == -1) return DINI_CLIENT_ERR_READ;
+        if (fill_retry(rbuffer, csfd) == -1) return DINI_CLIENT_ERR_READ;
     }
 
     _cleanup_ha_string_ ha_string_t env_var;
@@ -231,7 +250,7 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
         }
 
         if (rbuffer->length == 0) {
-            if (cpbuffer_fill(rbuffer, csfd) == -1) {
+            if (fill_retry(rbuffer, csfd) == -1) {
                 return DINI_CLIENT_ERR_READ;
             }
         }
@@ -257,7 +276,7 @@ static char *read_exact_string(int fd, cpbuffer_t *rbuffer, uint32_t n)
     while (got < n) {
         unsigned avail = rbuffer->length;
         if (avail == 0) {
-            if (cpbuffer_fill(rbuffer, fd) == -1) {
+            if (fill_retry(rbuffer, fd) == -1) {
                 return nullptr;
             }
             avail = rbuffer->length;
@@ -290,7 +309,7 @@ dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuff
         return DINI_CLIENT_ERR_PROTOCOL;
     }
 
-    if (cpbuffer_fill_to(rbuffer, socknum, 2 + sizeof(uint32_t)) == -1) {
+    if (fill_to_retry(rbuffer, socknum, 2 + sizeof(uint32_t)) == -1) {
         return DINI_CLIENT_ERR_READ;
     }
 
@@ -301,7 +320,7 @@ dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuff
     uint32_t pktsize;
     cpbuffer_extract(rbuffer, &pktsize, 2, sizeof(uint32_t));
 
-    if (cpbuffer_fill_to(rbuffer, socknum, 2 + sizeof(uint32_t) * 3) == -1) {
+    if (fill_to_retry(rbuffer, socknum, 2 + sizeof(uint32_t) * 3) == -1) {
         return DINI_CLIENT_ERR_READ;
     }
 
@@ -325,7 +344,7 @@ dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuff
     }
 
     for (uint32_t i = 0; i < path_entries; i++) {
-        if (cpbuffer_fill_to(rbuffer, socknum, sizeof(uint32_t)) == -1) {
+        if (fill_to_retry(rbuffer, socknum, sizeof(uint32_t)) == -1) {
             return DINI_CLIENT_ERR_READ;
         }
         uint32_t plen;

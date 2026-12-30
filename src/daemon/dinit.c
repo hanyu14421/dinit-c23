@@ -1155,7 +1155,13 @@ static void confirm_restart_boot(void)
         }
         dinit_event_loop_enable_fd(dinit_event_loop, console_input_watcher, DINIT_EV_READ);
         do {
-            dinit_event_loop_run(dinit_event_loop);
+            if (dinit_event_loop_run(dinit_event_loop) < 0) {
+                /* Nothing can arrive on the console any more, so waiting would never end.
+                 * Fall through with no answer, which the caller treats as an empty reply. */
+                dinit_log(DLOG_ERROR, "Event loop failed while waiting for console input.");
+                flush_log();
+                break;
+            }
         } while (!console_input_ready && service_set_get_shutdown_type(&services->base) == SDT_NONE);
         dinit_event_loop_disable_fd(dinit_event_loop, console_input_watcher);
 
@@ -1510,7 +1516,10 @@ static void flush_log(void)
         log_flush_timer_expired = true;
     }
     while (!is_log_flushed() && !log_flush_timer_expired) {
-        dinit_event_loop_run(dinit_event_loop);
+        if (dinit_event_loop_run(dinit_event_loop) < 0) {
+            /* The flush timer can no longer fire; stop waiting instead of spinning. */
+            break;
+        }
     }
     if (log_flush_timer_watcher != DINIT_WATCHER_INVALID) {
         dinit_event_loop_remove_timer(dinit_event_loop, log_flush_timer_watcher);

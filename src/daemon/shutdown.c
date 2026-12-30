@@ -561,7 +561,9 @@ static void do_system_shutdown(shutdown_type_t shutdown_type)
     }
 
     subproc_buffer_append(&sub_buf, "Issuing shutdown via kernel...\n");
-    dinit_event_loop_run(loop);
+    /* Deliberately ignoring the result: this is a best-effort flush of the messages queued so
+     * far, and a dead event loop is not a reason to refuse the reboot. */
+    (void)dinit_event_loop_run(loop);
 
     if (reboot(reboot_type) != 0) {
         subproc_buffer_append(&sub_buf, "reboot: ");

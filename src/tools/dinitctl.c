@@ -69,16 +69,21 @@ static inline void observed_states_init(observed_states_t *o)
     o->exit_status = o->exit_si_code = o->exit_si_status = 0;
 }
 
-typedef struct membuf { char data[256]; size_t len; } membuf_t;
+/* The requests built here are a command byte, sometimes a flags or type byte, and at most two
+ * handles: six bytes. The buffer has room for more than twice that, so appending cannot fail,
+ * and the assertion (compiled out under NDEBUG, like the other invariant checks in this file)
+ * says so instead of handing every caller a bool nobody can use. */
+typedef struct membuf { char data[16]; size_t len; } membuf_t;
 static inline void mb_init(membuf_t *m) { m->len = 0; }
-static inline bool mb_append_data(membuf_t *m, const void *src, size_t n)
+static inline void mb_append_data(membuf_t *m, const void *src, size_t n)
 {
-    if (m->len + n > sizeof(m->data)) return false;
-    memcpy(m->data + m->len, src, n); m->len += n; return true;
+    assert(m->len + n <= sizeof(m->data));
+    memcpy(m->data + m->len, src, n);
+    m->len += n;
 }
-static inline bool mb_append_char(membuf_t *m, char c) { return mb_append_data(m, &c, 1); }
-static inline bool mb_append_u16(membuf_t *m, uint16_t v) { return mb_append_data(m, &v, sizeof(v)); }
-static inline bool mb_append_handle(membuf_t *m, handle_t v) { return mb_append_data(m, &v, sizeof(v)); }
+static inline void mb_append_char(membuf_t *m, char c) { mb_append_data(m, &c, 1); }
+static inline void mb_append_u16(membuf_t *m, uint16_t v) { mb_append_data(m, &v, sizeof(v)); }
+static inline void mb_append_handle(membuf_t *m, handle_t v) { mb_append_data(m, &v, sizeof(v)); }
 
 
 /* The status buffer sizes are protocol constants shared with the daemon; they are defined once
@@ -186,14 +191,14 @@ int dinitctl_main(int argc, char **argv)
 {
     /* general options */
     bool cmdline_error = false;
-    bool show_help = argc < 2; // show help if no arguments
+    bool show_help = argc < 2;   /* no arguments: show help */
     /* Points straight at the argv string: argv outlives every use, so a heap copy only
      * created exit paths that forgot to free it. */
     const char *control_socket_arg = nullptr;
     const char *control_socket_path = nullptr;
     _cleanup_free_ char *owned_socket_path = nullptr;
     bool verbose = true;
-    bool user_dinit = (getuid() != 0);  // communicate with user daemon
+    bool user_dinit = (getuid() != 0);   /* talk to the user daemon */
     _cleanup_service_dir_opt_ service_dir_opt_t service_dir_opts;
     service_dir_opt_init(&service_dir_opts);
     bool offline = false;
@@ -208,7 +213,7 @@ int dinitctl_main(int argc, char **argv)
     /* specific command options */
     const char *service_name = nullptr;
     const char *to_service_name = nullptr;
-    dependency_type_t dep_type = DT_AFTER; // avoid maybe-uninitialised warning
+    dependency_type_t dep_type = DT_AFTER;   /* set on every path that uses it */
     bool dep_type_set = false;
     bool catlog_clear = false;
     bool wait_for_service = true;
@@ -1171,7 +1176,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
     cp_cmd_t pcommand;
     switch (command) {
         case CTL_CMD_STOP_SERVICE:
-        case CTL_CMD_RESTART_SERVICE:  // stop, and then start
+        case CTL_CMD_RESTART_SERVICE:   /* stop, and then start */
             pcommand = CP_CMD_STOPSERVICE;
             break;
         case CTL_CMD_RELEASE_SERVICE:
@@ -1226,7 +1231,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             rbuf_consume(rbuffer, 1);
 
             fill_buffer_to(rbuffer, socknum, status_buf_size + 1 /* reserved */);
-            rbuf_consume(rbuffer, 1); // reserved byte
+            rbuf_consume(rbuffer, 1);   /* reserved byte */
 
             struct timespec dinit_sdf_time;
             cpbuffer_extract(rbuffer, &dinit_sdf_time, STATUS_BUFFER5_SIZE, sizeof(dinit_sdf_time));
@@ -1258,20 +1263,20 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
          * which is exactly what the protocol means and what the byte-appending helpers do. */
         char flags = (char)((do_pin ? 1 : 0) | ((pcommand == CP_CMD_STOPSERVICE && !do_force) ? 2 : 0));
         if (command == CTL_CMD_RESTART_SERVICE) {
-            flags = (char)(flags | 4 | 128); // restart, pre-ack (bit 7 is a flag bit)
+            flags = (char)(flags | 4 | 128);   /* restart, pre-ack (bit 7 is a flag) */
         }
 
         membuf_t m;
-    mb_init(&m);
-    mb_append_char(&m, (char) pcommand);
-    mb_append_char(&m, flags);
-    mb_append_handle(&m, handle);
+        mb_init(&m);
+        mb_append_char(&m, (char) pcommand);
+        mb_append_char(&m, flags);
+        mb_append_handle(&m, handle);
 
         write_all_x(socknum, m.data, m.len);
 
         wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
         cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
-        rbuf_consume(rbuffer, 1); // consume header
+        rbuf_consume(rbuffer, 1);   /* consume the header */
 
         if (reply_pkt_h == CP_RPLY_PREACK) {
             /* PREACK and the main reply): */
@@ -1299,7 +1304,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
 
                 }
             }
-            return 0; // success!
+            return 0;   /* success */
         }
         if (reply_pkt_h == CP_RPLY_PINNEDSTARTED) {
             fputs(DINITCTL_APPNAME ": cannot stop service '", stderr);

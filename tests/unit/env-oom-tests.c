@@ -360,7 +360,8 @@ static void probe_env_file(long arm)
             CHECK(false, "cannot write env-oom-out.env");
             return;
         }
-        fputs("!clear\n!import FINHERIT\nFDROP=drop-me\n!unset FDROP\nFSET=set-me\n", f);
+        fputs("!clear\n!import FINHERIT\n!import FINHERIT\nFDROP=drop-me\n!unset FDROP\n"
+                "FSET=set-me\n", f);
         fclose(f);
         wrote = true;
     }

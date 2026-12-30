@@ -483,8 +483,13 @@ bool environment_import_parent_var(environment_t *env, const char *var_name)
     }
     dinit_hashset_erase(&env->undefine, var_name);
     dinit_hashset_erase(&env->set_vars, var_name);
-    if (copy != nullptr && !dinit_hashset_insert(&env->import_from_parent, copy)) return false;
-    copy = nullptr;
+    /* Importing the same variable twice is a no-op, as upstream's set insert is: a duplicate
+     * makes dinit_hashset_insert() report false, and reporting that as "out of memory" failed
+     * the whole env-file read for a harmless repeated directive. */
+    if (copy != nullptr && !dinit_hashset_contains(&env->import_from_parent, var_name)) {
+        if (!dinit_hashset_insert(&env->import_from_parent, copy)) return false;
+        copy = nullptr;   /* owned by import_from_parent now */
+    }
     return true;
 }
 

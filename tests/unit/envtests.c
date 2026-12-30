@@ -333,6 +333,7 @@ static void case_env_file(void)
             "!import IMPORTED\n"
             "!clear\n"
             "!import IMPORTED\n"
+            "!import IMPORTED\n"
             "!import NOT_IN_PARENT\n"
             "!bogus\n"
             "=nonsense\n"
@@ -360,8 +361,9 @@ static void case_env_file(void)
     CHECK(bad_command_lines == 1);
     CHECK(bad_setting_lines == 2);
 
-    /* "!clear" threw away the inheritance and everything set before it, the two "!import" lines
-     * pulled IMPORTED back in, and the last one contributed nothing. */
+    /* "!clear" threw away the inheritance and everything set before it, the "!import" lines
+     * pulled IMPORTED back in (twice: a repeated import is a no-op, not an error), and the
+     * last one contributed nothing. */
     environment_t parent;
     environment_init(&parent);
     env_map_t map = environment_build_from_parent(&env, &parent);

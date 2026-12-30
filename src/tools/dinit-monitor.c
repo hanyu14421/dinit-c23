@@ -47,103 +47,7 @@ static void monitor_hashset_cleanup(dinit_hashset_t *set)
 
 #define CPBUFFER_SIZE 1024
 
-/* --------------------------------------------------------------------------
- * Control socket helpers
- * -------------------------------------------------------------------------- */
-
-static int write_all(int fd, const void *buf, int count)
-{
-    const char *cbuf = (const char *)buf;
-    int w = 0;
-    while (count > 0) {
-        ssize_t r = write(fd, cbuf, (size_t)count);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return (w > 0) ? w : -1;
-        }
-        w += (int)r;
-        cbuf += r;
-        count -= (int)r;
-    }
-    return w;
-}
-
-static void write_all_x(int fd, const void *buf, int count)
-{
-    if (write_all(fd, buf, count) < 0) {
-        fprintf(stderr, "dinit-monitor: control socket write error: %s\n", strerror(errno));
-        exit(1);
-    }
-}
-
-static void fill_buffer_to(cpbuffer_t *b, int fd, unsigned rlength)
-{
-    int r = cpbuffer_fill_to(b, fd, rlength);
-    if (r <= 0) {
-        if (r == 0) {
-            fprintf(stderr, "dinit-monitor: control socket read failure or protocol error\n");
-        } else {
-            fprintf(stderr, "dinit-monitor: control socket read failure: %s\n", strerror(errno));
-        }
-        exit(1);
-    }
-}
-
-static void fill_some(cpbuffer_t *b, int fd)
-{
-    int r = cpbuffer_fill(b, fd);
-    if (r <= 0) {
-        if (r == 0) {
-            fprintf(stderr, "dinit-monitor: control socket read failure or protocol error\n");
-        } else {
-            fprintf(stderr, "dinit-monitor: control socket read failure: %s\n", strerror(errno));
-        }
-        exit(1);
-    }
-}
-
-static void wait_for_reply(cpbuffer_t *rbuffer, int fd)
-{
-    fill_buffer_to(rbuffer, fd, 1);
-    while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
-        fill_buffer_to(rbuffer, fd, 2);
-        unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
-        cpbuffer_consume(rbuffer, 1);
-        fill_buffer_to(rbuffer, fd, pktlen);
-        cpbuffer_consume(rbuffer, pktlen - 1);
-    }
-}
-
-static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd)
-{
-    char buf[1] = { (char)CP_CMD_QUERYVERSION };
-    write_all_x(fd, buf, 1);
-
-    wait_for_reply(rbuffer, fd);
-    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_RPLY_CPVERSION) {
-        fprintf(stderr, "dinit-monitor: control socket protocol error\n");
-        exit(1);
-    }
-
-    const unsigned rbufsize = 1 + 2 * (unsigned)sizeof(uint16_t);
-    fill_buffer_to(rbuffer, fd, rbufsize);
-
-    uint16_t rminversion;
-    uint16_t cpversion;
-    cpbuffer_extract(rbuffer, &rminversion, 1, sizeof(uint16_t));
-    cpbuffer_extract(rbuffer, &cpversion, 1 + sizeof(uint16_t), sizeof(uint16_t));
-    cpbuffer_consume(rbuffer, rbufsize);
-
-    if (rminversion > (uint16_t)maxversion) {
-        fprintf(stderr, "dinit-monitor: too old (daemon reports newer protocol version)\n");
-        exit(1);
-    }
-    if (cpversion < (uint16_t)minversion) {
-        fprintf(stderr, "dinit-monitor: daemon too old or protocol error\n");
-        exit(1);
-    }
-    return cpversion;
-}
+#define MONITOR_APPNAME "dinit-monitor"
 
 /* --------------------------------------------------------------------------
  * Service handle map
@@ -479,8 +383,8 @@ static int issue_load_service(int socknum, const char *name)
     char buf[1 + sizeof(len)];
     buf[0] = (char)CP_CMD_LOADSERVICE;
     memcpy(buf + 1, &len, sizeof(len));
-    write_all_x(socknum, buf, sizeof(buf));
-    write_all_x(socknum, name, (int)namelen);
+    dinit_client_write_all_x(MONITOR_APPNAME, socknum, buf, sizeof(buf));
+    dinit_client_write_all_x(MONITOR_APPNAME, socknum, name, (int)namelen);
     return 0;
 }
 
@@ -491,7 +395,7 @@ static int check_load_reply(int socknum, cpbuffer_t *rbuffer, dinit_handle_t *ha
     if (reply_pkt_h == CP_RPLY_SERVICERECORD) {
         /* type(1) + state(1) + handle + target_state(1) */
         const unsigned pktlen = 2 + (unsigned)sizeof(*handle_p) + 1;
-        fill_buffer_to(rbuffer, socknum, pktlen);
+        dinit_client_fill_to(MONITOR_APPNAME, rbuffer, socknum, pktlen);
         if (state_p != nullptr) {
             /* The wire carries the state in a single byte, but service_state_t is an enum
              * (4 bytes here). Extracting straight into *state_p sets only the low byte and
@@ -519,7 +423,7 @@ static bool load_service(int socknum, cpbuffer_t *rbuffer, const char *name,
     if (issue_load_service(socknum, name) != 0) {
         return false;
     }
-    wait_for_reply(rbuffer, socknum);
+    dinit_client_wait_for_reply(MONITOR_APPNAME, rbuffer, socknum);
     if (check_load_reply(socknum, rbuffer, handle, state) != 0) {
         return false;
     }
@@ -534,9 +438,9 @@ static void request_environ(int socknum, cpbuffer_t *rbuffer, uint16_t proto_ver
     }
 
     char c = (char)CP_CMD_LISTENENV;
-    write_all_x(socknum, &c, 1);
+    dinit_client_write_all_x(MONITOR_APPNAME, socknum, &c, 1);
 
-    wait_for_reply(rbuffer, socknum);
+    dinit_client_wait_for_reply(MONITOR_APPNAME, rbuffer, socknum);
 
     if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_RPLY_ACK) {
         fprintf(stderr, "dinit-monitor: control socket protocol error\n");
@@ -548,9 +452,9 @@ static void request_environ(int socknum, cpbuffer_t *rbuffer, uint16_t proto_ver
 static size_t get_allenv(int socknum, cpbuffer_t *rbuffer)
 {
     char buf[2] = { (char)CP_CMD_GETALLENV, 0 };
-    write_all_x(socknum, buf, 2);
+    dinit_client_write_all_x(MONITOR_APPNAME, socknum, buf, 2);
 
-    wait_for_reply(rbuffer, socknum);
+    dinit_client_wait_for_reply(MONITOR_APPNAME, rbuffer, socknum);
 
     if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_RPLY_ALLENV) {
         fprintf(stderr, "dinit-monitor: control socket protocol error\n");
@@ -558,7 +462,7 @@ static size_t get_allenv(int socknum, cpbuffer_t *rbuffer)
     }
 
     const unsigned allenv_hdr_size = 1 + (unsigned)sizeof(size_t);
-    fill_buffer_to(rbuffer, socknum, allenv_hdr_size);
+    dinit_client_fill_to(MONITOR_APPNAME, rbuffer, socknum, allenv_hdr_size);
 
     size_t dsize;
     cpbuffer_extract(rbuffer, &dsize, 1, sizeof(dsize));
@@ -656,7 +560,7 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
             exit(1);
         }
         if (rbuffer->length == 0) {
-            fill_some(rbuffer, socknum);
+            dinit_client_fill_some(MONITOR_APPNAME, rbuffer, socknum);
         }
     }
 
@@ -865,7 +769,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    uint16_t proto_version = check_protocol_version(1, 7, &rbuffer, socknum);
+    uint16_t proto_version = dinit_client_check_version(MONITOR_APPNAME, 1, 7, &rbuffer, socknum);
 
     _cleanup_handle_map_ handle_map_t service_map;
     handle_map_init(&service_map);
@@ -948,7 +852,7 @@ int main(int argc, char **argv)
                 rc = 1;
                 return rc;
             }
-            fill_buffer_to(&rbuffer, socknum, (unsigned)pktlen);
+            dinit_client_fill_to(MONITOR_APPNAME, &rbuffer, socknum, (unsigned)pktlen);
 
             if (use_environ && pkt_type == CP_INFO_ENVEVENT) {
                 dinit_envvar_len_t envln = 0;

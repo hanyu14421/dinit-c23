@@ -204,8 +204,6 @@ static bool wait_for_reply(cpbuffer_t *rbuffer, int fd);
 static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle, observed_states_t *seen);
 static bool wait_for_info(cpbuffer_t *rbuffer, int fd);
 static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd);
-static int connect_to_daemon(const char *control_socket_path);
-static int get_passed_cfd(void);
 static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer);
 static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
 static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
@@ -706,7 +704,7 @@ int dinitctl_main(int argc, char **argv)
     int socknum = -1;
 
     if (use_passed_cfd) {
-        socknum = get_passed_cfd();
+        socknum = dinit_client_passed_cfd();
         if (socknum == -1) {
             use_passed_cfd = false;
         }
@@ -734,7 +732,7 @@ int dinitctl_main(int argc, char **argv)
     }
     
     if (!use_passed_cfd) {
-        socknum = connect_to_daemon(control_socket_path);
+        socknum = dinit_client_connect(control_socket_path);
         if (socknum < 0) {
             int conn_errno = errno;
             CERR_CSTR(DINITCTL_APPNAME ": connecting to socket: ");
@@ -3280,41 +3278,6 @@ static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_
     if (rminversion > (uint16_t)maxversion) return 0;
     if (cpversion < (uint16_t)minversion) return 0;
     return cpversion;
-}
-
-static int connect_to_daemon(const char *control_socket_path)
-{
-    int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (socknum == -1) return -1;
-    size_t sockaddr_size = offsetof(struct sockaddr_un, sun_path) + strlen(control_socket_path) + 1;
-    _cleanup_free_ struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
-    if (name == nullptr) { close(socknum); errno = ENOMEM; return -1; }
-    name->sun_family = AF_UNIX;
-    strcpy(name->sun_path, control_socket_path);
-    int connr = connect(socknum, (struct sockaddr *)name, (socklen_t)sockaddr_size);
-    if (connr == -1) { close(socknum); return -1; }
-    return socknum;
-}
-
-static int get_passed_cfd(void)
-{
-    int socknum = -1;
-    char *dinit_cs_fd_env = getenv("DINIT_CS_FD");
-    if (dinit_cs_fd_env != nullptr) {
-        char *endptr;
-        long int cfdnum = strtol(dinit_cs_fd_env, &endptr, 10);
-        if (endptr != dinit_cs_fd_env) {
-            socknum = (int)cfdnum;
-            errno = 0;
-            int sock_flags = fcntl(socknum, F_GETFL, 0);
-            if (sock_flags == -1 && errno != 0) {
-                socknum = 0;
-            } else {
-                fcntl(socknum, F_SETFL, sock_flags & ~O_NONBLOCK);
-            }
-        }
-    }
-    return socknum;
 }
 
 static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t length)

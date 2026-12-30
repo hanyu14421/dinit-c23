@@ -42,6 +42,7 @@
 #include "subproc-buffer.h"
 #include <control/control-cmds.h>
 #include <control/control-datatypes.h>
+#include <control/dinit-client.h>
 
 /* --------------------------------------------------------------------------
  * Control protocol constants
@@ -49,114 +50,8 @@
 
 #define CPBUFFER_SIZE 1024
 
-/* --------------------------------------------------------------------------
- * Control socket helpers
- * -------------------------------------------------------------------------- */
+#define SHUTDOWN_APPNAME "shutdown"
 
-static int write_all(int fd, const void *buf, int count)
-{
-    const char *cbuf = (const char *)buf;
-    int w = 0;
-    while (count > 0) {
-        ssize_t r = write(fd, cbuf, (size_t)count);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return (w > 0) ? w : -1;
-        }
-        w += (int)r;
-        cbuf += r;
-        count -= (int)r;
-    }
-    return w;
-}
-
-static void write_all_x(int fd, const void *buf, int count)
-{
-    if (write_all(fd, buf, count) < 0) {
-        fprintf(stderr, "shutdown: control socket write error: %s\n", strerror(errno));
-        exit(1);
-    }
-}
-
-static void fill_buffer_to(cpbuffer_t *b, int fd, unsigned rlength)
-{
-    for (;;) {
-        int r = cpbuffer_fill_to(b, fd, rlength);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) {
-            if (r == 0) {
-                fprintf(stderr, "shutdown: control socket read failure or protocol error\n");
-            } else {
-                fprintf(stderr, "shutdown: control socket read failure: %s\n", strerror(errno));
-            }
-            exit(1);
-        }
-        return;
-    }
-}
-
-static void wait_for_reply(cpbuffer_t *rbuffer, int fd)
-{
-    fill_buffer_to(rbuffer, fd, 1);
-    while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
-        fill_buffer_to(rbuffer, fd, 2);
-        int pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
-        cpbuffer_consume(rbuffer, 1);
-        fill_buffer_to(rbuffer, fd, pktlen);
-        cpbuffer_consume(rbuffer, pktlen - 1);
-    }
-}
-
-static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd)
-{
-    char buf[1] = { (char)CP_CMD_QUERYVERSION };
-    write_all_x(fd, buf, 1);
-
-    wait_for_reply(rbuffer, fd);
-    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_RPLY_CPVERSION) {
-        fprintf(stderr, "shutdown: control socket protocol error\n");
-        exit(1);
-    }
-
-    const int rbufsize = 1 + 2 * sizeof(uint16_t);
-    fill_buffer_to(rbuffer, fd, rbufsize);
-
-    uint16_t rminversion;
-    uint16_t cpversion;
-    cpbuffer_extract(rbuffer, &rminversion, 1, sizeof(uint16_t));
-    cpbuffer_extract(rbuffer, &cpversion, 1 + sizeof(uint16_t), sizeof(uint16_t));
-    cpbuffer_consume(rbuffer, rbufsize);
-
-    if (rminversion > (uint16_t)maxversion) {
-        fprintf(stderr, "shutdown: too old (server reports newer protocol version)\n");
-        exit(1);
-    }
-    if (cpversion < (uint16_t)minversion) {
-        fprintf(stderr, "shutdown: server too old or protocol error\n");
-        exit(1);
-    }
-    return cpversion;
-}
-
-static int get_passed_cfd(void)
-{
-    int socknum = -1;
-    const char *env = getenv("DINIT_CS_FD");
-    if (env != nullptr) {
-        char *endptr = nullptr;
-        long cfdnum = strtol(env, &endptr, 10);
-        if (endptr != env) {
-            socknum = (int)cfdnum;
-            int flags = fcntl(socknum, F_GETFL, 0);
-            if (flags == -1 && errno != 0) {
-                socknum = -1;
-            } else {
-                fcntl(socknum, F_SETFL, flags & ~O_NONBLOCK);
-            }
-        }
-    }
-    return socknum;
-}
 /* --------------------------------------------------------------------------
  * Process execution helpers
  * -------------------------------------------------------------------------- */
@@ -754,7 +649,7 @@ int main(int argc, char **argv)
 
     int socknum = -1;
     if (use_passed_cfd) {
-        socknum = get_passed_cfd();
+        socknum = dinit_client_passed_cfd();
         if (socknum == -1) {
             use_passed_cfd = false;
         }
@@ -786,16 +681,16 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    check_protocol_version(1, 5, &rbuffer, socknum);
+    dinit_client_check_version(SHUTDOWN_APPNAME, 1, 5, &rbuffer, socknum);
 
     char buf[2];
     buf[0] = (char)CP_CMD_SHUTDOWN;
     buf[1] = (char)shutdown_type;
 
     printf("Issuing shutdown command...\n");
-    write_all_x(socknum, buf, 2);
+    dinit_client_write_all_x(SHUTDOWN_APPNAME, socknum, buf, 2);
 
-    wait_for_reply(&rbuffer, socknum);
+    dinit_client_wait_for_reply(SHUTDOWN_APPNAME, &rbuffer, socknum);
 
     if ((unsigned char)cpbuffer_get_char(&rbuffer, 0) != CP_RPLY_ACK) {
         fprintf(stderr, "shutdown: control socket protocol error\n");

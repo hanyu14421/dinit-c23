@@ -450,29 +450,6 @@ dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t
 dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuffer,
         char ***out_paths, size_t *out_count);
 
-static int connect_to_daemon(const char *control_socket_path)
-{
-    int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (socknum == -1) return -1;
-
-    struct sockaddr_un name;
-    memset(&name, 0, sizeof(name));
-    name.sun_family = AF_UNIX;
-    if (strlen(control_socket_path) >= sizeof(name.sun_path)) {
-        close(socknum);
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    strcpy(name.sun_path, control_socket_path);
-
-    size_t size = offsetof(struct sockaddr_un, sun_path) + strlen(control_socket_path) + 1;
-    if (connect(socknum, (struct sockaddr *)&name, (socklen_t)size) == -1) {
-        close(socknum);
-        return -1;
-    }
-    return socknum;
-}
-
 /* Report a protocol-layer failure the way the reference implementation does. */
 static void report_client_error(const char *what, dini_client_result_t r)
 {
@@ -646,7 +623,7 @@ int main(int argc, char **argv)
 
         signal(SIGPIPE, SIG_IGN);
 
-        socknum = connect_to_daemon(socket_path);
+        socknum = dinit_client_connect(socket_path);
         if (socknum == -1) {
             fprintf(stderr, CHECK_APPNAME ": connecting to socket %s: %s\n",
                     socket_path, strerror(errno));

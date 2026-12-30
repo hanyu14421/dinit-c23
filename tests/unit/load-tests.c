@@ -27,6 +27,7 @@
 #include "service/proc-service.h"
 #include "service/load-service.h"
 #include "service/service-dir.h"
+#include "service/baseproc-sys.h"
 #include "env/dinit-env.h"
 #include "daemon/options-processing.h"
 #include "core/dinit-util.h"
@@ -1998,6 +1999,34 @@ static void case_dep_dir_entry_failure(void)
     CHECK(load("ddbad") == NULL);
 }
 
+/* A failed duplication of the service-directory descriptor must fail the load. Recording -1
+ * instead means "resolve a relative env-file against the daemon's working directory", so the
+ * service would either fail with ENOENT or read a same-named file from the wrong place. */
+static int fail_dup(int oldfd)
+{
+    (void)oldfd;
+    errno = EMFILE;
+    return -1;
+}
+
+static void case_env_file_dir_fd_dup_fail(void)
+{
+    current_case = "env-file-dir-fd-dup-fail";
+
+    write_service("dupdir-svc", "type = internal\n");
+
+    int (*saved_dup)(int) = bp_sys.dup;
+    bp_sys.dup = fail_dup;
+    service_record_t *rec = load("dupdir-svc");
+    bp_sys.dup = saved_dup;
+
+    CHECK(rec == NULL);
+
+    /* The same load must succeed once the descriptor can be duplicated again. */
+    rec = load("dupdir-svc");
+    CHECK(rec != NULL);
+}
+
 /* --------------------------------------------------------------------------
  * main
  * -------------------------------------------------------------------------- */
@@ -2050,6 +2079,7 @@ int main(void)
     case_path_env_subst();
     case_dir_env_subst();
     case_dep_dir_entry_failure();
+    case_env_file_dir_fd_dup_fail();
     case_reload_fd_census();
     case_include_failure();
     case_ordering_reload();

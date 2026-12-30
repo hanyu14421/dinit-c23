@@ -4365,7 +4365,28 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     }
 
     settings.argval = argval;
-    settings.env_file_dir_fd = (svc_dir_fd >= 0) ? dup(svc_dir_fd) : -1;
+    if (svc_dir_fd >= 0) {
+        settings.env_file_dir_fd = bp_dup(svc_dir_fd);
+        if (settings.env_file_dir_fd == -1) {
+            /* A relative env-file is resolved against this descriptor. Turning a failed
+             * duplication into -1 would resolve it against the daemon's working directory
+             * instead: the load would fail with ENOENT, or silently read a same-named file
+             * that has nothing to do with this service. */
+            int saved_errno = errno;
+            load_log(DLOG_ERROR, "Service '%s': cannot duplicate service directory descriptor: %s",
+                    name, strerror(saved_errno));
+            load_description_errors++;
+            load_error_was_dep = false;
+            if (load_first_error == nullptr) {
+                load_first_error = strdup("cannot read service description");
+            }
+            file_input_stack_destroy(&input_stack);
+            daemon_settings_free(&settings);
+            free(argval);
+            errno = saved_errno;
+            return nullptr;
+        }
+    }
     unsigned errs_before = load_description_errors;
 
     /* The substitution environment ('env-file' plus 'load-options') applies to the whole
@@ -5038,7 +5059,18 @@ int load_service_for_enable(const char *fullname, const char *full_path, const c
     };
 
     int svc_dir_fd = open_parent_dir_fd(full_path);
-    settings.env_file_dir_fd = (svc_dir_fd >= 0) ? dup(svc_dir_fd) : -1;
+    if (svc_dir_fd >= 0) {
+        settings.env_file_dir_fd = bp_dup(svc_dir_fd);
+        if (settings.env_file_dir_fd == -1) {
+            /* See dirload_service_set_load_service(): -1 would resolve a relative env-file
+             * against the daemon's working directory instead of the service directory. */
+            int saved_errno = errno;
+            bp_close(svc_dir_fd);
+            daemon_settings_free(&settings);
+            errno = saved_errno;
+            return ENABLE_LOOKUP_READ_ERROR;
+        }
+    }
 
     dio_istream_t stream;
     dio_istream_init(&stream);
@@ -5134,7 +5166,14 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     settings.res_fn = res_fn;
 
     _cleanup_bp_fd_ int svc_dir_fd = open_parent_dir_fd(full_path);
-    settings.env_file_dir_fd = (svc_dir_fd >= 0) ? dup(svc_dir_fd) : -1;
+    if (svc_dir_fd >= 0) {
+        settings.env_file_dir_fd = bp_dup(svc_dir_fd);
+        if (settings.env_file_dir_fd == -1) {
+            /* -1 would resolve a relative env-file against the daemon's working directory
+             * rather than the service directory; the checker must not audit the wrong file. */
+            return CHECK_LOAD_READ_ERROR;
+        }
+    }
 
     /* First pass: collect 'load-options' / 'env-file' so that variable substitution sees the
      * right environment. Problems are not reported in this pass - the second pass reports them

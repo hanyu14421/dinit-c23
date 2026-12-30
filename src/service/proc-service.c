@@ -2209,8 +2209,9 @@ bool process_service_init(process_service_t *ps, service_set_t *sset, const char
             depends_p, depends_count)) {
         return false;
     }
-    ps->base.base.vtable = (s_type == ST_BGPROCESS) ? &bgproc_service_vtable
-                                                    : &process_service_vtable;
+    /* bgprocess and process behave the same way throughout; only record_type tells them
+     * apart, so they share one table. */
+    ps->base.base.vtable = &process_service_vtable;
 
     ps->reserved_stop_watch = false;
     ps->stop_issued = false;
@@ -3267,19 +3268,6 @@ const service_record_vtable_t base_process_service_vtable = {
 };
 
 const service_record_vtable_t process_service_vtable = {
-    .bring_up = process_service_bring_up,
-    .bring_down = process_service_bring_down,
-    .can_interrupt_start = process_service_can_interrupt_start,
-    .issue_start_interrupt = process_service_issue_start_interrupt,
-    .becoming_inactive = process_service_becoming_inactive,
-    .get_output_pipe_fd = process_service_get_output_pipe_fd,
-    .transfer_output_pipe = process_service_transfer_output_pipe,
-    .get_pid = process_service_get_pid,
-    .destroy = process_service_destroy_vt,
-    .did_exit_clean = base_process_service_did_exit_clean,
-};
-
-const service_record_vtable_t bgproc_service_vtable = {
     .bring_up = process_service_bring_up,
     .bring_down = process_service_bring_down,
     .can_interrupt_start = process_service_can_interrupt_start,

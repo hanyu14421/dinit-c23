@@ -584,9 +584,9 @@ typedef service_record_t *(*service_set_reload_fn)(service_set_t *sset,
 struct service_set {
     service_set_load_fn load_fn;
     service_set_reload_fn reload_fn;
-    /* The base set reports SSET_TYPE_NONE; the directory-loader set replaces this to report
-     * SSET_TYPE_DIRLOAD. */
-    int (*set_type_fn)(struct service_set *sset);
+    /* Which kind of set this is: SSET_TYPE_NONE for the base set, SSET_TYPE_DIRLOAD for the
+     * directory-loading set. */
+    int set_type;
     int active_services;
     service_record_t **records;
     size_t records_count;

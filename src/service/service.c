@@ -1969,6 +1969,7 @@ static service_record_t *find_service_internal(service_record_t **records, size_
 void service_set_init(service_set_t *sset)
 {
     memset(sset, 0, sizeof(*sset));
+    sset->set_type = SSET_TYPE_NONE;
     sset->restart_enabled = true;
     sset->shutdown_type = SDT_NONE;
 }
@@ -2501,10 +2502,7 @@ shutdown_type_t service_set_get_shutdown_type(service_set_t *sset)
 
 int service_set_get_set_type_id(service_set_t *sset)
 {
-    if (sset->set_type_fn != nullptr) {
-        return sset->set_type_fn(sset);
-    }
-    return SSET_TYPE_NONE;
+    return sset->set_type;
 }
 
 /* --------------------------------------------------------------------------

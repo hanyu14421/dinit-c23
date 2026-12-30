@@ -4655,16 +4655,11 @@ static service_record_t *dirload_reload_fn(service_set_t *sset, service_record_t
             service, nullptr);
 }
 
-static int dirload_set_type_cb([[maybe_unused]] struct service_set *base)
-{
-    return SSET_TYPE_DIRLOAD;
-}
-
 static void dirload_install_hooks(dirload_service_set_t *sset)
 {
     sset->base.load_fn = dirload_load_fn;
     sset->base.reload_fn = dirload_reload_fn;
-    sset->base.set_type_fn = dirload_set_type_cb;
+    sset->base.set_type = SSET_TYPE_DIRLOAD;
 }
 
 void dirload_service_set_init_with_paths(dirload_service_set_t *sset,

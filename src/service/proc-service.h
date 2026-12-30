@@ -207,7 +207,6 @@ pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *e
 
 void bgproc_service_set_pid_file(bgproc_service_t *bs, char *pid_file);
 
-extern const service_record_vtable_t bgproc_service_vtable;
 
 /* ========================================================================
  * scripted_service methods

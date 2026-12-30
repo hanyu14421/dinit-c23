@@ -143,16 +143,6 @@ static bool queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned si
     return true;
 }
 
-bool control_conn_queue_packet(control_conn_t *conn, const char *pkt, unsigned size)
-{
-    return queue_packet_copy(conn, pkt, size);
-}
-
-bool control_conn_queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned size)
-{
-    return queue_packet_copy(conn, pkt, size);
-}
-
 void control_conn_do_oom_close(control_conn_t *conn)
 {
     conn->oom_close = true;

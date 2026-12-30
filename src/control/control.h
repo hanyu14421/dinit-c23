@@ -142,12 +142,6 @@ bool control_conn_data_ready(control_conn_t *conn);
 /* Write queued outgoing data. Returns true if the connection should be closed. */
 bool control_conn_send_data(control_conn_t *conn);
 
-/* Queue a packet to be sent. Returns false if the packet could not be queued and a suitable
- * error packet could not be sent/queued (the connection should be closed). See the original
- * control_conn_t::queue_packet() for detailed semantics. */
-bool control_conn_queue_packet(control_conn_t *conn, const char *pkt, unsigned size);
-bool control_conn_queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned size);
-
 /* Set input/output watches appropriately. */
 void control_conn_set_watches(control_conn_t *conn);
 

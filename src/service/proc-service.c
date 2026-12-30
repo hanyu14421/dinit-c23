@@ -414,7 +414,7 @@ static void bps_handle_exit_status(base_process_service_t *bps)
  * Watcher callbacks
  * ======================================================================== */
 
-/* exec_status_pipe_watcher::fd_event */
+/* The child's exec-status pipe became readable. */
 static void exec_status_pipe_event(base_process_service_t *sr, int fd)
 {
     sr->base.waiting_for_execstat = false;
@@ -448,7 +448,7 @@ static void exec_status_pipe_event(base_process_service_t *sr, int fd)
     service_set_process_queues(sr->base.services);
 }
 
-/* stop_status_pipe_watcher::fd_event */
+/* The stop command's status pipe became readable. */
 static void stop_status_pipe_event(process_service_t *sr, int fd)
 {
     sr->base.base.waiting_for_execstat = false;
@@ -488,7 +488,7 @@ static void stop_status_pipe_event(process_service_t *sr, int fd)
     service_set_process_queues(sr->base.base.services);
 }
 
-/* ready_notify_watcher::fd_event */
+/* The readiness notification descriptor became readable. */
 static void ready_notify_event(process_service_t *service, int fd)
 {
     char buf[128];
@@ -585,7 +585,7 @@ static pid_t bps_pending_stop_pid(base_process_service_t *bps)
     return -1;
 }
 
-/* service_child_watcher::status_change */
+/* The service's child terminated. */
 static void service_child_status_change(base_process_service_t *sr, proc_status_t status)
 {
     sr->pid = -1;
@@ -612,7 +612,7 @@ static void service_child_status_change(base_process_service_t *sr, proc_status_
     service_set_process_queues(sr->base.services);
 }
 
-/* stop_child_watcher::status_change */
+/* The stop command's child terminated. */
 static void stop_child_status_change(process_service_t *sr, proc_status_t status)
 {
     sr->stop_pid = -1;
@@ -627,7 +627,7 @@ static void stop_child_status_change(process_service_t *sr, proc_status_t status
     service_set_process_queues(sr->base.base.services);
 }
 
-/* log_output_watcher::fd_event */
+/* The service's log output pipe became readable. */
 static void log_output_event(base_process_service_t *service, int fd)
 {
     if (service->log_buf_size >= service->log_buf_max) {
@@ -845,17 +845,6 @@ void base_process_service_set_stop_command(base_process_service_t *bps, ha_strin
     bps->stop_arg_parts = separate_args(&bps->stop_command, stop_command_offsets);
 }
 
-void base_process_service_set_stop_command_parts(base_process_service_t *bps, ha_string_t *command,
-        const char **stop_command_parts)
-{
-    ha_string_free(&bps->stop_command);
-    bps->stop_command = *command;
-    ha_string_init(command);
-
-    free(bps->stop_arg_parts);
-    bps->stop_arg_parts = stop_command_parts;
-}
-
 void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,
         int logfile_perms, uid_t logfile_uid, gid_t logfile_gid)
 {
@@ -1025,12 +1014,6 @@ void base_process_service_set_start_timeout(base_process_service_t *bps,
         const struct timespec *timeout)
 {
     dinit_timeval_from_timespec(&bps->start_timeout, timeout);
-}
-
-void base_process_service_set_run_as_uid_gid(base_process_service_t *bps, uid_t uid, gid_t gid)
-{
-    bps->run_as_uid = uid;
-    bps->run_as_gid = gid;
 }
 
 void base_process_service_set_working_dir(base_process_service_t *bps, char *working_dir_p)
@@ -2388,18 +2371,6 @@ void process_service_handle_unexpected_termination(process_service_t *ps)
     }
 }
 
-void process_service_start_timed_out(service_record_t *svc)
-{
-    process_service_t *ps = (process_service_t *)svc;
-    if (ps->doing_smooth_recovery) {
-        ps->doing_smooth_recovery = false;
-        base_process_service_hard_failure(&ps->base);
-    }
-    else {
-        base_process_service_start_timed_out(&ps->base);
-    }
-}
-
 void process_service_do_smooth_recovery(process_service_t *ps)
 {
     ps->doing_smooth_recovery = true;
@@ -2851,12 +2822,6 @@ bool bgproc_service_init(bgproc_service_t *bs, service_set_t *sset, const char *
             depends_p, depends_count);
 }
 
-void bgproc_service_destroy(bgproc_service_t *bs)
-{
-    free(bs->pid_file);
-    process_service_destroy(&bs->base);
-}
-
 void bgproc_service_exec_succeeded([[maybe_unused]] bgproc_service_t *bs)
 {
     /* For bgproc, successful exec doesn't mean much; process must terminate. */
@@ -3138,11 +3103,6 @@ bool scripted_service_init(scripted_service_t *ss, service_set_t *sset, const ch
     ss->interrupting_start = false;
     ss->has_run = false;
     return true;
-}
-
-void scripted_service_destroy(scripted_service_t *ss)
-{
-    base_process_service_destroy(&ss->base);
 }
 
 void scripted_service_exec_succeeded([[maybe_unused]] scripted_service_t *ss)

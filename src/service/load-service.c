@@ -273,44 +273,11 @@ bool load_service_last_error_was_dependency(void)
  * File position references
  * -------------------------------------------------------------------------- */
 
-void file_pos_ref_init_from_stack(file_pos_ref_t *fpr, struct file_input_stack *stack)
-{
-    fpr->file_name = file_input_stack_current_file_name(stack);
-    fpr->line_num = file_input_stack_current_line(stack);
-    fpr->resolve_dir_fd = file_input_stack_current_resolve_dir(stack);
-}
-
-void file_pos_ref_init_from_stack_line(file_pos_ref_t *fpr, struct file_input_stack *stack,
-        unsigned line_num)
-{
-    fpr->file_name = file_input_stack_current_file_name(stack);
-    fpr->line_num = line_num;
-    fpr->resolve_dir_fd = file_input_stack_current_resolve_dir(stack);
-}
-
 void file_pos_ref_init(file_pos_ref_t *fpr, const char *file_name, unsigned line_num)
 {
     fpr->file_name = file_name;
     fpr->line_num = line_num;
     fpr->resolve_dir_fd = -1;
-}
-
-void file_pos_init_from_ref(file_pos_t *fp, const file_pos_ref_t *fpr)
-{
-    fp->line_num = fpr->line_num;
-    fp->file_name = fpr->file_name ? strdup(fpr->file_name) : nullptr;
-}
-
-void file_pos_init(file_pos_t *fp, const char *file_name, unsigned line_num)
-{
-    fp->line_num = line_num;
-    fp->file_name = file_name ? strdup(file_name) : nullptr;
-}
-
-void file_pos_free(file_pos_t *fp)
-{
-    free(fp->file_name);
-    fp->file_name = nullptr;
 }
 
 /* --------------------------------------------------------------------------
@@ -333,29 +300,6 @@ void service_load_error_free(service_load_error_t *err)
     err->source = nullptr;
     err->line = 0;
     err->type = SERVICE_LOAD_ERROR_GENERIC;
-}
-
-void service_load_error_copy(service_load_error_t *dest, const service_load_error_t *src)
-{
-    dest->service_name = src->service_name ? strdup(src->service_name) : nullptr;
-    dest->source = src->source;
-    dest->line = src->line;
-    dest->type = src->type;
-}
-
-const char *service_load_error_what(const service_load_error_t *err)
-{
-    switch (err->type) {
-        case SERVICE_LOAD_ERROR_NOT_FOUND:
-            return "service not found";
-        case SERVICE_LOAD_ERROR_CYCLIC:
-            return "cyclic dependency";
-        case SERVICE_LOAD_ERROR_DESCRIPTION:
-            return "service description error";
-        case SERVICE_LOAD_ERROR_GENERIC:
-        default:
-            return "service load error";
-    }
 }
 
 /* --------------------------------------------------------------------------
@@ -609,16 +553,6 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
 
     input_pos.line_num = line_num;
     return true;
-}
-
-ha_string_t read_setting_value_direct(file_pos_ref_t input_pos, char **i, const char *end,
-        setting_part_position_t **part_positions, bool *ok)
-{
-    ha_string_t val;
-    ha_string_init(&val);
-    bool result = read_setting_value(&val, SO_ASSIGN, input_pos, i, end, part_positions, ' ');
-    if (ok != nullptr) *ok = result;
-    return val;
 }
 
 /* --------------------------------------------------------------------------
@@ -4733,13 +4667,6 @@ static void dirload_install_hooks(dirload_service_set_t *sset)
     sset->base.set_type_fn = dirload_set_type_cb;
 }
 
-void dirload_service_set_init(dirload_service_set_t *sset)
-{
-    service_set_init(&sset->base);
-    dirload_install_hooks(sset);
-    service_dir_pathlist_init(&sset->service_dirs);
-}
-
 void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
         const service_dir_pathlist_t *pathlist)
 {
@@ -4752,21 +4679,6 @@ void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
         for (size_t i = 0; i < pathlist->count; i++) {
             const char *dir = pathlist->entries[i].dir;
             service_dir_pathlist_add(&sset->service_dirs, dir, false);
-        }
-    }
-}
-
-void dirload_service_set_init_with_dir(dirload_service_set_t *sset, const char *path, bool dyn_alloc)
-{
-    service_set_init(&sset->base);
-    dirload_install_hooks(sset);
-    service_dir_pathlist_init(&sset->service_dirs);
-    if (path != nullptr) {
-        char *owned = dyn_alloc ? strdup(path) : nullptr;
-        /* On failure pathlist_add leaves the string with the caller; there is no error channel
-         * here (void function), so at least do not leak the copy. */
-        if (!service_dir_pathlist_add(&sset->service_dirs, owned ? owned : path, owned != nullptr)) {
-            free(owned);
         }
     }
 }
@@ -4786,11 +4698,6 @@ const char *dirload_service_set_get_service_dir(dirload_service_set_t *sset, int
 {
     if (n < 0 || (size_t)n >= sset->service_dirs.count) return nullptr;
     return sset->service_dirs.entries[n].dir;
-}
-
-int dirload_service_set_get_set_type_id([[maybe_unused]] dirload_service_set_t *sset)
-{
-    return SSET_TYPE_DIRLOAD;
 }
 
 /* --------------------------------------------------------------------------

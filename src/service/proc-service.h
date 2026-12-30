@@ -50,8 +50,6 @@ void base_process_service_set_command(base_process_service_t *bps, ha_string_t *
         const char **command_parts);
 void base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
         const setting_part_position_t *stop_command_offsets);
-void base_process_service_set_stop_command_parts(base_process_service_t *bps, ha_string_t *command,
-        const char **stop_command_parts);
 void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,
         int logfile_perms, uid_t logfile_uid, gid_t logfile_gid);
 void base_process_service_set_log_mode(base_process_service_t *bps, log_type_id_t log_type);
@@ -84,7 +82,6 @@ void base_process_service_set_stop_timeout(base_process_service_t *bps,
         const struct timespec *timeout);
 void base_process_service_set_start_timeout(base_process_service_t *bps,
         const struct timespec *timeout);
-void base_process_service_set_run_as_uid_gid(base_process_service_t *bps, uid_t uid, gid_t gid);
 void base_process_service_set_working_dir(base_process_service_t *bps, char *working_dir_p);
 void base_process_service_set_notification_fd(base_process_service_t *bps, int fd);
 void base_process_service_set_notification_var(base_process_service_t *bps, char *varname);
@@ -162,7 +159,6 @@ void process_service_bring_down(service_record_t *svc);
 bool process_service_can_interrupt_start(service_record_t *svc);
 bool process_service_issue_start_interrupt(service_record_t *svc);
 void process_service_becoming_inactive(service_record_t *svc);
-void process_service_start_timed_out(service_record_t *svc);
 int process_service_get_output_pipe_fd(service_record_t *svc);
 void process_service_transfer_output_pipe(service_record_t *svc, int *read_fd, int *write_fd);
 pid_t process_service_get_pid(service_record_t *svc);
@@ -203,7 +199,6 @@ struct bgproc_service {
 bool bgproc_service_init(bgproc_service_t *bs, service_set_t *sset, const char *name,
         ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count);
-void bgproc_service_destroy(bgproc_service_t *bs);
 
 void bgproc_service_handle_exit_status(bgproc_service_t *bs);
 void bgproc_service_exec_failed(bgproc_service_t *bs, run_proc_err_t errcode);
@@ -227,7 +222,6 @@ struct scripted_service {
 bool scripted_service_init(scripted_service_t *ss, service_set_t *sset, const char *name,
         ha_string_t *command, const setting_part_position_t *command_offsets,
         const prelim_dep_t *depends_p, size_t depends_count);
-void scripted_service_destroy(scripted_service_t *ss);
 
 void scripted_service_handle_exit_status(scripted_service_t *ss);
 void scripted_service_exec_failed(scripted_service_t *ss, run_proc_err_t errcode);

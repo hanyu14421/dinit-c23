@@ -115,9 +115,6 @@ typedef struct file_pos_ref {
     int resolve_dir_fd;
 } file_pos_ref_t;
 
-void file_pos_ref_init_from_stack(file_pos_ref_t *fpr, struct file_input_stack *stack);
-void file_pos_ref_init_from_stack_line(file_pos_ref_t *fpr, struct file_input_stack *stack,
-        unsigned line_num);
 void file_pos_ref_init(file_pos_ref_t *fpr, const char *file_name, unsigned line_num);
 
 static inline unsigned *file_pos_ref_get_line_num_ref(file_pos_ref_t *fpr)
@@ -131,9 +128,6 @@ typedef struct file_pos {
     char *file_name;
 } file_pos_t;
 
-void file_pos_init_from_ref(file_pos_t *fp, const file_pos_ref_t *fpr);
-void file_pos_init(file_pos_t *fp, const char *file_name, unsigned line_num);
-void file_pos_free(file_pos_t *fp);
 
 /* Service load error information.
  * An error code plus position info. */
@@ -154,8 +148,6 @@ typedef struct service_load_error {
 void service_load_error_init(service_load_error_t *err, const char *service_name,
         const char *source, int line, service_load_error_type_t type);
 void service_load_error_free(service_load_error_t *err);
-void service_load_error_copy(service_load_error_t *dest, const service_load_error_t *src);
-const char *service_load_error_what(const service_load_error_t *err);
 
 /* Setting-line operators. */
 typedef enum setting_op {
@@ -266,8 +258,6 @@ typedef struct setting_part_position {
 bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_pos_ref_t input_pos,
         char **i, const char *end, setting_part_position_t **part_positions, char delimiter);
 
-ha_string_t read_setting_value_direct(file_pos_ref_t input_pos, char **i, const char *end,
-        setting_part_position_t **part_positions, bool *ok);
 
 /* Fill environment block with user-specific variables. */
 /* Export USER/LOGNAME/HOME/SHELL/UID/GID for `uid` into `env`. Returns false (and counts a

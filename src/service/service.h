@@ -445,7 +445,6 @@ service_state_t service_record_get_target_state(const service_record_t *svc);
 pid_t service_record_get_pid(service_record_t *svc);
 bool service_record_is_marked_active(service_record_t *svc);
 bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_dir);
-void service_record_set_environment(service_record_t *svc, const environment_t *env);
 void service_record_set_auto_restart(service_record_t *svc, auto_restart_mode_t auto_restart);
 void service_record_set_smooth_recovery(service_record_t *svc, bool smooth_recovery);
 void service_record_set_flags(service_record_t *svc, const service_flags_t *flags);
@@ -610,13 +609,10 @@ service_record_t *service_set_load_service(service_set_t *sset, const char *name
 service_record_t *service_set_load_service_with_arg(service_set_t *sset, const char *name,
         const char *service_arg);
 service_record_t *service_set_reload_service(service_set_t *sset, service_record_t *service);
-void service_set_start_service_by_name(service_set_t *sset, const char *name);
 /* Register a record in the set. Returns false (leaving the set unchanged) if the record
  * array cannot grow; the caller still owns `svc` and must destroy it. */
 bool service_set_add_service(service_set_t *sset, service_record_t *svc);
 void service_set_remove_service(service_set_t *sset, service_record_t *svc);
-void service_set_replace_service(service_set_t *sset, service_record_t *orig,
-        service_record_t *replacement);
 bool service_set_unload_service(service_set_t *sset, service_record_t *svc);
 void service_set_list_services(service_set_t *sset, service_record_t ***out_records, size_t *out_count);
 
@@ -655,10 +651,8 @@ typedef struct dirload_service_set {
     service_dir_pathlist_t service_dirs;
 } dirload_service_set_t;
 
-void dirload_service_set_init(dirload_service_set_t *sset);
 void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
         const service_dir_pathlist_t *pathlist);
-void dirload_service_set_init_with_dir(dirload_service_set_t *sset, const char *path, bool dyn_alloc);
 void dirload_service_set_destroy(dirload_service_set_t *sset);
 
 int dirload_service_set_get_service_dir_count(dirload_service_set_t *sset);
@@ -673,7 +667,6 @@ service_record_t *dirload_service_set_load_service(dirload_service_set_t *sset, 
 void load_service_set_quiet(bool quiet);
 service_record_t *dirload_service_set_reload_service(dirload_service_set_t *sset,
         service_record_t *service);
-int dirload_service_set_get_set_type_id(dirload_service_set_t *sset);
 
 /* Dependency depth updater. */
 typedef struct svc_depth_update {

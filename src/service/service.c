@@ -490,14 +490,6 @@ bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dsc_d
     return true;
 }
 
-void service_record_set_environment(service_record_t *svc, const environment_t *env)
-{
-    /* The environment object is transferred, not shared: free the existing contents and
-     * perform a bitwise copy; the caller must not use the source object afterwards. */
-    environment_free(&svc->service_env);
-    memcpy(&svc->service_env, env, sizeof(environment_t));
-}
-
 void service_record_set_auto_restart(service_record_t *svc, auto_restart_mode_t auto_restart)
 {
     svc->auto_restart = auto_restart;
@@ -2037,14 +2029,6 @@ service_record_t *service_set_reload_service(service_set_t *sset, service_record
     return service;
 }
 
-void service_set_start_service_by_name(service_set_t *sset, const char *name)
-{
-    service_record_t *record = service_set_load_service(sset, name);
-    if (record != nullptr) {
-        service_set_start_service(sset, record);
-    }
-}
-
 bool service_set_add_service(service_set_t *sset, service_record_t *svc)
 {
     if (sset->records_count == sset->records_capacity
@@ -2063,17 +2047,6 @@ void service_set_remove_service(service_set_t *sset, service_record_t *svc)
             memmove(&sset->records[i], &sset->records[i + 1],
                     (sset->records_count - i - 1) * sizeof(service_record_t *));
             sset->records_count--;
-            return;
-        }
-    }
-}
-
-void service_set_replace_service(service_set_t *sset, service_record_t *orig,
-        service_record_t *replacement)
-{
-    for (size_t i = 0; i < sset->records_count; i++) {
-        if (sset->records[i] == orig) {
-            sset->records[i] = replacement;
             return;
         }
     }

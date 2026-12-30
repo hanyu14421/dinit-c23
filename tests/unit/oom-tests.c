@@ -137,6 +137,21 @@ static void write_service(const char *name, const char *fmt, ...)
     fclose(f);
 }
 
+/* Replace a description in the middle of the injected sequence. stdio allocates a buffer, and
+ * that allocation would be subject to the injection; plain write() does not allocate, so the arm
+ * keeps counting from the same point. */
+static bool rewrite_service_raw(const char *name, const char *body)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", svc_dir, name);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    size_t len = strlen(body);
+    ssize_t n = write(fd, body, len);
+    close(fd);
+    return n == (ssize_t)len;
+}
+
 /* --------------------------------------------------------------------------
  * Loader setup
  * -------------------------------------------------------------------------- */
@@ -183,6 +198,13 @@ static bool loader_init(void)
     write_service("chain", "type = internal\ndepends-on = a\nwaits-for = b\n"
             "depends-on.d = chain-deps\n");
     write_service("d", "type = internal\n");
+    /* A depth-3 chain: the reload of 'b' below adds e3 as its dependency, so b's depth and the
+     * depth of everything depending on it have to change together (issue #24). */
+    write_service("e0", "type = internal\n");
+    write_service("e1", "type = internal\ndepends-on = e0\n");
+    write_service("e2", "type = internal\ndepends-on = e1\n");
+    write_service("e3", "type = internal\ndepends-on = e2\n");
+    write_service("lf2", "type = internal\ndepends-on = chain\n");
 
     /* A named dependency directory. Every allocation the scanner makes for an entry is an
      * injection point: failing one must fail the load, never drop the dependency silently
@@ -407,7 +429,25 @@ static int run_sequence(void)
     }
     steps++;
 
-    /* Reload 'b' while 'a' is its producer: the consumer link has to survive. */
+    /* A second-order dependent of 'b': 'chain' holds b, and 'lf2' holds chain. The depth update
+     * for 'b' discovers 'lf2' only while it is processing 'chain', so its walk needs chain's own
+     * dependent snapshot (issue #24). */
+    trace("load lf2");
+    if (dirload_service_set_load_service(sset, "lf2", NULL, 0) == NULL) {
+        check_graph("load lf2 failed");
+    }
+    else {
+        steps++;
+    }
+
+    /* Reload 'b' while 'a' is its producer: the consumer link has to survive. Give it a deeper
+     * dependency first, so the reload must raise the depth of 'b' and of 'chain' (which holds b
+     * as a waits-for dependency) together - never one without the other. */
+    if (!rewrite_service_raw("b", "type = process\ncommand = /bin/cat\nconsumer-of = a\n"
+            "log-type = pipe\nworking-dir = /\ndepends-on = e3\n")) {
+        problem("cannot rewrite the description of 'b'");
+        return steps;
+    }
     trace("reload b");
     service_record_t *b2 = dirload_service_set_reload_service(sset, b);
     if (b2 == NULL) {
@@ -420,6 +460,28 @@ static int run_sequence(void)
     }
     b = b2;
     steps++;
+
+    /* A failed depth update must be dropped as a whole: committing the new depth for 'b' while
+     * leaving its dependents 'chain' and 'lf2' at their old depths is a depth graph that never
+     * existed (issue #24). When the update is dropped, 'b' keeps its previous depth (0) and the
+     * dependents are untouched; when it is applied, all three move together. */
+    {
+        service_record_t *b_now = service_set_find_service(&sset->base, "b", false);
+        if (b_now != NULL && service_record_get_dep_depth(b_now) != 0) {
+            static const char *const moved[] = { "chain", "lf2" };
+            for (size_t i = 0; i < sizeof(moved) / sizeof(moved[0]); i++) {
+                service_record_t *r = service_set_find_service(&sset->base, moved[i], false);
+                if (r == NULL) continue;
+                unsigned stored = service_record_get_dep_depth(r);
+                unsigned computed = service_record_compute_dep_depth(r);
+                if (stored != computed) {
+                    problem("'%s' depth %u disagrees with the graph (computed %u) after 'b'"
+                            " moved to depth %u", moved[i], stored, computed,
+                            service_record_get_dep_depth(b_now));
+                }
+            }
+        }
+    }
 
     /* Unload 'a': a placeholder has to take over the output pipe and the consumer. */
     trace("unload a");

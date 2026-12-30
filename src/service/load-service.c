@@ -3902,6 +3902,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
      * reload that both removes and adds can be refused for a depth it would not really have;
      * removals only ever lower a depth, so that is a loud refusal, never a silent wrong
      * number. */
+    unsigned depth_on_entry = service_record_get_dep_depth(service);
     {
         unsigned my_depth = service_record_compute_dep_depth(service);
         if (my_depth > MAX_DEP_DEPTH) {
@@ -3991,9 +3992,16 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         dep_depth_updater_t updater;
         dep_depth_updater_init(&updater);
         bool ok = dep_depth_updater_add_potential_update(&updater, service);
-        service_dep_t **dept;
-        size_t dept_n;
+        service_dep_t **dept = nullptr;
+        size_t dept_n = 0;
         service_record_get_dependents(service, &dept, &dept_n);
+        if (dept == nullptr && service->dependents_count != 0) {
+            /* The snapshot allocates. Committing the updates gathered without it would apply
+             * the new depth to this record and leave its dependents at the old one, which is a
+             * depth graph that never existed. Skip the whole update; the graph itself is
+             * already updated and depths are a hint. */
+            ok = false;
+        }
         for (size_t i = 0; ok && i < dept_n; i++) {
             ok = dep_depth_updater_add_potential_update(&updater, dept[i]->from);
         }
@@ -4006,6 +4014,11 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         }
         dep_depth_updater_destroy(&updater);
         if (!ok) {
+            /* Nothing was committed, and the depth written in phase 2.5 belongs to this update
+             * as much as the ones the updater queues: leaving it behind would give this record
+             * a new depth while its dependents keep the old one. Depths are a hint, so the
+             * whole update is dropped rather than half of it. */
+            service_record_set_dep_depth(service, depth_on_entry);
             load_log(DLOG_WARN,
                     "%s: dependency depth not updated (cycle or maximum depth exceeded)",
                     svc_name);

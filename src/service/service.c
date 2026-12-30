@@ -2640,6 +2640,12 @@ bool dep_depth_updater_process_updates(dep_depth_updater_t *updater)
             _cleanup_free_ service_dep_t **dependents = nullptr;
             size_t dependent_count = 0;
             service_record_get_dependents(svc, &dependents, &dependent_count);
+            /* The snapshot allocates, and its failure looks like "no dependents". Carrying on
+             * would leave this record at its new depth and its dependents at their old ones:
+             * a partially applied update that commit() cannot tell from a complete one. */
+            if (dependents == nullptr && svc->dependents_count != 0) {
+                return false;
+            }
             for (size_t d = 0; d < dependent_count; d++) {
                 service_record_t *dept_from = dependents[d]->from;
                 if (!dep_depth_updater_add_potential_update(updater, dept_from)) {

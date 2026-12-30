@@ -141,17 +141,17 @@ static const service_record_vtable_t placeholder_service_vtable = {
     .can_interrupt_start = service_record_default_can_interrupt_start,
     .issue_start_interrupt = service_record_default_issue_start_interrupt,
     .becoming_inactive = service_record_default_becoming_inactive,
-    .get_output_pipe_fd = (int (*)(service_record_t *))placeholder_service_get_output_pipe_fd,
-    .transfer_output_pipe = (void (*)(service_record_t *, int *, int *))placeholder_service_transfer_output_pipe,
+    .get_output_pipe_fd = placeholder_service_get_output_pipe_fd,
+    .transfer_output_pipe = placeholder_service_transfer_output_pipe,
     .get_pid = service_record_default_get_pid,
-    .destroy = (void (*)(service_record_t *))placeholder_service_destroy,
+    .destroy = placeholder_service_destroy,
     .did_exit_clean = service_record_default_did_exit_clean,
 };
 
 static const service_record_vtable_t triggered_service_vtable = {
-    .bring_up = (bool (*)(service_record_t *))triggered_service_bring_up,
+    .bring_up = triggered_service_bring_up,
     .bring_down = service_record_default_bring_down,
-    .can_interrupt_start = (bool (*)(service_record_t *))triggered_service_can_interrupt_start,
+    .can_interrupt_start = triggered_service_can_interrupt_start,
     .issue_start_interrupt = service_record_default_issue_start_interrupt,
     .becoming_inactive = service_record_default_becoming_inactive,
     .get_output_pipe_fd = service_record_default_get_output_pipe_fd,
@@ -2520,8 +2520,9 @@ bool placeholder_service_init(placeholder_service_t *svc, service_set_t *set, co
     return true;
 }
 
-void placeholder_service_destroy(placeholder_service_t *svc)
+void placeholder_service_destroy(service_record_t *svc_p)
 {
+    placeholder_service_t *svc = (placeholder_service_t *)svc_p;
     if (svc->log_output_fd != -1) {
         bp_close(svc->log_output_fd);
         bp_close(svc->log_input_fd);
@@ -2530,8 +2531,9 @@ void placeholder_service_destroy(placeholder_service_t *svc)
     free(svc);
 }
 
-int placeholder_service_get_output_pipe_fd(placeholder_service_t *svc)
+int placeholder_service_get_output_pipe_fd(service_record_t *svc_p)
 {
+    placeholder_service_t *svc = (placeholder_service_t *)svc_p;
     if (svc->log_input_fd != -1) {
         return svc->log_input_fd;
     }
@@ -2548,9 +2550,10 @@ int placeholder_service_get_output_pipe_fd(placeholder_service_t *svc)
     return svc->log_input_fd;
 }
 
-void placeholder_service_transfer_output_pipe(placeholder_service_t *svc, int *read_fd,
+void placeholder_service_transfer_output_pipe(service_record_t *svc_p, int *read_fd,
         int *write_fd)
 {
+    placeholder_service_t *svc = (placeholder_service_t *)svc_p;
     *read_fd = svc->log_input_fd;
     *write_fd = svc->log_output_fd;
     svc->log_input_fd = -1;
@@ -2578,15 +2581,16 @@ bool triggered_service_init(triggered_service_t *svc, service_set_t *set, const 
     return true;
 }
 
-bool triggered_service_bring_up(triggered_service_t *svc)
+bool triggered_service_bring_up(service_record_t *svc_p)
 {
+    triggered_service_t *svc = (triggered_service_t *)svc_p;
     if (svc->is_triggered) {
         service_record_started(&svc->base);
     }
     return true;
 }
 
-bool triggered_service_can_interrupt_start([[maybe_unused]] triggered_service_t *svc)
+bool triggered_service_can_interrupt_start([[maybe_unused]] service_record_t *svc)
 {
     return true;
 }

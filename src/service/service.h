@@ -537,9 +537,11 @@ typedef struct placeholder_service {
 } placeholder_service_t;
 
 bool placeholder_service_init(placeholder_service_t *svc, service_set_t *set, const char *name);
-void placeholder_service_destroy(placeholder_service_t *svc);
-int placeholder_service_get_output_pipe_fd(placeholder_service_t *svc);
-void placeholder_service_transfer_output_pipe(placeholder_service_t *svc, int *read_fd, int *write_fd);
+/* The four below are vtable entries, so they take the base record type like every other
+ * implementation of those slots and cast to the concrete type themselves. */
+void placeholder_service_destroy(service_record_t *svc);
+int placeholder_service_get_output_pipe_fd(service_record_t *svc);
+void placeholder_service_transfer_output_pipe(service_record_t *svc, int *read_fd, int *write_fd);
 void placeholder_service_set_output_pipe(placeholder_service_t *svc, int read_fd, int write_fd);
 
 /* Triggered service. */
@@ -549,8 +551,8 @@ typedef struct triggered_service {
 } triggered_service_t;
 
 bool triggered_service_init(triggered_service_t *svc, service_set_t *set, const char *name);
-bool triggered_service_bring_up(triggered_service_t *svc);
-bool triggered_service_can_interrupt_start(triggered_service_t *svc);
+bool triggered_service_bring_up(service_record_t *svc);
+bool triggered_service_can_interrupt_start(service_record_t *svc);
 void triggered_service_set_trigger(triggered_service_t *svc, bool new_trigger);
 
 /* Queue node extraction helpers (offset of embedded nodes). */

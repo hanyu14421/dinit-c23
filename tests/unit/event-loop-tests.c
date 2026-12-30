@@ -818,14 +818,13 @@ static void case_orphan_reap(void)
     if (!old_subreaper) prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
 }
 
-/* A regular file cannot be polled: epoll_ctl(EPOLL_CTL_ADD) returns EPERM. Upstream dasynq does
- * not reject such a watch. fd_watcher::add_watch() hands register_fd() emulate=true
- * (dasynq.h:1716); when add_fd_watch() reports "unsupported" the watcher gets emulatefd set and
- * is requeued (dasynq.h:816-830), so its callback runs once per loop iteration until it reports
- * removal. That is how dinit keeps a log file on the event loop: the file is written in slices
- * by the loop, not by a blocking write from the caller. Falling back to a synchronous write when
- * epoll says EPERM - which is what a plain "return INVALID" forces on the caller - is a
- * different program, and the difference only shows up on a slow or full file system. */
+/* A regular file cannot be polled: epoll_ctl(EPOLL_CTL_ADD) returns EPERM. The loop does not
+ * reject such a watch: dinit_event_loop_add_fd() marks the entry emulated instead, and the run
+ * loop dispatches emulated entries once per iteration until the callback reports removal. That
+ * is how dinit keeps a log file on the event loop: the file is written in slices by the loop,
+ * not by a blocking write from the caller. Falling back to a synchronous write when epoll says
+ * EPERM - which is what a plain "return INVALID" forces on the caller - is a different program,
+ * and the difference only shows up on a slow or full file system. */
 static dinit_fd_watcher_t emu_self = DINIT_WATCHER_INVALID;
 static int emu_calls = 0;
 static dinit_event_loop_t *emu_loop = nullptr;
@@ -1104,7 +1103,7 @@ static void case_emulated_fair_and_bounded(void)
     fr_w[0] = dinit_event_loop_add_fd(fr_loop, fr_file, DINIT_EV_WRITE, fr_cb,
             (void *)(intptr_t)0);
     /* Two watchers need two descriptors: add_fd() drops a stale entry for the same fd, and
-     * dasynq likewise allows only one watcher per descriptor. */
+     * the loop likewise allows only one watcher per descriptor. */
     fr_file2 = dup(fr_file);
     CHECK(fr_file2 >= 0, "dup: %s", strerror(errno));
     if (fr_file2 < 0) { close(fr_file); fr_file = -1; dinit_event_loop_free(fr_loop); fr_loop = nullptr; return; }

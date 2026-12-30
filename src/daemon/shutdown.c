@@ -40,6 +40,7 @@
 #include <service/service-constants.h>
 
 #include "subproc-buffer.h"
+#include <control/control-cmds.h>
 #include <control/control-datatypes.h>
 
 /* --------------------------------------------------------------------------
@@ -47,21 +48,6 @@
  * -------------------------------------------------------------------------- */
 
 #define CPBUFFER_SIZE 1024
-
-enum {
-    CP_QUERYVERSION = 0,
-    CP_SHUTDOWN     = 10
-};
-
-enum {
-    CP_ACK       = 50,
-    CP_CPVERSION = 58
-};
-
-/* Information packets have type >= 100. */
-enum {
-    CP_SERVICEEVENT = 100
-};
 
 /* --------------------------------------------------------------------------
  * Control socket helpers
@@ -123,11 +109,11 @@ static void wait_for_reply(cpbuffer_t *rbuffer, int fd)
 
 static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd)
 {
-    char buf[1] = { (char)CP_QUERYVERSION };
+    char buf[1] = { (char)CP_CMD_QUERYVERSION };
     write_all_x(fd, buf, 1);
 
     wait_for_reply(rbuffer, fd);
-    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_CPVERSION) {
+    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_RPLY_CPVERSION) {
         fprintf(stderr, "shutdown: control socket protocol error\n");
         exit(1);
     }
@@ -803,7 +789,7 @@ int main(int argc, char **argv)
     check_protocol_version(1, 5, &rbuffer, socknum);
 
     char buf[2];
-    buf[0] = (char)CP_SHUTDOWN;
+    buf[0] = (char)CP_CMD_SHUTDOWN;
     buf[1] = (char)shutdown_type;
 
     printf("Issuing shutdown command...\n");
@@ -811,7 +797,7 @@ int main(int argc, char **argv)
 
     wait_for_reply(&rbuffer, socknum);
 
-    if ((unsigned char)cpbuffer_get_char(&rbuffer, 0) != CP_ACK) {
+    if ((unsigned char)cpbuffer_get_char(&rbuffer, 0) != CP_RPLY_ACK) {
         fprintf(stderr, "shutdown: control socket protocol error\n");
         return 1;
     }

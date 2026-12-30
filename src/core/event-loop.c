@@ -118,21 +118,6 @@ struct dinit_event_loop {
     sigset_t signal_mask;
 };
 
-/* Local logging helper; forwards to dinit-log.h API. */
-c23_unused static void log_err(const char *msg)
-{
-    log_msg_begin(DLOG_ERROR, msg);
-    log_msg_end(nullptr);
-}
-
-/* ---------- time helpers ---------- */
-
-c23_unused static void timeval_to_timespec(const dinit_timeval_t *tv, struct timespec *ts)
-{
-    ts->tv_sec = (time_t)tv->sec;
-    ts->tv_nsec = tv->nsec;
-}
-
 /* ---------- epoll event tagging ---------- */
 
 /* epoll hands back one 64-bit data word per event. Keep the descriptor and the watcher id
@@ -532,22 +517,6 @@ static void fd_dispatch_id(dinit_event_loop_t *loop, int id, int fd, unsigned re
         /* Removal only unregisters; the descriptor stays with whoever owns it. Callers that
          * want it closed do so themselves (most already run their own cleanup for the fd). */
         dinit_event_loop_remove_fd(loop, id);
-    }
-}
-
-c23_unused static void fd_dispatch(dinit_event_loop_t *loop, int fd, unsigned revents)
-{
-    /* Find entry by fd. */
-    for (size_t i = 0; i < loop->fd_count; ++i) {
-        struct fd_entry *e = &loop->fds[i];
-        if (e->fd != fd || e->pending_remove) continue;
-        if (!e->cb) continue;
-        dinit_fd_watcher_t id = e->id;
-        dinit_rearm_t action = e->cb(fd, revents, e->user);
-        if (action == DINIT_REARM_NONE) {
-            dinit_event_loop_remove_fd(loop, id);
-        }
-        return;
     }
 }
 

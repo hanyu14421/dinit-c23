@@ -209,6 +209,4 @@ static inline char ***bp_environ_ptr(void)
     return &environ;
 }
 
-#define bp_environ (*bp_environ_ptr())
-
 #endif  /* BPSYS_INCLUDED */

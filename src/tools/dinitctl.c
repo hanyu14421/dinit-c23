@@ -32,6 +32,7 @@
 #include <control/control-cmds.h>
 #include <control/control.h>
 #include <control/control-datatypes.h>
+#include <control/dinit-client.h>
 #include <core/c23_ext.h>
 #include <core/cpbuffer.h>
 #include <core/dinit-util.h>
@@ -46,13 +47,6 @@
 int dinitctl_main(int argc, char **argv);
 
 
-#ifndef DINIT_VERSION
-#define DINIT_VERSION "(unknown)"
-#endif
-#ifndef SYSCONTROLSOCKET
-#define SYSCONTROLSOCKET "/run/dinit/control"
-#endif
-
 #define DINIT_CHECK_APPNAME "dinit-check"
 #define DINITCTL_APPNAME "dinitctl"
 
@@ -60,7 +54,6 @@ typedef dinit_handle_t handle_t;
 typedef dinit_srvname_len_t srvname_len_t;
 typedef dinit_envvar_len_t envvar_len_t;
 typedef dinit_sig_num_t sig_num_t;
-typedef dinit_trigger_val_t trigger_val_t;
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -212,25 +205,14 @@ static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t han
 static bool wait_for_info(cpbuffer_t *rbuffer, int fd);
 static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd);
 static int connect_to_daemon(const char *control_socket_path);
-static char *get_default_socket_path(bool user_dinit);
 static int get_passed_cfd(void);
 static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer);
 static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
-__attribute__((unused)) static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
+static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
 
-struct int_pair { int first; int second; };
-
-
-#define DINIT_CHECK_APPNAME "dinit-check"
-#define DINITCTL_APPNAME "dinitctl"
-
-// SYSCONTROLSOCKET, or $HOME/.dinitctl).
-
-// common communication datatypes
-
+/* Protocol versions this client accepts from the daemon. */
 #define MIN_CP_VERSION 1
 #define MAX_CP_VERSION 7
-
 
 static int start_stop_service(dinit_conn_t *, const char *service_name, ctl_cmd command,
         bool do_pin, bool do_force, bool wait_for_service, bool ignore_unstarted, bool verbose);
@@ -258,7 +240,6 @@ static int check_load_reply(dinit_conn_t *, handle_t *handle_p, service_state_t 
 static const char *strip_service_arg(const char *service_name);
 
 
-// Entry point.
 static void dvec_free_cleanup(dinit_vector_t *v)
 {
     dvec_free(v);
@@ -267,7 +248,6 @@ static void dvec_free_cleanup(dinit_vector_t *v)
 
 int dinitctl_main(int argc, char **argv)
 {
-        
     // general options
     bool cmdline_error = false;
     bool show_help = argc < 2; // show help if no arguments
@@ -3314,34 +3294,6 @@ static int connect_to_daemon(const char *control_socket_path)
     int connr = connect(socknum, (struct sockaddr *)name, (socklen_t)sockaddr_size);
     if (connr == -1) { close(socknum); return -1; }
     return socknum;
-}
-
-static char *get_default_socket_path(bool user_dinit)
-{
-    const char *sockpath = getenv("DINIT_SOCKET_PATH");
-    if (sockpath != nullptr) return strdup(sockpath);
-    if (user_dinit) {
-        const char *rundir = getenv("XDG_RUNTIME_DIR");
-        const char *sockname = "dinitctl";
-        if (rundir == nullptr) {
-            sockname = ".dinitctl";
-            rundir = getenv("HOME");
-            if (rundir == nullptr) {
-                struct passwd *pwuid_p = getpwuid(getuid());
-                if (pwuid_p != nullptr) rundir = pwuid_p->pw_dir;
-            }
-        }
-        if (rundir == nullptr) return nullptr;
-        size_t len;
-        if (ckd_add(&len, strlen(rundir), 1)
-                || ckd_add(&len, len, strlen(sockname))
-                || ckd_add(&len, len, 1)) return nullptr;
-        char *r = (char *)malloc(len);
-        if (r == nullptr) return nullptr;
-        snprintf(r, len, "%s/%s", rundir, sockname);
-        return r;
-    }
-    return strdup(SYSCONTROLSOCKET);
 }
 
 static int get_passed_cfd(void)

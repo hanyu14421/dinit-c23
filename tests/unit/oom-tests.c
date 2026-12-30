@@ -750,8 +750,8 @@ static void usage(void)
 /* Record-level configuration setters. A copy that fails must be reported and must leave the
  * previously configured value untouched: a service loaded without the 'socket-listen' it asked
  * for would create its socket somewhere else, and a lost 'chain-to' silently changes when it
- * starts. Upstream assigns through std::string, which throws out of the loader, so refusing the
- * load is the faithful behaviour. */
+ * starts. A failed copy makes the loader fail the service in upstream, so refusing the load is
+ * the faithful behaviour. */
 static void case_record_config_oom(void)
 {
     service_record_t svc;

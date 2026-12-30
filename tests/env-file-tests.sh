@@ -4,7 +4,7 @@
 # The env file is read in a loop; an ordinary file either reads cleanly or fails before any
 # byte arrives, so the "read some, then fail" branch can only be reached by injecting an
 # error. tests/read-inject.c is an LD_PRELOAD shim that does exactly that for one file
-# (matched by path) after a byte budget. Upstream fa3f407 fixed the C++ daemon, which used to
+# (matched by path) after a byte budget. Upstream commit fa3f407 fixed a daemon that used to
 # ignore a failure to open and to die on a failure to read; the branch under test is that a
 # failed read is a failure, not an end of file.
 #

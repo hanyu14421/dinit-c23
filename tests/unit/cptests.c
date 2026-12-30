@@ -1757,7 +1757,7 @@ static void setup(void)
 
 
 /* --------------------------------------------------------------------------------------------
- * Port of src/tests/cptests/fuzz.cc (LLVMFuzzerTestOneInput) as a deterministic corpus replay.
+ * Port of the upstream fuzz harness (LLVMFuzzerTestOneInput) as a deterministic corpus replay.
  *
  * Arbitrary bytes are fed into a control connection and the daemon side is expected to
  * survive: no crash, no out-of-bounds access, no stuck watcher. libFuzzer needs clang, so this

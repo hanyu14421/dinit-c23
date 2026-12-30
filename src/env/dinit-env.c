@@ -505,12 +505,12 @@ bool environment_undefine_var(environment_t *env, const char *var_name, bool not
  * Default loggers
  * -------------------------------------------------------------------------- */
 
-void log_bad_env(c23_unused const void *ctx, int line_num)
+void log_bad_env([[maybe_unused]] const void *ctx, int line_num)
 {
     log_fmt_unknown(DLOG_WARN, "Bad environment variable setting on line %i", line_num);
 }
 
-void log_bad_env_cmd(c23_unused const void *ctx, int line_num)
+void log_bad_env_cmd([[maybe_unused]] const void *ctx, int line_num)
 {
     log_fmt_unknown(DLOG_WARN, "Bad command on line %i of environment file", line_num);
 }

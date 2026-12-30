@@ -366,7 +366,6 @@ struct base_process_service {
     proc_status_t exit_status;
     int socket_fd;
     int notification_fd;
-    int child_status_fd;
     int log_output_fd;
     int log_input_fd;
 

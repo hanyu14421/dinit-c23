@@ -31,6 +31,7 @@
 #include <service/service-constants.h>
 #include <control/control-datatypes.h>
 #include <control/control-cmds.h>
+#include <control/dinit-client.h>
 #include <core/cpbuffer.h>
 #include <core/c23_ext.h>
 
@@ -337,15 +338,6 @@ static size_t split_command(const char *command, stringview_t **parts_out)
     return count;
 }
 
-
-/* --------------------------------------------------------------------------
- * Environment variable set
- * -------------------------------------------------------------------------- */
-
-__attribute__((unused)) static void free_string(void *s)
-{
-    free(s);
-}
 
 /* --------------------------------------------------------------------------
  * Command issuing
@@ -675,33 +667,6 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
 /* --------------------------------------------------------------------------
  * Main
  * -------------------------------------------------------------------------- */
-
-static char *get_default_socket_path(bool user_dinit)
-{
-    const char *sockpath = getenv("DINIT_SOCKET_PATH");
-    if (sockpath != nullptr) return strdup(sockpath);
-
-    if (user_dinit) {
-        const char *rundir = getenv("XDG_RUNTIME_DIR");
-        const char *sockname = "dinitctl";
-        if (rundir == nullptr) {
-            sockname = ".dinitctl";
-            rundir = getenv("HOME");
-            if (rundir == nullptr) {
-                struct passwd *pwuid_p = getpwuid(getuid());
-                if (pwuid_p != nullptr) rundir = pwuid_p->pw_dir;
-            }
-        }
-        if (rundir == nullptr) return nullptr;
-        size_t len = strlen(rundir) + 1 + strlen(sockname) + 1;
-        char *r = malloc(len);
-        if (r == nullptr) return nullptr;
-        snprintf(r, len, "%s/%s", rundir, sockname);
-        return r;
-    }
-
-    return strdup(SYSCONTROLSOCKET);
-}
 
 static void print_help(void)
 {

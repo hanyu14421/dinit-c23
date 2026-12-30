@@ -9,8 +9,7 @@
 #
 # The port used to reap only the pids it had watchers for (waitid(P_PID, ...) per entry), so such
 # an orphan was never reaped: it stayed a zombie for the whole life of the daemon, one per start
-# of every daemonising service. Upstream's loop reaps with waitid(P_ALL, ...) for this reason
-# (dasynq/childproc.h), which is what the loop does now.
+# of every daemonising service. The loop reaps with waitid(P_ALL, ...) for this reason.
 #
 # This test drives the real daemon: a service whose command double-forks a long sleeper, then
 # checks (a) that the sleeper really did re-parent to dinit -- otherwise the case would be

@@ -88,11 +88,6 @@ char *subproc_buffer_get_ptr(subproc_buffer_t *sub_buf, int index)
     return &sub_buf->buf[p];
 }
 
-__attribute__((unused)) static char subproc_buffer_get(const subproc_buffer_t *sub_buf, int index)
-{
-    return sub_buf->buf[(sub_buf->pos + index) % SUBPROC_BUFSIZE];
-}
-
 static int subproc_buffer_get_contiguous_length(const subproc_buffer_t *sub_buf, const char *ptr)
 {
     int offset = (int)(ptr - sub_buf->buf);

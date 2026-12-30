@@ -1,13 +1,14 @@
 #!/bin/bash
 # A child that exits immediately must still be seen to exit.
 #
-# The C port forks and then registers a child watcher, where upstream hands both to dasynq in
-# one operation (child_listener.fork). That leaves a window: the child may exit before the
-# watcher exists. The window is not a hole, for a reason worth stating rather than assuming:
-# nothing in this port reaps with waitpid(-1). The event loop reaps only pids it has a watcher
-# for (waitid(P_PID, ...) over loop->children), and the start path runs to completion -- fork,
-# register the watcher -- inside one event-loop callback, so the loop cannot consume the child's
-# SIGCHLD record in between. The status is therefore still waitable when the watcher is added.
+# The daemon forks and then registers a child watcher as two separate steps, where the ideal
+# would be to hand both to the loop in one operation. That leaves a window: the child may exit
+# before the watcher exists. The window is not a hole, for a reason worth stating rather than
+# assuming: nothing in this port reaps with waitpid(-1). The event loop reaps only pids it has a
+# watcher for (waitid(P_PID, ...) over loop->children), and the start path runs to completion --
+# fork, register the watcher -- inside one event-loop callback, so the loop cannot consume the
+# child's SIGCHLD record in between. The status is therefore still waitable when the watcher is
+# added.
 #
 # This script is the runtime check of that argument: a service whose command exits as fast as
 # the kernel allows, started in a loop, must always report its exit status and never hang.

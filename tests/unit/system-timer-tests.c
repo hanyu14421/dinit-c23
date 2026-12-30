@@ -1,8 +1,7 @@
 /* system-timer-tests.c - the event loop keeps a timerfd per clock.
  *
- * dasynq's timerfd backend creates two descriptors per loop, one CLOCK_MONOTONIC and one
- * CLOCK_REALTIME, and registers both for the loop's lifetime whether or not anything is
- * armed on the realtime queue (dasynq/timerfd.h, traits::full_timer_support). Only monotonic
+ * The loop keeps two timerfds, one CLOCK_MONOTONIC and one CLOCK_REALTIME, and holds both for
+ * the loop's lifetime whether or not anything is armed on the realtime queue. Only monotonic
  * timers are armed in practice, so the second queue is easy to leave out - it was left out
  * once, and PID 1 then held one descriptor short. This test covers both halves of that: the
  * descriptor budget (two timerfds, permanently) and the fact that the realtime queue actually
@@ -152,7 +151,7 @@ int main(void)
     /* 1. A fresh loop owns exactly two timer descriptors: monotonic and realtime. */
     int mono = 0, realtime = 0, total = 0;
     scan_timerfds(&mono, &realtime, &total);
-    CHECK(total == 2, "expected 2 timerfds (one per clock, as dasynq), got %d", total);
+    CHECK(total == 2, "expected 2 timerfds (one per clock), got %d", total);
     CHECK(mono == 1, "expected exactly one CLOCK_MONOTONIC timerfd, got %d", mono);
     CHECK(realtime == 1, "expected exactly one CLOCK_REALTIME timerfd, got %d", realtime);
 

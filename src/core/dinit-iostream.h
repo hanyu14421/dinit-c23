@@ -44,8 +44,6 @@ enum dio_io_state {
     DIO_IO_FAIL_BIT     = 0x08
 };
 
-#define DIO_ALL_ERRORS (DIO_EOF_BIT | DIO_BUFFER_FAIL_BIT | DIO_INPUT_FAIL_BIT | DIO_IO_FAIL_BIT)
-
 /* The stream buffer is the control-protocol circular buffer. */
 typedef cpbuffer_t dio_streambuf_t;
 

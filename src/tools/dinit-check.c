@@ -31,6 +31,7 @@
 #include <service/service-dir.h>
 #include <daemon/options-processing.h>
 #include <core/cpbuffer.h>
+#include <control/dinit-client.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -470,38 +471,6 @@ static int connect_to_daemon(const char *control_socket_path)
         return -1;
     }
     return socknum;
-}
-
-/* Same lookup order as dinitctl: $DINIT_SOCKET_PATH, then the user runtime dir or the fixed
- * system socket. */
-static char *get_default_socket_path(bool user_dinit)
-{
-    const char *sockpath = getenv("DINIT_SOCKET_PATH");
-    if (sockpath != nullptr) return strdup(sockpath);
-
-    if (user_dinit) {
-        const char *rundir = getenv("XDG_RUNTIME_DIR");
-        const char *sockname = "dinitctl";
-        if (rundir == nullptr) {
-            sockname = ".dinitctl";
-            rundir = getenv("HOME");
-            if (rundir == nullptr) {
-                struct passwd *pwuid_p = getpwuid(getuid());
-                if (pwuid_p != nullptr) rundir = pwuid_p->pw_dir;
-            }
-        }
-        if (rundir == nullptr) return nullptr;
-        size_t len;
-        if (ckd_add(&len, strlen(rundir), 1)
-                || ckd_add(&len, len, strlen(sockname))
-                || ckd_add(&len, len, 1)) return nullptr;
-        char *r = (char *)malloc(len);
-        if (r == nullptr) return nullptr;
-        snprintf(r, len, "%s/%s", rundir, sockname);
-        return r;
-    }
-
-    return strdup(SYSCONTROLSOCKET);
 }
 
 /* Report a protocol-layer failure the way the reference implementation does. */

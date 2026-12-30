@@ -35,6 +35,25 @@ pass=0
 fail=0
 failed_cases=""
 
+# Wait for $1's console output to go quiet (250ms with a 5s cap). Returns 1 if
+# output was still growing at the cap. Neutral between implementations: it only
+# looks at each side's own output, never at an expected value.
+wait_settled() {
+    local log=$1 last="" stable=0 cur
+    for _ in $(seq 1 100); do
+        cur=$(wc -c < "$log")
+        if [ "$cur" = "$last" ]; then
+            stable=$((stable + 1))
+            if [ "$stable" -ge 5 ]; then return 0; fi
+        else
+            stable=0
+            last=$cur
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
 norm() {
     sed -E -e 's/\[ ?[0-9]+ ?[0-9]+ ?\]/[ PID ]/g' \
            -e 's/(Process ID|pid|PID)[ :=]*[0-9]+/\1 N/g' \
@@ -67,26 +86,19 @@ run_case() {
         local pid=$!
         for _ in $(seq 1 60); do [ -S "$sock" ] && break; sleep 0.05; done
         [ -S "$sock" ] || { echo "  [$impl] daemon did not come up"; }
+        # Wait for boot's waits-for auto-start (in depfail) to finish before issuing
+        # the explicit start. Without this, the explicit start can merge into the
+        # in-flight auto-start in one implementation but not the other, producing a
+        # different number of [FAILED] lines purely from scheduling.
+        if ! wait_settled "$log"; then
+            echo "  [$impl] console output did not settle before start within 5s"
+            kill -9 "$pid" 2>/dev/null
+            fail=$((fail + 1))
+            failed_cases="$failed_cases $name($impl-pre-did-not-settle)"
+            return 1
+        fi
         "$bindir/dinitctl" -p "$sock" start p1 > /dev/null 2>&1
-        # Wait for the console output to go quiet instead of sleeping a fixed 0.6s.
-        # A fixed sleep made console/depfail fail about once in six runs under load:
-        # the [FAILED] line had simply not been written yet when the daemon was shut
-        # down, so the two transcripts differed by one missing line. Quiet-for-250ms
-        # with a 5s cap is still neutral between the two implementations (it looks at
-        # each side's own output, not at an expected value).
-        local last="" stable=0 cur settled=0
-        for _ in $(seq 1 100); do
-            cur=$(wc -c < "$log")
-            if [ "$cur" = "$last" ]; then
-                stable=$((stable + 1))
-                if [ "$stable" -ge 5 ]; then settled=1; break; fi
-            else
-                stable=0
-                last=$cur
-            fi
-            sleep 0.05
-        done
-        if [ "$settled" -ne 1 ]; then
+        if ! wait_settled "$log"; then
             # Hitting the cap is not the same as having settled: something is still
             # writing after 5s, and comparing two transcripts that are still growing
             # would be comparing timing, not behaviour. Say so instead of proceeding.

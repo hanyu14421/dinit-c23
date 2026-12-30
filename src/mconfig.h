@@ -52,7 +52,7 @@
 
 /* Default build constants (matches original mconfig-gen defaults). */
 #ifndef DINIT_VERSION
-#define DINIT_VERSION "0.23.1pre"
+#define DINIT_VERSION "0.23.1"
 #endif
 #ifndef SYSCONTROLSOCKET
 #define SYSCONTROLSOCKET "/run/dinitctl"

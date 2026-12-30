@@ -1,5 +1,5 @@
 project('dinit-c23', 'c',
-  version : '0.23.1pre',
+  version : '0.23.1',
   license : '0BSD',
   meson_version : '>=0.60.0',
   default_options : [

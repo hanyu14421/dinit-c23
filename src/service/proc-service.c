@@ -627,6 +627,16 @@ static void stop_child_status_change(process_service_t *sr, proc_status_t status
     service_set_process_queues(sr->base.base.services);
 }
 
+/* Close and deregister the log output pipe shared by the failure paths below. */
+static void log_output_close(base_process_service_t *service, int fd)
+{
+    proc_fd_watch_deregister(&service->log_output_listener);
+    bp_close(fd);
+    bp_close(service->log_output_fd);
+    service->log_input_fd = -1;
+    service->log_output_fd = -1;
+}
+
 /* The service's log output pipe became readable. */
 static void log_output_event(base_process_service_t *service, int fd)
 {
@@ -637,9 +647,15 @@ static void log_output_event(base_process_service_t *service, int fd)
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                 return;
             }
-            goto bad_read;
+            log_parts(DLOG_WARN, "Service ", service_record_get_name(&service->base),
+                    " output not readable: ", strerror(errno), nullptr);
+            log_output_close(service, fd);
+            return;
         }
-        if (r == 0) goto eof_read;
+        if (r == 0) {
+            log_output_close(service, fd);
+            return;
+        }
         return;
     }
 
@@ -665,24 +681,18 @@ static void log_output_event(base_process_service_t *service, int fd)
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             return;
         }
-        goto bad_read;
+        log_parts(DLOG_WARN, "Service ", service_record_get_name(&service->base),
+                " output not readable: ", strerror(errno), nullptr);
+        log_output_close(service, fd);
+        return;
     }
 
-    if (r == 0) goto eof_read;
+    if (r == 0) {
+        log_output_close(service, fd);
+        return;
+    }
 
     service->log_buf_size += (unsigned)r;
-    return;
-
-bad_read:
-    log_parts(DLOG_WARN, "Service ", service_record_get_name(&service->base),
-            " output not readable: ", strerror(errno), nullptr);
-
-eof_read:
-    proc_fd_watch_deregister(&service->log_output_listener);
-    bp_close(fd);
-    bp_close(service->log_output_fd);
-    service->log_input_fd = -1;
-    service->log_output_fd = -1;
 }
 
 /* ========================================================================
@@ -1237,6 +1247,55 @@ bool base_process_service_get_input_fd(base_process_service_t *bps, int *input_f
     return true;
 }
 
+/* Parent-side resources acquired while starting a process service. The destructor
+ * mirrors the original out_cs_h ladder; `armed` is set once the status pipe exists
+ * (the point after which every failure path must undo partial setup) and cleared on
+ * success, when the surviving descriptors and watchers belong to the service. */
+typedef struct {
+    base_process_service_t *bps;
+    bool armed;
+    bool child_status_registered;
+    bool ready_watcher_registered;
+    int pipefd[2];
+    int control_socket[2];
+    int notify_pipe[2];
+    control_conn_t *control_conn;
+} start_ps_ctx_t;
+
+static void start_ps_ctx_cleanup(void *p)
+{
+    start_ps_ctx_t *ctx = (start_ps_ctx_t *)p;
+    if (!ctx->armed) return;
+    base_process_service_t *bps = ctx->bps;
+
+    if (ctx->child_status_registered) {
+        proc_fd_watch_deregister(&bps->child_status_listener);
+    }
+    if (ctx->ready_watcher_registered) {
+        proc_fd_watch_deregister(&((process_service_t *)bps)->readiness_watcher);
+    }
+    if (ctx->notify_pipe[0] != -1) bp_close(ctx->notify_pipe[0]);
+    if (ctx->notify_pipe[1] != -1) bp_close(ctx->notify_pipe[1]);
+
+    if (bps->base.onstart_flags.pass_cs_fd) {
+        control_conn_free(ctx->control_conn);
+        if (ctx->control_socket[0] != -1) bp_close(ctx->control_socket[0]);
+        if (ctx->control_socket[1] != -1) bp_close(ctx->control_socket[1]);
+    }
+
+    if (bps->log_input_fd != -1) {
+        proc_fd_watch_deregister(&bps->log_output_listener);
+        bp_close(bps->log_input_fd);
+        bp_close(bps->log_output_fd);
+        bps->log_input_fd = -1;
+        bps->log_output_fd = -1;
+    }
+
+    if (ctx->pipefd[0] != -1) bp_close(ctx->pipefd[0]);
+    if (ctx->pipefd[1] != -1) bp_close(ctx->pipefd[1]);
+}
+#define _cleanup_start_ps_ctx_ c23_cleanup(start_ps_ctx_cleanup) __attribute__((unused))
+
 bool base_process_service_start_ps_process(base_process_service_t *bps, const char *const *args,
         bool on_console)
 {
@@ -1257,17 +1316,26 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
 
     event_loop_get_time_monotonic(&bps->last_start_time);
 
-    int pipefd[2];
-    if (bp_sys_pipe2(pipefd, O_CLOEXEC) != 0) {
+    _cleanup_start_ps_ctx_ start_ps_ctx_t ctx = {
+        .bps = bps,
+        .armed = false,
+        .child_status_registered = false,
+        .ready_watcher_registered = false,
+        .pipefd = {-1, -1},
+        .control_socket = {-1, -1},
+        .notify_pipe = {-1, -1},
+        .control_conn = nullptr,
+    };
+
+    if (bp_sys_pipe2(ctx.pipefd, O_CLOEXEC) != 0) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't create status check pipe: ", strerror(errno), nullptr);
         return false;
     }
+    ctx.armed = true;
 
     int input_fd;
     if (!base_process_service_get_input_fd(bps, &input_fd)) {
-        bp_close(pipefd[0]);
-        bp_close(pipefd[1]);
         return false;
     }
 
@@ -1283,8 +1351,6 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
             if (bp_sys_pipe2(logfd, O_CLOEXEC) != 0) {
                 log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": can't create output pipe: ", strerror(errno), nullptr);
-                bp_close(pipefd[0]);
-                bp_close(pipefd[1]);
                 return false;
             }
             bps->log_input_fd = logfd[0];
@@ -1293,83 +1359,63 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
                     && !proc_fd_watch_add(&bps->log_output_listener, logfd[0], 0 /* IN_EVENTS */)) {
                 log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": can't watch output pipe: ", strerror(errno), nullptr);
-                bp_close(logfd[0]);
-                bp_close(logfd[1]);
-                bps->log_input_fd = -1;
-                bps->log_output_fd = -1;
-                bp_close(pipefd[0]);
-                bp_close(pipefd[1]);
                 return false;
             }
         }
     }
 
-    bool child_status_registered = false;
-    control_conn_t *control_conn = nullptr;
-    int control_socket[2] = {-1, -1};
-    int notify_pipe[2] = {-1, -1};
     bool have_notify = (bps->notification_var != nullptr && bps->notification_var[0] != '\0')
             || bps->force_notification_fd != -1;
-    bool ready_watcher_registered = false;
 
     if (bps->base.onstart_flags.pass_cs_fd) {
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, control_socket) != 0) {
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, ctx.control_socket) != 0) {
             log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't create control socket: ", strerror(errno), nullptr);
-            bp_close(pipefd[0]);
-            bp_close(pipefd[1]);
             return false;
         }
 
-        if (!bp_set_cloexec(control_socket[0])) {
+        if (!bp_set_cloexec(ctx.control_socket[0])) {
             /* Do not start the service with a descriptor that would survive exec: the child
              * inheriting the daemon's end of the control socket is worse than not starting. */
             log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't set close-on-exec on the control socket: ", strerror(errno), nullptr);
-            bp_close(control_socket[0]);
-            bp_close(control_socket[1]);
-            bp_close(pipefd[0]);
-            bp_close(pipefd[1]);
             return false;
         }
 
-        control_conn = control_conn_create(dinit_event_loop, bps->base.services, control_socket[0]);
-        if (control_conn == nullptr) {
+        ctx.control_conn = control_conn_create(dinit_event_loop, bps->base.services, ctx.control_socket[0]);
+        if (ctx.control_conn == nullptr) {
             log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't launch process; out of memory", nullptr);
-            bp_close(control_socket[0]);
-            bp_close(control_socket[1]);
-            bp_close(pipefd[0]);
-            bp_close(pipefd[1]);
             return false;
         }
     }
 
     if (have_notify) {
-        if (bp_sys_pipe2(notify_pipe, 0) != 0) {
+        if (bp_sys_pipe2(ctx.notify_pipe, 0) != 0) {
             log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't create notification pipe: ", strerror(errno), nullptr);
-            goto out_cs_h;
+            return false;
         }
 
-        if (!bp_set_cloexec(notify_pipe[0])) {
+        if (!bp_set_cloexec(ctx.notify_pipe[0])) {
             log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't set close-on-exec on the notification pipe: ", strerror(errno), nullptr);
-            goto out_cs_h;
+            return false;
         }
 
         if (bps->base.record_type == ST_PROCESS) {
             process_service_t *ps = (process_service_t *)bps;
-            if (!proc_fd_watch_add(&ps->readiness_watcher, notify_pipe[0], 0 /* IN_EVENTS */)) {
+            if (!proc_fd_watch_add(&ps->readiness_watcher, ctx.notify_pipe[0], 0 /* IN_EVENTS */)) {
                 log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": can't watch notification pipe: ", strerror(errno), nullptr);
-                goto out_cs_h;
+                return false;
             }
-            ready_watcher_registered = true;
+            ctx.ready_watcher_registered = true;
         }
     }
 
     if (bps->log_type == LT_BUFFER) {
+        bool enable_log_watch = true;
         if (bps->log_buf_size > 0) {
             const char *restarting_msg = "\n(dinit: note: service restarted)\n";
             size_t restarting_msg_len = strlen(restarting_msg);
@@ -1378,33 +1424,34 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
                 restarting_msg++;
                 restarting_msg_len--;
             }
-            if (bps->log_buf_size + restarting_msg_len >= bps->log_buf_max) {
-                goto skip_enable_log_watch;
+            if (bps->log_buf_size + restarting_msg_len >= bps->log_buf_max
+                    || !base_process_service_ensure_log_buffer_backing(bps,
+                            bps->log_buf_size + (unsigned)restarting_msg_len)) {
+                enable_log_watch = false;
             }
-            if (!base_process_service_ensure_log_buffer_backing(bps,
-                    bps->log_buf_size + (unsigned)restarting_msg_len)) {
-                goto skip_enable_log_watch;
+            else {
+                memcpy((char *)bps->log_buffer.data + bps->log_buf_size, restarting_msg,
+                        restarting_msg_len);
+                bps->log_buf_size += (unsigned)restarting_msg_len;
             }
-            memcpy((char *)bps->log_buffer.data + bps->log_buf_size, restarting_msg,
-                    restarting_msg_len);
-            bps->log_buf_size += (unsigned)restarting_msg_len;
         }
-        proc_fd_watch_set_enabled(&bps->log_output_listener, true);
+        if (enable_log_watch) {
+            proc_fd_watch_set_enabled(&bps->log_output_listener, true);
+        }
     }
-skip_enable_log_watch:
 
-    if (!proc_fd_watch_add(&bps->child_status_listener, pipefd[0], 0 /* IN_EVENTS */)) {
+    if (!proc_fd_watch_add(&bps->child_status_listener, ctx.pipefd[0], 0 /* IN_EVENTS */)) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't watch status pipe: ", strerror(errno), nullptr);
-        goto out_cs_h;
+        return false;
     }
-    child_status_registered = true;
+    ctx.child_status_registered = true;
 
     pid_t forkpid = bp_fork();
     if (forkpid == -1) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": could not fork: ", strerror(errno), nullptr);
-        goto out_cs_h;
+        return false;
     }
 
     if (forkpid == 0) {
@@ -1418,7 +1465,7 @@ skip_enable_log_watch:
         run_params.args = args;
         run_params.working_dir = working_dir_c;
         run_params.logfile = logfile;
-        run_params.wpipefd = pipefd[1];
+        run_params.wpipefd = ctx.pipefd[1];
         run_params.uid = bps->run_as_uid;
         run_params.gid = bps->run_as_gid;
         run_params.rlimits = (const service_rlimits_t *)bps->rlimits.data;
@@ -1426,9 +1473,9 @@ skip_enable_log_watch:
         run_params.on_console = on_console;
         run_params.in_foreground = !bps->base.onstart_flags.shares_console;
         run_params.unmask_sigint = bps->base.onstart_flags.unmask_intr;
-        run_params.csfd = control_socket[1];
+        run_params.csfd = ctx.control_socket[1];
         run_params.socket_fd = bps->socket_fd;
-        run_params.notify_fd = notify_pipe[1];
+        run_params.notify_fd = ctx.notify_pipe[1];
         run_params.force_notify_fd = bps->force_notification_fd;
         run_params.notify_var = bps->notification_var;
         run_params.env_file = bps->env_file;
@@ -1467,7 +1514,7 @@ skip_enable_log_watch:
             while (waitpid(bps->pid, nullptr, 0) < 0 && errno == EINTR) {
             }
             bps->pid = -1;
-            goto out_cs_h;
+            return false;
         }
         bps->reserved_child_watch = true;
         bps->tracking_child = true;
@@ -1502,43 +1549,16 @@ skip_enable_log_watch:
             ((bgproc_service_t *)bps)->monitoring_daemon = false;
         }
 
-        bp_close(pipefd[1]);
-        if (control_socket[1] != -1) bp_close(control_socket[1]);
-        if (notify_pipe[1] != -1) bp_close(notify_pipe[1]);
-        bps->notification_fd = notify_pipe[0];
+        bp_close(ctx.pipefd[1]);
+        if (ctx.control_socket[1] != -1) bp_close(ctx.control_socket[1]);
+        if (ctx.notify_pipe[1] != -1) bp_close(ctx.notify_pipe[1]);
+        bps->notification_fd = ctx.notify_pipe[0];
         bps->base.waiting_for_execstat = true;
+        /* Transfer the surviving descriptors, watchers and control connection to the
+         * service: disarm the cleanup context so it does not undo them. */
+        ctx.armed = false;
         return true;
     }
-
-out_cs_h:
-    if (child_status_registered) {
-        proc_fd_watch_deregister(&bps->child_status_listener);
-    }
-
-    if (ready_watcher_registered) {
-        proc_fd_watch_deregister(&((process_service_t *)bps)->readiness_watcher);
-    }
-    if (notify_pipe[0] != -1) bp_close(notify_pipe[0]);
-    if (notify_pipe[1] != -1) bp_close(notify_pipe[1]);
-
-    if (bps->base.onstart_flags.pass_cs_fd) {
-        control_conn_free(control_conn);
-        bp_close(control_socket[0]);
-        bp_close(control_socket[1]);
-    }
-
-    if (bps->log_input_fd != -1) {
-        proc_fd_watch_deregister(&bps->log_output_listener);
-        bp_close(bps->log_input_fd);
-        bp_close(bps->log_output_fd);
-        bps->log_input_fd = -1;
-        bps->log_output_fd = -1;
-    }
-
-    bp_close(pipefd[0]);
-    bp_close(pipefd[1]);
-
-    return false;
 }
 
 bool base_process_service_launch_process(base_process_service_t *bps)
@@ -1809,6 +1829,19 @@ static int move_reserved_fd(int *fd, int min_fd)
     return new_fd;
 }
 
+/* Report a setup/exec failure in the forked child over the status pipe and leave
+ * immediately. _exit() never runs cleanup handlers, so this is a plain function
+ * rather than a cleanup scope: it must not touch any parent-side state. */
+static _Noreturn void child_failure_exit(int wpipefd, const run_proc_err_t *err)
+{
+    run_proc_err_t msg = *err;
+    msg.st_errno = errno;   /* first statement: preserve the caller's errno */
+    if (write(wpipefd, &msg, sizeof(msg)) < 0) {
+        /* best effort: the parent will see EOF instead of the error code */
+    }
+    _exit(0);
+}
+
 void base_process_service_run_child_proc(base_process_service_t *bps,
         const run_proc_params_t *params)
 {
@@ -1859,25 +1892,25 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
     int minfd = (bps->socket_fd == -1) ? 3 : 4;
 
     if (params->input_fd != -1) {
-        if (move_fd(params->input_fd, STDIN_FILENO) != 0) goto failure_out;
+        if (move_fd(params->input_fd, STDIN_FILENO) != 0) child_failure_exit(wpipefd, &err);
     }
 
     if (force_notify_fd != -1) {
         if (wpipefd == force_notify_fd) {
-            if (move_reserved_fd(&wpipefd, minfd) == -1) goto failure_out;
+            if (move_reserved_fd(&wpipefd, minfd) == -1) child_failure_exit(wpipefd, &err);
         }
         if (csfd == force_notify_fd) {
-            if (move_reserved_fd(&csfd, minfd) == -1) goto failure_out;
+            if (move_reserved_fd(&csfd, minfd) == -1) child_failure_exit(wpipefd, &err);
         }
         if (bps->socket_fd == force_notify_fd) {
-            if (move_reserved_fd(&bps->socket_fd, 0) == -1) goto failure_out;
+            if (move_reserved_fd(&bps->socket_fd, 0) == -1) child_failure_exit(wpipefd, &err);
         }
 
         /* -1 used to fall through to dup2(-1, force_notify_fd), which fails with EBADF and
          * ends up in the same place; say it here so "no notification pipe but a required fd
          * number" reads as the configuration error it is.
          *
-         * errno is set explicitly because `failure_out` reports it to the parent: a branch
+         * errno is set explicitly because `child_failure_exit` reports it to the parent: a branch
          * that fails without a failing system call would otherwise publish whatever errno the
          * child inherited from the parent's own last call, and the parent would log a start
          * failure naming an unrelated error. Upstream reaches this state through dup2(), which
@@ -1887,10 +1920,10 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
          * `notify_pipe` becoming conditional again would silently resurrect the stale errno.) */
         if (notify_fd == -1) {
             errno = EBADF;
-            goto failure_out;
+            child_failure_exit(wpipefd, &err);
         }
         if (notify_fd != force_notify_fd) {
-            if (dup2(notify_fd, force_notify_fd) == -1) goto failure_out;
+            if (dup2(notify_fd, force_notify_fd) == -1) child_failure_exit(wpipefd, &err);
             close(notify_fd);
             notify_fd = force_notify_fd;
         }
@@ -1898,24 +1931,24 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
     if (wpipefd < minfd) {
         wpipefd = fcntl(wpipefd, F_DUPFD_CLOEXEC, minfd);
-        if (wpipefd == -1) goto failure_out;
+        if (wpipefd == -1) child_failure_exit(wpipefd, &err);
     }
 
     if (csfd != -1 && csfd < minfd) {
         csfd = fcntl(csfd, F_DUPFD, minfd);
-        if (csfd == -1) goto failure_out;
+        if (csfd == -1) child_failure_exit(wpipefd, &err);
     }
 
     if (notify_fd < minfd && notify_fd != force_notify_fd) {
         notify_fd = fcntl(notify_fd, F_DUPFD, minfd);
-        if (notify_fd == -1) goto failure_out;
+        if (notify_fd == -1) child_failure_exit(wpipefd, &err);
     }
 
     if (notify_var != nullptr && notify_var[0] != '\0') {
         err.stage = ES_SET_NOTIFYFD_VAR;
         int req_sz = (int)strlen(notify_var) + 1 + 12 + 1;
         _cleanup_free_ char *var_str = (char *)malloc((size_t)req_sz);
-        if (var_str == nullptr) goto failure_out;
+        if (var_str == nullptr) child_failure_exit(wpipefd, &err);
         char *bp = var_str;
         bp = buf_print_str(bp, notify_var);
         bp = buf_print_char(bp, '=');
@@ -1928,13 +1961,13 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
             /* Not a failing system call: environment_set_var() reports allocation failure by
              * returning false, and free() is not obliged to leave errno alone. */
             errno = ENOMEM;
-            goto failure_out;
+            child_failure_exit(wpipefd, &err);
         }
     }
 
     if (bps->socket_fd != -1) {
         err.stage = ES_SETUP_ACTIVATION_SOCKET;
-        if (dup2(bps->socket_fd, 3) == -1) goto failure_out;
+        if (dup2(bps->socket_fd, 3) == -1) child_failure_exit(wpipefd, &err);
         if (bps->socket_fd != 3) close(bps->socket_fd);
         char *np = buf_print_str(nbuf, "LISTEN_PID=");
         np = buf_print_int(np, getpid());
@@ -1944,7 +1977,7 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         if (!environment_set_var(&bps->base.service_env, "LISTEN_FDS=1", false)
                 || !environment_set_var(&bps->base.service_env, nbuf, false)) {
             errno = ENOMEM;
-            goto failure_out;
+            child_failure_exit(wpipefd, &err);
         }
     }
 
@@ -1955,7 +1988,7 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         (void)bp;
         if (!environment_set_var(&bps->base.service_env, csenvbuf, false)) {
             errno = ENOMEM;
-            goto failure_out;
+            child_failure_exit(wpipefd, &err);
         }
     }
 
@@ -1965,12 +1998,12 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
      * whole configured environment (or, worse, keep a variable it excluded). */
     if (env_map_failed(&proc_env_map)) {
         errno = ENOMEM;
-        goto failure_out;
+        child_failure_exit(wpipefd, &err);
     }
 
     if (working_dir != nullptr && working_dir[0] != '\0') {
         err.stage = ES_CHDIR;
-        if (chdir(working_dir) == -1) goto failure_out;
+        if (chdir(working_dir) == -1) child_failure_exit(wpipefd, &err);
     }
 
     if (!on_console) {
@@ -1982,26 +2015,26 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         err.stage = ES_SETUP_STDINOUTERR;
         if (notify_fd != 0 && params->input_fd == -1
                 && move_fd(open("/dev/null", O_RDONLY), 0) != 0) {
-            goto failure_out;
+            child_failure_exit(wpipefd, &err);
         }
 
         if (output_fd == -1) {
             output_fd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR);
             if (output_fd == -1) {
                 if (bps->log_type == LT_LOGFILE) err.stage = ES_OPEN_LOGFILE;
-                goto failure_out;
+                child_failure_exit(wpipefd, &err);
             }
             if (bps->log_type == LT_LOGFILE) {
-                if (fchown(output_fd, bps->logfile_uid, bps->logfile_gid) == -1) goto failure_out;
-                if (fchmod(output_fd, (mode_t)bps->logfile_perms) == -1) goto failure_out;
+                if (fchown(output_fd, bps->logfile_uid, bps->logfile_gid) == -1) child_failure_exit(wpipefd, &err);
+                if (fchmod(output_fd, (mode_t)bps->logfile_perms) == -1) child_failure_exit(wpipefd, &err);
             }
         }
         if (notify_fd != 1) {
-            if (move_fd(output_fd, 1) != 0) goto failure_out;
-            if (notify_fd != 2 && dup2(1, 2) != 2) goto failure_out;
+            if (move_fd(output_fd, 1) != 0) child_failure_exit(wpipefd, &err);
+            if (notify_fd != 2 && dup2(1, 2) != 2) child_failure_exit(wpipefd, &err);
         }
         else if (move_fd(output_fd, 2) != 0) {
-            goto failure_out;
+            child_failure_exit(wpipefd, &err);
         }
 
         setsid();
@@ -2022,18 +2055,18 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         const service_rlimits_t *limit = &rlimits[i];
         struct rlimit setlimits;
         if (!limit->hard_set || !limit->soft_set) {
-            if (getrlimit(rlimit_arg(limit->resource_id), &setlimits) != 0) goto failure_out;
+            if (getrlimit(rlimit_arg(limit->resource_id), &setlimits) != 0) child_failure_exit(wpipefd, &err);
         }
         if (limit->hard_set) setlimits.rlim_max = limit->limits.rlim_max;
         if (limit->soft_set) setlimits.rlim_cur = limit->limits.rlim_cur;
-        if (setrlimit(rlimit_arg(limit->resource_id), &setlimits) != 0) goto failure_out;
+        if (setrlimit(rlimit_arg(limit->resource_id), &setlimits) != 0) child_failure_exit(wpipefd, &err);
     }
 
     if (nice_is_set) {
         err.stage = ES_SET_PRIO;
         if (nice > 19) nice = 19;
         if (nice < -20) nice = -20;
-        if (setpriority(PRIO_PROCESS, (id_t)getpid(), nice) != 0) goto failure_out;
+        if (setpriority(PRIO_PROCESS, (id_t)getpid(), nice) != 0) child_failure_exit(wpipefd, &err);
 
         int ag_fd = open("/proc/self/autogroup", O_WRONLY);
         if (ag_fd != -1) {
@@ -2045,13 +2078,13 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
             }
             close(ag_fd);
         }
-        else if (errno != ENOENT) goto failure_out;
+        else if (errno != ENOENT) child_failure_exit(wpipefd, &err);
     }
 
 #if SUPPORT_IOPRIO
     if (ioprio >= 0) {
         err.stage = ES_SET_PRIO;
-        if (syscall(__NR_ioprio_set, 1, (int)getpid(), ioprio) != 0) goto failure_out;
+        if (syscall(__NR_ioprio_set, 1, (int)getpid(), ioprio) != 0) child_failure_exit(wpipefd, &err);
     }
 #endif
 
@@ -2059,14 +2092,14 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
     if (oom_adj_is_set) {
         err.stage = ES_SET_PRIO;
         int fd = open("/proc/self/oom_score_adj", O_WRONLY);
-        if (fd < 0) goto failure_out;
+        if (fd < 0) child_failure_exit(wpipefd, &err);
         char val_str[16];
         char *end_ptr = buf_print_int(val_str, oom_adj);
         *end_ptr++ = '\n';
         int num_chars = (int)(end_ptr - val_str);
         if (write(fd, val_str, (size_t)num_chars) < 0) {
             close(fd);
-            goto failure_out;
+            child_failure_exit(wpipefd, &err);
         }
         close(fd);
     }
@@ -2077,18 +2110,18 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         err.stage = ES_ENTER_CGROUP;
 
         int sys_fs_cgroup_fd = open("/sys/fs/cgroup", O_RDONLY | O_DIRECTORY | O_PATH);
-        if (sys_fs_cgroup_fd == -1) goto failure_out;
+        if (sys_fs_cgroup_fd == -1) child_failure_exit(wpipefd, &err);
 
         const char *run_cgroup_path = params->run_in_cgroup;
         if (run_cgroup_path[0] != '/') {
             if (!have_cgroups_path) {
                 errno = ENOENT;
-                goto failure_out;
+                child_failure_exit(wpipefd, &err);
             }
             if (cgroups_path != nullptr && cgroups_path[0] != '\0') {
                 int cgrp_root_path = openat(sys_fs_cgroup_fd, cgroups_path,
                         O_RDONLY | O_DIRECTORY | O_PATH);
-                if (cgrp_root_path == -1) goto failure_out;
+                if (cgrp_root_path == -1) child_failure_exit(wpipefd, &err);
                 close(sys_fs_cgroup_fd);
                 sys_fs_cgroup_fd = cgrp_root_path;
             }
@@ -2099,18 +2132,18 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
         int cgroup_dir_fd = openat(sys_fs_cgroup_fd, run_cgroup_path,
                 O_RDONLY | O_DIRECTORY | O_PATH);
-        if (cgroup_dir_fd == -1) goto failure_out;
+        if (cgroup_dir_fd == -1) child_failure_exit(wpipefd, &err);
         close(sys_fs_cgroup_fd);
 
         int cgroup_procs_fd = openat(cgroup_dir_fd, "cgroup.procs", O_WRONLY);
-        if (cgroup_procs_fd == -1) goto failure_out;
+        if (cgroup_procs_fd == -1) child_failure_exit(wpipefd, &err);
         close(cgroup_dir_fd);
 
         char pidbuf[32];
         char *end_ptr = buf_print_int(pidbuf, getpid());
         *end_ptr++ = '\n';
         int num_chars = (int)(end_ptr - pidbuf);
-        if (write(cgroup_procs_fd, pidbuf, (size_t)num_chars) == -1) goto failure_out;
+        if (write(cgroup_procs_fd, pidbuf, (size_t)num_chars) == -1) child_failure_exit(wpipefd, &err);
         close(cgroup_procs_fd);
     }
 #endif
@@ -2120,46 +2153,46 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
 #if USE_INITGROUPS
         if (gid != (gid_t)-1) {
-            if (setgroups(0, nullptr)) goto failure_out;
-            if (setregid(gid, gid) != 0) goto failure_out;
+            if (setgroups(0, nullptr)) child_failure_exit(wpipefd, &err);
+            if (setregid(gid, gid) != 0) child_failure_exit(wpipefd, &err);
         }
         else {
             errno = 0;
             struct passwd *pw = getpwuid(uid);
             if (pw) {
-                if (setregid(pw->pw_gid, pw->pw_gid) != 0) goto failure_out;
-                if (initgroups(pw->pw_name, pw->pw_gid) != 0) goto failure_out;
+                if (setregid(pw->pw_gid, pw->pw_gid) != 0) child_failure_exit(wpipefd, &err);
+                if (initgroups(pw->pw_name, pw->pw_gid) != 0) child_failure_exit(wpipefd, &err);
             }
             else {
                 if (errno == 0) errno = ENOENT;
-                goto failure_out;
+                child_failure_exit(wpipefd, &err);
             }
         }
 #else
         if (gid != (gid_t)-1) {
-            if (setregid(gid, gid) != 0) goto failure_out;
+            if (setregid(gid, gid) != 0) child_failure_exit(wpipefd, &err);
         }
 #endif
 
 #if SUPPORT_CAPABILITIES
-        if (cap_setuid(uid) != 0) goto failure_out;
+        if (cap_setuid(uid) != 0) child_failure_exit(wpipefd, &err);
 #else
-        if (setreuid(uid, uid) != 0) goto failure_out;
+        if (setreuid(uid, uid) != 0) child_failure_exit(wpipefd, &err);
 #endif
     }
 
 #if SUPPORT_CAPABILITIES
     if (cap_iab) {
         err.stage = ES_SET_CAPS;
-        if (cap_iab_set_proc(cap_iab) != 0) goto failure_out;
+        if (cap_iab_set_proc(cap_iab) != 0) child_failure_exit(wpipefd, &err);
     }
     if (secbits) {
         err.stage = ES_SET_CAPS;
-        if (cap_set_secbits(secbits) < 0) goto failure_out;
+        if (cap_set_secbits(secbits) < 0) child_failure_exit(wpipefd, &err);
     }
     if (no_new_privs) {
         err.stage = ES_SET_CAPS;
-        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) goto failure_out;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) child_failure_exit(wpipefd, &err);
     }
 #endif
 
@@ -2188,13 +2221,8 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
      * them; the env list and argv here are const-qualified. Round-trip via uintptr_t. */
     environ = (char **)(uintptr_t)proc_env_map.env_list;
     execvp(args[0], (char *const *)(uintptr_t)args);
-
-failure_out:
-    err.st_errno = errno;
-    if (write(wpipefd, &err, sizeof(err)) < 0) {
-        /* best effort: the parent will see EOF instead of the error code */
-    }
-    _exit(0);
+    /* execvp only returns on failure (ES_DO_EXEC). */
+    child_failure_exit(wpipefd, &err);
 }
 
 /* ========================================================================
@@ -2500,29 +2528,30 @@ void process_service_bring_down(service_record_t *svc)
         return;
     }
     else if (bps->pid != -1) {
+        bool stop_command_started = false;
         if (bps->stop_command.str_data != nullptr && bps->stop_command.str_len != 0
                 && !ps->stop_issued) {
-            if (process_service_start_stop_process(ps, bps->stop_arg_parts)) {
-                goto arm_timer;
-            }
-
-            if (bps->base.term_signal != 0) {
-                base_process_service_kill_pg(bps, bps->base.term_signal);
-            }
-            else {
-                base_process_service_kill_pg(bps, SIGKILL);
+            stop_command_started = process_service_start_stop_process(ps, bps->stop_arg_parts);
+            if (!stop_command_started) {
+                if (bps->base.term_signal != 0) {
+                    base_process_service_kill_pg(bps, bps->base.term_signal);
+                }
+                else {
+                    base_process_service_kill_pg(bps, SIGKILL);
+                }
             }
         }
         else if (bps->base.term_signal != 0) {
             base_process_service_kill_pg(bps, bps->base.term_signal);
         }
 
-        if (ps->stop_pid == -1 && !bps->tracking_child) {
-            service_record_stopped(svc);
-            return;
+        if (!stop_command_started) {
+            if (ps->stop_pid == -1 && !bps->tracking_child) {
+                service_record_stopped(svc);
+                return;
+            }
         }
 
-arm_timer:
         ps->stop_issued = true;
 
         if (!dinit_timeval_is_zero(&bps->stop_timeout)) {
@@ -2568,44 +2597,66 @@ void process_service_kill_with_fire(base_process_service_t *bps)
     }
 }
 
+/* The stop-command pipe and its watcher while bringing a service down. */
+typedef struct {
+    process_service_t *ps;
+    bool armed;
+    bool watch_registered;
+    int pipefd[2];
+} stop_cmd_ctx_t;
+
+static void stop_cmd_ctx_cleanup(void *p)
+{
+    stop_cmd_ctx_t *ctx = (stop_cmd_ctx_t *)p;
+    if (!ctx->armed) return;
+    if (ctx->watch_registered) {
+        proc_fd_watch_deregister(&ctx->ps->stop_pipe_watcher);
+    }
+    if (ctx->pipefd[0] != -1) bp_close(ctx->pipefd[0]);
+    if (ctx->pipefd[1] != -1) bp_close(ctx->pipefd[1]);
+}
+#define _cleanup_stop_cmd_ctx_ c23_cleanup(stop_cmd_ctx_cleanup) __attribute__((unused))
+
 bool process_service_start_stop_process(process_service_t *ps, const char *const *cmd)
 {
     base_process_service_t *bps = &ps->base;
 
-    int pipefd[2];
-    if (bp_sys_pipe2(pipefd, O_CLOEXEC) != 0) {
+    _cleanup_stop_cmd_ctx_ stop_cmd_ctx_t ctx = {
+        .ps = ps,
+        .armed = false,
+        .watch_registered = false,
+        .pipefd = {-1, -1},
+    };
+    if (bp_sys_pipe2(ctx.pipefd, O_CLOEXEC) != 0) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't create status check pipe (for stop command): ", strerror(errno), nullptr);
         return false;
     }
+    ctx.armed = true;
 
     const char *logfile = bps->logfile;
     if (logfile == nullptr || logfile[0] == '\0') {
         logfile = "/dev/null";
     }
 
-    bool child_status_registered = false;
-
-    if (!proc_fd_watch_add(&ps->stop_pipe_watcher, pipefd[0], 0 /* IN_EVENTS */)) {
+    if (!proc_fd_watch_add(&ps->stop_pipe_watcher, ctx.pipefd[0], 0 /* IN_EVENTS */)) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't watch stop pipe: ", strerror(errno), nullptr);
-        bp_close(pipefd[0]);
-        bp_close(pipefd[1]);
         return false;
     }
-    child_status_registered = true;
+    ctx.watch_registered = true;
 
     pid_t forkpid = bp_fork();
     if (forkpid == -1) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": could not fork (for stop command): ", strerror(errno), nullptr);
-        goto out_cs_h;
+        return false;
     }
 
     ps->reserved_stop_watch = true;
 
     if (forkpid == 0) {
-        close(pipefd[0]);
+        close(ctx.pipefd[0]);
         const char *working_dir_c = bps->base.service_dsc_dir;
         if (bps->working_dir != nullptr && bps->working_dir[0] != '\0') {
             working_dir_c = bps->working_dir;
@@ -2616,7 +2667,7 @@ bool process_service_start_stop_process(process_service_t *ps, const char *const
         run_params.args = cmd;
         run_params.working_dir = working_dir_c;
         run_params.logfile = logfile;
-        run_params.wpipefd = pipefd[1];
+        run_params.wpipefd = ctx.pipefd[1];
         run_params.uid = bps->run_as_uid;
         run_params.gid = bps->run_as_gid;
         run_params.rlimits = (const service_rlimits_t *)bps->rlimits.data;
@@ -2658,22 +2709,13 @@ bool process_service_start_stop_process(process_service_t *ps, const char *const
             kill(forkpid, SIGKILL);
             while (waitpid(forkpid, nullptr, 0) < 0 && errno == EINTR) {
             }
-            goto out_cs_h;
+            return false;
         }
-        bp_close(pipefd[1]);
+        bp_close(ctx.pipefd[1]);
         bps->base.waiting_for_execstat = true;
+        ctx.armed = false;
         return true;
     }
-
-out_cs_h:
-    if (child_status_registered) {
-        proc_fd_watch_deregister(&ps->stop_pipe_watcher);
-    }
-
-    bp_close(pipefd[0]);
-    bp_close(pipefd[1]);
-
-    return false;
 }
 
 void process_service_handle_stop_exit(process_service_t *ps)
@@ -2941,142 +2983,146 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
     base_process_service_t *bps = &bs->base.base;
     process_service_t *ps = &bs->base;
 
-begin:
-    bool did_exit = bps->exit_status.did_exit;
-    bool was_signalled = bps->exit_status.was_signalled;
-    service_state_t current_state = service_record_get_state(&bps->base);
+    /* A pid-file read or a start transition can update the exit status we are
+     * examining; loop back to re-evaluate the whole state machine from the top. */
+    for (;;) {
+        bool did_exit = bps->exit_status.did_exit;
+        bool was_signalled = bps->exit_status.was_signalled;
+        service_state_t current_state = service_record_get_state(&bps->base);
 
-    if (!proc_status_did_exit_clean(&bps->exit_status) && current_state != SS_STOPPING) {
-        if (did_exit) {
-            log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " process terminated with exit code ", nullptr });
-            log_msg_end_int(bps->exit_status.exit_status);
-        }
-        else if (was_signalled) {
-            log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " terminated due to signal ", nullptr });
-            log_msg_end_int(bps->exit_status.signal_num);
-        }
-    }
-
-    if (bps->waiting_stopstart_timer && ps->stop_pid == -1) {
-        proc_timer_stop(&bps->process_timer);
-        bps->waiting_stopstart_timer = false;
-    }
-
-    if (ps->doing_smooth_recovery) {
-        ps->doing_smooth_recovery = false;
-
-        if (current_state == SS_STOPPING) {
-            if ((did_exit && bps->exit_status.exit_status != 0)
-                    || was_signalled) {
-                base_process_service_hard_failure(bps);
+        if (!proc_status_did_exit_clean(&bps->exit_status) && current_state != SS_STOPPING) {
+            if (did_exit) {
+                log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " process terminated with exit code ", nullptr });
+                log_msg_end_int(bps->exit_status.exit_status);
             }
-            else {
-                if (bs->pid_file != nullptr && bs->pid_file[0] != '\0') {
-                    pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
+            else if (was_signalled) {
+                log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " terminated due to signal ", nullptr });
+                log_msg_end_int(bps->exit_status.signal_num);
+            }
+        }
 
-                    if (bps->base.waiting_for_deps) {
-                        return;
-                    }
+        if (bps->waiting_stopstart_timer && ps->stop_pid == -1) {
+            proc_timer_stop(&bps->process_timer);
+            bps->waiting_stopstart_timer = false;
+        }
 
-                    switch (pid_result) {
-                    case PID_RESULT_FAILED:
-                    case PID_RESULT_TERMINATED:
-                        base_process_service_hard_failure(bps);
-                        break;
-                    case PID_RESULT_OK:
-                        process_service_bring_down(&bps->base);
-                        break;
+        if (ps->doing_smooth_recovery) {
+            ps->doing_smooth_recovery = false;
+
+            if (current_state == SS_STOPPING) {
+                if ((did_exit && bps->exit_status.exit_status != 0)
+                        || was_signalled) {
+                    base_process_service_hard_failure(bps);
+                }
+                else {
+                    if (bs->pid_file != nullptr && bs->pid_file[0] != '\0') {
+                        pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
+
+                        if (bps->base.waiting_for_deps) {
+                            return;
+                        }
+
+                        switch (pid_result) {
+                        case PID_RESULT_FAILED:
+                        case PID_RESULT_TERMINATED:
+                            base_process_service_hard_failure(bps);
+                            break;
+                        case PID_RESULT_OK:
+                            process_service_bring_down(&bps->base);
+                            break;
+                        }
                     }
                 }
-            }
-            service_set_process_queues(bps->base.services);
-            return;
-        }
-        else {
-            bool need_stop = false;
-            if ((did_exit && bps->exit_status.exit_status != 0)
-                    || was_signalled) {
-                need_stop = true;
+                service_set_process_queues(bps->base.services);
+                return;
             }
             else {
-                if (bs->pid_file != nullptr && bs->pid_file[0] != '\0') {
-                    pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
+                bool need_stop = false;
+                if ((did_exit && bps->exit_status.exit_status != 0)
+                        || was_signalled) {
+                    need_stop = true;
+                }
+                else {
+                    if (bs->pid_file != nullptr && bs->pid_file[0] != '\0') {
+                        pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
 
-                    switch (pid_result) {
-                    case PID_RESULT_FAILED:
-                        need_stop = true;
-                        break;
-                    case PID_RESULT_TERMINATED:
-                        goto begin;
-                    case PID_RESULT_OK:
-                        break;
+                        switch (pid_result) {
+                        case PID_RESULT_FAILED:
+                            need_stop = true;
+                            break;
+                        case PID_RESULT_TERMINATED:
+                            continue;
+                        case PID_RESULT_OK:
+                            break;
+                        }
                     }
                 }
-            }
 
-            if (need_stop) {
-                base_process_service_hard_failure(bps);
-            }
+                if (need_stop) {
+                    base_process_service_hard_failure(bps);
+                }
 
-            return;
+                return;
+            }
         }
-    }
 
-    if (current_state == SS_STARTING) {
-        if (proc_status_did_exit_clean(&bps->exit_status)) {
-            pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
-            switch (pid_result) {
-            case PID_RESULT_FAILED:
+        if (current_state == SS_STARTING) {
+            if (proc_status_did_exit_clean(&bps->exit_status)) {
+                pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
+                switch (pid_result) {
+                case PID_RESULT_FAILED:
+                    bps->base.stop_reason = SRD_FAILED;
+                    service_record_failed_to_start(&bps->base, false, true);
+                    break;
+                case PID_RESULT_TERMINATED:
+                    service_record_started(&bps->base);
+                    continue;
+                case PID_RESULT_OK:
+                    service_record_started(&bps->base);
+                    break;
+                }
+            }
+            else {
                 bps->base.stop_reason = SRD_FAILED;
                 service_record_failed_to_start(&bps->base, false, true);
-                break;
-            case PID_RESULT_TERMINATED:
-                service_record_started(&bps->base);
-                goto begin;
-            case PID_RESULT_OK:
-                service_record_started(&bps->base);
-                break;
             }
         }
-        else {
-            bps->base.stop_reason = SRD_FAILED;
-            service_record_failed_to_start(&bps->base, false, true);
-        }
-    }
-    else if (current_state == SS_STOPPING) {
-        /* If the launcher exited cleanly while a stop was pending, the daemon it forked may still
-         * be running: read the pid file, take over the daemon, and signal it. */
-        if (!bs->monitoring_daemon && bs->pid_file != nullptr && bs->pid_file[0] != '\0'
-                && ps->stop_pid == -1 && proc_status_did_exit_clean(&bps->exit_status)) {
-            pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
-            if (pid_result == PID_RESULT_OK) {
-                process_service_bring_down(&bps->base);
-                service_set_process_queues(bps->base.services);
-                return;
+        else if (current_state == SS_STOPPING) {
+            /* If the launcher exited cleanly while a stop was pending, the daemon it forked may still
+             * be running: read the pid file, take over the daemon, and signal it. */
+            if (!bs->monitoring_daemon && bs->pid_file != nullptr && bs->pid_file[0] != '\0'
+                    && ps->stop_pid == -1 && proc_status_did_exit_clean(&bps->exit_status)) {
+                pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
+                if (pid_result == PID_RESULT_OK) {
+                    process_service_bring_down(&bps->base);
+                    service_set_process_queues(bps->base.services);
+                    return;
+                }
+                /* Read failed / daemon already gone: nothing to signal. Fall through so dependents
+                 * stopping can complete the transition. */
+                if (pid_result == PID_RESULT_FAILED) {
+                    service_set_process_queues(bps->base.services);
+                    return;
+                }
             }
-            /* Read failed / daemon already gone: nothing to signal. Fall through so dependents
-             * stopping can complete the transition. */
-            if (pid_result == PID_RESULT_FAILED) {
-                service_set_process_queues(bps->base.services);
-                return;
-            }
-        }
 
-        if (ps->stop_pid == -1 && !bps->base.waiting_for_execstat) {
-            ps->stop_issued = false;
-            service_record_stopped(&bps->base);
-        }
-    }
-    else {
-        if (process_service_check_restart(ps) && bps->base.smooth_recovery
-                && current_state == SS_STARTED) {
-            process_service_do_smooth_recovery(ps);
+            if (ps->stop_pid == -1 && !bps->base.waiting_for_execstat) {
+                ps->stop_issued = false;
+                service_record_stopped(&bps->base);
+            }
         }
         else {
-            process_service_handle_unexpected_termination(ps);
+            if (process_service_check_restart(ps) && bps->base.smooth_recovery
+                    && current_state == SS_STARTED) {
+                process_service_do_smooth_recovery(ps);
+            }
+            else {
+                process_service_handle_unexpected_termination(ps);
+            }
         }
+        service_set_process_queues(bps->base.services);
+        break;
     }
-    service_set_process_queues(bps->base.services);
 }
 
 void bgproc_service_set_pid_file(bgproc_service_t *bs, char *pid_file)

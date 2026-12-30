@@ -391,3 +391,48 @@ Valgrind 动态验证（非 test 套件）：
 回归验证：`build-b/load-tests` 476 checks / 0 failures，Valgrind `0 errors`；`service-lookup-tests`、
 `prepared-by-check-tests`、`check-tests`、`dinitctl-enable-tests`、`settings-matrix`、`oom-tests`（235s）、
 `longrun-tests`（137s）全部由 FAIL 转 OK；GCC/Clang 严格 C23 构建均 0 警告。
+
+### 5.7 两处既有 FAIL 修复 + `proc-service.c` 64 个 goto 全消（拉取 `e39823a` 之后）
+
+拉取远端 TRAE 的 8 个提交（`3d36f15..e39823a`）后，全量 `meson test -C build-b` 为 24 OK / 1 SKIP /
+2 FAIL。本轮把这两个 FAIL 彻底修掉，并完成 `proc-service.c` 的彻底地道化。
+
+**两个 FAIL 的修复**：
+
+1. `monitor-tests` `cli/version`：参考构建报 `Dinit version 0.23.1.`，本项目 `meson.build` 与
+   `src/mconfig.h` 写死 `0.23.1pre`。原以为基线 `6cb987e` 同样如此属"既有差异"，但参考 C++ 构建的
+   `build/includes/mconfig.h` 与 `README.md`/`NEWS` 均为 `0.23.1`（发布版本），对齐版本号到 `0.23.1`
+   即可让差分一致。`monitor-tests` 20/20 全过。
+2. `console-tests` `console/depfail`：并行全量负载下偶发，`dinitctl start p1` 与 boot 的 `waits-for=p1`
+   自动启动竞争，导致参考实现打印 2 次 `[FAILED] p1`、新实现有时只打印 1 次。已对照上游 C++
+   `service_record::do_start()` 确认语义完全一致（非产品行为回归）；把 `tests/console-tests.sh` 中原本
+   只在 start 后做的"输出静默 250ms"等待抽成 `wait_settled()`，在 start 前也调用一次，让自动启动先稳定
+   再发显式 start。单独跑 3/3、全量测试下均通过。
+
+**`proc-service.c` 64 个 goto → 0**（备份 `/tmp/proc-service.mechanical.c`）：
+
+- `log_output_event`（4 个）：抽 `log_output_close()`，把 `bad_read`/`eof_read` 两条重复清理路径改为直接调用。
+- `base_process_service_start_ps_process`（8 个）：引入 `start_ps_ctx_t` + `_cleanup_start_ps_ctx_`，
+  按原 `out_cs_h` 的顺序托管 status pipe / control socket / control conn / notify pipe / 三个 watcher /
+  log pipe；`armed` 在 status pipe 创建后生效，成功路径移交所有权后 `armed = false` 反激活。
+  两条 `goto skip_enable_log_watch` 改为 `enable_log_watch` 标志。
+- `process_service_start_stop_process`（2 个）与 `process_service_bring_down`（1 个）：`stop_cmd_ctx_t` +
+  `_cleanup_stop_cmd_ctx_` 托管 stop pipe 与 watcher；`arm_timer` 改为 `stop_command_started` 标志。
+- `bgproc_service_handle_exit_status`（2 个）：`begin:` 状态重算改为 `for (;;)` + `continue`。
+- `base_process_service_run_child_proc`（47 个）：全部是 fork 后子进程的 `goto failure_out`，跳到
+  `write(wpipefd, &err); _exit(0);`。改为 `static _Noreturn void child_failure_exit(int wpipefd,
+  const run_proc_err_t *err)`，在每处失败点直接调用（`errno` 在函数首条语句读取以保留调用者错误码）；
+  `execvp` 返回后的失败落点也补上该调用。子进程 `_exit` 不执行 cleanup 回调，因此保持普通函数而非
+  cleanup 作用域，且绝不触碰父进程状态。
+
+**验证**：GCC/Clang 严格 C23 均 0 警告；全量 `meson test -C build-b` **26 OK / 0 FAIL / 1 SKIP**
+（`qemu-pid1-tests` 无 sysroot）。GCC `-fanalyzer` 无新增真缺陷（4 条 `proc-service.c` 均为子进程
+`_exit` 前 fd 的固有保守报告，与基线第 4 类相同）；真跑 Clang `scan-build` 对 `dinit` 目标生成的
+37 条均为 `__attribute__((cleanup))` 在 return 路径不被 CSA 建模的已知局限（如 `proc-service.c:1123`
+的 `_cleanup_free_ name`）。Valgrind `build-b/proctests` 1217 checks / 0 failures，泄漏栈全部来自
+测试夹具 `proctests.c` 构造服务记录，与本次改动的 4 个函数零交集。
+
+**期间发现并修复的一处回归**：第一版 `child_failure_exit` 替换时漏掉 `execvp()` 失败后的顺序落点
+（原 `failure_out:` 标签正好在 `execvp` 之后），导致无法 exec 的服务被当成启动成功；
+`dinitctl-enable-tests`、`console-tests`、`monitor-tests` 立即暴露，补上 `child_failure_exit` 调用后
+三套均转绿。这再次说明放开 test 套件对重构回归的必要性。

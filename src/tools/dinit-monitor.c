@@ -393,6 +393,9 @@ static bool load_service(int socknum, cpbuffer_t *rbuffer, const char *name,
     case DINIT_CLIENT_ERR_BADREQ:
         fprintf(stderr, "dinit-monitor: daemon rejected the request (bad request): %s\n", name);
         break;
+    case DINIT_CLIENT_ERR_OOM:
+        fprintf(stderr, "dinit-monitor: the daemon is out of memory\n");
+        break;
     default:
         fprintf(stderr, "dinit-monitor: control socket read failure or protocol error\n");
         break;

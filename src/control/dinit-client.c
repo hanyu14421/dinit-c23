@@ -100,21 +100,38 @@ static dinit_client_result_t wait_for_reply(cpbuffer_t *rbuffer, int fd)
     return DINIT_CLIENT_OK;
 }
 
-/* Wait for a reply packet, discarding the information packets (types >= 100) that arrive first
- * when the client is listening for service events. */
-static dinit_client_result_t wait_for_reply_skip_info(cpbuffer_t *rbuffer, int fd)
+dinit_client_reply_t dinit_client_wait_reply(int fd, cpbuffer_t *rbuffer)
 {
-    dinit_client_result_t r = wait_for_reply(rbuffer, fd);
-    if (r != DINIT_CLIENT_OK) return r;
+    if (fill_to_retry(rbuffer, fd, 1) < 1) {
+        return DINIT_CLIENT_REPLY_CLOSED;
+    }
+    if ((unsigned char)cpbuffer_char_at(rbuffer, 0) == (unsigned char)CP_RPLY_OOM) {
+        return DINIT_CLIENT_REPLY_OOM;
+    }
 
     while ((unsigned char)cpbuffer_char_at(rbuffer, 0) >= 100) {
-        if (fill_to_retry(rbuffer, fd, 2) < 1) return DINIT_CLIENT_ERR_READ;
+        if (fill_to_retry(rbuffer, fd, 2) < 1) return DINIT_CLIENT_REPLY_FAILED;
         unsigned pktlen = (unsigned char)cpbuffer_char_at(rbuffer, 1);
         cpbuffer_consume(rbuffer, 1);
-        if (fill_to_retry(rbuffer, fd, pktlen) < 1) return DINIT_CLIENT_ERR_READ;
+        if (fill_to_retry(rbuffer, fd, pktlen) < 1) return DINIT_CLIENT_REPLY_FAILED;
         cpbuffer_consume(rbuffer, pktlen - 1);
     }
-    return DINIT_CLIENT_OK;
+    return DINIT_CLIENT_REPLY_OK;
+}
+
+/* Same, as a result code for the request routines below. */
+static dinit_client_result_t wait_for_reply_skip_info(cpbuffer_t *rbuffer, int fd)
+{
+    switch (dinit_client_wait_reply(fd, rbuffer)) {
+    case DINIT_CLIENT_REPLY_OK:
+        return DINIT_CLIENT_OK;
+    case DINIT_CLIENT_REPLY_OOM:
+        return DINIT_CLIENT_ERR_OOM;
+    case DINIT_CLIENT_REPLY_CLOSED:
+    case DINIT_CLIENT_REPLY_FAILED:
+        return DINIT_CLIENT_ERR_READ;
+    }
+    return DINIT_CLIENT_ERR_READ;
 }
 
 /* --------------------------------------------------------------------------

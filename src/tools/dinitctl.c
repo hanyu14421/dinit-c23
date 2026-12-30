@@ -842,6 +842,9 @@ static int report_load_error(dinit_client_result_t r, bool write_error)
         /* Silence here is what once hid the missing '@' support in the daemon's name check. */
         fputs(DINITCTL_APPNAME ": daemon rejected the request (bad request)\n", stderr);
         return 1;
+    case DINIT_CLIENT_ERR_OOM:
+        fputs(DINITCTL_APPNAME ": the daemon is out of memory\n", stderr);
+        return 1;
     case DINIT_CLIENT_ERR_READ:
         fputs(DINITCTL_APPNAME ": control socket read failure or protocol error\n", stderr);
         return 1;
@@ -3071,24 +3074,22 @@ static bool fill_some(cpbuffer_t *buf, int fd)
 
 static bool wait_for_reply(cpbuffer_t *rbuffer, int fd)
 {
-    if (!fill_buffer_to(rbuffer, fd, 1)) {
+    switch (dinit_client_wait_reply(fd, rbuffer)) {
+    case DINIT_CLIENT_REPLY_OK:
+        return true;
+    case DINIT_CLIENT_REPLY_FAILED:
+        /* A read failed after the reply started; the caller decides what to do. */
+        return false;
+    case DINIT_CLIENT_REPLY_CLOSED:
         /* No reply at all. The daemon usually only drops a connection like this when it could
          * not allocate the request buffer, so say that rather than exiting silently. */
         fputs(DINITCTL_APPNAME ": no response from the daemon (it may be out of memory)\n", stderr);
         exit(EXIT_FAILURE);
-    }
-    if ((unsigned char)rbuf_char(rbuffer, 0) == (unsigned char)CP_RPLY_OOM) {
+    case DINIT_CLIENT_REPLY_OOM:
         fputs(DINITCTL_APPNAME ": the daemon is out of memory\n", stderr);
         exit(EXIT_FAILURE);
     }
-    while ((unsigned char)rbuf_char(rbuffer, 0) >= 100) {
-        if (!fill_buffer_to(rbuffer, fd, 2)) return false;
-        unsigned pktlen = (unsigned char)rbuf_char(rbuffer, 1);
-        rbuf_consume(rbuffer, 1);
-        if (!fill_buffer_to(rbuffer, fd, pktlen)) return false;
-        rbuf_consume(rbuffer, pktlen - 1);
-    }
-    return true;
+    return false;
 }
 
 static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle,

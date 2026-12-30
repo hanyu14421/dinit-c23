@@ -56,7 +56,8 @@ typedef struct environment environment_t;
  *   NOSERVICE       the daemon has no record or description for that name
  *   SERVICE_DESC    the description exists but is invalid
  *   SERVICE_LOAD    the description, or a dependency, failed to load
- *   BADREQ          the daemon rejected the request as malformed */
+ *   BADREQ          the daemon rejected the request as malformed
+ *   OOM             the daemon reported that it ran out of memory */
 typedef enum dinit_client_result {
     DINIT_CLIENT_OK = 0,
     DINIT_CLIENT_ERR_PROTOCOL,
@@ -70,8 +71,23 @@ typedef enum dinit_client_result {
     DINIT_CLIENT_ERR_NOSERVICE,
     DINIT_CLIENT_ERR_SERVICE_DESC,
     DINIT_CLIENT_ERR_SERVICE_LOAD,
-    DINIT_CLIENT_ERR_BADREQ
+    DINIT_CLIENT_ERR_BADREQ,
+    DINIT_CLIENT_ERR_OOM
 } dinit_client_result_t;
+
+/* Outcome of waiting for a reply packet. The caller words these itself: a socket that closes
+ * before answering usually means the daemon could not allocate, which dinitctl says out loud,
+ * while a read that fails after the first byte is just a read failure. */
+typedef enum dinit_client_reply {
+    DINIT_CLIENT_REPLY_OK = 0,
+    DINIT_CLIENT_REPLY_CLOSED,   /* the socket closed before any reply byte arrived */
+    DINIT_CLIENT_REPLY_OOM,      /* the daemon sent CP_RPLY_OOM; it is the first buffered byte */
+    DINIT_CLIENT_REPLY_FAILED    /* a read failed after the first byte */
+} dinit_client_reply_t;
+
+/* Wait for a reply packet, skipping the information packets (types >= 100) that arrive first
+ * when the client is listening for service events. The reply may be only partially read. */
+dinit_client_reply_t dinit_client_wait_reply(int fd, cpbuffer_t *rbuffer);
 
 dinit_client_result_t dinit_client_check_protocol_version(int minversion, int maxversion,
         cpbuffer_t *rbuffer, int fd, uint16_t *out_version);
@@ -239,7 +255,13 @@ static inline void dinit_client_fill_some(const char *appname, cpbuffer_t *buf, 
 }
 
 /* Wait for the reply packet, discarding any information packets (types >= 100) that arrive
- * first. The reply may be only partially read; the caller reads the rest. */
+ * first. The reply may be only partially read; the caller reads the rest. A failure is fatal
+ * here: these tools have nothing to report it to.
+ *
+ * The same wait exists in dinit-client.c as dinit_client_wait_reply(), which reports the kind
+ * of failure instead. It cannot be called from here: `shutdown` links the header's helpers but
+ * not that file, and pulling the environment layer into the shutdown program to reach eight
+ * lines of packet skipping is the wrong trade. */
 static inline void dinit_client_wait_for_reply(const char *appname, cpbuffer_t *rbuffer,
         int fd)
 {

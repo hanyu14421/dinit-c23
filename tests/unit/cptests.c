@@ -242,6 +242,13 @@ static void tsvc_destroy(service_record_t *svc)
     (void)svc;
 }
 
+/* An internal service never terminates on its own, so it never exits cleanly. */
+static bool tsvc_did_exit_clean(service_record_t *svc)
+{
+    (void)svc;
+    return false;
+}
+
 static const service_record_vtable_t tsvc_vtable = {
     .bring_up = tsvc_bring_up,
     .bring_down = tsvc_bring_down,
@@ -252,6 +259,7 @@ static const service_record_vtable_t tsvc_vtable = {
     .transfer_output_pipe = service_record_default_transfer_output_pipe,
     .get_pid = tsvc_get_pid,
     .destroy = tsvc_destroy,
+    .did_exit_clean = tsvc_did_exit_clean,
 };
 
 static tsvc_t *add_tsvc(service_set_t *sset, const char *name)

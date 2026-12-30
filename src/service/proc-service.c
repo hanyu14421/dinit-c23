@@ -2373,8 +2373,7 @@ void process_service_handle_unexpected_termination(process_service_t *ps)
             && bps->base.start_on_completion != nullptr
             && bps->base.start_on_completion[0] != '\0'
             && (bps->base.onstart_flags.always_chain
-                    || (bps->base.vtable->did_exit_clean != nullptr
-                            && bps->base.vtable->did_exit_clean(&bps->base)))
+                    || (bps->base.vtable->did_exit_clean(&bps->base)))
             && !service_set_is_shutting_down(bps->base.services)) {
         bps->base.chain_to_issued = true;
         service_record_t *chain_to = service_set_load_service(bps->base.services,
@@ -3350,4 +3349,7 @@ const service_record_vtable_t scripted_service_vtable = {
     .transfer_output_pipe = base_process_service_transfer_output_pipe_vt,
     .get_pid = base_process_service_get_pid,
     .destroy = base_process_service_destroy_vt,
+    /* Scripted services inherit the exit status of the script, so "the last run exited cleanly"
+     * means what it means for any other process-backed record. */
+    .did_exit_clean = base_process_service_did_exit_clean,
 };

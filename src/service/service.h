@@ -90,7 +90,10 @@ typedef struct service_set service_set_t;
 typedef struct process_service process_service_t;
 
 /* Service record vtable: the operations each concrete service type overrides.
- * Each concrete service type provides an instance. */
+ * Each concrete service type provides an instance, and every instance fills every slot: the
+ * call sites dereference the slot they need without checking it, so a table with a hole is a
+ * table defect, not a condition to handle. Where a type has nothing to say, the slot gets the
+ * service_record_default_* implementation of that operation. */
 typedef struct service_record_vtable {
     bool (*bring_up)(service_record_t *svc);
     void (*bring_down)(service_record_t *svc);

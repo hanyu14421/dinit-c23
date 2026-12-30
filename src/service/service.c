@@ -62,11 +62,6 @@ static bool service_record_default_did_exit_clean([[maybe_unused]] service_recor
     return true;
 }
 
-static bool call_bring_up(service_record_t *svc);
-static void call_bring_down(service_record_t *svc);
-static bool call_can_interrupt_start(service_record_t *svc);
-static bool call_issue_start_interrupt(service_record_t *svc);
-static void call_becoming_inactive(service_record_t *svc);
 static void kill_all_timer_cb(void *user);
 
 /* --------------------------------------------------------------------------
@@ -161,24 +156,6 @@ static const service_record_vtable_t triggered_service_vtable = {
     .did_exit_clean = service_record_default_did_exit_clean,
 };
 
-static bool call_bring_up(service_record_t *svc)
-{
-    if (svc->vtable && svc->vtable->bring_up) {
-        return svc->vtable->bring_up(svc);
-    }
-    return service_record_default_bring_up(svc);
-}
-
-static void call_bring_down(service_record_t *svc)
-{
-    if (svc->vtable && svc->vtable->bring_down) {
-        svc->vtable->bring_down(svc);
-    }
-    else {
-        service_record_default_bring_down(svc);
-    }
-}
-
 /* The one-second grace after the broadcast SIGTERM issued for kill-all-on-stop. The timer is
  * one-shot: the loop has already taken it off the heap by the time this runs, so nothing needs
  * releasing here. What remains is exactly what service_record_execute_transition used to do
@@ -187,41 +164,15 @@ static void call_bring_down(service_record_t *svc)
 static void kill_all_timer_cb(void *user)
 {
     service_record_t *svc = (service_record_t *)user;
-    /* Fetch the set first: call_bring_down() may let the record reach its final state, and the
+    /* Fetch the set first: the bring-down may let the record reach its final state, and the
      * record must not be touched afterwards. */
     service_set_t *sset = svc->services;
     svc->waiting_kill_all = false;
     svc->kill_all_timer = DINIT_WATCHER_INVALID;
     kill(-1, SIGKILL);
-    call_bring_down(svc);
+    svc->vtable->bring_down(svc);
     if (sset != nullptr) {
         service_set_process_queues(sset);
-    }
-}
-
-static bool call_can_interrupt_start(service_record_t *svc)
-{
-    if (svc->vtable && svc->vtable->can_interrupt_start) {
-        return svc->vtable->can_interrupt_start(svc);
-    }
-    return service_record_default_can_interrupt_start(svc);
-}
-
-static bool call_issue_start_interrupt(service_record_t *svc)
-{
-    if (svc->vtable && svc->vtable->issue_start_interrupt) {
-        return svc->vtable->issue_start_interrupt(svc);
-    }
-    return service_record_default_issue_start_interrupt(svc);
-}
-
-static void call_becoming_inactive(service_record_t *svc)
-{
-    if (svc->vtable && svc->vtable->becoming_inactive) {
-        svc->vtable->becoming_inactive(svc);
-    }
-    else {
-        service_record_default_becoming_inactive(svc);
     }
 }
 
@@ -409,19 +360,14 @@ bool service_record_init_with_deps(service_record_t *svc, service_set_t *set, co
 }
 
 /* Destroy a record through its vtable; the vtable implementation owns the
- * memory (it is the object's own destructor). */
+ * memory (it is the object's own destructor). Every vtable is complete, so there
+ * is no fallback: a table with a missing destructor would be a table defect. */
 void service_record_destroy_record(service_record_t *svc)
 {
     if (svc == nullptr) {
         return;
     }
-    if (svc->vtable != nullptr && svc->vtable->destroy != nullptr) {
-        svc->vtable->destroy(svc);
-    }
-    else {
-        service_record_destroy(svc);
-        free(svc);
-    }
+    svc->vtable->destroy(svc);
 }
 
 void service_record_destroy(service_record_t *svc)
@@ -617,15 +563,12 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
     if (consumer != nullptr) {
         int read_fd = -1;
         int write_fd = -1;
-        if (ph->vtable != nullptr && ph->vtable->transfer_output_pipe != nullptr) {
-            ph->vtable->transfer_output_pipe(ph, &read_fd, &write_fd);
-        }
-        /* Only a process-like record has the pipe fields. The default vtable carries a
-         * transfer_output_pipe callback for every record type, so testing the callback
-         * alone proves nothing: casting an internal service here writes past the end of
-         * its allocation. Records of any other type take the closing branch. */
-        if ((read_fd != -1 || write_fd != -1) && svc->vtable != nullptr
-                && svc->vtable->transfer_output_pipe != nullptr
+        ph->vtable->transfer_output_pipe(ph, &read_fd, &write_fd);
+        /* Only a process-like record has the pipe fields. Every vtable carries a
+         * transfer_output_pipe callback, so testing the callback alone proves nothing: casting
+         * an internal service here writes past the end of its allocation. Records of any other
+         * type take the closing branch. */
+        if ((read_fd != -1 || write_fd != -1)
                 && (svc->record_type == ST_PROCESS || svc->record_type == ST_BGPROCESS
                     || svc->record_type == ST_SCRIPTED)) {
             /* transfer_output_pipe is a symmetric getter/setter pair in this port: reading
@@ -1377,7 +1320,7 @@ static void service_record_all_deps_started(service_record_t *svc)
         return;
     }
 
-    call_bring_up(svc);
+    svc->vtable->bring_up(svc);
 }
 
 void service_record_acquired_console(service_record_t *svc)
@@ -1536,11 +1479,11 @@ void service_record_do_stop(service_record_t *svc, bool with_restart)
 
     if (svc->service_state == SS_STARTING) {
         if (!svc->waiting_for_deps && !svc->waiting_for_console) {
-            if (!call_can_interrupt_start(svc)) {
+            if (!svc->vtable->can_interrupt_start(svc)) {
                 return;
             }
 
-            if (!call_issue_start_interrupt(svc)) {
+            if (!svc->vtable->issue_start_interrupt(svc)) {
                 service_record_notify_listeners(svc, SEVT_STARTCANCELLED);
                 return;
             }
@@ -1754,7 +1697,7 @@ static void settle_stopped(service_record_t *svc)
      * recomputed. */
     svc->waiting_for_deps = false;
     svc->waiting_for_console = false;
-    call_becoming_inactive(svc);
+    svc->vtable->becoming_inactive(svc);
 
     if (svc->start_explicit) {
         svc->start_explicit = false;
@@ -1775,7 +1718,6 @@ static void chain_to_after_stop(service_record_t *svc, bool will_restart)
 
     if (!svc->chain_to_issued && (svc->onstart_flags.always_chain
                     || (did_finish(svc->stop_reason) && !will_restart
-                            && svc->vtable->did_exit_clean != nullptr
                             && svc->vtable->did_exit_clean(svc)))
             && svc->start_on_completion != nullptr && svc->start_on_completion[0] != '\0'
             && !service_set_is_shutting_down(svc->services)) {
@@ -1865,7 +1807,7 @@ void service_record_execute_transition(service_record_t *svc)
                  * arrive. */
                 kill(-1, SIGKILL);
             }
-            call_bring_down(svc);
+            svc->vtable->bring_down(svc);
         }
     }
 }
@@ -2231,12 +2173,7 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
     if (consumer != nullptr) {
         int read_fd = -1;
         int write_fd = -1;
-        if (svc->vtable && svc->vtable->transfer_output_pipe) {
-            svc->vtable->transfer_output_pipe(svc, &read_fd, &write_fd);
-        }
-        else {
-            service_record_default_transfer_output_pipe(svc, &read_fd, &write_fd);
-        }
+        svc->vtable->transfer_output_pipe(svc, &read_fd, &write_fd);
         placeholder_service_set_output_pipe(placeholder, read_fd, write_fd);
         service_record_set_log_consumer(&placeholder->base, consumer);
         /* The consumer must now read from the placeholder, which owns the pipe until the

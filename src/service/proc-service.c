@@ -1805,20 +1805,6 @@ void base_process_service_start_timed_out(base_process_service_t *bps)
  * run_child_proc - runs in the forked child
  * ======================================================================== */
 
-static int move_fd(int fd, int dest)
-{
-    if (fd == -1) return -1;
-    if (fd == dest) return 0;
-
-    int r = dup2(fd, dest);
-    int saved_errno = errno;
-    /* Close the source on both success and failure: a failed dup2 must not
-     * leave an orphan fd behind, and close() must not clobber dup2's errno. */
-    close(fd);
-    errno = saved_errno;
-    return r == -1 ? -1 : 0;
-}
-
 static int move_reserved_fd(int *fd, int min_fd)
 {
     int new_fd = fcntl(*fd, F_DUPFD_CLOEXEC, min_fd);
@@ -1892,7 +1878,7 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
     int minfd = (bps->socket_fd == -1) ? 3 : 4;
 
     if (params->input_fd != -1) {
-        if (move_fd(params->input_fd, STDIN_FILENO) != 0) child_failure_exit(wpipefd, &err);
+        if (bp_move_fd(params->input_fd, STDIN_FILENO) != 0) child_failure_exit(wpipefd, &err);
     }
 
     if (force_notify_fd != -1) {
@@ -1967,8 +1953,14 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
     if (bps->socket_fd != -1) {
         err.stage = ES_SETUP_ACTIVATION_SOCKET;
-        if (dup2(bps->socket_fd, 3) == -1) child_failure_exit(wpipefd, &err);
-        if (bps->socket_fd != 3) close(bps->socket_fd);
+        if (bps->socket_fd == 3) {
+            /* dup2(3, 3) is a no-op and would leave the socket close-on-exec. */
+            if (bp_clear_cloexec(3) == -1) child_failure_exit(wpipefd, &err);
+        }
+        else {
+            if (dup2(bps->socket_fd, 3) == -1) child_failure_exit(wpipefd, &err);
+            close(bps->socket_fd);
+        }
         char *np = buf_print_str(nbuf, "LISTEN_PID=");
         np = buf_print_int(np, getpid());
         (void)np;
@@ -2014,7 +2006,7 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
         err.stage = ES_SETUP_STDINOUTERR;
         if (notify_fd != 0 && params->input_fd == -1
-                && move_fd(open("/dev/null", O_RDONLY), 0) != 0) {
+                && bp_move_fd(open("/dev/null", O_RDONLY), 0) != 0) {
             child_failure_exit(wpipefd, &err);
         }
 
@@ -2030,10 +2022,10 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
             }
         }
         if (notify_fd != 1) {
-            if (move_fd(output_fd, 1) != 0) child_failure_exit(wpipefd, &err);
+            if (bp_move_fd(output_fd, 1) != 0) child_failure_exit(wpipefd, &err);
             if (notify_fd != 2 && dup2(1, 2) != 2) child_failure_exit(wpipefd, &err);
         }
-        else if (move_fd(output_fd, 2) != 0) {
+        else if (bp_move_fd(output_fd, 2) != 0) {
             child_failure_exit(wpipefd, &err);
         }
 

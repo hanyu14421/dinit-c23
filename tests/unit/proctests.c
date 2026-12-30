@@ -4048,6 +4048,31 @@ static void case_baseproc_wrappers(void)
     }
 }
 
+/* case_move_fd_same: moving a descriptor onto its own number must still clear FD_CLOEXEC.
+ * dup2(fd, fd) succeeds without doing anything, so before the fix a source descriptor that
+ * already sat at its target number (stdin 0, activation socket 3) stayed close-on-exec and exec
+ * closed it - the service started with the descriptor dinit had just handed it silently gone. */
+static void case_move_fd_same(void)
+{
+    current_case = "move_fd_same";
+
+    int p[2];
+    CHECK(pipe2(p, O_CLOEXEC) == 0);
+
+    /* Same number: only the flag changes, the descriptor itself stays open. */
+    CHECK(bp_move_fd(p[0], p[0]) == 0);
+    CHECK((fcntl(p[0], F_GETFD) & FD_CLOEXEC) == 0);
+
+    /* Different number: dup2() clears the flag on the copy and the source is closed. */
+    CHECK(bp_move_fd(p[0], p[1]) == 0);
+    CHECK((fcntl(p[1], F_GETFD) & FD_CLOEXEC) == 0);
+    CHECK(fcntl(p[0], F_GETFD) == -1 && errno == EBADF);
+    close(p[1]);
+
+    /* -1 is "no descriptor configured" and must not be an error to relocate. */
+    CHECK(bp_move_fd(-1, 0) == -1);
+}
+
 /* case_cloexec_fail_start: if the daemon cannot mark its own end of the control socket /
  * notification pipe close-on-exec, the start must fail. Starting anyway is exactly the
  * inheritance bug FD_CLOEXEC exists to prevent, just with a different trigger. */
@@ -4099,6 +4124,7 @@ static void case_cloexec_fail_start(void)
 int main(int argc, char **argv)
 {
     case_baseproc_wrappers();
+    case_move_fd_same();
     case_cloexec_fail_start();
 
     if (argc > 1 && strcmp(argv[1], "--oom") == 0) {

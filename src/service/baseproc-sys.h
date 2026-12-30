@@ -195,6 +195,34 @@ static inline int bp_dup(int oldfd)
     return bp_sys.dup(oldfd);
 }
 
+/* Clear FD_CLOEXEC. Only the child-side descriptor relocation needs this: dup2(fd, fd) succeeds
+ * without changing anything, so a close-on-exec descriptor that already sits at its target number
+ * would be closed by exec. Everything dinit hands to a service (log/input pipes via
+ * pipe2(O_CLOEXEC), the activation socket via SOCK_CLOEXEC) is close-on-exec. */
+static inline int bp_clear_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD);
+    if (flags == -1) return -1;
+    if ((flags & FD_CLOEXEC) == 0) return 0;
+    return fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
+}
+
+/* Move fd onto dest in the forked child, closing the source. A plain dup2() would clear
+ * FD_CLOEXEC on the copy; the equal-number case has to do that itself. */
+static inline int bp_move_fd(int fd, int dest)
+{
+    if (fd == -1) return -1;
+    if (fd == dest) return bp_clear_cloexec(fd);
+
+    int r = dup2(fd, dest);
+    int saved_errno = errno;
+    /* Close the source on both success and failure: a failed dup2 must not leave an orphan fd
+     * behind, and close() must not clobber dup2's errno. */
+    close(fd);
+    errno = saved_errno;
+    return r == -1 ? -1 : 0;
+}
+
 static inline char *bp_getenv(const char *name)
 {
     return bp_sys.getenv(name);

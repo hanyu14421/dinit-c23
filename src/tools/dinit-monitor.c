@@ -741,23 +741,8 @@ int main(int argc, char **argv)
         }
     }
 
-    _cleanup_fd_ int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
+    _cleanup_fd_ int socknum = dinit_client_connect(control_socket_path);
     if (socknum == -1) {
-        fprintf(stderr, "dinit-monitor: opening socket: %s\n", strerror(errno));
-        return 1;
-    }
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (strlen(control_socket_path) >= sizeof(addr.sun_path)) {
-        fprintf(stderr, "dinit-monitor: socket path too long\n");
-        return 1;
-    }
-    strcpy(addr.sun_path, control_socket_path);
-
-    if (connect(socknum, (struct sockaddr *)&addr,
-            (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(control_socket_path) + 1)) == -1) {
         fprintf(stderr, "dinit-monitor: connecting to socket %s: %s\n",
                 control_socket_path, strerror(errno));
         return 1;

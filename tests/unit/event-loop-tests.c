@@ -915,6 +915,78 @@ static void case_regular_file_emulated(void)
     dinit_event_loop_free(loop);
 }
 
+/* A disabled emulated watcher must stop being dispatched, and a re-enabled one must start again.
+ * Neither path may call epoll_ctl(): the descriptor was never added to the epoll set (the add
+ * failed with EPERM). Before the fix, disable issued EPOLL_CTL_MOD, which failed with ENOENT and
+ * left the entry active, so the watch kept running; enable issued EPOLL_CTL_ADD, which failed the
+ * same way, so a watcher disabled for real could never come back. */
+static int emu_toggle_calls = 0;
+
+static dinit_rearm_t emu_toggle_cb(int fd, unsigned revents, void *user)
+{
+    (void)fd;
+    (void)user;
+    CHECK(revents == DINIT_EV_WRITE,
+            "emulated watcher got revents 0x%x, expected the registered write set", revents);
+    emu_toggle_calls++;
+    return DINIT_REARM_REARM;
+}
+
+static void emu_toggle_timer_cb(void *user)
+{
+    (void)user;
+}
+
+static void case_emulated_disable_enable(void)
+{
+    const char *path = "/tmp/dinit-emu-toggle.log";
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0, "could not create %s: %s", path, strerror(errno));
+    if (fd < 0) return;
+    unlink(path);
+
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    dinit_fd_watcher_t w = dinit_event_loop_add_fd(loop, fd, DINIT_EV_WRITE, emu_toggle_cb,
+            nullptr);
+    CHECK(w != DINIT_WATCHER_INVALID, "a regular-file watch must be accepted");
+    if (w == DINIT_WATCHER_INVALID || !dinit_event_loop_fd_is_emulated(loop, w)) {
+        /* This kernel polls regular files, so there is no emulated watcher to toggle. */
+        close(fd);
+        dinit_event_loop_free(loop);
+        return;
+    }
+
+    emu_toggle_calls = 0;
+    watchdog(5);
+    dinit_event_loop_run(loop);
+    CHECK(emu_toggle_calls == 1, "an active emulated watcher ran %d times, expected 1",
+            emu_toggle_calls);
+
+    /* A timer bounds the next run: with the only emulated watcher disabled nothing forces the
+     * zero timeout that emulation needs, so the loop would otherwise block in epoll_wait(). */
+    dinit_timeval_t now;
+    dinit_event_loop_get_time(loop, &now);
+    dinit_timeval_t deadline = now;
+    deadline.nsec += 40000000; /* 40 ms */
+    if (deadline.nsec >= 1000000000) { deadline.nsec -= 1000000000; deadline.sec++; }
+    CHECK(dinit_event_loop_add_timer(loop, &deadline, emu_toggle_timer_cb, nullptr)
+            != DINIT_WATCHER_INVALID, "the bounding timer must register");
+
+    dinit_event_loop_disable_fd(loop, w);
+    dinit_event_loop_run(loop);
+    CHECK(emu_toggle_calls == 1, "a disabled emulated watcher ran %d times, expected 1",
+            emu_toggle_calls);
+
+    dinit_event_loop_enable_fd(loop, w, DINIT_EV_WRITE);
+    dinit_event_loop_run(loop);
+    CHECK(emu_toggle_calls == 2, "a re-enabled emulated watcher ran %d times, expected 2",
+            emu_toggle_calls);
+    watchdog_off();
+
+    close(fd);
+    dinit_event_loop_free(loop);
+}
+
 /* The converse: a descriptor epoll does accept must stay a real watch. If the EPERM branch were
  * taken on any failure, a pipe would be polled at zero timeout forever. */
 static int pipe_calls = 0;
@@ -1244,6 +1316,7 @@ int main(void)
     case_log_null_tail();
     case_timerfd_degraded();
     case_regular_file_emulated();
+    case_emulated_disable_enable();
     case_pipe_not_emulated();
     case_emulated_does_not_starve();
     case_emulated_fair_and_bounded();

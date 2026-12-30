@@ -855,6 +855,13 @@ void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wa
 {
     struct fd_entry *e = fd_entry_by_id(loop, watcher);
     if (!e || !e->active) return;
+    /* An emulated watcher was never added to the epoll set, so EPOLL_CTL_MOD fails with ENOENT
+     * and the entry would stay active (and keep being dispatched). Disabling it is purely a
+     * flag change. */
+    if (e->emulated) {
+        e->active = false;
+        return;
+    }
     struct epoll_event ev = {0};
     ev.events = 0; /* disabled */
     ev.data.u64 = fd_event_tag(e->fd, e->id);
@@ -868,6 +875,14 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
 {
     struct fd_entry *e = fd_entry_by_id(loop, watcher);
     if (!e) return;
+
+    /* Same reason as in disable: there is no epoll registration to add or modify. Re-enabling
+     * restores the flag and the event mask the loop reports to the callback. */
+    if (e->emulated) {
+        e->active = true;
+        e->events = events;
+        return;
+    }
 
     struct epoll_event ev = {0};
     ev.events = 0;

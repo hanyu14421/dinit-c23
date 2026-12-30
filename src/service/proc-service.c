@@ -2883,11 +2883,6 @@ void bgproc_service_exec_failed(bgproc_service_t *bs, run_proc_err_t errcode)
     }
 }
 
-static unsigned long long make_unsigned_val_ll(long long val)
-{
-    return (unsigned long long)val;
-}
-
 pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *exit_status)
 {
     base_process_service_t *bps = &bs->base.base;
@@ -2914,9 +2909,20 @@ pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *e
     bool valid_pid = false;
     errno = 0;
     char *eptr;
-    unsigned long long v = strtoull(pidbuf, &eptr, 0);
+    /* Base 10, not base 0: a PID file holds a decimal PID, but base 0 enables
+     * integer-literal autodetection, so a zero-padded field such as "01234" would be read as
+     * octal (668 decimal) and the wrong process would be supervised. */
+    unsigned long long v = strtoull(pidbuf, &eptr, 10);
     if (errno == 0 && eptr != pidbuf) {
-        if (v <= make_unsigned_val_ll(LLONG_MAX)) {
+        /* Only trailing whitespace may follow the digits. Accepting a numeric prefix would
+         * turn "123abc" into PID 123. */
+        while (*eptr == ' ' || *eptr == '\t' || *eptr == '\n' || *eptr == '\r'
+                || *eptr == '\v' || *eptr == '\f') {
+            ++eptr;
+        }
+        /* PID 0 names no process, and the value must fit pid_t (an int) rather than merely
+         * an unsigned long long, or the cast below would silently truncate it. */
+        if (*eptr == '\0' && v > 0 && v <= (unsigned long long)INT_MAX) {
             bps->pid = (pid_t)v;
             valid_pid = true;
         }

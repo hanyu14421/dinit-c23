@@ -2556,6 +2556,58 @@ static void case_bgproc_stop2(void)
     teardown_loop();
 }
 
+/* A zero-padded PID field is decimal. With base-0 strtoull, "01234" would be read as octal
+ * 668 and the service would supervise (and later signal) the wrong process. */
+static void case_bgproc_pid_file_decimal(void)
+{
+    current_case = "bgproc_pid_file_decimal";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    supply_file_content("/run/daemon.pid", "01234\n", sizeof("01234\n") - 1);
+    handle_exit(&p.base, 0);
+
+    STATE(&p.base.base.base, SS_STARTED);
+    CHECK(p.base.base.pid == 1234);
+
+    teardown_loop();
+}
+
+/* Only digits followed by whitespace are a PID: "42abc" must not become PID 42. */
+static void case_bgproc_pid_file_trailing(void)
+{
+    current_case = "bgproc_pid_file_trailing";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t p;
+    make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
+
+    start(&sset, &p.base);
+    exec_succeeded(&p.base);
+    STATE(&p.base.base.base, SS_STARTING);
+
+    supply_file_content("/run/daemon.pid", "42abc\n", sizeof("42abc\n") - 1);
+    handle_exit(&p.base, 0);
+
+    STATE(&p.base.base.base, SS_STOPPED);
+    REASON(&p.base.base.base, SRD_FAILED);
+    CHECK(p.base.base.pid == -1);
+
+    teardown_loop();
+}
+
 static void case_bgproc_stop3(void)
 {
     current_case = "bgproc_stop3";
@@ -4180,6 +4232,8 @@ int main(int argc, char **argv)
     case_bgproc_term_restart();
     case_bgproc_stop();
     case_bgproc_stop2();
+    case_bgproc_pid_file_decimal();
+    case_bgproc_pid_file_trailing();
     case_bgproc_stop3();
     case_bgproc_stop4();
     case_bgproc_stop5();

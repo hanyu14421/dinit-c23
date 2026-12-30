@@ -75,7 +75,7 @@ static bool add_suffix_dir(service_dir_pathlist_t *list, const char *base,
     return true;
 }
 
-void service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
+bool service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
 {
     if (opt->service_dirs_count == 0) {
         bool home_service_dir_set = false;
@@ -107,21 +107,36 @@ void service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
             }
         }
 
+        /* Every insertion can fail on the path-list growth. Recording only part of the search
+         * path is worse than refusing to start: the omitted directory makes services look
+         * absent, and a lower-priority directory silently answers for the missing one. */
         if (home_service_dir_set) {
-            service_dir_pathlist_add(&opt->service_dir_paths, "/etc/dinit.d/user", false);
-            service_dir_pathlist_add(&opt->service_dir_paths, "/usr/lib/dinit.d/user", false);
-            service_dir_pathlist_add(&opt->service_dir_paths, "/usr/local/lib/dinit.d/user", false);
+            const char *const defaults[] = {
+                "/etc/dinit.d/user", "/usr/lib/dinit.d/user", "/usr/local/lib/dinit.d/user",
+            };
+            for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+                if (!service_dir_pathlist_add(&opt->service_dir_paths, defaults[i], false)) {
+                    return false;
+                }
+            }
         }
         else {
-            service_dir_pathlist_add(&opt->service_dir_paths, "/etc/dinit.d", false);
-            service_dir_pathlist_add(&opt->service_dir_paths, "/run/dinit.d", false);
-            service_dir_pathlist_add(&opt->service_dir_paths, "/usr/local/lib/dinit.d", false);
-            service_dir_pathlist_add(&opt->service_dir_paths, "/lib/dinit.d", false);
+            const char *const defaults[] = {
+                "/etc/dinit.d", "/run/dinit.d", "/usr/local/lib/dinit.d", "/lib/dinit.d",
+            };
+            for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+                if (!service_dir_pathlist_add(&opt->service_dir_paths, defaults[i], false)) {
+                    return false;
+                }
+            }
         }
     }
     else {
         for (size_t i = 0; i < opt->service_dirs_count; i++) {
-            service_dir_pathlist_add(&opt->service_dir_paths, opt->service_dirs[i], false);
+            if (!service_dir_pathlist_add(&opt->service_dir_paths, opt->service_dirs[i], false)) {
+                return false;
+            }
         }
     }
+    return true;
 }

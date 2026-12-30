@@ -39,6 +39,7 @@
 
 #include <daemon/dinit.h>
 #include <service/service.h>
+#include <service/proc-service.h>
 #include <control/control.h>
 #include <core/dinit-log.h>
 #include <core/dinit-socket.h>
@@ -626,7 +627,12 @@ static void shutdown_watch_cb([[maybe_unused]] void *user)
     if (st != SDT_NONE) {
         _cleanup_free_ service_record_t **recs = nullptr;
         size_t count = 0;
-        service_set_list_services(&services->base, &recs, &count);
+        if (!service_set_list_services(&services->base, &recs, &count)) {
+            /* Report the failure instead of implying that nothing is still running. */
+            log_msg_begin(DLOG_WARN, "Cannot list services for the shutdown report: ");
+            log_msg_end("out of memory");
+            flush_log();
+        }
         size_t pending = 0;
         for (size_t i = 0; i < count; i++) {
             if (service_record_get_state(recs[i]) != SS_STOPPED) pending++;
@@ -770,24 +776,58 @@ int dinit_main(int argc, char **argv)
         }
     }
 
-    /* Set up signal handlers */
-    dinit_event_loop_add_signal(dinit_event_loop, SIGTERM, sigterm_cb, nullptr);
+    /* Set up signal handlers. These signals are blocked, so a handler that could not be
+     * registered is never delivered at all -- reporting it is the only way anyone finds out
+     * that shutdown/reboot requests have stopped working. Recording the failure instead of
+     * dropping it also means the caller can refuse to start a boot that cannot be controlled. */
+    bool signals_ok = true;
+    if (dinit_event_loop_add_signal(dinit_event_loop, SIGTERM, sigterm_cb, nullptr)
+            == DINIT_WATCHER_INVALID) {
+        signals_ok = false;
+    }
     if (am_system_mgr) {
-        dinit_event_loop_add_signal(dinit_event_loop, SIGINT, sigint_reboot_cb, nullptr);
-        dinit_event_loop_add_signal(dinit_event_loop, SIGQUIT, sigquit_cb, nullptr);
+        if (dinit_event_loop_add_signal(dinit_event_loop, SIGINT, sigint_reboot_cb, nullptr)
+                == DINIT_WATCHER_INVALID) {
+            signals_ok = false;
+        }
+        if (dinit_event_loop_add_signal(dinit_event_loop, SIGQUIT, sigquit_cb, nullptr)
+                == DINIT_WATCHER_INVALID) {
+            signals_ok = false;
+        }
     }
     else {
-        dinit_event_loop_add_signal(dinit_event_loop, SIGINT, sigterm_cb, nullptr);
+        if (dinit_event_loop_add_signal(dinit_event_loop, SIGINT, sigterm_cb, nullptr)
+                == DINIT_WATCHER_INVALID) {
+            signals_ok = false;
+        }
     }
-    dinit_event_loop_add_signal(dinit_event_loop, SIGUSR1, sigusr1_cb, nullptr);
+    if (dinit_event_loop_add_signal(dinit_event_loop, SIGUSR1, sigusr1_cb, nullptr)
+            == DINIT_WATCHER_INVALID) {
+        signals_ok = false;
+    }
 
     if (am_system_mgr) {
         /* PID 1: we may ask for console input */
         console_input_watcher = dinit_event_loop_add_fd(dinit_event_loop, STDIN_FILENO,
                 DINIT_EV_READ, console_input_cb, nullptr);
+        if (console_input_watcher == DINIT_WATCHER_INVALID) {
+            /* The recovery prompt below would wait for input that can never arrive. */
+            dinit_log(DLOG_ERROR, "Could not watch the console for input; the recovery "
+                    "prompt will be skipped.");
+            flush_log();
+        }
     }
 
     init_log(log_is_syslog);
+
+    if (!signals_ok) {
+        /* Deliberately not fatal: as PID 1, exiting panics the kernel, and a dinit that can
+         * still be driven over the control socket can still shut the system down. Say so
+         * loudly instead of dropping the failure on the floor. */
+        dinit_log(DLOG_ERROR, "Could not register a signal handler; stop/restart requests "
+                "sent as signals may be ignored.");
+        flush_log();
+    }
 
 #if SUPPORT_CGROUPS
     if (!have_cgroups_path) {
@@ -812,7 +852,11 @@ int dinit_main(int argc, char **argv)
      * orphaned child will re-parent to us rather than to PID 1 (although that could be us too). */
     prctl(PR_SET_CHILD_SUBREAPER, 1);
 
-    service_dir_opt_build_paths(&opts.service_dir_opts, am_system_init);
+    if (!service_dir_opt_build_paths(&opts.service_dir_opts, am_system_init)) {
+        dinit_log(DLOG_ERROR, "Out of memory building the service directory list.");
+        flush_log();
+        return EXIT_FAILURE;
+    }
 
     /* Start requested services */
     _cleanup_dirload_set_ dirload_service_set_t *svc_set =
@@ -906,7 +950,17 @@ int dinit_main(int argc, char **argv)
         /* Process events until all services have terminated. dinit_event_loop_run() handles
          * one batch and returns, so this loop is what decides when the daemon stops. */
         while (service_set_count_active_services(&services->base) != 0) {
-            dinit_event_loop_run(dinit_event_loop);
+            if (dinit_event_loop_run(dinit_event_loop) < 0) {
+                /* Nothing -- no timer, no child, no fd event -- will be delivered again, so
+                 * the condition above can never change and this would spin forever. */
+                dinit_log(DLOG_ERROR, "Event loop failed; no further events can be processed.");
+                flush_log();
+                if (am_system_mgr) {
+                    /* PID 1 must not exit: park instead of panicking the kernel. */
+                    for (;;) pause();
+                }
+                return EXIT_FAILURE;
+            }
         }
 
         shutdown_type_t shutdown_type = service_set_get_shutdown_type(&services->base);
@@ -1037,7 +1091,11 @@ int dinit_main(int argc, char **argv)
 
             /* PID 1 must not exit: keeping the event loop alive avoids a kernel panic. */
             while (true) {
-                dinit_event_loop_run(dinit_event_loop);
+                if (dinit_event_loop_run(dinit_event_loop) < 0) {
+                    /* Keep PID 1 resident without spinning on a descriptor that cannot
+                     * report events. */
+                    for (;;) pause();
+                }
             }
         }
         else if (shutdown_type == SDT_REBOOT) {
@@ -1088,6 +1146,13 @@ static void confirm_restart_boot(void)
         fflush(stdout);
 
         console_input_ready = false;
+        if (console_input_watcher == DINIT_WATCHER_INVALID) {
+            /* No watcher: waiting for input here would never end. Fall through with no
+             * answer, which the caller treats like an empty reply. */
+            dinit_log(DLOG_ERROR, "No console input watcher; skipping the recovery prompt.");
+            flush_log();
+            break;
+        }
         dinit_event_loop_enable_fd(dinit_event_loop, console_input_watcher, DINIT_EV_READ);
         do {
             dinit_event_loop_run(dinit_event_loop);
@@ -1643,17 +1708,32 @@ static void print_version(void)
  * machine waiting out the full stop-timeout of every stuck service. */
 static void emergency_kill_all(void)
 {
-    _cleanup_free_ service_record_t **recs = nullptr;
-    size_t count = 0;
-    service_set_list_services(&services->base, &recs, &count);
+    /* Read the set's array directly instead of taking a snapshot: the snapshot has to be
+     * allocated, and this is the path used when memory may already be exhausted. Treating a
+     * failed allocation as "no services" would report an emergency kill that never happened.
+     * Nothing here modifies the set, so iterating it in place is safe. */
+    service_record_t **recs = services->base.records;
+    size_t count = services->base.records_count;
 
     unsigned killed = 0;
     for (size_t i = 0; i < count; i++) {
-        if (service_record_get_state(recs[i]) == SS_STOPPED) continue;
-        pid_t pid = service_record_get_pid(recs[i]);
-        if (pid <= 0) continue;
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
+        service_record_t *rec = recs[i];
+        if (service_record_get_state(rec) == SS_STOPPED) continue;
+        switch (rec->record_type) {
+        case ST_PROCESS:
+        case ST_BGPROCESS:
+        case ST_SCRIPTED:
+            /* Use the process-service kill policy: it honours signal_process_only and takes
+             * the cgroup down with SIGKILL, which the plain kill(-pid) does not. */
+            base_process_service_kill_pg((base_process_service_t *)rec, SIGKILL);
+            break;
+        default: {
+            pid_t pid = service_record_get_pid(rec);
+            if (pid <= 0) continue;
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+        }
+        }
         killed++;
     }
 

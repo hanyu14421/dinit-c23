@@ -46,9 +46,9 @@ bool base_process_service_init(base_process_service_t *bps, service_set_t *sset,
 void base_process_service_destroy(base_process_service_t *bps);
 
 /* Setters. */
-void base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
+bool base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
         const char **command_parts);
-void base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
+bool base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
         const setting_part_position_t *stop_command_offsets);
 void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,
         int logfile_perms, uid_t logfile_uid, gid_t logfile_gid);

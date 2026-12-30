@@ -1124,11 +1124,9 @@ static bool check_dependents(control_conn_t *conn, service_record_t *service, bo
 {
     _cleanup_free_ service_dep_t **dependents = nullptr;
     size_t count;
-    service_record_get_dependents(service, &dependents, &count);
-    /* The snapshot allocates, and its failure looks exactly like "no dependents" (a null array
-     * with a zero count). Answering that would let a gentle stop take down a service that
-     * active services still hold, so report the failure instead of guessing. */
-    if (dependents == nullptr && service->dependents_count != 0) {
+    /* A failed snapshot looks exactly like "no dependents". Answering that would let a gentle
+     * stop take down a service that active services still hold, so fail the request instead. */
+    if (!service_record_get_dependents(service, &dependents, &count)) {
         return false;
     }
 
@@ -1289,9 +1287,15 @@ static bool process_start_stop(control_conn_t *conn, cp_cmd_t pktType)
             break;
         }
         bool found_dpt = false;
-        service_dep_t **dependents;
-        size_t count;
-        service_record_get_dependents(service, &dependents, &count);
+        _cleanup_free_ service_dep_t **dependents = nullptr;
+        size_t count = 0;
+        if (!service_record_get_dependents(service, &dependents, &count)) {
+            /* The dependents could not be listed, so nothing was decided about the wake.
+             * Pinning the service now would record a start that never happened; answer with
+             * the protocol's OOM reply before anything is mutated. */
+            control_conn_do_oom_close(conn);
+            return false;
+        }
         for (size_t i = 0; i < count; i++) {
             service_dep_t *dpt = dependents[i];
             if (service_dep_is_only_ordering(dpt)) {
@@ -1306,7 +1310,6 @@ static bool process_start_stop(control_conn_t *conn, cp_cmd_t pktType)
                 }
             }
         }
-        free(dependents);
         if (!found_dpt) {
             ack_byte = (char)CP_RPLY_NAK;
         }
@@ -1558,7 +1561,11 @@ static bool list_services(control_conn_t *conn)
 
     service_record_t **records;
     size_t count;
-    service_set_list_services(conn->services, &records, &count);
+    if (!service_set_list_services(conn->services, &records, &count)) {
+        /* An empty list would be a successful reply claiming the daemon has no services. */
+        control_conn_do_oom_close(conn);
+        return true;
+    }
     for (size_t i = 0; i < count; i++) {
         service_record_t *sptr = records[i];
         if (service_record_get_type(sptr) == ST_PLACEHOLDER) {
@@ -1603,7 +1610,10 @@ static bool list_services5(control_conn_t *conn)
 
     _cleanup_free_ service_record_t **records = nullptr;
     size_t count;
-    service_set_list_services(conn->services, &records, &count);
+    if (!service_set_list_services(conn->services, &records, &count)) {
+        control_conn_do_oom_close(conn);
+        return true;
+    }
 
     for (size_t i = 0; i < count; i++) {
         service_record_t *sptr = records[i];
@@ -1942,10 +1952,11 @@ static bool rm_service_dep(control_conn_t *conn, bool with_status_resp)
         dep_depth_updater_t updater;
         dep_depth_updater_init(&updater);
 
-        service_dep_t **dependents;
-        size_t dept_count;
-        service_record_get_dependents(from_service, &dependents, &dept_count);
-        bool ok = true;
+        service_dep_t **dependents = nullptr;
+        size_t dept_count = 0;
+        /* A failed snapshot would let the edge be removed while every service depending on
+         * from_service keeps the depth it had before the removal. */
+        bool ok = service_record_get_dependents(from_service, &dependents, &dept_count);
         for (size_t i = 0; ok && i < dept_count; i++) {
             ok = dep_depth_updater_add_potential_update(&updater, dependents[i]->from);
         }
@@ -2024,7 +2035,10 @@ static bool process_query_name(control_conn_t *conn)
     size_t reply_size = 2 + sizeof(uint16_t) + name_length;
     _cleanup_free_ char *reply = (char *)malloc(reply_size);
     if (reply == nullptr) {
-        return false;
+        /* Dropping the connection is indistinguishable from a transport failure; answer with
+         * the protocol's OOM reply instead. */
+        control_conn_do_oom_close(conn);
+        return true;
     }
     reply[0] = (char)CP_RPLY_SERVICENAME;
     reply[1] = 0;
@@ -2137,7 +2151,8 @@ static bool process_getallenv(control_conn_t *conn)
     _cleanup_free_ char *reply = (char *)malloc(reply_size);
     if (reply == nullptr) {
         env_map_free(&env);
-        return false;
+        control_conn_do_oom_close(conn);
+        return true;
     }
     reply[0] = (char)CP_RPLY_ALLENV;
     memcpy(reply + 1, &data_size, sizeof(data_size));
@@ -2159,7 +2174,10 @@ static bool process_listenenv(control_conn_t *conn)
 
     if (!conn->env_listener_registered) {
         if (!environment_add_listener(&main_env, &conn->env_listener)) {
-            return false;
+            /* Returning false makes the dispatcher drop the connection, which the client
+             * cannot tell from a transport failure; answer with the OOM reply instead. */
+            control_conn_do_oom_close(conn);
+            return true;
         }
         conn->env_listener_registered = true;
     }
@@ -2238,7 +2256,8 @@ static bool process_catlog(control_conn_t *conn)
     size_t reply_size = 2 + sizeof(buflen) + buflen;
     _cleanup_free_ char *reply = (char *)malloc(reply_size);
     if (reply == nullptr) {
-        return false;
+        control_conn_do_oom_close(conn);
+        return true;
     }
     reply[0] = (char)CP_RPLY_SERVICE_LOG;
     reply[1] = 0; /* flags; reserved for future use */
@@ -2321,7 +2340,8 @@ static bool process_query_dsc_dir(control_conn_t *conn)
     size_t reply_size = 1 + sizeof(uint32_t) + sdir_len;
     _cleanup_free_ char *reply = (char *)malloc(reply_size);
     if (reply == nullptr) {
-        return false;
+        control_conn_do_oom_close(conn);
+        return true;
     }
     reply[0] = (char)CP_RPLY_SVCDSCDIR;
     memcpy(reply + 1, &sdir_len, sizeof(sdir_len));
@@ -2341,7 +2361,8 @@ static bool query_load_mech(control_conn_t *conn)
         size_t size = 2 + 2 * sizeof(uint32_t);
         char *pkt = (char *)malloc(size);
         if (pkt == nullptr) {
-            return false;
+            control_conn_do_oom_close(conn);
+            return true;
         }
         pkt[0] = (char)CP_RPLY_LOADER_MECH;
         pkt[1] = (char)SSET_TYPE_DIRLOAD;
@@ -2367,7 +2388,8 @@ static bool query_load_mech(control_conn_t *conn)
         if (npkt == nullptr) {
             free(cwd);
             free(pkt);
-            return false;
+            control_conn_do_oom_close(conn);
+            return true;
         }
         pkt = npkt;
         memcpy(pkt + size, &wd_len, sizeof(wd_len));
@@ -2389,7 +2411,8 @@ static bool query_load_mech(control_conn_t *conn)
             npkt = realloc(pkt, new_size);
             if (npkt == nullptr) {
                 free(pkt);
-                return false;
+                control_conn_do_oom_close(conn);
+                return true;
             }
             pkt = npkt;
             memcpy(pkt + size, &dlen, sizeof(dlen));

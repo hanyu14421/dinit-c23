@@ -31,7 +31,7 @@ const char *service_dir_opt_get_user_home(void);
 
 bool service_dir_opt_add_specified_service_dir(service_dir_opt_t *opt, const char *specified_dir);
 
-void service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init);
+bool service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init);
 
 static inline service_dir_pathlist_t *service_dir_opt_get_paths(service_dir_opt_t *opt)
 {

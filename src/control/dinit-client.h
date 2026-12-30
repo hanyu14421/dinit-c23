@@ -179,8 +179,13 @@ static inline int dinit_client_passed_cfd(void)
     const char *env = getenv("DINIT_CS_FD");
     if (env != nullptr) {
         char *endptr = nullptr;
+        errno = 0;
         long cfdnum = strtol(env, &endptr, 10);
-        if (endptr != env && cfdnum >= 0 && cfdnum <= INT_MAX) {
+        /* endptr != env only says "some digits were consumed": "7junk" was accepted and the
+         * trailing text silently ignored. Require the whole value to be the number, and treat
+         * ERANGE (a value that overflowed long) as invalid rather than as an fd number. */
+        if (errno == 0 && endptr != env && *endptr == '\0'
+                && cfdnum >= 0 && cfdnum <= INT_MAX) {
             int fd = (int)cfdnum;
             int flags = fcntl(fd, F_GETFL, 0);
             if (flags == -1) {

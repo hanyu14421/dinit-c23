@@ -420,7 +420,22 @@ static void exec_status_pipe_event(base_process_service_t *sr, int fd)
     sr->base.waiting_for_execstat = false;
 
     run_proc_err_t exec_status;
-    int r = (int)bp_read(fd, &exec_status, sizeof(exec_status));
+    memset(&exec_status, 0, sizeof exec_status);
+    /* This is a single fixed-size record, but one read() is not guaranteed to return all of
+     * it: a short read or -1/EINTR used to look like success (r == 0) or like a complete
+     * record with uninitialised bytes (0 < r < size). Read until full, retry on EINTR, and
+     * let EOF alone mean "no error report". */
+    int r = 0;
+    for (;;) {
+        int got = (int)bp_read(fd, (char *)&exec_status + r, sizeof(exec_status) - (size_t)r);
+        if (got > 0) {
+            r += got;
+            if ((size_t)r == sizeof(exec_status)) break;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        break;
+    }
     proc_fd_watch_deregister(&sr->child_status_listener);
     bp_close(fd);
 
@@ -454,7 +469,22 @@ static void stop_status_pipe_event(process_service_t *sr, int fd)
     sr->base.base.waiting_for_execstat = false;
 
     run_proc_err_t exec_status;
-    int r = (int)bp_read(fd, &exec_status, sizeof(exec_status));
+    memset(&exec_status, 0, sizeof exec_status);
+    /* This is a single fixed-size record, but one read() is not guaranteed to return all of
+     * it: a short read or -1/EINTR used to look like success (r == 0) or like a complete
+     * record with uninitialised bytes (0 < r < size). Read until full, retry on EINTR, and
+     * let EOF alone mean "no error report". */
+    int r = 0;
+    for (;;) {
+        int got = (int)bp_read(fd, (char *)&exec_status + r, sizeof(exec_status) - (size_t)r);
+        if (got > 0) {
+            r += got;
+            if ((size_t)r == sizeof(exec_status)) break;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        break;
+    }
     proc_fd_watch_deregister(&sr->stop_pipe_watcher);
     bp_close(fd);
 
@@ -798,7 +828,13 @@ bool base_process_service_init(base_process_service_t *bps, service_set_t *sset,
     bps->exec_err_info.st_errno = 0;
 
     if (command != nullptr) {
-        base_process_service_set_command(bps, command, separate_args(command, command_offsets));
+        /* setup_incomplete is what the loader turns into an out-of-memory load failure, so a
+         * missing argv is reported there instead of surfacing as a child that dies before
+         * exec'ing. */
+        if (!base_process_service_set_command(bps, command,
+                separate_args(command, command_offsets))) {
+            bps->setup_incomplete = true;
+        }
     }
 
     proc_timer_add(&bps->process_timer);
@@ -833,26 +869,41 @@ void base_process_service_destroy(base_process_service_t *bps)
     service_record_destroy(&bps->base);
 }
 
-void base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
+/* Transactional: on failure the record keeps the argument vector it already had. A null
+ * parts array means separate_args() could not allocate, not "no arguments", and storing it
+ * would destroy a vector that is still valid. */
+bool base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
         const char **command_parts)
 {
+    if (command_parts == nullptr) {
+        return false;
+    }
     ha_string_free(&bps->program_name);
     bps->program_name = *command;
     ha_string_init(command);
 
     free(bps->exec_arg_parts);
     bps->exec_arg_parts = command_parts;
+    return true;
 }
 
-void base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
+/* Transactional like set_command(): build the vector before giving up the old one, so an
+ * allocation failure leaves a still-valid stop command in place. */
+bool base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
         const setting_part_position_t *stop_command_offsets)
 {
+    const char **parts = separate_args(command, stop_command_offsets);
+    if (parts == nullptr) {
+        return false;
+    }
+
     ha_string_free(&bps->stop_command);
     bps->stop_command = *command;
     ha_string_init(command);
 
     free(bps->stop_arg_parts);
-    bps->stop_arg_parts = separate_args(&bps->stop_command, stop_command_offsets);
+    bps->stop_arg_parts = parts;
+    return true;
 }
 
 void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,
@@ -1571,10 +1622,12 @@ bool base_process_service_launch_process(base_process_service_t *bps)
     if (!dinit_timeval_is_zero(&bps->start_timeout)) {
         if (!proc_timer_arm_rel(&bps->process_timer, &bps->start_timeout)) {
             /* The child is running but its start timeout does not exist, so a service that
-             * never signals readiness would stay in STARTING forever. Report the launch as
-             * failed: the caller stops the process and records the failure. */
+             * never signals readiness would stay in STARTING forever. The caller only records
+             * the failure -- it does not stop the process -- so kill it here, or the service
+             * would be reported stopped while its process keeps running unmanaged. */
             log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": cannot arm the start timeout; out-of-memory", nullptr);
+            base_process_service_kill_pg(bps, SIGKILL);
             return false;
         }
         bps->waiting_stopstart_timer = true;

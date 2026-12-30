@@ -638,8 +638,13 @@ static int timer_queue_timeout_ms(const timer_queue_t *q, int cap_ms)
     const dinit_timeval_t *deadline = &q->entries[0].deadline;
     if (dinit_timeval_compare(deadline, &now) <= 0) return 0;
 
-    long long diff_ns = (long long)(deadline->sec - now.sec) * 1000000000LL
-            + (long long)(deadline->nsec - now.nsec);
+    /* Clamp in seconds first: a deadline far enough away overflows the nanoseconds
+     * multiplication, and the wrapped value can come out non-positive and spin. */
+    long long diff_sec = (long long)(deadline->sec - now.sec);
+    long long cap_sec = (long long)(cap_ms / 1000) + 2;
+    if (diff_sec > cap_sec) return cap_ms;
+
+    long long diff_ns = diff_sec * 1000000000LL + (long long)(deadline->nsec - now.nsec);
     if (diff_ns <= 0) return 0;
     /* Round up: returning 0 would spin, returning a truncated value would fire early. */
     long long ms = (diff_ns + 999999LL) / 1000000LL;
@@ -841,7 +846,10 @@ void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
     for (size_t i = 0; i < loop->fd_count; ++i) {
         struct fd_entry *e = &loop->fds[i];
         if (e->id != watcher) continue;
-        if (e->active && !e->emulated) {
+        /* Not gated on e->active: disabling parks the entry with EPOLL_CTL_MOD(events=0),
+         * which keeps it in the set. Skipping the DEL there left the registration behind,
+         * so a later add for the same descriptor failed with EEXIST. */
+        if (!e->emulated) {
             epoll_ctl(loop->epoll_fd, EPOLL_CTL_DEL, e->fd, nullptr);
         }
         /* The descriptor is left open: the watcher only borrows it, and callers that own

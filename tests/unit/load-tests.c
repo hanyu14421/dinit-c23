@@ -1633,8 +1633,27 @@ static void case_timespec_seconds_range(void)
 
     last_error_line = 0;
     last_error_msg[0] = '\0';
+    /* 9223372036854775800 is below LLONG_MAX, so the old prefix-only guard was rejecting a
+     * value the destination can represent. The boundary case now has to be one past it. */
     memset(&ts, 0, sizeof ts);
     parse_timespec(pos, "9223372036854775800", "svc", "stop-timeout", &ts);
+    if (sizeof(time_t) >= 8) {
+        CHECK(last_error_line == 0);
+        CHECK((long long)ts.tv_sec == 9223372036854775800LL);
+    }
+
+    /* The last digit is the one that decides: the prefix equals LLONG_MAX/10 here. */
+    memset(&ts, 0, sizeof ts);
+    parse_timespec(pos, "9223372036854775807", "svc", "stop-timeout", &ts);
+    if (sizeof(time_t) >= 8) {
+        CHECK(last_error_line == 0);
+        CHECK((long long)ts.tv_sec == 9223372036854775807LL);
+    }
+
+    last_error_line = 0;
+    last_error_msg[0] = '\0';
+    memset(&ts, 0, sizeof ts);
+    parse_timespec(pos, "9223372036854775808", "svc", "stop-timeout", &ts);
     CHECK(last_error_line == 1);
     CHECK(strstr(last_error_msg, "too-large value") != NULL);
 

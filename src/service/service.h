@@ -485,7 +485,7 @@ bool service_record_migrate_ordering_links(service_record_t *svc, service_record
 bool service_record_is_waiting_for_console(service_record_t *svc);
 bool service_record_has_console(service_record_t *svc);
 void service_record_get_dependencies(service_record_t *svc, service_dep_t ***out_deps, size_t *out_count);
-void service_record_get_dependents(service_record_t *svc, service_dep_t ***out_dependents, size_t *out_count);
+bool service_record_get_dependents(service_record_t *svc, service_dep_t ***out_dependents, size_t *out_count);
 
 /* Adopt the dependency links (and dependents) held by a placeholder record, so that
  * "before"/"after" ordering constraints of an unloaded service survive a reload.
@@ -619,7 +619,7 @@ service_record_t *service_set_reload_service(service_set_t *sset, service_record
 bool service_set_add_service(service_set_t *sset, service_record_t *svc);
 void service_set_remove_service(service_set_t *sset, service_record_t *svc);
 bool service_set_unload_service(service_set_t *sset, service_record_t *svc);
-void service_set_list_services(service_set_t *sset, service_record_t ***out_records, size_t *out_count);
+bool service_set_list_services(service_set_t *sset, service_record_t ***out_records, size_t *out_count);
 
 /* Walk every dependency link in the set and check that both directions agree. Returns the number
  * of violations (0 == consistent); *first_error, when not NULL, receives a static description of

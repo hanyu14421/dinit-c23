@@ -64,6 +64,23 @@ static dinit_client_result_t wait_for_reply(cpbuffer_t *rbuffer, int fd)
     return DINIT_CLIENT_OK;
 }
 
+/* Read and discard count bytes, then leave exactly the byte after them buffered, so the caller
+ * can peek at what comes next. Bounded by the buffer on purpose: an environment-event payload
+ * may be up to UINT16_MAX bytes and will not fit in the caller's receive buffer. */
+static dinit_client_result_t skip_bytes(cpbuffer_t *rbuffer, int fd, unsigned count)
+{
+    while (count > 0) {
+        unsigned chunk = (count < 256) ? count : 256;
+        if (dinit_client_read_to(rbuffer, fd, chunk) != DINIT_CLIENT_READ_OK) {
+            return DINIT_CLIENT_ERR_READ;
+        }
+        cpbuffer_consume(rbuffer, chunk);
+        count -= chunk;
+    }
+    return dinit_client_read_to(rbuffer, fd, 1) == DINIT_CLIENT_READ_OK
+            ? DINIT_CLIENT_OK : DINIT_CLIENT_ERR_READ;
+}
+
 dinit_client_reply_t dinit_client_wait_reply(int fd, cpbuffer_t *rbuffer)
 {
     if (dinit_client_read_to(rbuffer, fd, 1) != DINIT_CLIENT_READ_OK) {
@@ -100,7 +117,15 @@ dinit_client_reply_t dinit_client_wait_reply(int fd, cpbuffer_t *rbuffer)
             }
             dinit_envvar_len_t envlen = 0;
             cpbuffer_extract(rbuffer, &envlen, 2, sizeof envlen);
-            body += envlen;
+            /* The payload is sized by envlen and the server allows up to UINT16_MAX bytes,
+             * while clients typically use a 1024-byte buffer: requiring the whole event to be
+             * buffered fails with ENOBUFS on a perfectly valid packet. Drop the header and
+             * stream the payload past in chunks instead. */
+            cpbuffer_consume(rbuffer, pktlen - 1);
+            if (skip_bytes(rbuffer, fd, (unsigned)envlen) != DINIT_CLIENT_OK) {
+                return DINIT_CLIENT_REPLY_FAILED;
+            }
+            continue;
         }
 
         /* Read one byte past the packet: the loop condition peeks at it to tell whether another

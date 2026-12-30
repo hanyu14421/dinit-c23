@@ -568,10 +568,16 @@ int main(int argc, char **argv)
     environment_init(&main_env);
 
     if (offline_operation) {
-        service_dir_opt_build_paths(&service_dir_opts, !user_dinit);
+        if (!service_dir_opt_build_paths(&service_dir_opts, !user_dinit)) {
+            fprintf(stderr, CHECK_APPNAME ": out of memory\n");
+            return 1;
+        }
         service_dir_pathlist_t *paths = service_dir_opt_get_paths(&service_dir_opts);
         for (size_t i = 0; i < paths->count; i++) {
-            service_dir_pathlist_add(&service_dirs, paths->entries[i].dir, false);
+            if (!service_dir_pathlist_add(&service_dirs, paths->entries[i].dir, false)) {
+                fprintf(stderr, CHECK_APPNAME ": out of memory\n");
+                return 1;
+            }
         }
 
         if (env_file == nullptr && !user_dinit) {
@@ -636,8 +642,15 @@ int main(int argc, char **argv)
             return 1;
         }
         for (size_t i = 0; i < dir_count; i++) {
-            /* The list takes ownership of the string (dyn_allocd), so it is not freed here. */
-            service_dir_pathlist_add(&service_dirs, dirs[i], true);
+            /* The list takes ownership of the string only when the insertion succeeds. On
+             * failure the string, and every string not yet transferred, is still ours. */
+            if (!service_dir_pathlist_add(&service_dirs, dirs[i], true)) {
+                for (size_t j = i; j < dir_count; j++) {
+                    free(dirs[j]);
+                }
+                fprintf(stderr, CHECK_APPNAME ": out of memory\n");
+                return 1;
+            }
         }
         /* strings transferred to path list; cleanup frees the outer dirs array */
 

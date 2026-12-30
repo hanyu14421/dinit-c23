@@ -75,7 +75,7 @@ static dinit_rearm_t run_process_out_cb(int fd, [[maybe_unused]] unsigned revent
     if (st->in_overflow) {
         char buf[128];
         ssize_t r = read(fd, buf, sizeof(buf));
-        if (r == 0 || (r < 0 && errno != EAGAIN)) {
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
             return DINIT_REARM_NONE;
         }
         if (r < 0) return DINIT_REARM_REARM;
@@ -99,7 +99,9 @@ static dinit_rearm_t run_process_out_cb(int fd, [[maybe_unused]] unsigned revent
     ssize_t r = read(fd, ptr, (size_t)n);
     if (r == 0) return DINIT_REARM_NONE;
     if (r < 0) {
-        if (errno == EAGAIN) return DINIT_REARM_REARM;
+        /* EINTR means the read was interrupted, not that the stream ended: dropping the
+         * watcher there loses everything the child writes afterwards. */
+        if (errno == EAGAIN || errno == EINTR) return DINIT_REARM_REARM;
         return DINIT_REARM_NONE;
     }
     sub_buf->len += (int)r;
@@ -242,10 +244,15 @@ static dinit_proc_status_t run_process(const char *prog_args[], dinit_event_loop
             if (fl != -1 && fcntl(pipefds[1], F_SETFL, fl & ~O_NONBLOCK) != -1) {
                 blocking_writer = true;
             }
-            dup2(pipefds[1], STDOUT_FILENO);
-            dup2(pipefds[1], STDERR_FILENO);
-            close(pipefds[0]);
-            close(pipefds[1]);
+            if (dup2(pipefds[1], STDOUT_FILENO) == -1
+                    || dup2(pipefds[1], STDERR_FILENO) == -1) {
+                _exit(1);
+            }
+            /* pipe2() can return a standard number when the parent started with one closed
+             * (e.g. fd 2 closed => {2,3}); an unconditional close(pipefds[0]) would then shut
+             * the stderr that was just redirected to the pipe. Leave the low three alone. */
+            if (pipefds[0] > STDERR_FILENO) close(pipefds[0]);
+            if (pipefds[1] > STDERR_FILENO) close(pipefds[1]);
             if (!blocking_writer) {
                 /* Not fatal: the program still runs, it may just lose output that exceeds
                  * the pipe. Say so instead of leaving the operator to wonder. */
@@ -281,15 +288,33 @@ static dinit_proc_status_t run_process(const char *prog_args[], dinit_event_loop
              * shutdown would hang. Reap the child synchronously instead. */
             if (!wait_child_status_blocking(ch_pid, st.have_pipe ? st.pipe_read_fd : -1,
                     sub_buf, &st.status)) {
-                subproc_buffer_append(sub_buf, "Warning: could not wait for ");
-                subproc_buffer_append(sub_buf, prog_args[0]);
-                subproc_buffer_append(sub_buf, "\n");
+                /* waitid() failed for a reason other than EINTR, so nothing is known about
+                 * the child: it may still be running. It must not outlive shutdown -- kill it
+                 * and wait once more instead of reporting a termination that never happened. */
+                kill(ch_pid, SIGKILL);
+                if (!wait_child_status_blocking(ch_pid,
+                        st.have_pipe ? st.pipe_read_fd : -1, sub_buf, &st.status)) {
+                    subproc_buffer_append(sub_buf, "Warning: could not wait for ");
+                    subproc_buffer_append(sub_buf, prog_args[0]);
+                    subproc_buffer_append(sub_buf, "; it may still be running\n");
+                    st.status.did_fail = true;
+                }
             }
             st.terminated = true;
         }
 
         while (!st.terminated) {
-            dinit_event_loop_run(loop);
+            if (dinit_event_loop_run(loop) < 0) {
+                /* No callback will arrive any more (persistent epoll failure), so waiting is
+                 * pointless: reap the child synchronously instead of spinning. */
+                if (!wait_child_status_blocking(ch_pid, st.have_pipe ? st.pipe_read_fd : -1,
+                        sub_buf, &st.status)) {
+                    subproc_buffer_append(sub_buf, "Warning: could not wait for ");
+                    subproc_buffer_append(sub_buf, prog_args[0]);
+                    subproc_buffer_append(sub_buf, "\n");
+                }
+                st.terminated = true;
+            }
         }
     }
 
@@ -451,6 +476,21 @@ static void do_system_shutdown(shutdown_type_t shutdown_type)
     }
 
     dinit_event_loop_t *loop = dinit_event_loop_new();
+    if (loop == nullptr) {
+        /* Without a loop there are no timers, no child watchers and no output buffering.
+         * Shutdown still has to happen, so run the same sequence synchronously: ask, wait
+         * a fixed grace period, insist. */
+        static const char msg[] =
+                "Unable to create the event loop; shutting down without it.\n";
+        (void)!write(STDOUT_FILENO, msg, sizeof msg - 1);
+        kill(-1, SIGTERM);
+        struct timespec grace = { .tv_sec = 1, .tv_nsec = 0 };
+        nanosleep(&grace, nullptr);
+        kill(-1, SIGKILL);
+        sync();
+        reboot(reboot_type);   /* If this fails there is nothing left to try. */
+        for (;;) pause();
+    }
     subproc_buffer_t sub_buf;
     subproc_buffer_init(&sub_buf, loop, STDOUT_FILENO);
 
@@ -473,7 +513,10 @@ static void do_system_shutdown(shutdown_type_t shutdown_type)
     }
 
     while (!timeout_reached && timer != DINIT_WATCHER_INVALID) {
-        dinit_event_loop_run(loop);
+        if (dinit_event_loop_run(loop) < 0) {
+            /* The timeout can never fire now; proceeding to SIGKILL is the safe way out. */
+            break;
+        }
     }
     if (timer != DINIT_WATCHER_INVALID) {
         dinit_event_loop_remove_timer(loop, timer);
@@ -531,7 +574,10 @@ static void do_system_shutdown(shutdown_type_t shutdown_type)
             subproc_buffer_append(&sub_buf, "\n");
         }
         while (true) {
-            dinit_event_loop_run(loop);
+            if (dinit_event_loop_run(loop) < 0) {
+                /* Stay alive as PID 1 but stop hammering a dead epoll descriptor. */
+                sleep(1);
+            }
         }
     }
 
@@ -630,13 +676,15 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (sys_shutdown) {
-        do_system_shutdown(shutdown_type);
+    /* Checked before the --system branch: that path drives reboot(2) itself and would
+     * otherwise accept a type this build cannot perform. */
+    if (reboot_cmd_unsupported(shutdown_type)) {
+        fprintf(stderr, "Unsupported shutdown type\n");
         return 1;
     }
 
-    if (reboot_cmd_unsupported(shutdown_type)) {
-        fprintf(stderr, "Unsupported shutdown type\n");
+    if (sys_shutdown) {
+        do_system_shutdown(shutdown_type);
         return 1;
     }
 

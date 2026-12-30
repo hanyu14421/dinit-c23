@@ -588,25 +588,30 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
     return true;
 }
 
-void service_record_get_dependents(service_record_t *svc, service_dep_t ***out_dependents,
+/* Returns false when the snapshot could not be allocated. Callers must not treat that as
+ * "no dependents": a null array with a zero count is then indistinguishable from a service
+ * that genuinely has none, and every decision made on it (gentle stop, wake, depth
+ * recomputation) would be made on invented information. */
+bool service_record_get_dependents(service_record_t *svc, service_dep_t ***out_dependents,
         size_t *out_count)
 {
     *out_count = 0;
     *out_dependents = nullptr;
 
     if (svc->dependents_count == 0) {
-        return;
+        return true;
     }
 
     service_dep_t **copy = (service_dep_t **)malloc(
             svc->dependents_count * sizeof(service_dep_t *));
     if (copy == nullptr) {
-        return;
+        return false;
     }
 
     memcpy(copy, svc->dependents, svc->dependents_count * sizeof(service_dep_t *));
     *out_dependents = copy;
     *out_count = svc->dependents_count;
+    return true;
 }
 
 service_dep_t *service_record_add_dep(service_record_t *svc, service_record_t *to,
@@ -2195,25 +2200,28 @@ bool service_set_unload_service(service_set_t *sset, service_record_t *svc)
  * caller iterates and replies over the control connection, during which the
  * set may be modified.
  */
-void service_set_list_services(service_set_t *sset, service_record_t ***out_records,
+/* Returns false when the snapshot could not be allocated, so that a caller replying over the
+ * control protocol does not send "the set is empty" in place of an out-of-memory reply. */
+bool service_set_list_services(service_set_t *sset, service_record_t ***out_records,
         size_t *out_count)
 {
     *out_count = 0;
     *out_records = nullptr;
 
     if (sset->records_count == 0) {
-        return;
+        return true;
     }
 
     service_record_t **copy = (service_record_t **)malloc(
             sset->records_count * sizeof(service_record_t *));
     if (copy == nullptr) {
-        return;
+        return false;
     }
 
     memcpy(copy, sset->records, sset->records_count * sizeof(service_record_t *));
     *out_records = copy;
     *out_count = sset->records_count;
+    return true;
 }
 
 /* --------------------------------------------------------------------------
@@ -2639,11 +2647,10 @@ bool dep_depth_updater_process_updates(dep_depth_updater_t *updater)
 
             _cleanup_free_ service_dep_t **dependents = nullptr;
             size_t dependent_count = 0;
-            service_record_get_dependents(svc, &dependents, &dependent_count);
-            /* The snapshot allocates, and its failure looks like "no dependents". Carrying on
-             * would leave this record at its new depth and its dependents at their old ones:
-             * a partially applied update that commit() cannot tell from a complete one. */
-            if (dependents == nullptr && svc->dependents_count != 0) {
+            /* A failed snapshot means this record is already at its new depth while its
+             * dependents are still at the old one: a partially applied update that commit()
+             * cannot tell from a complete one. */
+            if (!service_record_get_dependents(svc, &dependents, &dependent_count)) {
                 return false;
             }
             for (size_t d = 0; d < dependent_count; d++) {

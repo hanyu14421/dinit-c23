@@ -851,7 +851,10 @@ void parse_timespec(file_pos_ref_t input_pos, const char *paramval, const char *
             report_parse_error(input_pos, servicename, "bad value for %s", paramname);
             return;
         }
-        if (isec >= max_secs) {
+        /* Reject only what actually would not fit: the previous digit count equal to
+         * LLONG_MAX/10 still admits a last digit up to LLONG_MAX % 10. Comparing the prefix
+         * alone rejected 9223372036854775800..9223372036854775807 as "too large". */
+        if (isec > max_secs || (isec == max_secs && (*p - '0') > (int)(LLONG_MAX % 10))) {
             report_parse_error(input_pos, servicename, "too-large value for %s", paramname);
             return;
         }
@@ -1059,6 +1062,12 @@ void parse_rlimit(const char *line, file_pos_ref_t input_pos, const char *servic
             return;
         }
         if (nindex == hard_start) {
+            report_parse_error(input_pos, service_name, "%s: bad value.", param_name);
+            return;
+        }
+        /* A numeric prefix is not a limit: "10:20junk" used to parse as soft 10, hard 20,
+         * silently discarding the suffix. Only the end of the string may follow the digits. */
+        if (*nindex != '\0') {
             report_parse_error(input_pos, service_name, "%s: bad value.", param_name);
             return;
         }
@@ -2933,8 +2942,13 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
      * update_command_and_dependencies()), so a freshly loaded service silently lost its
      * stop command and was stopped with the plain termination signal. */
     if (settings->stop_command.str_len > 0) {
-        base_process_service_set_stop_command(bps, &settings->stop_command,
-                settings->stop_command_offsets);
+        if (!base_process_service_set_stop_command(bps, &settings->stop_command,
+                settings->stop_command_offsets)) {
+            /* Keep the settings-owned string out of the record and let the loader reject it:
+             * starting a stop command whose argv does not exist only leads to a child that
+             * dies before exec, leaving the service stuck in STOPPING. */
+            bps->setup_incomplete = true;
+        }
         settings->stop_command_offsets = nullptr;
         ha_string_clear(&settings->stop_command);
     }
@@ -3563,13 +3577,17 @@ static void check_expand_dep_dir(const char *service_name, const char *service_f
     struct dirent *ent;
     /* Clear errno immediately before each readdir(): only that tells the end of the directory
      * apart from a read error, and the work in the loop body changes errno. */
+    bool oom = false;
     for (;;) {
         errno = 0;
         ent = readdir(dir);
         if (ent == nullptr) break;
         if (!dep_name_is_valid(ent->d_name)) continue;
         char *dep_name = strdup(ent->d_name);
-        if (dep_name == nullptr) continue;
+        if (dep_name == nullptr) {
+            oom = true;
+            break;
+        }
         prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(deplist);
         if (pd == nullptr) {
             free(dep_name);
@@ -3580,6 +3598,14 @@ static void check_expand_dep_dir(const char *service_name, const char *service_f
     }
     int read_errno = errno;
     closedir(dir);
+
+    if (oom) {
+        /* The same rule as the other two scanners: an entry that cannot be recorded must not
+         * make the checked dependency set look smaller than the one on disk. */
+        report_service_error(service_name, "out of memory reading dependencies from directory %s",
+                dirpath);
+        return;
+    }
 
     if (read_errno != 0) {
         /* Entries after the error were never seen, so the dependency list being checked is
@@ -3765,15 +3791,12 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
      * is fine: the additions are all in the new before list and must survive the cleanup. */
     service_dep_t **dependents = nullptr;
     size_t dependents_n = 0;
-    if (service->dependents_count > 0) {
-        service_record_get_dependents(service, &dependents, &dependents_n);
-        if (dependents == nullptr) {
-            load_log(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
-            free(old_deps);
-            free(after_list);
-            free(before_list);
-            return false;
-        }
+    if (!service_record_get_dependents(service, &dependents, &dependents_n)) {
+        load_log(DLOG_ERROR, "%s: out of memory updating dependencies", svc_name);
+        free(old_deps);
+        free(after_list);
+        free(before_list);
+        return false;
     }
 
     /* ---- Phase 2: add the new links; each addition is remembered so it can be undone ---- */
@@ -3994,13 +4017,11 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         bool ok = dep_depth_updater_add_potential_update(&updater, service);
         service_dep_t **dept = nullptr;
         size_t dept_n = 0;
-        service_record_get_dependents(service, &dept, &dept_n);
-        if (dept == nullptr && service->dependents_count != 0) {
-            /* The snapshot allocates. Committing the updates gathered without it would apply
-             * the new depth to this record and leave its dependents at the old one, which is a
-             * depth graph that never existed. Skip the whole update; the graph itself is
-             * already updated and depths are a hint. */
-            ok = false;
+        if (ok) {
+            /* Committing the updates gathered without a snapshot would apply the new depth to
+             * this record and leave its dependents at the old one, which is a depth graph that
+             * never existed. Skip the whole update; depths are only a hint. */
+            ok = service_record_get_dependents(service, &dept, &dept_n);
         }
         for (size_t i = 0; ok && i < dept_n; i++) {
             ok = dep_depth_updater_add_potential_update(&updater, dept[i]->from);
@@ -4046,14 +4067,19 @@ static bool update_command_and_dependencies(base_process_service_t *service,
     if (service != nullptr) {
         if (settings->command.str_len > 0) {
             /* set_command takes ownership of the parts array (it becomes bps->exec_arg_parts):
-             * freeing it here would leave the record with a dangling argv. */
+             * freeing it here would leave the record with a dangling argv. It refuses a null
+             * array, and refusing here keeps the live record's previous argv intact. */
             const char **cmd_parts = separate_args(&settings->command, settings->command_offsets);
-            base_process_service_set_command(service, &settings->command, cmd_parts);
+            if (!base_process_service_set_command(service, &settings->command, cmd_parts)) {
+                return false;
+            }
             settings->command_offsets = nullptr;
         }
         if (settings->stop_command.str_len > 0) {
-            base_process_service_set_stop_command(service, &settings->stop_command,
-                    settings->stop_command_offsets);
+            if (!base_process_service_set_stop_command(service, &settings->stop_command,
+                    settings->stop_command_offsets)) {
+                return false;
+            }
             settings->stop_command_offsets = nullptr;
             ha_string_clear(&settings->stop_command);
         }

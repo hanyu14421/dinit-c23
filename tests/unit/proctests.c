@@ -3758,11 +3758,17 @@ static void case_null_exec_args(void)
     process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command --an-option");
 
-    /* Simulate separate_args() having failed: same record, no argv. */
+    /* Simulate separate_args() having failed. The setter must refuse the null array and keep
+     * the argv the record already has: storing NULL there destroyed a live command. */
     ha_string_t cmd = make_command("test-command --an-option");
-    base_process_service_set_command(&p.base, &cmd, nullptr);
-    CHECK(base_process_service_get_exec_arg_parts(&p.base) == nullptr);
+    bool applied = base_process_service_set_command(&p.base, &cmd, nullptr);
+    CHECK(!applied);
+    CHECK(base_process_service_get_exec_arg_parts(&p.base) != nullptr);
+    ha_string_free(&cmd);
 
+    /* What the loader does with that failure: mark the record, and refuse the start before
+     * any fork rather than exec'ing an argument vector that does not exist. */
+    p.base.setup_incomplete = true;
     pid_t pre_start_pid = last_forked_pid;
     start(&sset, &p);
     CHECK(last_forked_pid == pre_start_pid);       /* refused before forking */
@@ -3872,13 +3878,23 @@ static int oom_argv_sequence(void)
     process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command --an-option --other");
 
-    pid_t pre_start_pid = last_forked_pid;
-
     if (oom_arm != NULL) oom_arm(oom_arm_at);
 
     const char **parts = separate_args(&command, offsets);
-    base_process_service_set_command(&p.base, &command, parts);
+    bool applied = base_process_service_set_command(&p.base, &command, parts);
     steps++;
+
+    if (parts == NULL) {
+        /* The array could not be allocated: the update is refused and the record must keep the
+         * argument vector it already had (make_process_service built one), so the service is
+         * still startable instead of being left with a null argv. */
+        CHECK(!applied);
+        CHECK(base_process_service_get_exec_arg_parts(&p.base) != NULL);
+        ha_string_free(&command);
+    }
+    else {
+        CHECK(applied);
+    }
 
     start(&sset, &p);
     steps++;
@@ -3887,24 +3903,16 @@ static int oom_argv_sequence(void)
             && p.base.base.service_state <= SS_STOPPING);
     CHECK(service_record_get_name(&p.base.base) != NULL);
 
-    if (parts == NULL) {
-        /* No argv: the start must have been refused outright, not run argless. */
-        CHECK(last_forked_pid == pre_start_pid);
-        CHECK(p.base.base.service_state == SS_STOPPED);
-        CHECK(p.base.base.stop_reason == SRD_FAILED);
+    if (p.base.base.service_state == SS_STARTING) {
+        exec_succeeded(&p);
+        steps++;
     }
-    else {
-        if (p.base.base.service_state == SS_STARTING) {
-            exec_succeeded(&p);
-            steps++;
-        }
-        if (p.base.base.service_state == SS_STARTED) {
-            stop(&sset, &p);
-            steps++;
-            handle_exit(&p, 0);
-            steps++;
-            STATE(&p.base.base, SS_STOPPED);
-        }
+    if (p.base.base.service_state == SS_STARTED) {
+        stop(&sset, &p);
+        steps++;
+        handle_exit(&p, 0);
+        steps++;
+        STATE(&p.base.base, SS_STOPPED);
     }
 
     if (oom_disarm != NULL) oom_disarm();

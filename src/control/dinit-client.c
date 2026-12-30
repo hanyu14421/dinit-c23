@@ -93,9 +93,26 @@ static int fill_to_retry(cpbuffer_t *buf, int fd, unsigned rlength)
 static dinit_client_result_t wait_for_reply(cpbuffer_t *rbuffer, int fd)
 {
     if (rbuffer->length == 0) {
-        if (fill_retry(rbuffer, fd) == -1) {
+        if (fill_retry(rbuffer, fd) < 1) {
             return DINIT_CLIENT_ERR_READ;
         }
+    }
+    return DINIT_CLIENT_OK;
+}
+
+/* Wait for a reply packet, discarding the information packets (types >= 100) that arrive first
+ * when the client is listening for service events. */
+static dinit_client_result_t wait_for_reply_skip_info(cpbuffer_t *rbuffer, int fd)
+{
+    dinit_client_result_t r = wait_for_reply(rbuffer, fd);
+    if (r != DINIT_CLIENT_OK) return r;
+
+    while ((unsigned char)cpbuffer_char_at(rbuffer, 0) >= 100) {
+        if (fill_to_retry(rbuffer, fd, 2) < 1) return DINIT_CLIENT_ERR_READ;
+        unsigned pktlen = (unsigned char)cpbuffer_char_at(rbuffer, 1);
+        cpbuffer_consume(rbuffer, 1);
+        if (fill_to_retry(rbuffer, fd, pktlen) < 1) return DINIT_CLIENT_ERR_READ;
+        cpbuffer_consume(rbuffer, pktlen - 1);
     }
     return DINIT_CLIENT_OK;
 }
@@ -121,7 +138,7 @@ dinit_client_result_t dinit_client_check_protocol_version(int minversion, int ma
     }
 
     const unsigned rbufsize = 1 + 2 * sizeof(uint16_t);
-    if (fill_to_retry(rbuffer, fd, rbufsize) == -1) {
+    if (fill_to_retry(rbuffer, fd, rbufsize) < 1) {
         return DINIT_CLIENT_ERR_READ;
     }
 
@@ -162,7 +179,7 @@ dinit_client_result_t dinit_client_get_remote_env(int csfd, cpbuffer_t *rbuffer,
     }
 
     const unsigned allenv_hdr_size = 1 + sizeof(size_t);
-    if (fill_to_retry(rbuffer, csfd, allenv_hdr_size) == -1) {
+    if (fill_to_retry(rbuffer, csfd, allenv_hdr_size) < 1) {
         return DINIT_CLIENT_ERR_READ;
     }
 
@@ -173,7 +190,7 @@ dinit_client_result_t dinit_client_get_remote_env(int csfd, cpbuffer_t *rbuffer,
     if (data_size == 0) return DINIT_CLIENT_OK;
 
     if (rbuffer->length == 0) {
-        if (fill_retry(rbuffer, csfd) == -1) return DINIT_CLIENT_ERR_READ;
+        if (fill_retry(rbuffer, csfd) < 1) return DINIT_CLIENT_ERR_READ;
     }
 
     _cleanup_ha_string_ ha_string_t env_var;
@@ -219,7 +236,7 @@ dinit_client_result_t dinit_client_get_remote_env(int csfd, cpbuffer_t *rbuffer,
         }
 
         if (rbuffer->length == 0) {
-            if (fill_retry(rbuffer, csfd) == -1) {
+            if (fill_retry(rbuffer, csfd) < 1) {
                 return DINIT_CLIENT_ERR_READ;
             }
         }
@@ -245,7 +262,7 @@ static char *read_exact_string(int fd, cpbuffer_t *rbuffer, uint32_t n)
     while (got < n) {
         unsigned avail = rbuffer->length;
         if (avail == 0) {
-            if (fill_retry(rbuffer, fd) == -1) {
+            if (fill_retry(rbuffer, fd) < 1) {
                 return nullptr;
             }
             avail = rbuffer->length;
@@ -278,7 +295,7 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
         return DINIT_CLIENT_ERR_PROTOCOL;
     }
 
-    if (fill_to_retry(rbuffer, socknum, 2 + sizeof(uint32_t)) == -1) {
+    if (fill_to_retry(rbuffer, socknum, 2 + sizeof(uint32_t)) < 1) {
         return DINIT_CLIENT_ERR_READ;
     }
 
@@ -289,7 +306,7 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
     uint32_t pktsize;
     cpbuffer_extract(rbuffer, &pktsize, 2, sizeof(uint32_t));
 
-    if (fill_to_retry(rbuffer, socknum, 2 + sizeof(uint32_t) * 3) == -1) {
+    if (fill_to_retry(rbuffer, socknum, 2 + sizeof(uint32_t) * 3) < 1) {
         return DINIT_CLIENT_ERR_READ;
     }
 
@@ -313,7 +330,7 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
     }
 
     for (uint32_t i = 0; i < path_entries; i++) {
-        if (fill_to_retry(rbuffer, socknum, sizeof(uint32_t)) == -1) {
+        if (fill_to_retry(rbuffer, socknum, sizeof(uint32_t)) < 1) {
             return DINIT_CLIENT_ERR_READ;
         }
         uint32_t plen;
@@ -335,4 +352,64 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
     owned.items = nullptr;   /* ownership transferred */
     owned.count = 0;
     return DINIT_CLIENT_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * Load / find service
+ * -------------------------------------------------------------------------- */
+
+/* One LOADSERVICE (or FINDSERVICE) exchange. The reply that carries a record is
+ * type(1) + state(1) + handle + target-state(1); the failure replies are a single byte.
+ * All of them are consumed here: the caller reuses the buffer for its next request, and a
+ * leftover byte would be read back as that request's reply. */
+dinit_client_result_t dinit_client_load_service(int socknum, cpbuffer_t *rbuffer, const char *name,
+        bool find_only, dinit_handle_t *out_handle, service_state_t *out_state)
+{
+    size_t namelen = strlen(name);
+    if (namelen > UINT16_MAX) {
+        return DINIT_CLIENT_ERR_NAME_TOO_LONG;
+    }
+    dinit_srvname_len_t wire_len = (dinit_srvname_len_t)namelen;
+
+    char hdr[1 + sizeof wire_len];
+    hdr[0] = (char)(find_only ? CP_CMD_FINDSERVICE : CP_CMD_LOADSERVICE);
+    memcpy(hdr + 1, &wire_len, sizeof wire_len);
+    if (!write_all_raw(socknum, hdr, sizeof hdr) || !write_all_raw(socknum, name, namelen)) {
+        return DINIT_CLIENT_ERR_WRITE;
+    }
+
+    dinit_client_result_t r = wait_for_reply_skip_info(rbuffer, socknum);
+    if (r != DINIT_CLIENT_OK) return r;
+
+    unsigned char reply = (unsigned char)cpbuffer_char_at(rbuffer, 0);
+    switch (reply) {
+    case CP_RPLY_SERVICERECORD: {
+        const unsigned pktlen = 2 + (unsigned)sizeof(dinit_handle_t) + 1;
+        if (fill_to_retry(rbuffer, socknum, pktlen) < 1) {
+            return DINIT_CLIENT_ERR_READ;
+        }
+        /* The state is one wire byte but service_state_t is an enum: extracting straight into
+         * it would set only the low byte and leave the rest indeterminate. */
+        unsigned char state_byte = 0;
+        cpbuffer_extract(rbuffer, &state_byte, 1, 1);
+        cpbuffer_extract(rbuffer, out_handle, 2, sizeof(dinit_handle_t));
+        cpbuffer_consume(rbuffer, pktlen);
+        if (out_state != nullptr) *out_state = (service_state_t)state_byte;
+        return DINIT_CLIENT_OK;
+    }
+    case CP_RPLY_NOSERVICE:
+        cpbuffer_consume(rbuffer, 1);
+        return DINIT_CLIENT_ERR_NOSERVICE;
+    case CP_RPLY_SERVICE_DESC_ERR:
+        cpbuffer_consume(rbuffer, 1);
+        return DINIT_CLIENT_ERR_SERVICE_DESC;
+    case CP_RPLY_SERVICE_LOAD_ERR:
+        cpbuffer_consume(rbuffer, 1);
+        return DINIT_CLIENT_ERR_SERVICE_LOAD;
+    case CP_RPLY_BADREQ:
+        cpbuffer_consume(rbuffer, 1);
+        return DINIT_CLIENT_ERR_BADREQ;
+    default:
+        return DINIT_CLIENT_ERR_PROTOCOL;
+    }
 }

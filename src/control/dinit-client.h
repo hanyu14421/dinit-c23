@@ -35,6 +35,7 @@
 #include <control/control-cmds.h>
 #include <core/c23_ext.h>
 #include <core/cpbuffer.h>
+#include <service/service-constants.h>
 
 /* The environment a daemon reply is merged into. Repeated here (C11 allows a typedef to be
  * repeated) so that including this header does not pull in the whole environment layer. */
@@ -50,7 +51,12 @@ typedef struct environment environment_t;
  *   READ / WRITE    the socket failed mid-conversation
  *   TOO_OLD_CLIENT  the daemon speaks a newer protocol than this tool
  *   TOO_OLD_SERVER  the daemon speaks an older protocol than this tool supports
- *   NOMEM           allocation failed while reading the reply */
+ *   NOMEM           allocation failed while reading the reply
+ *   NAME_TOO_LONG   the service name does not fit the protocol's 16-bit length field
+ *   NOSERVICE       the daemon has no record or description for that name
+ *   SERVICE_DESC    the description exists but is invalid
+ *   SERVICE_LOAD    the description, or a dependency, failed to load
+ *   BADREQ          the daemon rejected the request as malformed */
 typedef enum dinit_client_result {
     DINIT_CLIENT_OK = 0,
     DINIT_CLIENT_ERR_PROTOCOL,
@@ -59,7 +65,12 @@ typedef enum dinit_client_result {
     DINIT_CLIENT_ERR_WRITE,
     DINIT_CLIENT_ERR_TOO_OLD_CLIENT,
     DINIT_CLIENT_ERR_TOO_OLD_SERVER,
-    DINIT_CLIENT_ERR_NOMEM
+    DINIT_CLIENT_ERR_NOMEM,
+    DINIT_CLIENT_ERR_NAME_TOO_LONG,
+    DINIT_CLIENT_ERR_NOSERVICE,
+    DINIT_CLIENT_ERR_SERVICE_DESC,
+    DINIT_CLIENT_ERR_SERVICE_LOAD,
+    DINIT_CLIENT_ERR_BADREQ
 } dinit_client_result_t;
 
 dinit_client_result_t dinit_client_check_protocol_version(int minversion, int maxversion,
@@ -67,6 +78,13 @@ dinit_client_result_t dinit_client_check_protocol_version(int minversion, int ma
 dinit_client_result_t dinit_client_get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
 dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpbuffer_t *rbuffer,
         char ***out_paths, size_t *out_count);
+
+/* Ask the daemon for a service's handle (LOADSERVICE, or FINDSERVICE when `find_only` is set,
+ * which finds an already-loaded record without loading a description). On success stores the
+ * handle, and the service state when `out_state` is non-null. Every reply packet is consumed,
+ * so the caller's buffer is left at a packet boundary whatever the outcome. */
+dinit_client_result_t dinit_client_load_service(int socknum, cpbuffer_t *rbuffer, const char *name,
+        bool find_only, dinit_handle_t *out_handle, service_state_t *out_state);
 
 /* ---- Socket path ------------------------------------------------------- */
 

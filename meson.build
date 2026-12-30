@@ -348,7 +348,7 @@ check_src = files(
 
 monitor_src = files(
   src / 'tools' / 'dinit-monitor.c',
-) + core_src + env_src + files(
+) + client_src + core_src + env_src + files(
   src / 'service' / 'baseproc-sys.c',
 )
 

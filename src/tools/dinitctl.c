@@ -51,7 +51,6 @@ int dinitctl_main(int argc, char **argv);
 #define DINITCTL_APPNAME "dinitctl"
 
 typedef dinit_handle_t handle_t;
-typedef dinit_srvname_len_t srvname_len_t;
 typedef dinit_envvar_len_t envvar_len_t;
 typedef dinit_sig_num_t sig_num_t;
 
@@ -232,9 +231,6 @@ static int signal_send(dinit_conn_t *, const char *service_name, sig_num_t sig_n
 static int signal_list(void);
 
 /* helpers: */
-static int issue_load_service(int socknum, const char *service_name, bool find_only);
-static int check_load_reply(dinit_conn_t *, handle_t *handle_p, service_state_t *state_p,
-        bool write_error);
 static const char *strip_service_arg(const char *service_name);
 
 
@@ -873,21 +869,65 @@ static const char *get_exec_stage_descr(unsigned launch_stage)
 
 }
 
+/* Report why a FIND/LOAD exchange failed, except for "no such service": that one is worded by
+ * the caller, because a missing description and an unloaded service are different complaints.
+ * Returns 1 so callers can `return report_load_error(...)`. `write_error` stays quiet for the
+ * errors that a probing caller expects to see. */
+static int report_load_error(dinit_client_result_t r, bool write_error)
+{
+    switch (r) {
+    case DINIT_CLIENT_OK:
+    case DINIT_CLIENT_ERR_NOSERVICE:
+        return 0;
+    case DINIT_CLIENT_ERR_NAME_TOO_LONG:
+        CERR_CSTR(DINITCTL_APPNAME ": service name too long.\n");
+        return 1;
+    case DINIT_CLIENT_ERR_SERVICE_DESC:
+        if (write_error) {
+            CERR_CSTR(DINITCTL_APPNAME ": error in service description.\n");
+            CERR_CSTR(DINITCTL_APPNAME ": try '" DINIT_CHECK_APPNAME " <service-name>' or check log"
+                    " for more information.\n");
+        }
+        return 1;
+    case DINIT_CLIENT_ERR_SERVICE_LOAD:
+        if (write_error) {
+            CERR_CSTR(DINITCTL_APPNAME ": error loading service (or dependency of service).\n");
+            CERR_CSTR(DINITCTL_APPNAME ": try '" DINIT_CHECK_APPNAME " <service-name>' or check log"
+                    " for more information.\n");
+        }
+        return 1;
+    case DINIT_CLIENT_ERR_BADREQ:
+        /* Silence here is what once hid the missing '@' support in the daemon's name check. */
+        CERR_CSTR(DINITCTL_APPNAME ": daemon rejected the request (bad request)\n");
+        return 1;
+    case DINIT_CLIENT_ERR_READ:
+        CERR_CSTR(DINITCTL_APPNAME ": control socket read failure or protocol error\n");
+        return 1;
+    case DINIT_CLIENT_ERR_WRITE:
+        CERR_CSTR(DINITCTL_APPNAME ": control socket write failure\n");
+        return 1;
+    default:
+        CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
+        return 1;
+    }
+}
+
 static bool load_service(dinit_conn_t *dinit_conn, const char *name, handle_t *handle,
         service_state_t *state, bool write_error)
 {
     /* Load 'to' service: */
-    if (issue_load_service(dinit_conn->fd, name, false)) {
+    dinit_client_result_t r = dinit_client_load_service(dinit_conn->fd, &dinit_conn->buffer,
+            name, false, handle, state);
+    if (r == DINIT_CLIENT_ERR_NOSERVICE) {
+        if (write_error) {
+            CERR_CSTR(DINITCTL_APPNAME ": failed to find service description.\n");
+            CERR_CSTR(DINITCTL_APPNAME ": check service description file exists / service name"
+                    " spelling.\n");
+        }
         return false;
     }
 
-    wait_for_reply(&dinit_conn->buffer, dinit_conn->fd);
-
-    if (check_load_reply(dinit_conn, handle, state, write_error) != 0) {
-        return false;
-    }
-
-    return true;
+    return report_load_error(r, write_error) == 0;
 }
 
 static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
@@ -1446,95 +1486,6 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
     return wait_service_state(dinit_conn, handle, service_name, do_stop, verbose);
 }
 
-static int issue_load_service(int socknum, const char *service_name, bool find_only)
-{
-    /* Build request buffer: */
-    size_t srvname_len_st = strlen(service_name);
-    if (srvname_len_st > UINT16_MAX) {
-        CERR_CSTR(DINITCTL_APPNAME ": service name too long.\n");
-
-        return 1;
-    }
-    srvname_len_t srvname_len = (srvname_len_t)srvname_len_st;
-
-    size_t bufsize = 3 + (size_t)srvname_len;
-    _cleanup_free_ char *buf = (char *)malloc(bufsize);
-    if (!buf) {
-        CERR_CSTR(DINITCTL_APPNAME ": out of memory.\n");
-        return 1;
-    }
-
-    buf[0] = (char)(find_only ? CP_CMD_FINDSERVICE : CP_CMD_LOADSERVICE);
-    memcpy(buf + 1, &srvname_len, sizeof(srvname_len));
-    memcpy(buf + 3, service_name, srvname_len);
-
-    /* Issue request: */
-    write_all_x(socknum, buf, bufsize);
-    return 0;
-}
-
-/* state_p may be null. */
-static int check_load_reply(dinit_conn_t *dinit_conn, handle_t *handle_p,
-        service_state_t *state_p, bool write_error)
-{
-            
-    int socknum = dinit_conn->fd;
-    cpbuffer_t *rbuffer = &dinit_conn->buffer;
-
-    cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
-    if (reply_pkt_h == CP_RPLY_SERVICERECORD) {
-        fill_buffer_to(rbuffer, socknum, 2 + sizeof(*handle_p));
-        cpbuffer_extract(rbuffer, (char *) handle_p, 2, sizeof(*handle_p));
-        if (state_p) *state_p = (service_state_t)(rbuf_char(rbuffer, 1));
-        /* target_state = (service_state_t)(rbuf_char(rbuffer, 2 + sizeof(handle))); */
-        rbuf_consume(rbuffer, 3 + sizeof(*handle_p));
-        return 0;
-    }
-    else if (reply_pkt_h == CP_RPLY_NOSERVICE) {
-        if (write_error) {
-            CERR_CSTR(DINITCTL_APPNAME ": failed to find service description.\n");
-
-            CERR_CSTR(DINITCTL_APPNAME ": check service description file exists / service name spelling.\n");
-
-        }
-        return 1;
-    }
-    else if (reply_pkt_h == CP_RPLY_SERVICE_DESC_ERR) {
-        if (write_error) {
-            CERR_CSTR(DINITCTL_APPNAME ": error in service description.\n");
-
-            CERR_CSTR(DINITCTL_APPNAME ": try '" DINIT_CHECK_APPNAME " <service-name>' or check log"
-                    " for more information.\n");
-
-        }
-        return 1;
-    }
-    else if (reply_pkt_h == CP_RPLY_SERVICE_LOAD_ERR) {
-        if (write_error) {
-            CERR_CSTR(DINITCTL_APPNAME ": error loading service (or dependency of service).\n");
-
-            CERR_CSTR(DINITCTL_APPNAME ": try '" DINIT_CHECK_APPNAME " <service-name>' or check log"
-                    " for more information.\n");
-
-        }
-        return 1;
-    }
-    else if (reply_pkt_h == CP_RPLY_BADREQ) {
-        /* The daemon rejected the request outright (it thinks the name is malformed). Never stay
-         * silent about this: upstream throws dinit_protocol_error here, which its main() prints as
-         * "protocol error". A BADREQ used to produce rc=1 with no output at all, which is how the
-         * missing '@' support in control_validate_service_name hid for so long. */
-        CERR_CSTR(DINITCTL_APPNAME ": daemon rejected the request (bad request)\n");
-
-        return 1;
-    }
-    else {
-        CERR_CSTR(DINITCTL_APPNAME ": protocol error.\n");
-
-        return 1;
-    }
-}
-
 static int unpin_service(dinit_conn_t *dinit_conn, const char *service_name, bool verbose)
 {
         
@@ -1580,21 +1531,17 @@ static int unload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
     int socknum = dinit_conn->fd;
     cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    if (issue_load_service(socknum, service_name, true) == 1) {
-        return 1;
-    }
-
-    wait_for_reply(rbuffer, socknum);
-
     handle_t handle;
 
-    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
+    dinit_client_result_t r = dinit_client_load_service(socknum, rbuffer, service_name, true,
+            &handle, nullptr);
+    if (r == DINIT_CLIENT_ERR_NOSERVICE) {
         CERR_CSTR(DINITCTL_APPNAME ": service not loaded.\n");
 
         return 1;
     }
 
-    if (check_load_reply(dinit_conn, &handle, nullptr, true) != 0) {
+    if (report_load_error(r, true) != 0) {
         return 1;
     }
 
@@ -1637,23 +1584,13 @@ static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
     int socknum = dinit_conn->fd;
     cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    if (issue_load_service(socknum, service_name, true) == 1) {
-        return 1;
-    }
-
-    wait_for_reply(rbuffer, socknum);
-
     handle_t handle;
 
-    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
-        rbuf_consume(rbuffer, 1);
-        if (issue_load_service(socknum, service_name, false) == 1) {
-            return 1;
-        }
-
-        wait_for_reply(rbuffer, socknum);
-
-        if (check_load_reply(dinit_conn, &handle, nullptr, true) != 0) {
+    dinit_client_result_t r = dinit_client_load_service(socknum, rbuffer, service_name, true,
+            &handle, nullptr);
+    if (r == DINIT_CLIENT_ERR_NOSERVICE) {
+        /* Not loaded: load the description instead of reloading a record. */
+        if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
             return 1;
         }
 
@@ -1666,7 +1603,7 @@ static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
         return 0;
     }
 
-    if (check_load_reply(dinit_conn, &handle, nullptr, true) != 0) {
+    if (report_load_error(r, true) != 0) {
         return 1;
     }
 
@@ -1909,15 +1846,11 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
 
     bool is_status = command == CTL_CMD_SERVICE_STATUS;
 
-    if (issue_load_service(socknum, service_name, true) == 1) {
-        return 1;
-    }
-
-    wait_for_reply(rbuffer, socknum);
-
     handle_t handle;
 
-    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NOSERVICE) {
+    dinit_client_result_t r = dinit_client_load_service(socknum, rbuffer, service_name, true,
+            &handle, nullptr);
+    if (r == DINIT_CLIENT_ERR_NOSERVICE) {
         if (is_status) {
             CERR_CSTR(DINITCTL_APPNAME ": service not loaded.\n");
 
@@ -1925,7 +1858,7 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         return 1;
     }
 
-    if (check_load_reply(dinit_conn, &handle, nullptr, is_status) != 0) {
+    if (report_load_error(r, is_status) != 0) {
         return 1;
     }
 

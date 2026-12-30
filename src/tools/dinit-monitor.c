@@ -371,63 +371,33 @@ static void issue_command(const char *name, const char *value, const char *event
     }
 }
 
-static int issue_load_service(int socknum, const char *name)
-{
-    size_t namelen = strlen(name);
-    if (namelen > UINT16_MAX) {
-        fprintf(stderr, "dinit-monitor: service name too long\n");
-        return 1;
-    }
-
-    dinit_srvname_len_t len = (dinit_srvname_len_t)namelen;
-    char buf[1 + sizeof(len)];
-    buf[0] = (char)CP_CMD_LOADSERVICE;
-    memcpy(buf + 1, &len, sizeof(len));
-    dinit_client_write_all_x(MONITOR_APPNAME, socknum, buf, sizeof(buf));
-    dinit_client_write_all_x(MONITOR_APPNAME, socknum, name, (int)namelen);
-    return 0;
-}
-
-static int check_load_reply(int socknum, cpbuffer_t *rbuffer, dinit_handle_t *handle_p,
-        service_state_t *state_p)
-{
-    unsigned char reply_pkt_h = (unsigned char)cpbuffer_get_char(rbuffer, 0);
-    if (reply_pkt_h == CP_RPLY_SERVICERECORD) {
-        /* type(1) + state(1) + handle + target_state(1) */
-        const unsigned pktlen = 2 + (unsigned)sizeof(*handle_p) + 1;
-        dinit_client_fill_to(MONITOR_APPNAME, rbuffer, socknum, pktlen);
-        if (state_p != nullptr) {
-            /* The wire carries the state in a single byte, but service_state_t is an enum
-             * (4 bytes here). Extracting straight into *state_p sets only the low byte and
-             * leaves the remaining bytes holding whatever was on the stack, so the result is
-             * neither SS_STARTED nor SS_STOPPED and -i silently drops the service. Go through
-             * a byte, as upstream does (it casts a char rvalue). */
-            unsigned char state_byte = 0;
-            cpbuffer_extract(rbuffer, &state_byte, 1, 1);
-            *state_p = (service_state_t)state_byte;
-        }
-        cpbuffer_extract(rbuffer, handle_p, 2, sizeof(*handle_p));
-        cpbuffer_consume(rbuffer, pktlen);
-        return 0;
-    }
-    if (reply_pkt_h == CP_RPLY_NOSERVICE) {
-        return 1;
-    }
-    fprintf(stderr, "dinit-monitor: control socket protocol error\n");
-    exit(1);
-}
-
 static bool load_service(int socknum, cpbuffer_t *rbuffer, const char *name,
         dinit_handle_t *handle, service_state_t *state)
 {
-    if (issue_load_service(socknum, name) != 0) {
+    dinit_client_result_t r = dinit_client_load_service(socknum, rbuffer, name, false, handle,
+            state);
+    switch (r) {
+    case DINIT_CLIENT_OK:
+        return true;
+    case DINIT_CLIENT_ERR_NOSERVICE:
         return false;
+    case DINIT_CLIENT_ERR_NAME_TOO_LONG:
+        fprintf(stderr, "dinit-monitor: service name too long: %s\n", name);
+        break;
+    case DINIT_CLIENT_ERR_SERVICE_DESC:
+        fprintf(stderr, "dinit-monitor: error in service description: %s\n", name);
+        break;
+    case DINIT_CLIENT_ERR_SERVICE_LOAD:
+        fprintf(stderr, "dinit-monitor: error loading service (or dependency): %s\n", name);
+        break;
+    case DINIT_CLIENT_ERR_BADREQ:
+        fprintf(stderr, "dinit-monitor: daemon rejected the request (bad request): %s\n", name);
+        break;
+    default:
+        fprintf(stderr, "dinit-monitor: control socket read failure or protocol error\n");
+        break;
     }
-    dinit_client_wait_for_reply(MONITOR_APPNAME, rbuffer, socknum);
-    if (check_load_reply(socknum, rbuffer, handle, state) != 0) {
-        return false;
-    }
-    return true;
+    exit(1);
 }
 
 static void request_environ(int socknum, cpbuffer_t *rbuffer, uint16_t proto_version)

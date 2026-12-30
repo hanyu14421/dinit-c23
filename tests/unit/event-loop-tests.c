@@ -838,7 +838,7 @@ static dinit_event_loop_t *emu_loop = nullptr;
 static bool epoll_polls_regular_files(void)
 {
     const char *path = "/tmp/dinit-epoll-probe.log";
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
     if (fd < 0) return false;
     unlink(path);
 
@@ -874,7 +874,7 @@ static dinit_rearm_t emu_cb(int fd, unsigned revents, void *user)
 static void case_regular_file_emulated(void)
 {
     const char *path = "/tmp/dinit-emu-test.log";
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
     CHECK(fd >= 0, "could not create %s: %s", path, strerror(errno));
     if (fd < 0) return;
     unlink(path);
@@ -940,7 +940,7 @@ static void emu_toggle_timer_cb(void *user)
 static void case_emulated_disable_enable(void)
 {
     const char *path = "/tmp/dinit-emu-toggle.log";
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
     CHECK(fd >= 0, "could not create %s: %s", path, strerror(errno));
     if (fd < 0) return;
     unlink(path);
@@ -1109,7 +1109,7 @@ static void st_timer_cb(void *user)
 static void case_emulated_does_not_starve(void)
 {
     const char *path = "/tmp/dinit-emu-starve.log";
-    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
     CHECK(file >= 0, "open %s: %s", path, strerror(errno));
     if (file < 0) return;
     unlink(path);
@@ -1195,7 +1195,7 @@ static dinit_rearm_t fr_cb(int fd, unsigned revents, void *user)
 static void case_emulated_fair_and_bounded(void)
 {
     const char *path = "/tmp/dinit-emu-fair.log";
-    fr_file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    fr_file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
     CHECK(fr_file >= 0, "open %s: %s", path, strerror(errno));
     if (fr_file < 0) return;
     unlink(path);
@@ -1252,7 +1252,7 @@ static void case_emulated_fair_and_bounded(void)
 static void case_log_file_deferred(void)
 {
     const char *path = "/tmp/dinit-log-deferred.log";
-    lg_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0600);
+    lg_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0o600);
     CHECK(lg_fd >= 0, "open %s: %s", path, strerror(errno));
     if (lg_fd < 0) return;
 

@@ -3021,6 +3021,21 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
     bps->base.term_signal = settings->term_signal;
 }
 
+/* Allocate a service record. A failure here is a load error, not "no such service": callers
+ * distinguish a missing service from a failed one by load_description_errors, and an entry in a
+ * dependency directory that could not be created used to be dropped as if it did not exist. */
+static void *alloc_service_record(size_t size)
+{
+    void *p = malloc(size);
+    if (p == nullptr) {
+        load_description_errors++;
+        if (load_first_error == nullptr) {
+            load_first_error = strdup("out of memory creating service record");
+        }
+    }
+    return p;
+}
+
 static service_record_t *create_service_from_settings(dirload_service_set_t *sset,
         daemon_settings_t *settings, [[maybe_unused]] const char *service_arg)
 {
@@ -3070,7 +3085,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             }
         }
         if (settings->service_type == ST_BGPROCESS) {
-            bgproc_service_t *bs = (bgproc_service_t *)malloc(sizeof(bgproc_service_t));
+            bgproc_service_t *bs = (bgproc_service_t *)alloc_service_record(sizeof(bgproc_service_t));
             if (bs == nullptr) return nullptr;
             if (!bgproc_service_init(bs, &sset->base, settings->name, &settings->command,
                     settings->command_offsets,
@@ -3090,7 +3105,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             rval = &bs->base.base.base;
         }
         else if (settings->service_type == ST_SCRIPTED) {
-            scripted_service_t *ss = (scripted_service_t *)malloc(sizeof(scripted_service_t));
+            scripted_service_t *ss = (scripted_service_t *)alloc_service_record(sizeof(scripted_service_t));
             if (ss == nullptr) return nullptr;
             if (!scripted_service_init(ss, &sset->base, settings->name, &settings->command,
                     settings->command_offsets,
@@ -3106,7 +3121,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             rval = &ss->base.base;
         }
         else {
-            process_service_t *ps = (process_service_t *)malloc(sizeof(process_service_t));
+            process_service_t *ps = (process_service_t *)alloc_service_record(sizeof(process_service_t));
             if (ps == nullptr) return nullptr;
             if (!process_service_init_default(ps, &sset->base, settings->name, &settings->command,
                     settings->command_offsets,
@@ -3136,7 +3151,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         part_positions_clear(&settings->command_offsets);
     }
     else if (settings->service_type == ST_TRIGGERED) {
-        triggered_service_t *ts = (triggered_service_t *)malloc(sizeof(triggered_service_t));
+        triggered_service_t *ts = (triggered_service_t *)alloc_service_record(sizeof(triggered_service_t));
         if (ts == nullptr) return nullptr;
         /* Dependencies are added by update_depenencies() once the names in
          * settings->depends have been resolved to service records; at this point
@@ -3153,7 +3168,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         rval = &ts->base;
     }
     else {
-        service_record_t *svc = (service_record_t *)malloc(sizeof(service_record_t));
+        service_record_t *svc = (service_record_t *)alloc_service_record(sizeof(service_record_t));
         if (svc == nullptr) return nullptr;
         if (!service_record_init(svc, &sset->base, settings->name)) {
             service_record_destroy(svc);
@@ -3272,34 +3287,48 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
     return rval;
 }
 
-/* --------------------------------------------------------------------------
- * process_dep_dir
- * -------------------------------------------------------------------------- */
-
-static void process_dep_dir(dirload_service_set_t *sset, const char *service_name,
+/* Record the entries of a dependency directory. Returns false when an entry cannot be recorded
+ * because an allocation failed: the directory is part of the service description, so silently
+ * dropping an entry would start the service with a dependency set that differs from the one on
+ * disk. Upstream reports the allocation failure as a failed load (std::list::emplace_back
+ * throws), and so does this. */
+static bool process_dep_dir(dirload_service_set_t *sset, const char *service_name,
         const char *service_filename, dinit_vector_t *deplist, dependency_type_t dep_type,
         [[maybe_unused]] bool soft)
 {
-    if (service_filename == nullptr) return;
+    if (service_filename == nullptr) return true;
     const char *b = base_name(service_filename);
     size_t base_len = strlen(b);
-    if (base_len < 3 || strcmp(b + base_len - 3, ".d") != 0) return;
+    if (base_len < 3 || strcmp(b + base_len - 3, ".d") != 0) return true;
 
     char depdir_path[PATH_MAX];
     if (snprintf(depdir_path, sizeof(depdir_path), "%s.d", service_filename) >= (int)sizeof(depdir_path)) {
         load_log(DLOG_ERROR, "Service '%s': dependency directory path too long", service_name);
-        return;
+        return true;
     }
 
+    errno = 0;
     DIR *dir = opendir(depdir_path);
     if (dir == nullptr) {
-        if (errno != ENOENT) {
-            load_log(DLOG_ERROR, "Service '%s': cannot open dependency directory '%s': %s",
-                    service_name, depdir_path, strerror(errno));
+        int dir_errno = errno;
+        if (dir_errno == 0 || dir_errno == ENOMEM) {
+            /* glibc's opendir() reports its own allocation failure by returning NULL without
+             * setting errno, so "no errno" is an allocation failure too. The dependency set is
+             * unknown in either case. */
+            load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
+                    service_name, depdir_path);
+            return false;
         }
-        return;
+        if (dir_errno != ENOENT) {
+            load_log(DLOG_ERROR, "Service '%s': cannot open dependency directory '%s': %s",
+                    service_name, depdir_path, strerror(dir_errno));
+        }
+        /* A directory that does not exist (ENOENT) or cannot be read is a property of the
+         * tree, which upstream only warns about. */
+        return true;
     }
 
+    bool oom = false;
     struct dirent *ent;
     while ((ent = readdir(dir)) != nullptr) {
         const char *dn = ent->d_name;
@@ -3307,45 +3336,66 @@ static void process_dep_dir(dirload_service_set_t *sset, const char *service_nam
         size_t len = strlen(dn);
         if (len >= 3 && strcmp(dn + len - 3, ".d") == 0) continue;
 
-        /* An entry that does not name a loadable service is ignored with a warning, as
-         * upstream does; it must not make the depending service unloadable. */
         unsigned errs_before = load_description_errors;
         service_record_t *loaded = dirload_service_set_load_service(sset, dn, nullptr, 0);
-        if (loaded == nullptr || load_description_errors != errs_before) {
+        if (loaded == nullptr && load_description_errors == errs_before) {
+            /* Not found: an entry that does not name a loadable service is ignored with a
+             * warning, as upstream does; it must not make the depending service unloadable. */
             load_log(DLOG_WARN, "Service '%s': ignoring unresolved dependency '%s' in"
                     " dependency directory", service_name, dn);
             continue;
         }
+        if (loaded == nullptr) {
+            /* The entry exists but could not be loaded. Upstream rethrows that failure and
+             * fails the dependent's load; ignoring the entry would start the service with a
+             * dependency set smaller than the one on disk. */
+            load_log(DLOG_ERROR, "Service '%s': could not load dependency '%s' from dependency"
+                    " directory '%s'", service_name, dn, depdir_path);
+            closedir(dir);
+            return false;
+        }
 
         char *dep_name = strdup(dn);
-        if (dep_name == nullptr) continue;
+        if (dep_name == nullptr) {
+            oom = true;
+            break;
+        }
         prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(deplist);
         if (pd == nullptr) {
             free(dep_name);
-            continue;
+            oom = true;
+            break;
         }
         /* Keep the name; resolve_prelim_dep() loads it again from the (now warm) cache. */
         pd->to = (service_record_t *)dep_name;
         pd->dep_type = dep_type;
     }
     closedir(dir);
+
+    if (oom) {
+        load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
+                service_name, depdir_path);
+        return false;
+    }
+    return true;
 }
 
 /* Scan a dependency directory named explicitly in the service description
  * ("waits-for.d", "depends-on.d", "depends-ms.d"). A relative path is interpreted relative to
- * the directory holding the service description, as upstream does. */
-static void process_named_dep_dir(dirload_service_set_t *sset, const char *service_name,
+ * the directory holding the service description, as upstream does. Returns false on allocation
+ * failure, for the reason given at process_dep_dir(). */
+static bool process_named_dep_dir(dirload_service_set_t *sset, const char *service_name,
         const char *service_filename, const char *dirpath, dinit_vector_t *deplist,
         dependency_type_t dep_type)
 {
-    if (dirpath == nullptr || dirpath[0] == '\0') return;
+    if (dirpath == nullptr || dirpath[0] == '\0') return true;
 
     char depdir_path[PATH_MAX];
     if (dirpath[0] == '/') {
         if (snprintf(depdir_path, sizeof(depdir_path), "%s", dirpath) >= (int)sizeof(depdir_path)) {
             load_log(DLOG_ERROR, "Service '%s': dependency directory path too long",
                     service_name);
-            return;
+            return true;
         }
     }
     else {
@@ -3359,7 +3409,7 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
             if (dlen >= sizeof(dir_buf)) {
                 load_log(DLOG_ERROR, "Service '%s': dependency directory path too long",
                         service_name);
-                return;
+                return true;
             }
             memcpy(dir_buf, service_filename, dlen);
             dir_buf[dlen] = '\0';
@@ -3368,13 +3418,21 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
                 >= (int)sizeof(depdir_path)) {
             load_log(DLOG_ERROR, "Service '%s': dependency directory path too long",
                     service_name);
-            return;
+            return true;
         }
     }
 
+    errno = 0;
     DIR *dir = opendir(depdir_path);
     if (dir == nullptr) {
         int dir_errno = errno;
+        if (dir_errno == 0 || dir_errno == ENOMEM) {
+            /* Same as in process_dep_dir(): glibc leaves errno unset when opendir()'s own
+             * allocation fails, and the dependency set is unknown either way. */
+            load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
+                    service_name, depdir_path);
+            return false;
+        }
         if (report_hook != nullptr) {
             /* Offline checking is an audit: a dependency directory that cannot be read
              * means the dependency set being checked is not the one that will be used, so
@@ -3389,9 +3447,10 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
             load_log(DLOG_WARN, "Service '%s': could not open dependency directory '%s': %s",
                     service_name, depdir_path, strerror(dir_errno));
         }
-        return;
+        return true;
     }
 
+    bool oom = false;
     struct dirent *ent;
     while ((ent = readdir(dir)) != nullptr) {
         const char *dn = ent->d_name;
@@ -3403,23 +3462,42 @@ static void process_named_dep_dir(dirload_service_set_t *sset, const char *servi
          * is ignored with a warning rather than failing the whole description. */
         unsigned errs_before = load_description_errors;
         service_record_t *loaded = dirload_service_set_load_service(sset, dn, nullptr, 0);
-        if (loaded == nullptr || load_description_errors != errs_before) {
+        if (loaded == nullptr && load_description_errors == errs_before) {
             load_log(DLOG_WARN, "Service '%s': ignoring unresolved dependency '%s' in"
                     " dependency directory '%s'", service_name, dn, depdir_path);
             continue;
         }
+        if (loaded == nullptr) {
+            /* The entry exists but could not be loaded; upstream fails the dependent's load
+             * in that case, and continuing would drop a dependency that is on disk. */
+            load_log(DLOG_ERROR, "Service '%s': could not load dependency '%s' from dependency"
+                    " directory '%s'", service_name, dn, depdir_path);
+            closedir(dir);
+            return false;
+        }
 
         char *dep_name = strdup(dn);
-        if (dep_name == nullptr) continue;
+        if (dep_name == nullptr) {
+            oom = true;
+            break;
+        }
         prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(deplist);
         if (pd == nullptr) {
             free(dep_name);
-            continue;
+            oom = true;
+            break;
         }
         pd->to = (service_record_t *)dep_name;
         pd->dep_type = dep_type;
     }
     closedir(dir);
+
+    if (oom) {
+        load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
+                service_name, depdir_path);
+        return false;
+    }
+    return true;
 }
 
 /* Directory of dependencies declared by a `depends-on.d` / `depends-ms.d` /
@@ -4334,17 +4412,31 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     }
     free(take_load_first_error());
 
-    /* Process dependency directories. */
-    process_dep_dir(sset, name, full_path, &settings.depends, DT_REGULAR, false);
-    process_dep_dir(sset, name, full_path, &settings.waits_for, DT_WAITS_FOR, true);
-
-    /* Dependency directories named in the description itself. */
-    process_named_dep_dir(sset, name, full_path, settings.depends_on_d, &settings.depends,
-            DT_REGULAR);
-    process_named_dep_dir(sset, name, full_path, settings.depends_ms_d, &settings.depends,
-            DT_MILESTONE);
-    process_named_dep_dir(sset, name, full_path, settings.waits_for_d, &settings.waits_for,
-            DT_WAITS_FOR);
+    /* Process dependency directories. A scanner only reports failure for an allocation failure;
+     * continuing would start the service with a dependency set that silently differs from the
+     * directory contents. */
+    bool dep_dirs_ok =
+            process_dep_dir(sset, name, full_path, &settings.depends, DT_REGULAR, false)
+            && process_dep_dir(sset, name, full_path, &settings.waits_for, DT_WAITS_FOR, true)
+            /* Dependency directories named in the description itself. */
+            && process_named_dep_dir(sset, name, full_path, settings.depends_on_d,
+                    &settings.depends, DT_REGULAR)
+            && process_named_dep_dir(sset, name, full_path, settings.depends_ms_d,
+                    &settings.depends, DT_MILESTONE)
+            && process_named_dep_dir(sset, name, full_path, settings.waits_for_d,
+                    &settings.waits_for, DT_WAITS_FOR);
+    if (!dep_dirs_ok) {
+        /* A dependency that exists but could not be loaded has already been recorded (and
+         * classified) by its own load; the scanner's own failure is an allocation failure. */
+        if (load_description_errors == errs_before) {
+            load_description_errors++;
+            load_error_was_dep = false;
+            if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+        }
+        daemon_settings_free(&settings);
+        free(argval);
+        return nullptr;
+    }
 
     /* Resolve 'after' services first so they are available. */
     for (size_t i = 0; i < settings.after_svcs.count; i++) {

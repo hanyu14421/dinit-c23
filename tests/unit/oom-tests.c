@@ -180,7 +180,21 @@ static bool loader_init(void)
     write_service("a", "%s", a_desc);
     write_service("b", "type = process\ncommand = /bin/cat\nconsumer-of = a\nlog-type = pipe\n"
             "working-dir = /\n");
-    write_service("chain", "type = internal\ndepends-on = a\nwaits-for = b\n");
+    write_service("chain", "type = internal\ndepends-on = a\nwaits-for = b\n"
+            "depends-on.d = chain-deps\n");
+    write_service("d", "type = internal\n");
+
+    /* A named dependency directory. Every allocation the scanner makes for an entry is an
+     * injection point: failing one must fail the load, never drop the dependency silently
+     * (issue #15). Nothing here reads the entry's contents, so a plain file is enough. */
+    char dep_dir_path[700];
+    snprintf(dep_dir_path, sizeof(dep_dir_path), "%s/chain-deps", svc_dir);
+    if (mkdir(dep_dir_path, 0700) != 0) return false;
+    char dep_entry_path[800];
+    snprintf(dep_entry_path, sizeof(dep_entry_path), "%s/d", dep_dir_path);
+    FILE *df = fopen(dep_entry_path, "w");
+    if (df == NULL) return false;
+    fclose(df);
 
     service_dir_opt_init(&dir_opts);
     service_dir_opt_add_specified_service_dir(&dir_opts, svc_dir);
@@ -335,6 +349,19 @@ static int run_sequence(void)
         check_graph("load chain retry");
     }
     steps++;
+
+    /* The dependency directory's entry is part of the description: a load that reports success
+     * must have recorded it, and one that cannot record it must fail (never a smaller
+     * dependency set than the directory lists, issue #15). */
+    if (chain != NULL) {
+        service_record_t *sd = service_set_find_service(&sset->base, "d", false);
+        if (sd == NULL) {
+            problem("'chain' loaded without the service named by its dependency directory");
+        }
+        else if (count_matching_deps(chain, sd, DT_REGULAR) != 1) {
+            problem("'chain' lost the dependency-directory entry 'd' while reporting success");
+        }
+    }
 
     /* A load that reports success must have applied every setting it read: the names that
      * are stored with a plain copy are the ones an allocation failure can drop, and a record

@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -829,6 +830,32 @@ static dinit_fd_watcher_t emu_self = DINIT_WATCHER_INVALID;
 static int emu_calls = 0;
 static dinit_event_loop_t *emu_loop = nullptr;
 
+/* Whether this kernel lets epoll_ctl() add a regular file. Linux returns EPERM, and the loop
+ * turns that into an emulated watch; some kernels (6.18.5 was seen doing it) accept the
+ * descriptor, in which case the watch is an ordinary one and the emulation branch has nothing
+ * to do. Ask the kernel rather than assume, so the test fails for a real regression and not
+ * for a different kernel. */
+static bool epoll_polls_regular_files(void)
+{
+    const char *path = "/tmp/dinit-epoll-probe.log";
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    unlink(path);
+
+    int ep = epoll_create1(0);
+    if (ep < 0) {
+        close(fd);
+        return false;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLOUT;
+    bool accepted = epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0;
+    close(ep);
+    close(fd);
+    return accepted;
+}
+
 static dinit_rearm_t emu_cb(int fd, unsigned revents, void *user)
 {
     (void)fd;
@@ -859,8 +886,12 @@ static void case_regular_file_emulated(void)
     emu_self = dinit_event_loop_add_fd(loop, fd, DINIT_EV_WRITE, emu_cb, nullptr);
     CHECK(emu_self != DINIT_WATCHER_INVALID,
             "a regular-file watch must be accepted (epoll refuses it with EPERM)");
-    CHECK(dinit_event_loop_fd_is_emulated(loop, emu_self),
-            "a regular-file watch must be marked as emulated");
+    CHECK(epoll_polls_regular_files()
+            ? !dinit_event_loop_fd_is_emulated(loop, emu_self)
+            : dinit_event_loop_fd_is_emulated(loop, emu_self),
+            epoll_polls_regular_files()
+                    ? "this kernel polls regular files, so the watch must be a real one"
+                    : "a regular-file watch must be marked as emulated");
     if (emu_self == DINIT_WATCHER_INVALID) {
         close(fd);
         emu_loop = nullptr;
@@ -1171,8 +1202,9 @@ static void case_log_file_deferred(void)
     CHECK(st.st_size == 0,
             "the log line reached the file (%lld bytes) before the loop ran: the write was "
             "synchronous", (long long)st.st_size);
-    CHECK(lg_w != DINIT_WATCHER_INVALID && dinit_event_loop_fd_is_emulated(lg_loop, lg_w),
-            "the log-file watcher must be an emulated watch (epoll refuses regular files)");
+    CHECK(lg_w != DINIT_WATCHER_INVALID
+            && (epoll_polls_regular_files() || dinit_event_loop_fd_is_emulated(lg_loop, lg_w)),
+            "the log-file watcher must be registered (emulated when epoll refuses regular files)");
 
     watchdog(5);
     dinit_event_loop_run(lg_loop);

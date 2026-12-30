@@ -583,7 +583,6 @@ typedef service_record_t *(*service_set_reload_fn)(service_set_t *sset,
         service_record_t *service);
 
 struct service_set {
-    const void *vtable; /* for future extensibility */
     service_set_load_fn load_fn;
     service_set_reload_fn reload_fn;
     /* The base set reports SSET_TYPE_NONE; the directory-loader set replaces this to report

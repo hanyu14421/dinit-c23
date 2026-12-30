@@ -1,11 +1,13 @@
 /*
- * dinit-iostream is a specialized library providing input/output wrappers around system I/O
+ * dinit-iostream is a specialized library providing input wrappers around system I/O
  * interfaces: something more usable, robust and lightweight than a general stream library.
  * The problem being solved is obtaining useful, standardized error messages -- a general
  * purpose stream abstraction tends to collapse every error condition into one unhelpful
  * message and carries weight (locale support, for instance) that dinit does not need.
  *
- * This library provides two stream types for output and input: dio_ostream_t and dio_istream_t.
+ * Only the input stream remains (dio_istream_t): the daemon's log writer keeps its own
+ * buffered stream (see dinit-log.c), so the output stream wrapper this file used to carry had
+ * no user left.
  *
  * All names are declared with a "dio_" prefix.
  *
@@ -29,11 +31,11 @@
  *
  * 1. DIO_EOF_BIT indicates that a read past end-of-file has been attempted (istream only).
  * 2. DIO_BUFFER_FAIL_BIT indicates an attempt to use the buffer when the buffer pointer was NULL
- *    (e.g. failure to allocate a streambuf) (ostream & istream).
+ *    (e.g. failure to allocate a streambuf).
  * 3. DIO_INPUT_FAIL_BIT indicates failure to store received input (e.g. failure appending a line
- *    from the buffer to the target string in get_line()) (istream only).
+ *    from the buffer to the target string in get_line()).
  * 4. DIO_IO_FAIL_BIT indicates that a system I/O function failed, and the error number (errno) was
- *    recorded in the stream state (istream & ostream).
+ *    recorded in the stream state.
  *
  * If all of the above bits are false, the stream status is "good".
  */
@@ -46,46 +48,6 @@ enum dio_io_state {
 
 /* The stream buffer is the control-protocol circular buffer. */
 typedef cpbuffer_t dio_streambuf_t;
-
-/* ========================================================================
- * Output stream
- * ======================================================================== */
-
-typedef struct dio_ostream {
-    int fd;
-    dio_streambuf_t *buf;
-    int io_error;
-} dio_ostream_t;
-
-void dio_ostream_init(dio_ostream_t *os);
-bool dio_ostream_init_fd(dio_ostream_t *os, int fd);
-bool dio_ostream_init_with_buf(dio_ostream_t *os, int fd, dio_streambuf_t *buf);
-
-void dio_ostream_set_fd(dio_ostream_t *os, int newfd);
-bool dio_ostream_is_open(const dio_ostream_t *os);
-
-bool dio_ostream_open(dio_ostream_t *os, const char *path);
-bool dio_ostream_open_flags(dio_ostream_t *os, const char *path, int flags);
-bool dio_ostream_open_mode(dio_ostream_t *os, const char *path, int flags, mode_t mode);
-
-bool dio_ostream_close(dio_ostream_t *os);
-bool dio_ostream_flush(dio_ostream_t *os);
-
-int  dio_ostream_get_state(const dio_ostream_t *os);
-void dio_ostream_setstate(dio_ostream_t *os, int bits);
-bool dio_ostream_good(const dio_ostream_t *os);
-bool dio_ostream_bad(const dio_ostream_t *os);
-bool dio_ostream_buffer_failure(const dio_ostream_t *os);
-
-ssize_t dio_ostream_write_buf(dio_ostream_t *os, const char *msg, size_t len);
-bool dio_ostream_write(dio_ostream_t *os, const char *msg);
-bool dio_ostream_write_cstr(dio_ostream_t *os, const char *msg);
-bool dio_ostream_write_char(dio_ostream_t *os, char c);
-bool dio_ostream_write_string_view(dio_ostream_t *os, const dinit_string_view_t *sv);
-bool dio_ostream_write_int(dio_ostream_t *os, long long num);
-bool dio_ostream_write_size(dio_ostream_t *os, size_t num);
-bool dio_ostream_write_endl(dio_ostream_t *os);
-bool dio_ostream_write_flush(dio_ostream_t *os);
 
 /* ========================================================================
  * Input stream

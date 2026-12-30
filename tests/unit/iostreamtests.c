@@ -1,4 +1,4 @@
-/* iostreamtests.c - unit tests for dinit-iostream (dio_ostream_t / dio_istream_t).
+/* iostreamtests.c - unit tests for dinit-iostream (dio_istream_t).
  *
  * The descriptor layer here is real: pipes stand in for the fakes, so the code paths
  * in dinit-iostream.c are exercised without any system-call shims.
@@ -32,154 +32,6 @@ static int make_pipe(int fds[2])
         return -1;
     }
     return 0;
-}
-
-/* Read exactly 'len' bytes from 'fd' into 'out'. */
-static size_t read_exact(int fd, char *out, size_t len)
-{
-    size_t got = 0;
-    while (got < len) {
-        ssize_t r = read(fd, out + got, len - got);
-        if (r <= 0) break;
-        got += (size_t)r;
-    }
-    return got;
-}
-
-/* Ported from iostreamtests.cc ostream_basic_test. */
-static void case_ostream_basic(void)
-{
-    printf("ostream_basic...            ");
-
-    int fds[2];
-    if (make_pipe(fds) != 0) return;
-
-    dio_ostream_t os;
-    CHECK(dio_ostream_init_fd(&os, fds[1]));
-    CHECK(os.buf != NULL);
-    CHECK(dio_ostream_good(&os));
-
-    const char msg[] = "This is a test message!\n";
-
-    CHECK(dio_ostream_write_cstr(&os, msg));
-    CHECK(os.buf->length == sizeof(msg) - 1);
-
-    char *ptr = cpbuffer_get_ptr(os.buf, 0);
-    unsigned len = cpbuffer_get_contiguous_length(os.buf, ptr);
-    CHECK(len == sizeof(msg) - 1);
-    CHECK(strncmp(ptr, msg, len) == 0);
-
-    CHECK(dio_ostream_flush(&os));
-    CHECK(os.buf->length == 0);
-
-    close(fds[1]);
-    char out[64];
-    size_t got = read_exact(fds[0], out, sizeof(msg) - 1);
-    CHECK(got == sizeof(msg) - 1);
-    CHECK(strncmp(out, msg, got) == 0);
-
-    close(fds[0]);
-    printf("PASSED\n");
-}
-
-/* Ported from iostreamtests.cc ostream_write_buf_test. */
-static void case_ostream_write_buf(void)
-{
-    printf("ostream_write_buf...        ");
-
-    int fds[2];
-    if (make_pipe(fds) != 0) return;
-
-    dio_ostream_t os;
-    CHECK(dio_ostream_init_fd(&os, fds[1]));
-    CHECK(os.buf != NULL);
-    CHECK(dio_ostream_good(&os));
-
-    const char msg[] = "This is a test message!\n";
-
-    CHECK(dio_ostream_write_buf(&os, msg, sizeof(msg) - 1) == (ssize_t)(sizeof(msg) - 1));
-    CHECK(os.buf->length == sizeof(msg) - 1);
-
-    CHECK(dio_ostream_flush(&os));
-    CHECK(os.buf->length == 0);
-
-    close(fds[1]);
-    char out[64];
-    size_t got = read_exact(fds[0], out, sizeof(msg) - 1);
-    CHECK(got == sizeof(msg) - 1);
-    CHECK(strncmp(out, msg, got) == 0);
-    close(fds[0]);
-
-    printf("PASSED\n");
-}
-
-/* Ported from iostreamtests.cc ostream_int_conversion_test. */
-static void case_ostream_int(void)
-{
-    printf("ostream_int_conversion...  ");
-
-    int fds[2];
-    if (make_pipe(fds) != 0) return;
-
-    dio_ostream_t os;
-    CHECK(dio_ostream_init_fd(&os, fds[1]));
-
-    const char msg1[] = "The 2 + 2 equals to: ";
-    const char msg_full[] = "The 2 + 2 equals to: 4";
-
-    CHECK(dio_ostream_write_cstr(&os, msg1));
-    CHECK(dio_ostream_write_int(&os, 4));
-    CHECK(os.buf->length == sizeof(msg_full) - 1);
-
-    CHECK(dio_ostream_flush(&os));
-    CHECK(os.buf->length == 0);
-
-    close(fds[1]);
-    char out[64];
-    size_t got = read_exact(fds[0], out, sizeof(msg_full) - 1);
-    CHECK(got == sizeof(msg_full) - 1);
-    CHECK(strncmp(out, msg_full, got) == 0);
-    close(fds[0]);
-
-    printf("PASSED\n");
-}
-
-/* Ported from iostreamtests.cc ostream_large_msg_test: a message larger than the buffer is
- * written straight through, leaving the buffer empty. */
-static void case_ostream_large(void)
-{
-    printf("ostream_large_msg...       ");
-
-    int fds[2];
-    if (make_pipe(fds) != 0) return;
-
-    dio_ostream_t os;
-    CHECK(dio_ostream_init_fd(&os, fds[1]));
-    CHECK(os.buf != NULL);
-
-    size_t msglen = IOSTREAM_BUFSIZE + 1;
-    char *msg = malloc(msglen + 1);
-    if (msg == NULL) {
-        printf("FATAL: out of memory\n");
-        return;
-    }
-    memset(msg, 'a', msglen);
-    msg[msglen] = '\0';
-
-    CHECK(dio_ostream_write_buf(&os, msg, msglen) == (ssize_t)msglen);
-    CHECK(os.buf->length == 0);
-
-    close(fds[1]);
-    char *out = malloc(msglen + 1);
-    size_t got = out != NULL ? read_exact(fds[0], out, msglen) : 0;
-    CHECK(got == msglen);
-    CHECK(got == msglen && strncmp(out, msg, msglen) == 0);
-
-    free(out);
-    free(msg);
-    close(fds[0]);
-
-    printf("PASSED\n");
 }
 
 /* Feed 'data' to an istream through a pipe, then close the write end. */
@@ -329,10 +181,6 @@ static void case_istream_buffer_boundary(void)
 
 int main(void)
 {
-    case_ostream_basic();
-    case_ostream_write_buf();
-    case_ostream_int();
-    case_ostream_large();
     case_istream_basic();
     case_istream_getline_at_eof();
     case_istream_buffer_boundary();

@@ -79,13 +79,8 @@ static dinit_rearm_t run_process_out_cb(int fd, [[maybe_unused]] unsigned revent
             return DINIT_REARM_NONE;
         }
         if (r < 0) return DINIT_REARM_REARM;
-        int fr = subproc_buffer_get_free(sub_buf);
-        int discard = ((int)r < fr) ? (int)r : fr;
-        for (int b = (int)r - discard; b < (int)r; b++) {
-            if (buf[b] == '\n') {
-                subproc_buffer_append_raw(sub_buf, buf + b, (int)r - b);
-                st->in_overflow = false;
-            }
+        if (subproc_buffer_resume_from_newline(sub_buf, buf, (int)r)) {
+            st->in_overflow = false;
         }
         return DINIT_REARM_REARM;
     }

@@ -35,6 +35,7 @@ typedef struct subproc_buffer {
 void subproc_buffer_init(subproc_buffer_t *sub_buf, dinit_event_loop_t *loop, int out_fd);
 void subproc_buffer_destroy(subproc_buffer_t *sub_buf);
 void subproc_buffer_append(subproc_buffer_t *sub_buf, const char *msg);
+bool subproc_buffer_resume_from_newline(subproc_buffer_t *sub_buf, const char *data, int n);
 void subproc_buffer_mark_overflow(subproc_buffer_t *sub_buf);
 void subproc_buffer_append_raw(subproc_buffer_t *sub_buf, const char *data, int n);
 void subproc_buffer_consume(subproc_buffer_t *sub_buf, int n);

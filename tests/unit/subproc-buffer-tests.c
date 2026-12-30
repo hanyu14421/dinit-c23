@@ -165,6 +165,45 @@ int main(void)
     close(fds[0]);
     close(fds[1]);
 
+    /* --- 5. resuming after overflow starts at one newline, and only once --- */
+    CHECK(make_pipe(fds) == 0, "pipe");
+    subproc_buffer_init(&buf, loop, fds[1]);
+
+    /* Leave 12 bytes free, then read 21 bytes that contain three newlines in the part that
+     * fits. Only the first of them may be appended: appending at each in turn repeats the
+     * lines ("cd" and "efghij" would each appear twice). */
+    static char fill[SUBPROC_BUFSIZE];
+    memset(fill, 'x', sizeof fill);
+    subproc_buffer_append_raw(&buf, fill, SUBPROC_BUFSIZE - 12);
+    CHECK(subproc_buffer_get_free(&buf) == 12, "12 bytes free, got %d",
+            subproc_buffer_get_free(&buf));
+
+    /*          indices:      8:a 9:b 10:\n 11:c 12:d 13:\n 14..19:efghij 20:\n */
+    static const char read_in[] = "xxxxxxxx" "ab\ncd\nefghij\n";
+    CHECK(subproc_buffer_resume_from_newline(&buf, read_in, (int)sizeof read_in - 1),
+            "a newline in the tail resumes the stream");
+
+    char *tail = subproc_buffer_get_ptr(&buf, SUBPROC_BUFSIZE - 12);
+    CHECK(buf.len == SUBPROC_BUFSIZE - 12 + 11, "appended once, len=%d", buf.len);
+    CHECK(memcmp(tail, "\ncd\nefghij\n", 11) == 0, "resumed at the first newline");
+
+    /* --- 6. no newline in the part that fits: nothing is appended, still in overflow --- */
+    int before = buf.len;
+    CHECK(!subproc_buffer_resume_from_newline(&buf, "0123456789abcdefghijklmnop",
+            (int)sizeof "0123456789abcdefghijklmnop" - 1), "no newline, no resume");
+    CHECK(buf.len == before, "nothing appended, len=%d", buf.len);
+
+    /* --- 7. a full buffer resumes nothing at all --- */
+    subproc_buffer_append_raw(&buf, fill, subproc_buffer_get_free(&buf));
+    CHECK(subproc_buffer_get_free(&buf) == 0, "full");
+    CHECK(!subproc_buffer_resume_from_newline(&buf, "a\nb\n", 4), "full buffer resumes nothing");
+    CHECK(buf.len == SUBPROC_BUFSIZE, "len unchanged, %d", buf.len);
+
+    subproc_buffer_destroy(&buf);
+    close(fds[0]);
+    close(fds[1]);
+    dinit_event_loop_free(loop);
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

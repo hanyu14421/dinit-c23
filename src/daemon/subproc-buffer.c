@@ -197,6 +197,29 @@ void subproc_buffer_append(subproc_buffer_t *sub_buf, const char *msg)
     }
 }
 
+/* Output is being discarded because the buffer was full, and `data` (n bytes just read) may
+ * contain the end of that run. Resume keeping output at the first newline far enough from the
+ * end that the rest of the read fits: the stream picks up on a line boundary instead of
+ * gluing the tail of a line onto whatever the notice is followed by.
+ *
+ * Returns false, having appended nothing, when no such newline exists; the caller is then still
+ * in the middle of a line that has to be discarded anyway. */
+bool subproc_buffer_resume_from_newline(subproc_buffer_t *sub_buf, const char *data, int n)
+{
+    int fr = subproc_buffer_get_free(sub_buf);
+    if (fr <= 0 || n <= 0) return false;
+    int first = n - ((n < fr) ? n : fr);
+    for (int i = first; i < n; i++) {
+        if (data[i] != '\n') continue;
+        /* The first newline in the window is the earliest point whose remainder still fits, and
+         * it is the only one that may be appended: appending at each newline in turn would emit
+         * the same lines again (upstream does exactly that). */
+        subproc_buffer_append_raw(sub_buf, data + i, n - i);
+        return true;
+    }
+    return false;
+}
+
 void subproc_buffer_consume(subproc_buffer_t *sub_buf, int n)
 {
     if (n > sub_buf->len) n = sub_buf->len;

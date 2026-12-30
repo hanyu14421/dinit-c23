@@ -5202,7 +5202,15 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     if (fd >= 0 && dio_istream_init_fd(&stream, fd)) {
         file_input_stack_t stack;
         file_input_stack_init(&stack);
-        file_input_stack_push(&stack, full_path, &stream, svc_dir_fd);
+        if (!file_input_stack_push(&stack, full_path, &stream, svc_dir_fd)) {
+            /* Nothing would be read, so the environment the second pass substitutes from would
+             * be the parent's instead of the one the description sets up. */
+            dio_istream_close(&stream);
+            file_input_stack_destroy(&stack);
+            report_hook = saved_hook;
+            report_hook_ctx = saved_ctx;
+            return CHECK_LOAD_OUT_OF_MEMORY;
+        }
         settings.env_only_pass = true;
         process_service_file(fullname, &stack, process_service_line, &settings, argval,
                 res_fn ? res_fn : resolve_env_var,
@@ -5236,7 +5244,15 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     file_input_stack_t stack2;
     file_input_stack_init(&stack2);
     int svc_dir_fd2 = open_parent_dir_fd(full_path);
-    file_input_stack_push(&stack2, full_path, &stream2, svc_dir_fd2);
+    if (!file_input_stack_push(&stack2, full_path, &stream2, svc_dir_fd2)) {
+        /* An unpushed file means the parse below sees an empty description, and the export then
+         * hands back the defaults as if they were the service's settings: a service with no
+         * command, no dependencies and no diagnostic. Report the failure instead. */
+        dio_istream_close(&stream2);
+        if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
+        file_input_stack_destroy(&stack2);
+        return CHECK_LOAD_OUT_OF_MEMORY;
+    }
 
     process_service_file(fullname, &stack2, process_service_line, &settings, argval,
             res_fn ? res_fn : resolve_env_var,

@@ -2335,7 +2335,11 @@ static bool process_query_dsc_dir(control_conn_t *conn)
         return queue_packet_copy(conn, nak, 1);
     }
 
-    const char *sdir = service->service_dsc_dir;
+    /* Not every record has a description directory (a service can come from a file, and the
+     * field is only set by the directory loader), so strlen() on it is not safe: gcc's
+     * -fanalyzer flagged exactly this line. Reply with an empty path instead of crashing. */
+    const char *sdir_const = service->service_dsc_dir;
+    const char *sdir = (sdir_const != nullptr) ? sdir_const : "";
     uint32_t sdir_len = (uint32_t)strlen(sdir);
     size_t reply_size = 1 + sizeof(uint32_t) + sdir_len;
     _cleanup_free_ char *reply = (char *)malloc(reply_size);

@@ -909,7 +909,7 @@ static void case_unload_invariants_by_type(void)
             "before unload: %s", err ? err : "(none)");
     service_record_get_dependencies(core, &arr, &n);
     CHECK_MSG(n == 2, "core owns %zu links, expected 2", n);
-    service_record_get_dependents(core, &arr, &n);
+    (void)service_record_get_dependents(core, &arr, &n);
     CHECK_MSG(n == 5, "core referenced by %zu, expected 5", n);
 
     /* --- unload. --- */
@@ -923,7 +923,7 @@ static void case_unload_invariants_by_type(void)
     CHECK(service_record_get_type(ph) == ST_PLACEHOLDER);
 
     /* --- DT_BEFORE: "core before x" is now "placeholder before x", same object. --- */
-    service_record_get_dependents(x, &arr, &n);
+    (void)service_record_get_dependents(x, &arr, &n);
     CHECK_MSG(n == 1, "iv-x referenced by %zu, expected 1", n);
     if (n == 1) {
         CHECK(arr[0]->to == x);
@@ -944,7 +944,7 @@ static void case_unload_invariants_by_type(void)
         CHECK(arr[0]->to == ph);
         CHECK(arr[0]->dep_type == DT_AFTER);
     }
-    service_record_get_dependents(ph, &arr, &n);
+    (void)service_record_get_dependents(ph, &arr, &n);
     CHECK(n == 1);
     if (n == 1) {
         CHECK(arr[0]->from == after);
@@ -957,12 +957,12 @@ static void case_unload_invariants_by_type(void)
     for (size_t i = 0; i < 4; i++) {
         service_record_get_dependencies(victims[i], &arr, &n);
         CHECK(n == 0);
-        service_record_get_dependents(victims[i], &arr, &n);
+        (void)service_record_get_dependents(victims[i], &arr, &n);
         CHECK(n == 0);
     }
 
     /* --- core's own regular dependency on base is gone from base's side too. --- */
-    service_record_get_dependents(base, &arr, &n);
+    (void)service_record_get_dependents(base, &arr, &n);
     CHECK(n == 0);
 
     /* The real record is gone from the set; only the placeholder answers to that name. */
@@ -1005,7 +1005,7 @@ static void case_unload_chain(void)
     CHECK(ph != NULL && ph != core);
     if (ph == NULL) return;
 
-    service_record_get_dependents(ph, &arr, &n);
+    (void)service_record_get_dependents(ph, &arr, &n);
     CHECK_MSG(n == 1, "placeholder referenced by %zu, expected 1", n);
 
     /* Now y goes away. Its only dependency is the AFTER link to the placeholder. */
@@ -1020,7 +1020,7 @@ static void case_unload_chain(void)
         /* If it is still here it must at least be consistent: no dangling from either side. */
         service_record_get_dependencies(still, &arr, &n);
         CHECK(n == 0);
-        service_record_get_dependents(still, &arr, &n);
+        (void)service_record_get_dependents(still, &arr, &n);
         CHECK(n == 0);
     }
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
@@ -1054,7 +1054,7 @@ static void case_placeholder_migration(void)
             "after load: %s", inv_err ? inv_err : "(none)");
 
     /* pm-b's ordering link lives in pm-a's dependency list, with pm-b pointing back at it. */
-    service_record_get_dependents(b, &deps, &count);
+    (void)service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
     /* An empty dependent list hands back a NULL array; a broken one could hand back a
      * single NULL element. Both are the same failure, and neither may be dereferenced
@@ -1084,7 +1084,7 @@ static void case_placeholder_migration(void)
     /* Both other services now point at the placeholder, and the links still exist -- as the
      * same objects they were before the unload. A copy would satisfy every name/state check
      * below and still leave the target holding a dangling pointer if the rewrite missed. */
-    service_record_get_dependents(b, &deps, &count);
+    (void)service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
     if (count == 1 && deps != NULL && deps[0] != NULL) {
         CHECK(deps[0] == link);
@@ -1119,7 +1119,7 @@ static void case_placeholder_migration(void)
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &inv_err) == 0,
             "after reload: %s", inv_err ? inv_err : "(none)");
 
-    service_record_get_dependents(b, &deps, &count);
+    (void)service_record_get_dependents(b, &deps, &count);
     CHECK(count == 1);
     if (count == 1) {
         CHECK(deps[0]->from == a2);
@@ -1135,7 +1135,7 @@ static void case_placeholder_migration(void)
         CHECK(deps[0]->dep_type == DT_BEFORE);
     }
 
-    service_record_get_dependents(a2, &deps, &count);
+    (void)service_record_get_dependents(a2, &deps, &count);
     CHECK(count == 1);
     if (count == 1) {
         CHECK(deps[0]->from == c);
@@ -1764,7 +1764,7 @@ static int count_before_dependents(service_record_t *svc, service_record_t *from
 {
     service_dep_t **deps = NULL;
     size_t n = 0;
-    service_record_get_dependents(svc, &deps, &n);
+    (void)service_record_get_dependents(svc, &deps, &n);
     int c = 0;
     for (size_t i = 0; i < n; i++) {
         if (deps[i]->dep_type == DT_BEFORE && deps[i]->from == from) {

@@ -489,7 +489,7 @@ static void set_stop_command(process_service_t *ps, const char *cmd)
 {
     ha_string_t command = make_command(cmd);
     setting_part_position_t *offsets = make_offsets(strlen(cmd));
-    base_process_service_set_stop_command(&ps->base, &command, offsets);
+    (void)base_process_service_set_stop_command(&ps->base, &command, offsets);
     free(offsets);
 }
 

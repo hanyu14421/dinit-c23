@@ -422,6 +422,7 @@ if get_option('tests')
                    files('tests/unit/proctests.c', 'tests/unit/test-loop.c')],
     'cptests' : [test_base_noloop,
                  files('tests/unit/cptests.c', 'tests/unit/test-loop.c', 'src/control/control.c')],
+    'client-io-tests' : [test_base, files('tests/unit/client-io-tests.c')],
   }
 
   test_programs = {}

@@ -77,12 +77,38 @@ dinit_client_reply_t dinit_client_wait_reply(int fd, cpbuffer_t *rbuffer)
         if (dinit_client_read_to(rbuffer, fd, 2) != DINIT_CLIENT_READ_OK) {
             return DINIT_CLIENT_REPLY_FAILED;
         }
+        unsigned pkt_type = (unsigned char)cpbuffer_char_at(rbuffer, 0);
         unsigned pktlen = (unsigned char)cpbuffer_char_at(rbuffer, 1);
-        cpbuffer_consume(rbuffer, 1);
-        if (dinit_client_read_to(rbuffer, fd, pktlen) != DINIT_CLIENT_READ_OK) {
+        if (pktlen < 2) {
             return DINIT_CLIENT_REPLY_FAILED;
         }
-        cpbuffer_consume(rbuffer, pktlen - 1);
+        cpbuffer_consume(rbuffer, 1);
+
+        /* Bytes of the packet that follow the type byte. For every information packet except
+         * the environment event the length byte counts the whole packet. */
+        unsigned body = pktlen - 1;
+        if (pkt_type == (unsigned)CP_INFO_ENVEVENT) {
+            /* The environment event's length byte counts only the fixed part -- type, length,
+             * overridden flag, length field -- and the NAME=VALUE payload, sized by that field,
+             * trails it. Skipping just `pktlen` bytes would leave the payload in the buffer,
+             * and the reply would then be read from inside the variable. */
+            if (pktlen < 3 + (unsigned)sizeof(dinit_envvar_len_t)) {
+                return DINIT_CLIENT_REPLY_FAILED;
+            }
+            if (dinit_client_read_to(rbuffer, fd, pktlen) != DINIT_CLIENT_READ_OK) {
+                return DINIT_CLIENT_REPLY_FAILED;
+            }
+            dinit_envvar_len_t envlen = 0;
+            cpbuffer_extract(rbuffer, &envlen, 2, sizeof envlen);
+            body += envlen;
+        }
+
+        /* Read one byte past the packet: the loop condition peeks at it to tell whether another
+         * information packet follows before the reply. */
+        if (dinit_client_read_to(rbuffer, fd, body + 1) != DINIT_CLIENT_READ_OK) {
+            return DINIT_CLIENT_REPLY_FAILED;
+        }
+        cpbuffer_consume(rbuffer, body);
     }
     return DINIT_CLIENT_REPLY_OK;
 }

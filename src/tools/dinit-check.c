@@ -90,12 +90,15 @@ static check_svc_t *find_svc(const char *name)
 /* The checker's own bookkeeping is not something it can continue without: a half-built
  * report would be worse than no report, and every caller downstream of these structures
  * walks them by name. Say so and stop. */
+static void check_oom(void)
+{
+    fprintf(stderr, CHECK_APPNAME ": out of memory\n");
+    exit(EXIT_FAILURE);
+}
+
 static void *check_alloc(void *p)
 {
-    if (p == nullptr) {
-        fprintf(stderr, CHECK_APPNAME ": out of memory\n");
-        exit(EXIT_FAILURE);
-    }
+    if (p == nullptr) check_oom();
     return p;
 }
 
@@ -166,7 +169,9 @@ static void add_service_to_check(const char *name, unsigned dep_depth)
     }
     if (pending_count == pending_cap
             && !c23_array_grow(pending, pending_cap, 16)) {
-        return;
+        /* Returning quietly here dropped the service from the queue: the checker would then
+         * report on a graph it never looked at and still exit successfully. */
+        check_oom();
     }
     pending[pending_count].name = check_alloc(strdup(name));
     pending[pending_count].dep_depth = dep_depth;

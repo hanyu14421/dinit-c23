@@ -1125,6 +1125,12 @@ static bool check_dependents(control_conn_t *conn, service_record_t *service, bo
     _cleanup_free_ service_dep_t **dependents = nullptr;
     size_t count;
     service_record_get_dependents(service, &dependents, &count);
+    /* The snapshot allocates, and its failure looks exactly like "no dependents" (a null array
+     * with a zero count). Answering that would let a gentle stop take down a service that
+     * active services still hold, so report the failure instead of guessing. */
+    if (dependents == nullptr && service->dependents_count != 0) {
+        return false;
+    }
 
     size_t num_depts = 0;
     for (size_t i = 0; i < count; i++) {
@@ -1236,6 +1242,9 @@ static bool process_start_stop(control_conn_t *conn, cp_cmd_t pktType)
         if (gentle) {
             bool has_dependents;
             if (!check_dependents(conn, service, &has_dependents)) {
+                /* Nothing was decided about the request: tell the client the daemon ran out of
+                 * memory and drop the connection, rather than leaving the packet unanswered. */
+                control_conn_do_oom_close(conn);
                 return false;
             }
             if (has_dependents) {

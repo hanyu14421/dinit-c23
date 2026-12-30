@@ -38,6 +38,13 @@
 #include "core/event-loop.h"
 #include "core/dinit-log.h"
 #include "env/dinit-env.h"
+#include "fn-symbol.h"
+
+/* libfailalloc.so hooks. Resolved at run time so the allocation-failure sweep runs only when the
+ * shim is preloaded (the oom-cptests test); a plain cptests run skips it. */
+static void (*shim_arm)(long);
+static void (*shim_disarm)(void);
+static long (*shim_count)(void);
 
 /* Globals that the daemon main module normally provides. */
 int active_control_conns;
@@ -717,6 +724,85 @@ static void cptest_gentlestop(void)
     CHECK(service_from_handle(c.conn, rhandle) == s2);
 
     ctx_free(&c);
+}
+
+/* Two services, one holding the other: s2 has s1 as a regular dependency, so a gentle stop of s1
+ * must never proceed. */
+static void gentle_stop_graph(cpt_t *c, service_record_t **s1_out, service_record_t **s2_out)
+{
+    service_record_t *s1 = add_sr(&c->sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c->sset, "test-service-2");
+    service_record_add_dep(s2, s1, DT_REGULAR);
+    service_set_start_service(&c->sset, s2);
+    service_set_process_queues(&c->sset);
+    *s1_out = s1;
+    *s2_out = s2;
+}
+
+static void gentle_stop_request(cpt_t *c, pkt_t *p)
+{
+    dinit_handle_t h = find_service(c, "test-service-1", SS_STARTED, SS_STARTED);
+    pkt_start(p, CP_CMD_STOPSERVICE);
+    pkt_byte(p, 2); /* gentle */
+    pkt_handle(p, h);
+}
+
+/* Sweep every allocation point of one gentle-stop request. The dependents snapshot is one of
+ * them, and its failure used to read as "no dependents" - the request then stopped a service that
+ * s2 still required. Whatever fails, s1 must stay up, and the client must never receive a reply
+ * other than the dependents list or the out-of-memory indicator. */
+static void cptest_gentlestop_oom(void)
+{
+    if (shim_arm == NULL || shim_disarm == NULL || shim_count == NULL) {
+        printf("SKIP [gentlestop-oom]: libfailalloc.so is not preloaded\n");
+        return;
+    }
+
+    long allocations;
+    {
+        cpt_t c;
+        ctx_init(&c);
+        service_record_t *s1, *s2;
+        gentle_stop_graph(&c, &s1, &s2);
+        pkt_t p;
+        gentle_stop_request(&c, &p);
+
+        shim_arm(0x7fffffffL);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        allocations = shim_count();
+        shim_disarm();
+        ctx_free(&c);
+    }
+    CHECK(allocations > 0);
+
+    for (long arm = 1; arm <= allocations; arm++) {
+        cpt_t c;
+        ctx_init(&c);
+        service_record_t *s1, *s2;
+        gentle_stop_graph(&c, &s1, &s2);
+        pkt_t p;
+        gentle_stop_request(&c, &p);
+
+        shim_arm(arm);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        shim_disarm();
+
+        rbuf_t r;
+        collect(&c, &r);
+        if (r.len > 0) {
+            CHECK(r.buf[0] == (unsigned char)CP_RPLY_DEPENDENTS
+                    || r.buf[0] == (unsigned char)CP_RPLY_OOM);
+        }
+        if (service_record_get_state(s1) != SS_STARTED) {
+            printf("FAIL [gentlestop-oom] arm %ld stopped a service that was still required\n", arm);
+            checks_run++;
+            checks_failed++;
+        }
+
+        ctx_free(&c);
+    }
 }
 
 static void cptest_queryname(void)
@@ -1816,6 +1902,10 @@ int main(void)
 {
     setup();
 
+    fn_symbol_resolve(&shim_arm, sizeof shim_arm, RTLD_DEFAULT, "failalloc_arm");
+    fn_symbol_resolve(&shim_disarm, sizeof shim_disarm, RTLD_DEFAULT, "failalloc_disarm");
+    fn_symbol_resolve(&shim_count, sizeof shim_count, RTLD_DEFAULT, "failalloc_count");
+
     RUN_TEST(cptest_queryver);
     RUN_TEST(cptest_listservices);
     RUN_TEST(cptest_findservice1);
@@ -1826,6 +1916,7 @@ int main(void)
     RUN_TEST(cptest_startstop);
     RUN_TEST(cptest_start_pinned);
     RUN_TEST(cptest_gentlestop);
+    RUN_TEST(cptest_gentlestop_oom);
     RUN_TEST(cptest_queryname);
     RUN_TEST(cptest_fd_census);
     RUN_TEST(cptest_unload);

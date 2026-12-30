@@ -450,6 +450,10 @@ if get_option('tests')
   # exec, stop, reap), which oom-tests does not reach.
   test('oom-proctests', test_programs['proctests'], args : ['--oom'], timeout : 300,
     env : ['LD_PRELOAD=' + failalloc_lib.full_path(), 'FAILALLOC_EXPECTED=1'])
+  # The gentle-stop reply snapshots the dependents; a failed snapshot must not be reported as
+  # "no dependents", which would stop a service that active services still hold (issue #23).
+  test('oom-cptests', test_programs['cptests'], timeout : 300,
+    env : ['LD_PRELOAD=' + failalloc_lib.full_path(), 'FAILALLOC_EXPECTED=1'])
   # Allocation failure while building an environment: env_map_init() cannot report failure, so
   # the name index can be missing entirely (issue #2), and an insertion that fails after the
   # entry is already in env_list would leave a map whose list and index disagree (issue #4).

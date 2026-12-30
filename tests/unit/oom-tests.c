@@ -634,6 +634,108 @@ static int absorb_probe_one(long arm_at)
     return problems == 0 ? 0 : 1;
 }
 
+/* --------------------------------------------------------------------------
+ * The checker's export (issues #19, #20)
+ * -------------------------------------------------------------------------- */
+
+/* Every field the checker is handed has to be exportable, so the description sets them all. */
+static void write_check_service(void)
+{
+    write_service("chk-dep", "type = internal\n");
+    write_service("chk", "type = process\ncommand = /bin/true --flag\n"
+            "stop-command = /bin/true\nchain-to = chk-dep\n"
+            "depends-on = chk-dep\nwaits-for = chk-dep\n"
+            "before = chk-dep\nafter = chk-dep\n"
+            "log-type = file\nlogfile = /tmp/chk.log\n"
+            "working-dir = /\npid-file = /tmp/chk.pid\n"
+            "socket-listen = %s/chk.sock\n", svc_dir);
+}
+
+/* A successful export must carry every string the description set: the checker treats the
+ * exported record as the description itself. */
+static void verify_check_info(const check_service_info_t *info, long arm)
+{
+    if (info->name == nullptr) problem("arm=%ld: exported without a name", arm);
+    if (info->chain_to == nullptr) problem("arm=%ld: exported without chain-to", arm);
+    if (info->logfile == nullptr) problem("arm=%ld: exported without logfile", arm);
+    if (info->working_dir == nullptr) problem("arm=%ld: exported without working-dir", arm);
+    if (info->pid_file == nullptr) problem("arm=%ld: exported without pid-file", arm);
+    if (info->has_command && info->command == nullptr) {
+        problem("arm=%ld: command flag set without a command", arm);
+    }
+    if (info->has_stop_command && info->stop_command == nullptr) {
+        problem("arm=%ld: stop-command flag set without a command", arm);
+    }
+    for (size_t i = 0; i < info->deps_count; i++) {
+        if (info->deps[i].name == nullptr) {
+            problem("arm=%ld: dependency %zu exported without a name", arm, i);
+        }
+    }
+    for (size_t i = 0; i < info->before_count; i++) {
+        if (info->before_svcs[i] == nullptr) problem("arm=%ld: before entry %zu is null", arm, i);
+    }
+    for (size_t i = 0; i < info->after_count; i++) {
+        if (info->after_svcs[i] == nullptr) problem("arm=%ld: after entry %zu is null", arm, i);
+    }
+}
+
+/* The checker reports every description problem through this hook and still exports what it
+ * could read: that is its design (report as much as possible, then exit non-zero). An export
+ * that silently loses a field without a single report is what issue #20 is about. */
+static int export_reports;
+static void export_report_hook(const char *service_name, const char *file, unsigned line,
+        const char *msg, bool warning, void *ctx)
+{
+    (void)service_name; (void)file; (void)line; (void)msg; (void)warning; (void)ctx;
+    export_reports++;
+}
+
+static int check_export_probe_one(long arm_at)
+{
+    if (!loader_init()) {
+        printf("FATAL: cannot initialise the loader\n");
+        return 2;
+    }
+    write_check_service();
+
+    service_dir_pathlist_t *paths = service_dir_opt_get_paths(&dir_opts);
+    check_service_info_t info;
+    memset(&info, 0, sizeof(info));
+
+    export_reports = 0;
+    load_set_report_hook(export_report_hook, NULL);
+    if (shim_arm != NULL) shim_arm(arm_at);
+    int r = load_service_for_check_res(paths, "chk", NULL, NULL, NULL, &info);
+    if (shim_disarm != NULL) shim_disarm();
+    load_set_report_hook(NULL, NULL);
+
+    /* Only a successful result with nothing reported is required to be complete; a reported
+     * problem means the checker saw it (and dinit-check exits non-zero for it). The result must
+     * always be safe to free, crash-free. */
+    if (r == CHECK_LOAD_OK && export_reports == 0) {
+        verify_check_info(&info, arm_at);
+    }
+    check_service_info_free(&info);
+    return problems == 0 ? 0 : 1;
+}
+
+/* Number of allocations a complete export makes. */
+static long check_export_baseline(void)
+{
+    if (!loader_init()) return -1;
+    write_check_service();
+    service_dir_pathlist_t *paths = service_dir_opt_get_paths(&dir_opts);
+    check_service_info_t info;
+    memset(&info, 0, sizeof(info));
+
+    if (shim_arm != NULL) shim_arm(0x7fffffffL);
+    int r = load_service_for_check_res(paths, "chk", NULL, NULL, NULL, &info);
+    long n = shim_count != NULL ? shim_count() : 0;
+    if (shim_disarm != NULL) shim_disarm();
+    check_service_info_free(&info);
+    return r == CHECK_LOAD_OK ? n : -1;
+}
+
 /* A reload that would drop the output pipe cannot be carried out while another service
  * still consumes it. That refusal happens without any injection, and the record built for
  * the attempt has already been linked into the graph: destroying it must not leave the
@@ -1025,6 +1127,36 @@ int main(int argc, char **argv)
         return 1;
     }
     printf("error-class: %ld injection points, all description errors\n", class_total);
+
+    /* The checker's export: an allocation failure must never produce CHECK_LOAD_OK with a
+     * field silently missing, and the partly built result must always be freeable. */
+    long export_total = check_export_baseline();
+    if (export_total <= 0) {
+        printf("FATAL: cannot measure the baseline export of 'chk'\n");
+        return 2;
+    }
+    int export_bad = 0;
+    for (long k = 1; k <= export_total; k++) {
+        pid_t pid = fork();
+        if (pid == 0) _exit(check_export_probe_one(k));
+        if (pid < 0) { printf("FATAL: fork: %s\n", strerror(errno)); return 2; }
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) {
+            printf("FATAL: waitpid: %s\n", strerror(errno));
+            return 2;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("FAIL: check-export arm=%ld%s\n", k,
+                    WIFSIGNALED(status) ? " (crashed)" : "");
+            export_bad++;
+        }
+    }
+    if (export_bad != 0) {
+        printf("check-export: %d of %ld injection points truncated the export\n",
+                export_bad, export_total);
+        return 1;
+    }
+    printf("check-export: %ld injection points, no truncated export\n", export_total);
 
     case_reload_type_change();
 

@@ -4877,17 +4877,30 @@ static char *dup_cstr(const char *s)
     return s == nullptr ? nullptr : strdup(s);
 }
 
-/* Copy the service names held in a vector of char * into a newly allocated array. */
-static void copy_name_list(const dinit_vector_t *vec, char ***out, size_t *count)
+/* Copy the service names held in a vector of char * into a newly allocated array. Returns false
+ * on an allocation failure and publishes nothing in that case: a non-zero count with a null
+ * entry is what dinit-check would then strdup() (and crash on). Partially copied names are
+ * released here, so the caller's free path only ever sees a complete list. */
+static bool copy_name_list(const dinit_vector_t *vec, char ***out, size_t *count)
 {
+    *out = nullptr;
+    *count = 0;
     size_t n = vec->count;
-    char **arr = n ? calloc(n, sizeof(char *)) : nullptr;
+    if (n == 0) return true;
+    char **arr = (char **)calloc(n, sizeof(char *));
+    if (arr == nullptr) return false;
     for (size_t i = 0; i < n; i++) {
         char **pp = (char **)dvec_get(vec, i);
         arr[i] = dup_cstr(*pp);
+        if (arr[i] == nullptr) {
+            for (size_t j = 0; j < i; j++) free(arr[j]);
+            free(arr);
+            return false;
+        }
     }
     *out = arr;
     *count = n;
+    return true;
 }
 
 void check_service_info_free(check_service_info_t *info)
@@ -5341,14 +5354,25 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     }
     out->deps_count = k;
 
-    copy_name_list(&settings.before_svcs, &out->before_svcs, &out->before_count);
-    copy_name_list(&settings.after_svcs, &out->after_svcs, &out->after_count);
+    bool before_ok = copy_name_list(&settings.before_svcs, &out->before_svcs, &out->before_count);
+    bool after_ok = copy_name_list(&settings.after_svcs, &out->after_svcs, &out->after_count);
 
-
-
-    if (out->name == nullptr || (ndeps != 0 && out->deps == nullptr)) {
-        /* Nothing usable was produced: report the allocation failure instead of handing the
-         * caller a record with no name (which every name lookup would then walk into). */
+    /* Every exported field has to be there when the setting it came from was: a silently missing
+     * string (or a presence flag without its string) turns into a clean report for a description
+     * the checker never actually saw. Anything missing means the export failed, not that the
+     * service is fine. */
+    bool complete = out->name != nullptr
+            && (settings.chain_to_name == nullptr || out->chain_to != nullptr)
+            && (settings.consumer_of_name == nullptr || out->consumer_of != nullptr)
+            && (settings.logfile == nullptr || out->logfile != nullptr)
+            && (settings.working_dir == nullptr || out->working_dir != nullptr)
+            && (settings.pid_file == nullptr || out->pid_file != nullptr)
+            && (ncmd == 0 || out->command != nullptr)
+            && (nstop == 0 || settings.stop_command_offsets == nullptr
+                    || out->stop_command != nullptr)
+            && (ndeps == 0 || out->deps != nullptr)
+            && before_ok && after_ok;
+    if (!complete) {
         return CHECK_LOAD_OUT_OF_MEMORY;
     }
     return CHECK_LOAD_OK;

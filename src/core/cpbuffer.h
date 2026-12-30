@@ -7,6 +7,7 @@
 #ifndef CPBUFFER_H
 #define CPBUFFER_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <core/c23_ext.h>
@@ -82,6 +83,14 @@ static inline int cpbuffer_fill(cpbuffer_t *pb, int fd)
     unsigned space_end = pb->capacity - pos;
     unsigned space_total = pb->capacity - pb->length;
     unsigned max_count = space_end < space_total ? space_end : space_total;
+    if (max_count == 0) {
+        /* Nothing to read into. read(fd, p, 0) returns 0, and every caller in this tree reads
+         * a 0 as end-of-file -- "the peer closed the connection" -- which is the opposite of
+         * what a full buffer means. Say what actually happened. Upstream has the same read with
+         * a zero count; not inheriting that. */
+        errno = ENOBUFS;
+        return -1;
+    }
     ssize_t r = read(fd, pb->buf + pos, max_count);
     if (r >= 0) {
         pb->length += (unsigned)r;
@@ -97,6 +106,11 @@ static inline int cpbuffer_fill_limited(cpbuffer_t *pb, int fd, unsigned limit)
     unsigned space_total = pb->capacity - pb->length;
     unsigned max_count = space_end < space_total ? space_end : space_total;
     if (max_count > limit) max_count = limit;
+    if (max_count == 0) {
+        /* Same as above: a zero-byte read would be reported as end-of-file. */
+        errno = ENOBUFS;
+        return -1;
+    }
     ssize_t r = read(fd, pb->buf + pos, max_count);
     if (r >= 0) {
         pb->length += (unsigned)r;

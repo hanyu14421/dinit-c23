@@ -14,7 +14,6 @@
 
 #include <sys/types.h>
 #include <unistd.h>
-#include <fcntl.h>
 
 #include <core/c23_ext.h>
 #include <core/dinit-util.h>
@@ -22,23 +21,13 @@
 #include <core/cpbuffer.h>
 #include <core/dinit-iostream.h>
 
-/* Allocate and initialise a stream buffer. On failure *bufp is left nullptr
- * (buffer_fail_bit will be set) and, if err != nullptr, the failure reason is
- * recorded there: ENOMEM for malloc, the cpbuffer_init errno otherwise.
- * Capturing errno immediately after cpbuffer_init keeps the value independent
- * of what free() might do to it. */
-static bool alloc_streambuf(dio_streambuf_t **bufp, int *err)
+/* Allocate and initialise a stream buffer. On failure *bufp is left nullptr, which the
+ * DIO_BUFFER_FAIL_BIT state reports. */
+static bool alloc_streambuf(dio_streambuf_t **bufp)
 {
     _cleanup_free_ dio_streambuf_t *b = (dio_streambuf_t *)malloc(sizeof(dio_streambuf_t));
-    if (b == nullptr) {
-        if (err != nullptr) *err = ENOMEM;
-        return false;
-    }
-    if (!cpbuffer_init(b, IOSTREAM_BUFSIZE)) {
-        int saved_errno = errno;
-        if (err != nullptr) *err = (saved_errno != 0 ? saved_errno : ENOMEM);
-        return false;
-    }
+    if (b == nullptr) return false;
+    if (!cpbuffer_init(b, IOSTREAM_BUFSIZE)) return false;
     *bufp = b;
     b = nullptr;   /* ownership transferred */
     return true;
@@ -90,29 +79,9 @@ void dio_istream_init(dio_istream_t *is)
 bool dio_istream_init_fd(dio_istream_t *is, int fd)
 {
     dio_istream_init(is);
-    dio_istream_set_fd(is, fd);
-    return !dio_istream_buffer_failure(is);
-}
-
-bool dio_istream_init_with_buf(dio_istream_t *is, int fd, dio_streambuf_t *buf)
-{
     is->fd = fd;
-    is->buf = buf;
-    is->io_error = 0;
-    is->eof_state = false;
-    is->string_failed = false;
-    return (buf != nullptr);
-}
-
-void dio_istream_set_fd(dio_istream_t *is, int newfd)
-{
-    is->io_error = 0;
-    is->fd = newfd;
-    is->eof_state = false;
-    is->string_failed = false;
-    if (is->buf == nullptr) {
-        alloc_streambuf(&is->buf, nullptr);
-    }
+    alloc_streambuf(&is->buf);
+    return !dio_istream_buffer_failure(is);
 }
 
 int dio_istream_get_fd(const dio_istream_t *is)
@@ -123,58 +92,6 @@ int dio_istream_get_fd(const dio_istream_t *is)
 bool dio_istream_is_open(const dio_istream_t *is)
 {
     return (is->fd >= 0);
-}
-
-bool dio_istream_open(dio_istream_t *is, const char *path)
-{
-    _cleanup_fd_ int newfd = open(path, O_RDONLY);
-    if (newfd < 0) {
-        is->io_error = errno;
-        return false;
-    }
-
-    if (is->buf == nullptr && !alloc_streambuf(&is->buf, &is->io_error)) {
-        return false;
-    }
-
-    is->fd = newfd;
-    newfd = -1;   /* ownership transferred */
-    is->io_error = 0;
-    return true;
-}
-
-bool dio_istream_open_flags(dio_istream_t *is, const char *path, int flags)
-{
-    if (is->buf == nullptr) {
-        if (!alloc_streambuf(&is->buf, nullptr)) return false;
-    }
-
-    int newfd = open(path, O_RDONLY | flags);
-    if (newfd < 0) {
-        is->io_error = errno;
-        return false;
-    }
-
-    is->fd = newfd;
-    is->io_error = 0;
-    return true;
-}
-
-bool dio_istream_open_mode(dio_istream_t *is, const char *path, int flags, mode_t mode)
-{
-    if (is->buf == nullptr) {
-        if (!alloc_streambuf(&is->buf, nullptr)) return false;
-    }
-
-    int newfd = open(path, O_RDONLY | flags, mode);
-    if (newfd < 0) {
-        is->io_error = errno;
-        return false;
-    }
-
-    is->fd = newfd;
-    is->io_error = 0;
-    return true;
 }
 
 bool dio_istream_close(dio_istream_t *is)
@@ -210,13 +127,6 @@ int dio_istream_get_state(const dio_istream_t *is)
     return bits;
 }
 
-void dio_istream_setstate(dio_istream_t *is, int bits)
-{
-    if ((bits & DIO_IO_FAIL_BIT) && is->io_error == 0) {
-        is->io_error = (errno != 0 ? errno : EIO);
-    }
-}
-
 void dio_istream_clear(dio_istream_t *is)
 {
     is->eof_state = false;
@@ -227,11 +137,6 @@ void dio_istream_clear(dio_istream_t *is)
 bool dio_istream_good(const dio_istream_t *is)
 {
     return (dio_istream_get_state(is) == 0);
-}
-
-bool dio_istream_bad(const dio_istream_t *is)
-{
-    return !dio_istream_good(is);
 }
 
 bool dio_istream_eof(const dio_istream_t *is)
@@ -249,37 +154,6 @@ bool dio_istream_input_failure(const dio_istream_t *is)
     return is->string_failed;
 }
 
-
-bool dio_istream_get(dio_istream_t *is, char *c)
-{
-    if (!dio_istream_good(is) || is->buf == nullptr) {
-        return false;
-    }
-
-    if (is->buf->length == 0) {
-        int r = istream_load_into_buf(is, 1);
-        if (r <= 0) return false;
-    }
-
-    *c = *cpbuffer_get_ptr(is->buf, 0);
-    cpbuffer_consume(is->buf, 1);
-    return true;
-}
-
-bool dio_istream_peek(dio_istream_t *is, char *c)
-{
-    if (!dio_istream_good(is) || is->buf == nullptr) {
-        return false;
-    }
-
-    if (is->buf->length == 0) {
-        int r = istream_load_into_buf(is, 1);
-        if (r <= 0) return false;
-    }
-
-    *c = *cpbuffer_get_ptr(is->buf, 0);
-    return true;
-}
 
 bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
 {

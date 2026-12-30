@@ -61,31 +61,23 @@ typedef struct dio_istream {
     bool string_failed;
 } dio_istream_t;
 
+/* The stream is opened on a descriptor the caller already holds: the loader parses what it
+ * read from wherever it came from, so this layer never opens paths itself. */
 void dio_istream_init(dio_istream_t *is);
 bool dio_istream_init_fd(dio_istream_t *is, int fd);
-bool dio_istream_init_with_buf(dio_istream_t *is, int fd, dio_streambuf_t *buf);
 
-void dio_istream_set_fd(dio_istream_t *is, int newfd);
 int  dio_istream_get_fd(const dio_istream_t *is);
 bool dio_istream_is_open(const dio_istream_t *is);
-
-bool dio_istream_open(dio_istream_t *is, const char *path);
-bool dio_istream_open_flags(dio_istream_t *is, const char *path, int flags);
-bool dio_istream_open_mode(dio_istream_t *is, const char *path, int flags, mode_t mode);
 
 bool dio_istream_close(dio_istream_t *is);
 
 int  dio_istream_get_state(const dio_istream_t *is);
-void dio_istream_setstate(dio_istream_t *is, int bits);
 void dio_istream_clear(dio_istream_t *is);
 bool dio_istream_good(const dio_istream_t *is);
-bool dio_istream_bad(const dio_istream_t *is);
 bool dio_istream_eof(const dio_istream_t *is);
 bool dio_istream_buffer_failure(const dio_istream_t *is);
 bool dio_istream_input_failure(const dio_istream_t *is);
 
-bool dio_istream_get(dio_istream_t *is, char *c);
-bool dio_istream_peek(dio_istream_t *is, char *c);
 bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim);
 bool dio_istream_get_line_until_eof(dio_istream_t *is, ha_string_t *dest, char delim);
 

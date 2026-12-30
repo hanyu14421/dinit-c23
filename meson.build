@@ -314,10 +314,13 @@ service_src = files(
   src / 'service' / 'settings.c',
 )
 
-# control.c is the daemon side of the protocol; dinit-client.c is the client side
-# (shared by dinitctl / dinit-check / dinit-monitor, which never link the daemon).
+# control.c is the daemon side of the protocol. The client side is split in two:
+# dinit-client-io.c holds the socket reads/writes and needs nothing but core, so `shutdown`
+# links it too; dinit-client.c adds the environment and service-description readers, which the
+# tools and the tests link.
 control_src = files(src / 'control' / 'control.c')
-client_src = files(src / 'control' / 'dinit-client.c')
+client_io_src = files(src / 'control' / 'dinit-client-io.c')
+client_src = client_io_src + files(src / 'control' / 'dinit-client.c')
 
 daemon_src = core_src + env_src + service_src + control_src + files(
   src / 'daemon' / 'dinit-main.c',
@@ -355,7 +358,7 @@ monitor_src = files(
 shutdown_src = files(
   src / 'daemon' / 'shutdown.c',
   src / 'daemon' / 'subproc-buffer.c',
-) + core_src + files(
+) + client_io_src + core_src + files(
   src / 'service' / 'baseproc-sys.c',
 )
 

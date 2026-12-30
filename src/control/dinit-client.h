@@ -89,6 +89,14 @@ typedef enum dinit_client_reply {
  * when the client is listening for service events. The reply may be only partially read. */
 dinit_client_reply_t dinit_client_wait_reply(int fd, cpbuffer_t *rbuffer);
 
+/* Outcome of a read: the tools word "the daemon closed the socket" differently from "the read
+ * failed", so the two are not merged here. */
+typedef enum dinit_client_read {
+    DINIT_CLIENT_READ_OK = 0,
+    DINIT_CLIENT_READ_EOF,   /* the peer closed: no more bytes will arrive */
+    DINIT_CLIENT_READ_ERROR  /* read() failed; errno says why */
+} dinit_client_read_t;
+
 dinit_client_result_t dinit_client_check_protocol_version(int minversion, int maxversion,
         cpbuffer_t *rbuffer, int fd, uint16_t *out_version);
 dinit_client_result_t dinit_client_get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
@@ -186,127 +194,38 @@ static inline int dinit_client_passed_cfd(void)
     return socknum;
 }
 
-/* ---- Writes ------------------------------------------------------------ */
+/* ---- Reads and writes -------------------------------------------------- */
+/* Implemented in dinit-client-io.c, which every client tool links: the two forms exist because
+ * a tool either has somewhere to report a failure (it returns one) or does not (it exits with
+ * the appname prefix). */
+
+/* Read at least one more byte into the buffer. EINTR is retried: a signal is not a read
+ * failure. EOF is reported apart from a failed read because the callers word them
+ * differently. */
+dinit_client_read_t dinit_client_read_some(cpbuffer_t *buf, int fd);
+
+/* Read until the buffer holds at least `rlength` bytes. */
+dinit_client_read_t dinit_client_read_to(cpbuffer_t *buf, int fd, unsigned rlength);
 
 /* Write the whole buffer, retrying short writes and EINTR. Returns the byte count, or -1 when
  * any write failed. A partial count is not returned: a caller that only sees "some bytes went
  * out" cannot tell the packet was truncated, and the daemon is left waiting for the rest. */
-static inline int dinit_client_write_all(int fd, const void *buf, int count)
-{
-    const char *cbuf = (const char *)buf;
-    int w = 0;
-    while (count > 0) {
-        ssize_t r = write(fd, cbuf, (size_t)count);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        w += (int)r;
-        cbuf += r;
-        count -= (int)r;
-    }
-    return w;
-}
+int dinit_client_write_all(int fd, const void *buf, int count);
 
 /* Same, but a failure is fatal: the tool has nothing to report it to. */
-static inline void dinit_client_write_all_x(const char *appname, int fd, const void *buf,
-        int count)
-{
-    if (dinit_client_write_all(fd, buf, count) < 0) {
-        fprintf(stderr, "%s: control socket write error: %s\n", appname, strerror(errno));
-        exit(1);
-    }
-}
+void dinit_client_write_all_x(const char *appname, int fd, const void *buf, int count);
 
-/* ---- Reads ------------------------------------------------------------- */
-
-/* Fill the buffer to at least `rlength` bytes. EINTR is retried: a signal is not a read
- * failure. */
-static inline void dinit_client_fill_to(const char *appname, cpbuffer_t *buf, int fd,
-        unsigned rlength)
-{
-    for (;;) {
-        int r = cpbuffer_fill_to(buf, fd, rlength);
-        if (r > 0) return;
-        if (r < 0 && errno == EINTR) continue;
-        if (r == 0) {
-            fprintf(stderr, "%s: control socket read failure or protocol error\n", appname);
-        } else {
-            fprintf(stderr, "%s: control socket read failure: %s\n", appname, strerror(errno));
-        }
-        exit(1);
-    }
-}
-
-/* Fill the buffer with at least one more byte than it holds. */
-static inline void dinit_client_fill_some(const char *appname, cpbuffer_t *buf, int fd)
-{
-    for (;;) {
-        int r = cpbuffer_fill(buf, fd);
-        if (r > 0) return;
-        if (r < 0 && errno == EINTR) continue;
-        if (r == 0) {
-            fprintf(stderr, "%s: control socket read failure or protocol error\n", appname);
-        } else {
-            fprintf(stderr, "%s: control socket read failure: %s\n", appname, strerror(errno));
-        }
-        exit(1);
-    }
-}
+/* Fill the buffer to at least `rlength` bytes, or to one more byte than it holds. */
+void dinit_client_fill_to(const char *appname, cpbuffer_t *buf, int fd, unsigned rlength);
+void dinit_client_fill_some(const char *appname, cpbuffer_t *buf, int fd);
 
 /* Wait for the reply packet, discarding any information packets (types >= 100) that arrive
- * first. The reply may be only partially read; the caller reads the rest. A failure is fatal
- * here: these tools have nothing to report it to.
- *
- * The same wait exists in dinit-client.c as dinit_client_wait_reply(), which reports the kind
- * of failure instead. It cannot be called from here: `shutdown` links the header's helpers but
- * not that file, and pulling the environment layer into the shutdown program to reach eight
- * lines of packet skipping is the wrong trade. */
-static inline void dinit_client_wait_for_reply(const char *appname, cpbuffer_t *rbuffer,
-        int fd)
-{
-    dinit_client_fill_to(appname, rbuffer, fd, 1);
-    while ((unsigned char)cpbuffer_get_char(rbuffer, 0) >= 100) {
-        dinit_client_fill_to(appname, rbuffer, fd, 2);
-        unsigned pktlen = (unsigned char)cpbuffer_get_char(rbuffer, 1);
-        cpbuffer_consume(rbuffer, 1);
-        dinit_client_fill_to(appname, rbuffer, fd, pktlen);
-        cpbuffer_consume(rbuffer, pktlen - 1);
-    }
-}
+ * first. The reply may be only partially read; the caller reads the rest. */
+void dinit_client_wait_for_reply(const char *appname, cpbuffer_t *rbuffer, int fd);
 
 /* Negotiate the protocol version. Returns the version the daemon will speak; exits when the
  * two ends cannot agree. */
-static inline uint16_t dinit_client_check_version(const char *appname, int minversion,
-        int maxversion, cpbuffer_t *rbuffer, int fd)
-{
-    char buf[1] = { (char)CP_CMD_QUERYVERSION };
-    dinit_client_write_all_x(appname, fd, buf, 1);
-
-    dinit_client_wait_for_reply(appname, rbuffer, fd);
-    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_RPLY_CPVERSION) {
-        fprintf(stderr, "%s: control socket protocol error\n", appname);
-        exit(1);
-    }
-
-    const unsigned rbufsize = 1 + 2 * (unsigned)sizeof(uint16_t);
-    dinit_client_fill_to(appname, rbuffer, fd, rbufsize);
-
-    uint16_t rminversion;
-    uint16_t cpversion;
-    cpbuffer_extract(rbuffer, &rminversion, 1, sizeof(uint16_t));
-    cpbuffer_extract(rbuffer, &cpversion, 1 + sizeof(uint16_t), sizeof(uint16_t));
-    cpbuffer_consume(rbuffer, rbufsize);
-
-    if (rminversion > (uint16_t)maxversion) {
-        fprintf(stderr, "%s: too old (daemon reports newer protocol version)\n", appname);
-        exit(1);
-    }
-    if (cpversion < (uint16_t)minversion) {
-        fprintf(stderr, "%s: daemon too old or protocol error\n", appname);
-        exit(1);
-    }
-    return cpversion;
-}
+uint16_t dinit_client_check_version(const char *appname, int minversion, int maxversion,
+        cpbuffer_t *rbuffer, int fd);
 
 #endif  /* DINIT_CLIENT_H_INCLUDED */

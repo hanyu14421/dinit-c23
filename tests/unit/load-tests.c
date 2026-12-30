@@ -1962,6 +1962,42 @@ static void case_dir_env_subst(void)
     CHECK(found3 == 1);
 }
 
+/* A dependency directory is part of the description: an entry that names no service is ignored
+ * with a warning (upstream catches service_not_found), but an entry that exists and cannot be
+ * loaded fails the dependent's load (upstream rethrows every other failure). A scanner that
+ * reported success here would start the service with fewer dependencies than the directory
+ * lists. The unresolved entry also keeps the errno-after-readdir() path honest: the failed
+ * lookup leaves errno set, so the scan must clear it before every readdir() call. */
+static void case_dep_dir_entry_failure(void)
+{
+    current_case = "dep-dir-entry-failure";
+
+    write_service("ddok-dep", "type = internal\n");
+    write_service("ddgood", "type = internal\ndepends-on.d = dd-deps-ok\n");
+    write_service("dd-deps-ok/ddok-dep", "type = internal\n");
+    write_service("dd-deps-ok/no-such-service", "type = internal\n");
+
+    service_record_t *rec = load("ddgood");
+    CHECK(rec != NULL);
+    if (rec != NULL) {
+        service_dep_t **deps = NULL;
+        size_t count = 0;
+        service_record_get_dependencies(rec, &deps, &count);
+        CHECK(count == 1);
+        if (count == 1) {
+            const char *n = service_record_get_name(deps[0]->to);
+            CHECK(n != NULL && strcmp(n, "ddok-dep") == 0);
+            CHECK(deps[0]->dep_type == DT_REGULAR);
+        }
+    }
+
+    write_service("ddbad-dep", "type = internal\ndepends-on = missing-dependency\n");
+    write_service("ddbad", "type = internal\ndepends-on.d = dd-deps-bad\n");
+    write_service("dd-deps-bad/ddbad-dep", "type = internal\n");
+
+    CHECK(load("ddbad") == NULL);
+}
+
 /* --------------------------------------------------------------------------
  * main
  * -------------------------------------------------------------------------- */
@@ -2013,6 +2049,7 @@ int main(void)
     case_subst_error();
     case_path_env_subst();
     case_dir_env_subst();
+    case_dep_dir_entry_failure();
     case_reload_fd_census();
     case_include_failure();
     case_ordering_reload();

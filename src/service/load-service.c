@@ -3330,7 +3330,12 @@ static bool process_dep_dir(dirload_service_set_t *sset, const char *service_nam
 
     bool oom = false;
     struct dirent *ent;
-    while ((ent = readdir(dir)) != nullptr) {
+    /* errno is the only way to tell the end of the directory from a read error, and the work
+     * done inside the loop changes it: clear it immediately before every readdir() call. */
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (ent == nullptr) break;
         const char *dn = ent->d_name;
         if (dn[0] == '.') continue;
         size_t len = strlen(dn);
@@ -3370,11 +3375,20 @@ static bool process_dep_dir(dirload_service_set_t *sset, const char *service_nam
         pd->to = (service_record_t *)dep_name;
         pd->dep_type = dep_type;
     }
+    int read_errno = errno;
     closedir(dir);
 
     if (oom) {
         load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
                 service_name, depdir_path);
+        return false;
+    }
+    if (read_errno != 0) {
+        /* A read that stopped halfway leaves the dependency set unknown: the entries after the
+         * error were never seen. Upstream only warns, but starting the service with some of the
+         * dependencies it lists is worse than not starting it. */
+        load_log(DLOG_ERROR, "Service '%s': error reading dependency directory '%s': %s",
+                service_name, depdir_path, strerror(read_errno));
         return false;
     }
     return true;
@@ -3452,7 +3466,12 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
 
     bool oom = false;
     struct dirent *ent;
-    while ((ent = readdir(dir)) != nullptr) {
+    /* As in process_dep_dir(): errno immediately before readdir() is the error indicator, and
+     * the work done in the loop body clobbers it. */
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (ent == nullptr) break;
         const char *dn = ent->d_name;
         if (dn[0] == '.') continue;
         size_t len = strlen(dn);
@@ -3490,11 +3509,17 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         pd->to = (service_record_t *)dep_name;
         pd->dep_type = dep_type;
     }
+    int read_errno = errno;
     closedir(dir);
 
     if (oom) {
         load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
                 service_name, depdir_path);
+        return false;
+    }
+    if (read_errno != 0) {
+        load_log(DLOG_ERROR, "Service '%s': error reading dependency directory '%s': %s",
+                service_name, depdir_path, strerror(read_errno));
         return false;
     }
     return true;
@@ -3536,7 +3561,12 @@ static void check_expand_dep_dir(const char *service_name, const char *service_f
     }
 
     struct dirent *ent;
-    while ((ent = readdir(dir)) != nullptr) {
+    /* Clear errno immediately before each readdir(): only that tells the end of the directory
+     * apart from a read error, and the work in the loop body changes errno. */
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (ent == nullptr) break;
         if (!dep_name_is_valid(ent->d_name)) continue;
         char *dep_name = strdup(ent->d_name);
         if (dep_name == nullptr) continue;
@@ -3548,7 +3578,15 @@ static void check_expand_dep_dir(const char *service_name, const char *service_f
         pd->to = (service_record_t *)dep_name;
         pd->dep_type = dep_type;
     }
+    int read_errno = errno;
     closedir(dir);
+
+    if (read_errno != 0) {
+        /* Entries after the error were never seen, so the dependency list being checked is
+         * incomplete - exactly what this checker exists to catch. */
+        report_service_error(service_name, "error reading dependencies from directory %s: %s",
+                dirpath, strerror(read_errno));
+    }
 }
 
 /* --------------------------------------------------------------------------

@@ -428,48 +428,28 @@ static check_svc_t *load_service(const char *name)
 
 /* --------------------------------------------------------------------------
  * Online mode: talking to a running daemon
- *
- * dinit-client.c implements the protocol side; the result codes below mirror the exception
- * types of the reference implementation so that the diagnostics can be emitted verbatim.
  * -------------------------------------------------------------------------- */
 
-typedef enum dini_client_result {
-    DINI_CLIENT_OK = 0,
-    DINI_CLIENT_ERR_PROTOCOL,
-    DINI_CLIENT_ERR_UNKNOWN_SD_CONF,
-    DINI_CLIENT_ERR_READ,
-    DINI_CLIENT_ERR_WRITE,
-    DINI_CLIENT_ERR_TOO_OLD_CLIENT,
-    DINI_CLIENT_ERR_TOO_OLD_SERVER,
-    DINI_CLIENT_ERR_NOMEM
-} dini_client_result_t;
-
-dini_client_result_t check_protocol_version(int minversion, int maxversion,
-        cpbuffer_t *rbuffer, int fd, uint16_t *out_version);
-dini_client_result_t get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
-dini_client_result_t get_service_description_dirs(int socknum, cpbuffer_t *rbuffer,
-        char ***out_paths, size_t *out_count);
-
-/* Report a protocol-layer failure the way the reference implementation does. */
-static void report_client_error(const char *what, dini_client_result_t r)
+/* Report a protocol-layer failure with this tool's wording and exit status. */
+static void report_client_error(const char *what, dinit_client_result_t r)
 {
     switch (r) {
-        case DINI_CLIENT_ERR_TOO_OLD_CLIENT:
+        case DINIT_CLIENT_ERR_TOO_OLD_CLIENT:
             fprintf(stderr, CHECK_APPNAME ": too old (daemon reports newer protocol version)\n");
             break;
-        case DINI_CLIENT_ERR_TOO_OLD_SERVER:
+        case DINIT_CLIENT_ERR_TOO_OLD_SERVER:
             fprintf(stderr, CHECK_APPNAME ": daemon too old or protocol error\n");
             break;
-        case DINI_CLIENT_ERR_READ:
+        case DINIT_CLIENT_ERR_READ:
             fprintf(stderr, CHECK_APPNAME ": control socket read failure or protocol error\n");
             break;
-        case DINI_CLIENT_ERR_WRITE:
+        case DINIT_CLIENT_ERR_WRITE:
             fprintf(stderr, CHECK_APPNAME ": control socket write error: %s\n", strerror(errno));
             break;
-        case DINI_CLIENT_ERR_UNKNOWN_SD_CONF:
+        case DINIT_CLIENT_ERR_UNKNOWN_SD_CONF:
             fprintf(stderr, CHECK_APPNAME ": unable to retrieve service description directories\n");
             break;
-        case DINI_CLIENT_ERR_NOMEM:
+        case DINIT_CLIENT_ERR_NOMEM:
             fprintf(stderr, CHECK_APPNAME ": %s: out of memory\n", what);
             break;
         default:
@@ -637,16 +617,16 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        dini_client_result_t r = check_protocol_version(1, 7, &rbuffer, socknum, nullptr);
-        if (r != DINI_CLIENT_OK) {
+        dinit_client_result_t r = dinit_client_check_protocol_version(1, 7, &rbuffer, socknum, nullptr);
+        if (r != DINIT_CLIENT_OK) {
             report_client_error("protocol version", r);
             return 1;
         }
 
         _cleanup_free_ char **dirs = nullptr;
         size_t dir_count = 0;
-        r = get_service_description_dirs(socknum, &rbuffer, &dirs, &dir_count);
-        if (r != DINI_CLIENT_OK) {
+        r = dinit_client_get_service_description_dirs(socknum, &rbuffer, &dirs, &dir_count);
+        if (r != DINIT_CLIENT_OK) {
             report_client_error("service description directories", r);
             return 1;
         }
@@ -657,8 +637,8 @@ int main(int argc, char **argv)
         /* strings transferred to path list; cleanup frees the outer dirs array */
 
         environment_clear_no_inherit(&main_env);
-        r = get_remote_env(socknum, &rbuffer, &main_env);
-        if (r != DINI_CLIENT_OK) {
+        r = dinit_client_get_remote_env(socknum, &rbuffer, &main_env);
+        if (r != DINIT_CLIENT_OK) {
             report_client_error("environment", r);
             return 1;
         }

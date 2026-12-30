@@ -3270,18 +3270,11 @@ static bool wait_for_info(cpbuffer_t *rbuffer, int fd)
 
 static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd)
 {
-    char buf[1] = { (char)CP_CMD_QUERYVERSION };
-    if (!write_all_x(fd, buf, 1)) return 0;
-    if (!wait_for_reply(rbuffer, fd)) return 0;
-    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_CPVERSION) return 0;
-    const size_t rbufsize = 1 + 2 * sizeof(uint16_t);
-    if (!fill_buffer_to(rbuffer, fd, rbufsize)) return 0;
-    uint16_t rminversion, cpversion;
-    cpbuffer_extract(rbuffer, &rminversion, 1, sizeof(uint16_t));
-    cpbuffer_extract(rbuffer, &cpversion, 1 + sizeof(uint16_t), sizeof(uint16_t));
-    rbuf_consume(rbuffer, rbufsize);
-    if (rminversion > (uint16_t)maxversion) return 0;
-    if (cpversion < (uint16_t)minversion) return 0;
+    uint16_t cpversion = 0;
+    if (dinit_client_check_protocol_version(minversion, maxversion, rbuffer, fd, &cpversion)
+            != DINIT_CLIENT_OK) {
+        return 0;
+    }
     return cpversion;
 }
 

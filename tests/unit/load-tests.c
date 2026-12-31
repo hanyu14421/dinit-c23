@@ -1889,6 +1889,13 @@ static void case_ordering_reload(void)
     write_service("ord-e", "type = process\ncommand = /bin/sleep 100\n");
     write_service("ord-b", "type = process\ncommand = /bin/sleep 100\nbefore = ord-a\n");
 
+    /* The ordering targets are loaded for real first, so that the accounting below is asserted
+     * against records that genuinely exist. An ordering target that was never loaded - which
+     * becomes a placeholder rather than being pulled in - is covered by
+     * case_ordering_placeholder(). */
+    CHECK(load("ord-a") != NULL);
+    CHECK(load("ord-e") != NULL);
+
     service_record_t *b = load("ord-b");
     CHECK(b != NULL);
     if (b == NULL) return;
@@ -1944,6 +1951,50 @@ static void case_ordering_reload(void)
     CHECK(r == b);
     e = service_set_find_service(&sset->base, "ord-e", false);
     CHECK(e != NULL && count_after_deps(b, e) == 0);
+}
+
+static void case_ordering_placeholder(void)
+{
+    current_case = "ordering-placeholder";
+
+    /* An ordering constraint on a service that is not loaded must not pull that service in. The
+     * target becomes a placeholder: a name in the graph, no description read, none of its own
+     * dependencies attached. The reference implementation does the same (a placeholder is created
+     * for an unknown 'before'/'after' name), and it matters: loading a "before" target used to
+     * read its description, so one bad dependency inside an unrelated service could stop the
+     * service being loaded at all. */
+    write_service("ordp-b", "type = process\ncommand = /bin/sleep 100\n"
+            "before = ordp-x\nafter = ordp-y\n");
+
+    service_record_t *b = load("ordp-b");
+    CHECK(b != NULL);
+    if (b == NULL) return;
+
+    service_record_t *x = service_set_find_service(&sset->base, "ordp-x", true);
+    service_record_t *y = service_set_find_service(&sset->base, "ordp-y", true);
+    CHECK(x != NULL);
+    CHECK(y != NULL);
+    if (x == NULL || y == NULL) return;
+    CHECK(service_record_get_type(x) == ST_PLACEHOLDER);
+    CHECK(service_record_get_type(y) == ST_PLACEHOLDER);
+    /* Not a real record: callers that ask for services ignore placeholders. */
+    CHECK(service_set_find_service(&sset->base, "ordp-x", false) == NULL);
+
+    /* The edges point at the placeholders, in the right direction. */
+    CHECK(count_before_dependents(b, x) == 1);
+    CHECK(count_after_deps(b, y) == 1);
+
+    /* Dropping the options removes both edges and the placeholders become unreferenced, so a
+     * later load of the same name gets a real record rather than the leftover placeholder. */
+    write_service("ordp-b", "type = process\ncommand = /bin/sleep 100\n");
+    CHECK(dirload_service_set_reload_service(sset, b) == b);
+    CHECK(count_before_dependents(b, x) == 0);
+    CHECK(count_after_deps(b, y) == 0);
+
+    write_service("ordp-x", "type = process\ncommand = /bin/sleep 100\n");
+    service_record_t *xr = load("ordp-x");
+    CHECK(xr != NULL);
+    CHECK(xr != NULL && service_record_get_type(xr) != ST_PLACEHOLDER);
 }
 
 static void case_dir_env_subst(void)
@@ -2102,6 +2153,7 @@ int main(void)
     case_reload_fd_census();
     case_include_failure();
     case_ordering_reload();
+    case_ordering_placeholder();
 
     /* Release the loaded service set so that an ASan run reports leaks in the loader rather than
      * the (intentional) accumulation of records in this test binary. */

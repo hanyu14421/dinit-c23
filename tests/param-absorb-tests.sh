@@ -56,9 +56,11 @@ ctl stop worker@blue > /dev/null
 ctl unload worker@blue > /dev/null
 ctl reload order > /dev/null || fail "referrer does not reload"
 
-# The placeholder is back, because 'order' still says 'before = worker@blue'.
-if [[ $(count_records) -eq 1 ]]; then pass "placeholder is reconstructed"; else
-    fail "placeholder is reconstructed (got $(count_records) records)"; fi
+# 'order' still says 'before = worker@blue', but reloading it must not load that target again:
+# the name becomes a placeholder, and 'list' skips placeholders (as upstream does). The link
+# survives, which the next check shows - starting the instance has to absorb the placeholder.
+if [[ $(count_records) -eq 0 ]]; then pass "reload does not load the ordering target"; else
+    fail "reload does not load the ordering target (got $(count_records) records)"; fi
 
 ctl start worker@blue > /dev/null || fail "instance does not start again"
 n=$(count_records)

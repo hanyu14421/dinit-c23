@@ -3892,6 +3892,27 @@ bool dirload_cycle_check(service_record_t *svc, bool *unchecked)
 }
 
 
+/* Resolve a 'before' / 'after' name to the record it orders against, creating a placeholder
+ * when the target is not loaded. Upstream does not load ordering-only targets: it looks them up
+ * with find_service(name, true) and adds a placeholder when there is none, so an ordering
+ * constraint on a service that is not (yet) loaded costs a record, not a full description load -
+ * and it does not pull in that service's own dependencies either. Returns NULL only when the
+ * placeholder could not be allocated. */
+static service_record_t *ordering_target(dirload_service_set_t *sset, const char *svc_name,
+        const char *keyword, const char *target_name)
+{
+    service_record_t *rec = service_set_find_service(&sset->base, target_name, true);
+    if (rec != nullptr) {
+        return rec;
+    }
+    rec = service_set_get_or_create_placeholder(&sset->base, target_name);
+    if (rec == nullptr) {
+        load_log(DLOG_ERROR, "Service '%s': out of memory recording the '%s' service '%s'",
+                svc_name, keyword, target_name);
+    }
+    return rec;
+}
+
 static bool update_depenencies(service_record_t *service, daemon_settings_t *settings,
         dinit_vector_t *before_deps)
 {
@@ -3966,12 +3987,10 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         }
         for (size_t i = 0; i < settings->before_svcs.count; i++) {
             char **pp = (char **)dvec_get(&settings->before_svcs, i);
-            service_record_t *bs = dirload_service_set_load_service(sset, *pp, nullptr, 0);
+            service_record_t *bs = ordering_target(sset, svc_name, "before", *pp);
             if (bs == nullptr) {
-                /* An ordering target that cannot be loaded is not fatal: the reference logs
-                 * it and starts the service all the same. */
-                load_log(DLOG_ERROR, "Service '%s': could not load 'before' service '%s'",
-                        svc_name, *pp);
+                free(before_list);
+                return false;
             }
             before_list[before_n++] = bs;
         }
@@ -3988,10 +4007,11 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         }
         for (size_t i = 0; i < settings->after_svcs.count; i++) {
             char **pp = (char **)dvec_get(&settings->after_svcs, i);
-            service_record_t *as = dirload_service_set_load_service(sset, *pp, nullptr, 0);
+            service_record_t *as = ordering_target(sset, svc_name, "after", *pp);
             if (as == nullptr) {
-                load_log(DLOG_ERROR, "Service '%s': could not load 'after' service '%s'",
-                        svc_name, *pp);
+                free(before_list);
+                free(after_list);
+                return false;
             }
             after_list[after_n++] = as;
         }

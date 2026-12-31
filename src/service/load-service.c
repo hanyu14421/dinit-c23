@@ -571,6 +571,15 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
  * fill_environment_userinfo
  * -------------------------------------------------------------------------- */
 
+/* Why a passwd lookup failed. A zero lookup_errno means the id is simply not in the database;
+ * anything else is a failure to read it. Kept separate from the logging call so that both
+ * branches can be exercised without having to make libc fail in a particular way. */
+const char *passwd_lookup_error_reason(int lookup_errno)
+{
+    return lookup_errno == 0 ? "does not exist in system database"
+            : "error accessing user database";
+}
+
 bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_t *env)
 {
     if (uid == (uid_t)-1) {
@@ -580,8 +589,20 @@ bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_
     errno = 0;
     struct passwd *pw = getpwuid(uid);
     if (pw == nullptr) {
-        load_log(DLOG_ERROR, "Service '%s': could not get password information for uid %u",
-                service_name, (unsigned)uid);
+        /* A zero errno means the id is simply not in the database; anything else means the lookup
+         * itself failed (I/O, a bad database, an allocation inside libc). Both abort the load, but
+         * reporting a database failure as "no such user" sends the reader to fix a service
+         * description that is fine, and the wording matches the namesake path above, which has
+         * made this distinction all along. */
+        int lookup_err = errno;
+        if (lookup_err == 0) {
+            load_log(DLOG_ERROR, "Service '%s': user id %u %s", service_name, (unsigned)uid,
+                    passwd_lookup_error_reason(lookup_err));
+        }
+        else {
+            load_log(DLOG_ERROR, "Service '%s': %s: %s", service_name,
+                    passwd_lookup_error_reason(lookup_err), strerror(lookup_err));
+        }
         load_description_errors++;
         return false;
     }
@@ -2338,6 +2359,23 @@ static bool apply_command_setting(ha_string_t *dst, setting_part_position_t **ds
     return true;
 }
 
+/* Record one resource limit from a description.
+ *
+ * Failing to allocate the entry is a load error, not a reason to carry on without the limit: a
+ * service whose description asked for a limit and started with the inherited one instead would be
+ * running under restrictions nobody wrote, and nothing in its state would show the difference.
+ * Upstream fails the load here as well, by letting the equivalent allocation throw. */
+static void apply_rlimit_setting(daemon_settings_t *s, const ha_string_t *val,
+        file_pos_ref_t position, const char *service_name, const char *setting, int resource_id)
+{
+    service_rlimits_t *rl = find_rlimits(&s->rlimits, resource_id);
+    if (rl == nullptr) {
+        report_oom_in_description(position, service_name);
+        return;
+    }
+    parse_rlimit(ha_string_cstr(val), position, service_name, setting, rl);
+}
+
 static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         file_pos_ref_t position, const char *setting, setting_op_t op, char *i, const char *end)
 {
@@ -2903,20 +2941,16 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
     } break;
 #endif
     case SETTING_RLIMIT_NOFILE: {
-        service_rlimits_t *rl = find_rlimits(&s->rlimits, RLIMIT_NOFILE);
-        if (rl != nullptr) parse_rlimit(ha_string_cstr(&val), position, service_name, setting, rl);
+        apply_rlimit_setting(s, &val, position, service_name, setting, RLIMIT_NOFILE);
     } break;
     case SETTING_RLIMIT_CORE: {
-        service_rlimits_t *rl = find_rlimits(&s->rlimits, RLIMIT_CORE);
-        if (rl != nullptr) parse_rlimit(ha_string_cstr(&val), position, service_name, setting, rl);
+        apply_rlimit_setting(s, &val, position, service_name, setting, RLIMIT_CORE);
     } break;
     case SETTING_RLIMIT_DATA: {
-        service_rlimits_t *rl = find_rlimits(&s->rlimits, RLIMIT_DATA);
-        if (rl != nullptr) parse_rlimit(ha_string_cstr(&val), position, service_name, setting, rl);
+        apply_rlimit_setting(s, &val, position, service_name, setting, RLIMIT_DATA);
     } break;
     case SETTING_RLIMIT_ADDRSPACE: {
-        service_rlimits_t *rl = find_rlimits(&s->rlimits, RLIMIT_AS);
-        if (rl != nullptr) parse_rlimit(ha_string_cstr(&val), position, service_name, setting, rl);
+        apply_rlimit_setting(s, &val, position, service_name, setting, RLIMIT_AS);
     } break;
     case SETTING_INITTAB_ID: {
 #if USE_UTMPX

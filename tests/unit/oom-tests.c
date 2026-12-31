@@ -189,9 +189,13 @@ static bool loader_init(void)
     fputs("OOM_TEST_VAR=1\n", ef);
     fclose(ef);
 
-    char a_desc[900];
+    char a_desc[1200];
     snprintf(a_desc, sizeof(a_desc), "type = process\ncommand = /bin/true\nlog-type = pipe\n"
-            "working-dir = /\nready-notification = pipevar:READY\nenv-file = %s\n", env_path);
+            "working-dir = /\nready-notification = pipevar:READY\nenv-file = %s\n"
+            /* Four limits in four different resources: each one needs its own vector entry,
+             * so each one is a separate allocation that the sweep can fail (issue #147). */
+            "rlimit-nofile = 100:200\nrlimit-core = 0:\nrlimit-data = 1024:2048\n"
+            "rlimit-addrspace = 4096:8192\n", env_path);
     write_service("a", "%s", a_desc);
     write_service("b", "type = process\ncommand = /bin/cat\nconsumer-of = a\nlog-type = pipe\n"
             "working-dir = /\n");
@@ -396,6 +400,20 @@ static int run_sequence(void)
             if (ba->env_file == NULL) problem("'a' loaded without its env-file");
             if (ba->setup_incomplete) problem("'a' marked incomplete after a successful load");
             if (ba->working_dir == NULL) problem("'a' loaded without its working-dir");
+            /* A resource limit the description asked for must not go missing from a load that
+             * reported success: the service would then run with whatever it inherited. */
+            bool have_nofile = false, have_core = false, have_data = false, have_addr = false;
+            for (size_t i = 0; i < ba->rlimits.count; i++) {
+                service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&ba->rlimits, i);
+                if (rl->resource_id == RLIMIT_NOFILE) have_nofile = true;
+                if (rl->resource_id == RLIMIT_CORE) have_core = true;
+                if (rl->resource_id == RLIMIT_DATA) have_data = true;
+                if (rl->resource_id == RLIMIT_AS) have_addr = true;
+            }
+            if (!have_nofile) problem("'a' loaded without its rlimit-nofile");
+            if (!have_core) problem("'a' loaded without its rlimit-core");
+            if (!have_data) problem("'a' loaded without its rlimit-data");
+            if (!have_addr) problem("'a' loaded without its rlimit-addrspace");
         }
         if (sb != NULL) {
             base_process_service_t *bb = (base_process_service_t *)sb;

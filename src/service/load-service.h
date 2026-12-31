@@ -264,6 +264,10 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
  * load error) if the passwd entry is unavailable or the variables cannot all be recorded. */
 bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_t *env);
 
+/* The reason text for a failed passwd lookup: a zero lookup_errno means the id is not in the
+ * database, anything else is a database access failure (issue #146). */
+const char *passwd_lookup_error_reason(int lookup_errno);
+
 /* Parse user, group, permissions, times and numeric parameters. */
 uid_t parse_uid_param(file_pos_ref_t input_pos, const char *param, const char *service_name,
         const char *setting_name, gid_t *group_p);

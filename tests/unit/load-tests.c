@@ -1583,6 +1583,25 @@ static void case_continuation_backslash(void)
 
 }
 
+/* issue #146: a passwd lookup failure has two causes and they must not read the same. The lookup
+ * itself cannot be made to fail from a test, so the classification - the part that used to be
+ * missing - is exercised directly, with errno as libc would set it. */
+static void case_passwd_lookup_reason(void)
+{
+    current_case = "passwd-lookup-reason";
+    CHECK(strcmp(passwd_lookup_error_reason(0), "does not exist in system database") == 0);
+    CHECK(strcmp(passwd_lookup_error_reason(ENOMEM), "error accessing user database") == 0);
+    CHECK(strcmp(passwd_lookup_error_reason(EIO), "error accessing user database") == 0);
+
+    /* And the whole path still fails the load for an id that is not in the database. */
+    environment_t env;
+    environment_init(&env);
+    unsigned errors_before = load_service_description_errors();
+    CHECK(!fill_environment_userinfo((uid_t)4000000, "pw-missing", &env));
+    CHECK(load_service_description_errors() == errors_before + 1);
+    environment_free(&env);
+}
+
 /* Ported from loadtests.cc test_settings (rlimit part): a missing hard limit means "only the
  * soft limit was set", and "-:-" means RLIM_INFINITY for both. */
 static void case_rlimit_bounds(void)
@@ -2331,6 +2350,7 @@ int main(void)
     case_continuation_err();
     case_continuation_backslash();
     case_rlimit_bounds();
+    case_passwd_lookup_reason();
     case_snum_minimum();
     case_timespec_seconds_range();
     case_rlimit_type_max();

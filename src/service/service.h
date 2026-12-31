@@ -732,6 +732,15 @@ void load_service_set_quiet(bool quiet);
 service_record_t *dirload_service_set_reload_service(dirload_service_set_t *sset,
         service_record_t *service);
 
+/* Records the callback invoked when a reload replaces a service record with one of a different
+ * type. The old record is about to be destroyed, so everything holding a pointer to it - the
+ * control layer's per-connection handle maps above all - has to be told first. Registered once at
+ * start-up; services.c keeps the pointer so the loader does not depend on the control layer. */
+void service_set_replace_notify(void (*fn)(service_record_t *old_rec, service_record_t *new_rec));
+
+/* Tell the registered callback (if any) that `old_rec` is being replaced by `new_rec`. */
+void service_record_notify_replaced(service_record_t *old_rec, service_record_t *new_rec);
+
 /* Dependency depth updater. */
 typedef struct svc_depth_update {
     service_record_t *service;

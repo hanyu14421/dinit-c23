@@ -281,6 +281,39 @@ static void close_service_handle(control_conn_t *conn, dinit_handle_t key)
     }
 }
 
+/* A reload replaced one record with another. Every handle for the old record now names the new
+ * one: the alternative is a handle that resolves to a record the loader destroyed, which any
+ * later command on that connection would dereference. The listener registration moves with the
+ * handles, because a connection only has one and it was attached to the old record. */
+void control_conn_replace_service(service_record_t *old_rec, service_record_t *new_rec)
+{
+    if (old_rec == nullptr || new_rec == nullptr || old_rec == new_rec) return;
+
+    for (control_conn_t *conn = conn_list; conn != nullptr; conn = conn->next_tracked) {
+        bool had_handles = false;
+        for (size_t i = 0; i < conn->key_services_count; i++) {
+            if (conn->key_services[i].service == old_rec) {
+                conn->key_services[i].service = new_rec;
+                had_handles = true;
+            }
+        }
+        for (size_t i = 0; i < conn->service_keys_count; i++) {
+            if (conn->service_keys[i].service == old_rec) {
+                conn->service_keys[i].service = new_rec;
+                had_handles = true;
+            }
+        }
+        if (had_handles) {
+            /* The registration cannot fail in a way that leaves the connection broken: a failed
+             * allocation leaves the new record without this listener, which is what a reload of
+             * a service nobody listens to looks like, and the old listener is dropped either
+             * way so the freed record is not left on a list. */
+            service_record_add_listener(new_rec, &conn->service_listener);
+            service_record_remove_listener(old_rec, &conn->service_listener);
+        }
+    }
+}
+
 static void release_all_handles(control_conn_t *conn)
 {
     while (conn->key_services_count > 0) {
@@ -401,6 +434,11 @@ control_conn_t *control_conn_create(dinit_event_loop_t *loop, service_set_t *ser
 
     conn->service_listener.service_event = control_conn_service_event;
     conn->env_listener.environ_event = control_conn_environ_event;
+
+    /* A reload may replace a service record; the loader asks this layer to move the handles
+     * across before the old record goes away. Registered here rather than in a separate init
+     * because every connection depends on it, and it is idempotent. */
+    service_set_replace_notify(control_conn_replace_service);
 
     conn->fd_watcher = dinit_event_loop_add_fd(loop, fd, DINIT_EV_READ, control_conn_cb, conn);
     if (conn->fd_watcher == DINIT_WATCHER_INVALID) {

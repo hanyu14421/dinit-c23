@@ -145,6 +145,12 @@ bool control_conn_send_data(control_conn_t *conn);
 /* Set input/output watches appropriately. */
 void control_conn_set_watches(control_conn_t *conn);
 
+/* A reload replaced one service record with another: every handle that referred to `old_rec`
+ * refers to `new_rec` afterwards, for every live connection, and the listener registration moves
+ * with the handles. Called before the old record is destroyed, so no handle is left pointing at
+ * freed storage. */
+void control_conn_replace_service(struct service_record *old_rec, struct service_record *new_rec);
+
 /* Mark connection for closure due to out-of-memory condition. */
 void control_conn_do_oom_close(control_conn_t *conn);
 

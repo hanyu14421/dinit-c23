@@ -1902,6 +1902,130 @@ static void cptest_fuzz_corpus(void)
     }
 }
 
+/* A reload can replace the service record itself (a stopped service changing type). The loader
+ * destroys the old record, so every handle minted for it - in any connection, not just the one
+ * that asked for the reload - has to be moved onto the replacement first. Otherwise the next
+ * command using such a handle dereferences freed storage. */
+static void cptest_reload_replace(void)
+{
+    current_case = "reload-replace";
+    cpt_t a;
+    ctx_init(&a);
+
+    service_record_t *old_rec = add_sr(&a.sset, "replaced");
+
+    /* Second connection with a handle for the same service: handles are per connection, so this
+       is the case the reloading connection cannot see. */
+    cpt_t b;
+    memset(&b, 0, sizeof(b));
+    b.sset = a.sset;
+    b.loop = dinit_event_loop_new();
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) abort();
+    set_nonblock(sv[0]);
+    set_nonblock(sv[1]);
+    b.peer = sv[0];
+    b.fd = sv[1];
+    b.conn = control_conn_create(b.loop, &b.sset, b.fd);
+    CHECK(b.conn != NULL);
+
+    dinit_handle_t ha = find_service(&a, "replaced", SS_STOPPED, SS_STOPPED);
+    dinit_handle_t hb = find_service(&b, "replaced", SS_STOPPED, SS_STOPPED);
+    CHECK(ha != 0);
+    CHECK(hb != 0);
+    CHECK(service_from_handle(a.conn, ha) == old_rec);
+    CHECK(service_from_handle(b.conn, hb) == old_rec);
+    CHECK(old_rec->listener_count == 2);
+
+    /* Reachability of the dangling case: while another connection still holds a handle, the
+       reload is refused outright (the lone-reference test is the listener count, one per
+       connection). That is what keeps the swap from happening under a live handle in the daemon;
+       the remap below is the guard for the day that invariant changes. */
+    unsigned char rel[1 + sizeof(dinit_handle_t)];
+    rel[0] = (unsigned char)CP_CMD_RELOADSERVICE;
+    memcpy(rel + 1, &ha, sizeof(ha));
+    feed(&a, rel, sizeof(rel));
+    pump(&a);
+    rbuf_t rr;
+    collect(&a, &rr);
+    CHECK(rr.len == 1 && rr.buf[0] == (unsigned char)CP_RPLY_NAK);
+
+    /* The loader frees the name by taking the old record out of the set, then the replacement
+       joins under the same name; only then does it announce the swap.
+       (Simulating the post-guard state: the reloading connection has closed its handle, the other
+       one still has its own, which is what the announcer defends against.) */
+    service_set_remove_service(&a.sset, old_rec);
+    service_record_t *new_rec = add_sr(&a.sset, "replaced");
+    CHECK(new_rec != old_rec);
+
+    control_conn_replace_service(old_rec, new_rec);
+
+    CHECK(service_from_handle(a.conn, ha) == new_rec);
+    CHECK(service_from_handle(b.conn, hb) == new_rec);
+    /* Exactly one listener per connection, and none left on the record about to be freed. */
+    CHECK(new_rec->listener_count == 2);
+    CHECK(old_rec->listener_count == 0);
+
+    /* The handle still drives the live record: a status query answered from the new record would
+       come back as a service-record reply rather than a bad-request one. */
+    unsigned char q[1 + sizeof(dinit_handle_t)];
+    q[0] = (unsigned char)CP_CMD_SERVICESTATUS;
+    memcpy(q + 1, &ha, sizeof(ha));
+    feed(&a, q, sizeof(q));
+    pump(&a);
+    rbuf_t r;
+    collect(&a, &r);
+    CHECK(r.len > 0 && r.buf[0] == (unsigned char)CP_RPLY_SERVICESTATUS);
+
+    ctx_free(&a);
+    control_conn_free(b.conn);
+    close(b.peer);
+    dinit_event_loop_free(b.loop);
+    service_record_destroy(old_rec);
+}
+
+/* A placeholder that owns a consumer relationship can be replaced by a record that has no output
+ * pipe at all (a stopped process service reloaded as internal). The consumer must not be told it
+ * still has a producer in that case: the pipe is gone, so the back reference would name a record
+ * that can never write to it. */
+static void fake_transfer_output_pipe(service_record_t *svc, int *read_fd, int *write_fd)
+{
+    (void)svc;
+    *read_fd = -1;
+    *write_fd = -1;
+}
+
+static void cptest_absorb_consumer(void)
+{
+    current_case = "absorb-consumer";
+    service_set_t sset;
+    service_set_init(&sset);
+
+    service_record_vtable_t fake_vtable;
+    memset(&fake_vtable, 0, sizeof(fake_vtable));
+    fake_vtable.transfer_output_pipe = fake_transfer_output_pipe;
+
+    service_record_t *ph = (service_record_t *)calloc(1, sizeof(service_record_t));
+    if (ph == NULL) abort();
+    service_record_init(ph, &sset, "placeholder");
+    ph->record_type = ST_INTERNAL;
+    ph->vtable = &fake_vtable;
+
+    process_service_t *consumer = (process_service_t *)calloc(1, sizeof(process_service_t));
+    if (consumer == NULL) abort();
+    process_service_set_consumer_for(consumer, ph);
+    service_record_set_log_consumer(ph, consumer);
+
+    service_record_t *internal_svc = add_sr(&sset, "replacement");
+    CHECK(service_record_absorb_placeholder(ph, internal_svc));
+    CHECK(service_record_get_log_consumer(internal_svc) == NULL);
+    CHECK(consumer->consumer_for == NULL);
+    CHECK(service_record_get_log_consumer(ph) == NULL);
+
+    free(consumer);
+    service_record_destroy(ph);
+}
+
 int main(void)
 {
     setup();
@@ -1938,6 +2062,8 @@ int main(void)
     RUN_TEST(cptest_invalid);
     RUN_TEST(cptest_envevent);
     RUN_TEST(cptest_fuzz_corpus);
+    RUN_TEST(cptest_reload_replace);
+    RUN_TEST(cptest_absorb_consumer);
 
     printf("\n%d checks, %d failures\n", checks_run, checks_failed);
     fflush(stdout);

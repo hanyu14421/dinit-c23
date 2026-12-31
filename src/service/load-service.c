@@ -5527,6 +5527,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 }
             }
             else {
+                /* The record's identity is about to end. Anything holding a pointer to it -
+                 * the control layer's per-connection handle maps, in particular - is moved onto
+                 * the replacement first, so a client that kept a handle from before the reload
+                 * keeps a usable one instead of a pointer into freed storage. */
+                service_record_notify_replaced(replaced, rval);
                 service_record_destroy(replaced);
             }
         }

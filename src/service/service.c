@@ -542,6 +542,20 @@ void service_record_get_dependencies(service_record_t *svc, service_dep_t ***out
 /* One of the two operations allowed to retarget a link's endpoints (see service_dep_t in
  * service.h): every link the placeholder holds changes hands here, and its entry in the
  * placeholder's array is moved to the replacement in the same iteration. */
+static void (*replace_notify)(service_record_t *old_rec, service_record_t *new_rec);
+
+void service_set_replace_notify(void (*fn)(service_record_t *old_rec, service_record_t *new_rec))
+{
+    replace_notify = fn;
+}
+
+void service_record_notify_replaced(service_record_t *old_rec, service_record_t *new_rec)
+{
+    if (replace_notify != nullptr) {
+        replace_notify(old_rec, new_rec);
+    }
+}
+
 bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *svc)
 {
     if (ph == nullptr || svc == nullptr || ph == svc) {
@@ -579,9 +593,9 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
          * transfer_output_pipe callback, so testing the callback alone proves nothing: casting
          * an internal service here writes past the end of its allocation. Records of any other
          * type take the closing branch. */
-        if ((read_fd != -1 || write_fd != -1)
-                && (svc->record_type == ST_PROCESS || svc->record_type == ST_BGPROCESS
-                    || svc->record_type == ST_SCRIPTED)) {
+        bool pipe_capable = svc->record_type == ST_PROCESS || svc->record_type == ST_BGPROCESS
+                || svc->record_type == ST_SCRIPTED;
+        if ((read_fd != -1 || write_fd != -1) && pipe_capable) {
             /* transfer_output_pipe is a symmetric getter/setter pair in this port: reading
              * with -1 fds hands ownership over. Store them directly when possible. */
             base_process_service_set_output_pipe_fds((base_process_service_t *)svc,
@@ -591,8 +605,17 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
             if (read_fd != -1) close(read_fd);
             if (write_fd != -1) close(write_fd);
         }
-        service_record_set_log_consumer(svc, consumer);
-        process_service_set_consumer_for(consumer, svc);
+        if (pipe_capable) {
+            service_record_set_log_consumer(svc, consumer);
+            process_service_set_consumer_for(consumer, svc);
+        }
+        else {
+            /* The replacement cannot provide an output pipe, so the relationship cannot be
+             * carried over: the consumer is detached from a producer that no longer exists
+             * instead of pointing at a record that will never write anything. Upstream only
+             * transfers the consumer when the new type is process-like, for the same reason. */
+            process_service_set_consumer_for(consumer, nullptr);
+        }
         service_record_set_log_consumer(ph, nullptr);
     }
 

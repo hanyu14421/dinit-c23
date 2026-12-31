@@ -1642,9 +1642,15 @@ static void case_snum_minimum(void)
     v = parse_snum_param(pos, "9223372036854775807", "svc", LLONG_MIN, LLONG_MAX);
     CHECK(v == LLONG_MAX);
 
-    /* The ordinary negative path must not be collateral damage of recognising the minimum. */
-    v = parse_snum_param(pos, " -20 ", "svc", -20, 19);
+    /* The ordinary negative path must not be collateral damage of recognising the minimum.
+       Leading space is accepted (the standard conversion skips it); this case used to carry a
+       trailing space too, which upstream rejects - see case_numeric_parse. */
+    v = parse_snum_param(pos, " -20", "svc", -20, 19);
     CHECK(v == -20);
+
+    last_error_line = 0;
+    (void)parse_snum_param(pos, "-20 ", "svc", -20, 19);
+    CHECK(last_error_line != 0);
 
     /* Only the error report matters here, so the return value is deliberately unused. */
     (void)parse_snum_param(pos, "-9223372036854775809", "svc", LLONG_MIN, LLONG_MAX);
@@ -2149,6 +2155,68 @@ static void case_env_file_dir_fd_dup_fail(void)
  * main
  * -------------------------------------------------------------------------- */
 
+/* The numeric settings have to accept and reject exactly what upstream's stoull/stoll-based
+ * parsers do, because a description that loads here and not there (or the reverse) makes the port
+ * silently more permissive. Two shapes are easy to get wrong: trailing space after the digits, and
+ * a sign glued to another sign. */
+static void case_numeric_parse(void)
+{
+    current_case = "numeric-parse";
+
+    /* Trailing space: upstream checks that the conversion consumed the whole value. Quoting is the
+       way such a value reaches the parser at all (unquoted trailing spaces are trimmed when the
+       setting is read). */
+    write_service("n1", "type = process\ncommand = /bin/sleep 1\nmax-restarts = \"5 \"\n");
+    CHECK(load_proc("n1") == NULL);
+    write_service("n2", "type = process\ncommand = /bin/sleep 1\nmax-restarts = 5\n");
+    CHECK(load_proc("n2") != NULL);
+    /* Leading space is skipped by the standard conversion as well, so it stays accepted. */
+    write_service("n3", "type = process\ncommand = /bin/sleep 1\nmax-restarts = \" 5\"\n");
+    CHECK(load_proc("n3") != NULL);
+
+    /* "-+1" and "- 1" convert nothing in std::stoll: the sign has to be followed by digits. */
+    write_service("n4", "type = process\ncommand = /bin/sleep 1\nnice = -+1\n");
+    CHECK(load_proc("n4") == NULL);
+    write_service("n6", "type = process\ncommand = /bin/sleep 1\nnice = \"- 1\"\n");
+    CHECK(load_proc("n6") == NULL);
+    write_service("n5", "type = process\ncommand = /bin/sleep 1\nnice = -1\n");
+    base_process_service_t *bps = load_proc("n5");
+    CHECK(bps != NULL);
+    if (bps != NULL) CHECK(bps->nice_is_set && bps->nice == -1);
+    /* A sign in front of a base-0 conversion is still one sign in front of a number. */
+    write_service("n7", "type = process\ncommand = /bin/sleep 1\nnice = -0x10\n");
+    bps = load_proc("n7");
+    CHECK(bps != NULL);
+    if (bps != NULL) CHECK(bps->nice == -16);
+}
+
+#if SUPPORT_IOPRIO
+/* "ioprio = none" is an explicit request to reset the I/O priority class, which encodes as zero -
+ * the same number an unspecified setting has. Upstream distinguishes them by the default being -1
+ * and passes whatever it has straight to the child, which calls ioprio_set() for every value >= 0;
+ * applying only "> 0" dropped the explicit reset and let the child inherit the daemon's priority. */
+static void case_ioprio_none(void)
+{
+    current_case = "ioprio-none";
+
+    write_service("p1", "type = process\ncommand = /bin/sleep 1\nioprio = none\n");
+    base_process_service_t *bps = load_proc("p1");
+    CHECK(bps != NULL);
+    if (bps != NULL) CHECK(bps->ioprio == 0);
+
+    /* Unspecified stays "not set", so the child makes no ioprio_set call at all. */
+    write_service("p2", "type = process\ncommand = /bin/sleep 1\n");
+    bps = load_proc("p2");
+    CHECK(bps != NULL);
+    if (bps != NULL) CHECK(bps->ioprio == -1);
+
+    write_service("p3", "type = process\ncommand = /bin/sleep 1\nioprio = idle\n");
+    bps = load_proc("p3");
+    CHECK(bps != NULL);
+    if (bps != NULL) CHECK(bps->ioprio >= 0);
+}
+#endif
+
 int main(void)
 {
     const char *tmp_root = getenv("TMPDIR");
@@ -2173,6 +2241,10 @@ int main(void)
     case_consumer_of_bgprocess();
     case_include();
     case_settings();
+    case_numeric_parse();
+#if SUPPORT_IOPRIO
+    case_ioprio_none();
+#endif
     case_run_once_bool();
     case_extra_settings();
     case_console_options();

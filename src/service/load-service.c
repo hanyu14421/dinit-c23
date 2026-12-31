@@ -670,7 +670,11 @@ static unsigned long long parse_uint_internal(const char *s, const char *end, bo
         s++;
     }
     if (!any) return 0;
-    while (s != end && isspace((unsigned char)*s)) s++;
+    /* The conversion has to consume the whole value. Leading space is skipped above because the
+     * standard conversion skips it too, but trailing space is not part of the number: upstream
+     * checks `ind != param.length()` after std::stoull/std::stoll, so a value that arrives with a
+     * trailing space (a quoted "5 ", for instance) is a description error there and must be one
+     * here as well. Accepting it made this parser the more permissive of the two. */
     if (s != end) return 0;
     if (neg) v = (unsigned long long)0 - v;
     *ok = true;
@@ -919,6 +923,15 @@ long long parse_snum_param(file_pos_ref_t input_pos, const char *param, const ch
     if (*s == '-') {
         neg = true;
         s++;
+        /* Upstream converts the whole signed value with std::stoll, which accepts one sign and
+         * then digits: "-+1" and "- 1" convert nothing and are rejected. Stripping the minus here
+         * and handing the rest to the unsigned parser would accept both, so the remainder has to
+         * start with a digit before that call. */
+        if (!isdigit((unsigned char)*s)) {
+            report_parse_error(input_pos, service_name,
+                    "specified value contains invalid numeric characters or is outside allowed range.");
+            return 0;
+        }
     }
     bool ok = false;
     bool overflow = false;
@@ -3168,7 +3181,12 @@ static bool apply_common_proc_settings(base_process_service_t *bps, daemon_setti
     }
 #endif
 #if SUPPORT_IOPRIO
-    if (settings->ioprio > 0) {
+    /* `ioprio = none` asks for IOPRIO_CLASS_NONE and encodes as zero - the same value an
+     * unspecified setting carries - so the flag, not the value, says whether to apply it.
+     * Upstream passes settings.ioprio straight through (default -1) and the child calls
+     * ioprio_set() for every value >= 0; gating on "> 0" here silently dropped the explicit
+     * reset, leaving the child to inherit the daemon's I/O priority. */
+    if (settings->ioprio_is_set) {
         bps->ioprio = settings->ioprio;
     }
 #endif

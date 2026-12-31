@@ -146,6 +146,8 @@
 | 138 | absorb 不搬 `dept_pinned_started`（以及 `pinned_started`/`pinned_stopped`）：计算的传递性 pin 在下一次传播前没人重算，期间被依赖方释放就会意外解除 pin；三者一并迁移 |
 | 139 | 类型变更的替换型 reload 把所有旧链接都搬到新记录，而新记录已按新描述建好了自己的依赖：仍保留的依赖变成两条同源边（各持一次获取），被删掉的依赖被复活；改为只搬属于"其他服务描述"的 before 边，旧描述自己拥有的出边先撤销（撤销放在容量预留成功之后，失败即不改动） |
 | 140 | 替换掉的旧记录用 `service_record_destroy()` 销毁，不走 vtable 析构、也不释放记录本身：进程类记录的子进程/定时器/watcher/argv/env 全部泄漏，每次成功的类型变更 reload 约 1 kB；改用 `service_record_destroy_record()`（absorb 的 placeholder 路径同改） |
+| 142 | 数字解析比上游宽松：`parse_uint_internal()` 在数字后跳过空白仍判成功（引号包裹的 `"5 "` 会被接受，上游 `stoull` 因 `ind != length` 拒绝），`parse_snum_param()` 剥掉负号后把 `+1` 交给无符号解析（`-+1` 被接受，上游 `stoll` 拒绝）；改为数字后必须正好到末尾，负号后必须紧跟数字 |
+| 143 | `ioprio = none` 被丢弃：`none` 编码为 0，与"未设置"同值，`apply_common_proc_settings()` 用 `settings->ioprio > 0` 判断，显式重置永远不生效、子进程继续继承守护进程的 I/O 优先级；改为按 `ioprio_is_set` 判断（上游把 -1 当未设置、>= 0 一律应用） |
 
 ## 未采纳（4 条）
 

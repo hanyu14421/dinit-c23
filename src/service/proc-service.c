@@ -2920,8 +2920,29 @@ bool bgproc_service_init(bgproc_service_t *bs, service_set_t *sset, const char *
         const prelim_dep_t *depends_p, size_t depends_count)
 {
     bs->pid_file = nullptr;
-    return process_service_init(&bs->base, sset, name, ST_BGPROCESS, command, command_offsets,
-            depends_p, depends_count);
+    if (!process_service_init(&bs->base, sset, name, ST_BGPROCESS, command, command_offsets,
+            depends_p, depends_count)) {
+        return false;
+    }
+    /* Same behaviours as a plain process service, except for destruction: the pid-file path is
+     * owned here and the inherited teardown cannot see it. */
+    bs->base.base.base.vtable = &bgproc_service_vtable;
+    return true;
+}
+
+void bgproc_service_destroy(bgproc_service_t *bs)
+{
+    /* Released before the inherited teardown runs, and freed there only: nothing below touches
+     * it again. */
+    free(bs->pid_file);
+    bs->pid_file = nullptr;
+    process_service_destroy(&bs->base);
+}
+
+void bgproc_service_destroy_vt(service_record_t *svc)
+{
+    bgproc_service_destroy((bgproc_service_t *)svc);
+    free(svc);
 }
 
 void bgproc_service_exec_succeeded([[maybe_unused]] bgproc_service_t *bs)
@@ -3388,6 +3409,19 @@ const service_record_vtable_t process_service_vtable = {
     .transfer_output_pipe = process_service_transfer_output_pipe,
     .get_pid = process_service_get_pid,
     .destroy = process_service_destroy_vt,
+    .did_exit_clean = base_process_service_did_exit_clean,
+};
+
+const service_record_vtable_t bgproc_service_vtable = {
+    .bring_up = process_service_bring_up,
+    .bring_down = process_service_bring_down,
+    .can_interrupt_start = process_service_can_interrupt_start,
+    .issue_start_interrupt = process_service_issue_start_interrupt,
+    .becoming_inactive = process_service_becoming_inactive,
+    .get_output_pipe_fd = process_service_get_output_pipe_fd,
+    .transfer_output_pipe = process_service_transfer_output_pipe,
+    .get_pid = process_service_get_pid,
+    .destroy = bgproc_service_destroy_vt,
     .did_exit_clean = base_process_service_did_exit_clean,
 };
 

@@ -211,6 +211,13 @@ pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *e
 
 void bgproc_service_set_pid_file(bgproc_service_t *bs, char *pid_file);
 
+/* bgproc records own the pid-file path themselves; the process-service teardown that every other
+ * process-backed record shares knows nothing about it, so bgproc gets its own destruction
+ * entry points. */
+void bgproc_service_destroy(bgproc_service_t *bs);
+void bgproc_service_destroy_vt(service_record_t *svc);
+extern const service_record_vtable_t bgproc_service_vtable;
+
 
 /* ========================================================================
  * scripted_service methods

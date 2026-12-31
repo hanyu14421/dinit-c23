@@ -667,6 +667,29 @@ static void case_cycle_search_gen_wrap_two_sets(void)
     CHECK(aset.cycle_search_gen == 2);
 }
 
+/* A bgproc record owns its pid-file path, and the teardown it inherits from the process service
+ * cannot see that field: without a destruction entry of its own, every unload of a bgproc
+ * service leaks the path. The assertion here is that the record reaches that entry point; the
+ * release itself is what ASan sees when this case runs, since a missing free shows up as a leak
+ * whose allocation site is bgproc_service_set_pid_file(). */
+static void case_bgproc_pid_file_destroy(void)
+{
+    current_case = "bgproc_pid_file_destroy";
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t *bs = malloc(sizeof(*bs));
+    CHECK(bs != nullptr);
+    make_bgproc_service(bs, &sset, "bgpid", "test-command", "/run/bgpid.pid");
+    CHECK(bs->pid_file != nullptr);
+    CHECK(service_set_add_service(&sset, &bs->base.base.base));
+    CHECK(bs->base.base.base.vtable == &bgproc_service_vtable);
+
+    /* Destroys the record, and with it the owned path. */
+    service_set_destroy(&sset);
+}
+
 static void case_proc_service_start(void)
 {
     current_case = "proc_service_start";
@@ -4286,6 +4309,7 @@ int main(int argc, char **argv)
 
     case_cycle_search_gen_wrap();
     case_cycle_search_gen_wrap_two_sets();
+    case_bgproc_pid_file_destroy();
     case_proc_service_start();
     case_null_exec_args();
     case_proc_notify_start();

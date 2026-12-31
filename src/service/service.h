@@ -129,6 +129,12 @@ struct service_record {
     service_state_t desired_state;
 
     unsigned dep_depth;
+    /* Visit stamp for the cycle search in load-service.c: the generation number of the last
+     * search that walked through this record. Lets that walk enter each record at most once
+     * without carrying a visited set, which would have to be sized (capping the graph) or
+     * allocated (adding a way for loading to fail). Zero after memset, and the search skips
+     * generation zero, so a fresh record never looks visited. */
+    unsigned cycle_check_gen;
     struct timespec sdf_mod_time;
 
     service_flags_t onstart_flags;

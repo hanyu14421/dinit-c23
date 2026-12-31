@@ -3648,69 +3648,60 @@ static bool resolve_prelim_dep(dirload_service_set_t *sset, prelim_dep_t *pd,
 
 /* Whether the dependency graph contains a cycle. Ordering constraints ("before"/"after")
  * take part in the graph exactly like real dependencies, since they dictate start order. */
-/* Outcome of one reachability search. "Cannot tell" is its own result, not "no cycle": an
- * allocation failure while tracking the path must not be reported as a clean graph, and it
- * must not be reported as a dependency error either - a service with no dependencies at all
- * would then be blamed on a dependency that does not exist. */
-typedef enum {
-    DEP_REACH_NONE,     /* no path from node back to target */
-    DEP_REACH_CYCLE,    /* a path exists: node can reach target */
-    DEP_REACH_OOM       /* the search could not be completed */
-} dep_reach_t;
-
 /* Depth-first reachability over every depends_on entry, including the DT_BEFORE / DT_AFTER
  * ordering links: a chain that closes through ordering links still produces an impossible
  * start order, and that is precisely the case this check exists to reject.
  *
- * Termination comes from `visited`, not from a depth bound. The previous version returned
- * false at depth 200, which silently reported "no cycle" for a longer ordering chain - a false
- * negative the loader has no other check for, because ordering links are excluded from
- * service_record_compute_dep_depth() and therefore escape MAX_DEP_DEPTH as well. Re-entering a
- * node means its subtree was already explored without reaching the target, so skipping it
- * cannot hide a path. */
-/* Fixed-capacity visited set. A heap vector here would put a new allocation inside the load
- * path, which is the one thing this check must not add: an allocation failure would have to be
- * reported as "cannot tell", and the service loader would gain a failure mode it never had.
- * The cap is well above any sane dependency graph; past it the answer is "cannot tell", never
- * "no cycle". */
-#define DEP_GRAPH_MAX_VISITED 256
+ * Every record is entered at most once. That is what bounds the search: the graph may be
+ * acyclic and still converge, so exploring every *path* is exponential in the number of
+ * layers, while exploring every *node* is linear.
+ *
+ * The "already entered" test is a stamp in the record, not a visited container. A container
+ * has to be sized or allocated, and both are wrong here: a fixed capacity rejects a perfectly
+ * legal acyclic graph with more services than the cap (the same failure the old depth bound
+ * had, moved from depth to width), while a heap allocation adds a way for loading to fail that
+ * did not exist before, and an allocation failure would have to be reported as either "no
+ * cycle" (accepting a cycle) or "cycle" (refusing a good graph). One unsigned per record has
+ * neither problem, and the walk needs no depth bound either: each record is entered once, so
+ * recursion depth cannot exceed the number of records.
+ *
+ * A record's stamp is zero after init, and generation zero is never handed out, so a fresh
+ * record cannot look visited. Wrapping the counter would take four billion searches; if it
+ * ever did, skipping back over zero keeps "never visited" unambiguous, and the only cost is a
+ * stamp collision with a search that many generations ago. */
+static unsigned cycle_search_gen;
 
-typedef struct {
-    service_record_t *entries[DEP_GRAPH_MAX_VISITED];
-    size_t count;
-} dep_graph_visited_t;
+static unsigned next_cycle_search_gen(void)
+{
+    if (++cycle_search_gen == 0) {
+        cycle_search_gen = 1;   /* zero means "never visited"; never hand it out */
+    }
+    return cycle_search_gen;
+}
 
-static dep_reach_t dep_graph_reaches_self(service_record_t *node, service_record_t *target,
-        dep_graph_visited_t *visited)
+static bool dep_graph_reaches_self(service_record_t *node, service_record_t *target,
+        unsigned gen)
 {
     if (node == nullptr) {
-        return DEP_REACH_NONE;
+        return false;
     }
-
-    for (size_t i = 0; i < visited->count; i++) {
-        if (visited->entries[i] == node) {
-            return DEP_REACH_NONE;
-        }
+    if (node->cycle_check_gen == gen) {
+        /* Already entered in this search: its subtree was explored without reaching the
+         * target, so skipping it cannot hide a path. */
+        return false;
     }
-
-    if (visited->count == DEP_GRAPH_MAX_VISITED) {
-        return DEP_REACH_OOM;
-    }
-    visited->entries[visited->count++] = node;
+    node->cycle_check_gen = gen;
 
     for (size_t i = 0; i < node->depends_on_count; i++) {
         service_record_t *dep = node->depends_on[i]->to;
         if (dep == target) {
-            return DEP_REACH_CYCLE;
+            return true;
         }
-        dep_reach_t sub = dep_graph_reaches_self(dep, target, visited);
-        if (sub != DEP_REACH_NONE) {
-            /* CYCLE wins over OOM: an actual cycle is a definite answer even if another branch
-             * ran out of memory. */
-            return sub;
+        if (dep_graph_reaches_self(dep, target, gen)) {
+            return true;
         }
     }
-    return DEP_REACH_NONE;
+    return false;
 }
 
 static bool update_depenencies(service_record_t *service, daemon_settings_t *settings,
@@ -4724,25 +4715,13 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             /* Only the service just added can have introduced a cycle; scanning the whole
              * service set would blame an unrelated earlier cycle on this description. */
             if (load_description_errors == errs_before) {
-                dep_graph_visited_t cycle_visited;
-                cycle_visited.count = 0;
-                dep_reach_t reach = dep_graph_reaches_self(rval, rval, &cycle_visited);
-                if (reach == DEP_REACH_CYCLE) {
+                unsigned gen = next_cycle_search_gen();
+                if (dep_graph_reaches_self(rval, rval, gen)) {
                     if (load_first_error == nullptr) {
                         load_first_error = strdup("dependency cycle");
                     }
                     load_description_errors++;
                     load_error_was_dep = true;
-                }
-                else if (reach == DEP_REACH_OOM) {
-                    /* The search itself ran out of memory. Reporting it as a dependency error
-                     * would name a dependency that may not exist, so it is classified as a
-                     * plain out-of-memory load failure. */
-                    if (load_first_error == nullptr) {
-                        load_first_error = strdup("out of memory");
-                    }
-                    load_description_errors++;
-                    load_error_was_dep = false;
                 }
             }
 

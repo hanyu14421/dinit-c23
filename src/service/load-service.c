@@ -4285,9 +4285,14 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         if (od->dep_type == DT_BEFORE) {
             continue;
         }
+        /* Every type that a description can drop has to be listed here. DT_PREPARED_BY was
+         * missing: 'prepared-by = X' lives in settings->depends like 'depends-on', so the
+         * addition phase created the edge, but this phase skipped it as "not ours to remove"
+         * and a reload that dropped the setting reported success while the hard dependency
+         * stayed - the dependent kept holding X and would have restarted it on every start. */
         if (od->dep_type != DT_REGULAR && od->dep_type != DT_MILESTONE
                 && od->dep_type != DT_WAITS_FOR && od->dep_type != DT_SOFT
-                && od->dep_type != DT_AFTER) {
+                && od->dep_type != DT_AFTER && od->dep_type != DT_PREPARED_BY) {
             continue;
         }
         bool found = false;

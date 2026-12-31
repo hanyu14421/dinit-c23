@@ -14,7 +14,7 @@
 3. **先 grep 存在的守卫，再看调用点**。本仓库最常见的误报形态是"调用点没调用 X"，而 X 由
    上一层或调用者已经做过（#59、#91 都属于这一类）。
 
-## 已修复（97 条）
+## 已修复（98 条）
 
 | # | 标题 |
 |---:|---|
@@ -115,6 +115,7 @@
 | 103 | dinitctl signal command encodes the signal number as 16 bits instead of the protocol int |
 | 101 | export-service-name is unavailable during service-setting substitution |
 | 100 | export-passwd-vars values are unavailable during service-setting substitution |
+| 118 | prepared-by dependency survives a reload that drops the setting |
 
 ## 未采纳（5 条）
 

@@ -14,7 +14,7 @@
 3. **先 grep 存在的守卫，再看调用点**。本仓库最常见的误报形态是"调用点没调用 X"，而 X 由
    上一层或调用者已经做过（#59、#91 都属于这一类）。
 
-## 已修复（98 条）
+## 已修复（104 条）
 
 | # | 标题 |
 |---:|---|
@@ -116,6 +116,12 @@
 | 101 | export-service-name is unavailable during service-setting substitution |
 | 100 | export-passwd-vars values are unavailable during service-setting substitution |
 | 118 | prepared-by dependency survives a reload that drops the setting |
+| 109 | enable 扫描的初始化/入栈/dup 失败被报成"成功扫描"（`266027d`） |
+| 110 | `@meta enable-via` 的 strndup 失败直接解引用 NULL（`266027d`） |
+| 111 | `daemon_settings_init` 失败返回 false，而 false 就是 `ENABLE_LOOKUP_OK`（`266027d`） |
+| 112 | 依赖目录条目入向量失败被 `continue` 静默丢弃（`104d2ad`） |
+| 113 | `svc_add_dep` grow 失败在三处调用点全被忽略（`104d2ad`） |
+| 114 | chain-to / consumer-of 的 strdup 失败丢关系（`104d2ad`） |
 
 ## 未采纳（5 条）
 

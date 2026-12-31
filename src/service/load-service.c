@@ -2205,9 +2205,16 @@ static bool apply_onstart_flag(service_flags_t *flags, const char *word)
     else if (strcmp(word, "kill-all-on-stop") == 0) {
         flags->kill_all_on_stop = true;
     }
+#if SUPPORT_CAPABILITIES
+    /* Upstream guards this word the same way, and for the same reason: the child issues
+     * PR_SET_NO_NEW_PRIVS inside the SUPPORT_CAPABILITIES block of proc-service.c, so on a
+     * build without libcap the option could only be stored, never applied. Accepting it there
+     * would report a restriction as configured that the child never receives; falling through
+     * to the unknown-option error is what the reference implementation does. */
     else if (strcmp(word, "no-new-privs") == 0) {
         flags->no_new_privs = true;
     }
+#endif
     else {
         return false;
     }

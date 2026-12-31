@@ -2424,6 +2424,20 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
                     report_parse_error(position, service_name,
                             "out of memory exporting the service name");
                 }
+                else if (!s->env_only_pass) {
+                    /* The variable goes into settings_env, but substitution reads the layered
+                     * settings_envmap, which was built from settings_env before this line was
+                     * reached. Without rebuilding it here '$DINIT_SERVICE' expanded to nothing
+                     * in exactly the settings this option exists to expose it to; upstream adds
+                     * the name to its environment before finalise(), so its substitutions see
+                     * it. */
+                    env_map_free(&s->settings_envmap);
+                    s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);
+                    if (env_map_failed(&s->settings_envmap)) {
+                        report_service_error(service_name, "out of memory building the environment");
+                        return;
+                    }
+                }
             }
             else if (len == 8 && strncmp(opt, "sub-vars", 8) == 0) {
                 /* no-op: accepted for backwards compatibility (upstream does the same) */
@@ -4889,6 +4903,16 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
     settings.env_only_pass = false;
 
+    /* 'export-passwd-vars' is applied here rather than only in
+     * build_service_environment(): the values it adds take part in substitution as well
+     * (upstream fills the service environment before finalise()), so they have to be present
+     * when the real pass substitutes. Doing it here, after the pre-pass, also lets 'run-as'
+     * - which may appear anywhere in the file - choose the account they describe. */
+    if (settings.export_passwd_vars
+            && !fill_environment_userinfo(settings.run_as_uid, name, &settings.settings_env)) {
+        report_service_error(name, "out of memory building the environment");
+    }
+
     /* ... then rebuild the mapping and parse the file for real. */
     env_map_free(&settings.settings_envmap);
     settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
@@ -5902,6 +5926,13 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     report_hook = saved_hook;
     report_hook_ctx = saved_ctx;
 
+    /* Same ordering as the loader: the exported passwd variables are part of the substitution
+     * environment, so the checker must see them too or it audits different values than the
+     * daemon would use. */
+    if (settings.export_passwd_vars
+            && !fill_environment_userinfo(settings.run_as_uid, fullname, &settings.settings_env)) {
+        return CHECK_LOAD_OUT_OF_MEMORY;
+    }
     env_map_free(&settings.settings_envmap);
     settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
     if (env_map_failed(&settings.settings_envmap)) {

@@ -2,10 +2,35 @@
 #define DINIT_CGROUPS_STATE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 /* cgroups root path (dinit's own cgroup), used to resolve relative paths.
  * The string is owned by the daemon main code. */
 extern char *cgroups_state_path;
 extern bool cgroups_state_have_path;
+
+/* The base a relative run-in-cgroup value is resolved against, or NULL when no base is known.
+ * A known base may legitimately be the empty string: as PID 1 the daemon sits at the cgroup
+ * root, and an explicit --cgroup-path decides the answer without /proc/self/cgroup being read. */
+const char *cgroup_base(void);
+
+/* True when p can be used as a run-in-cgroup path: non-empty, and no component of it is "..".
+ * Such a component names a cgroup outside the tree the rest of the code assumes, and the entry
+ * and cleanup paths must agree on what the value means, so both refuse it. ("a..b" is an
+ * ordinary name and is accepted.) */
+bool cgroup_path_valid(const char *p);
+
+/* Resolve a run-in-cgroup value into a path relative to the cgroup root (/sys/fs/cgroup), with
+ * no leading slash and no "." or ".." components: the form both the child-side entry and the
+ * cgroup-wide kill use. An absolute value is taken relative to the root, a relative one is
+ * appended to `base` (which may be empty but not NULL). Returns false and leaves `out` empty
+ * when the value is unusable: empty, resolving to the root itself, containing "..", relative
+ * with no base to resolve against, or too long for `out`. */
+bool cgroup_rel_path_resolve(const char *configured, const char *base, char *out, size_t out_size);
+
+/* "<rel>/dinit-<service name>": the per-service cgroup created below the configured one. The
+ * name is sanitised so that the entry side and the kill side derive the same string from the
+ * same service name; characters that are not portable in a cgroup name become '_'. */
+bool cgroup_service_subpath(const char *rel, const char *service_name, char *out, size_t out_size);
 
 #endif

@@ -88,8 +88,6 @@ static inline int rlimit_arg(int resource_id)
 
 #if SUPPORT_CGROUPS
 #include "service/cgroups-state.h"
-#define cgroups_path cgroups_state_path
-#define have_cgroups_path cgroups_state_have_path
 #endif
 
 extern sigset_t orig_signal_mask;
@@ -1229,37 +1227,31 @@ bool base_process_service_open_socket(base_process_service_t *bps)
     return true;
 }
 
-#if SUPPORT_CGROUPS
-/* True if any component of p is exactly "..". run-in-cgroup is a path relative to the
- * cgroup root, so a ".." component would aim the one-byte write in cgroup_kill_all() at
- * a file outside that tree. "a..b" is a legal name and must not match. */
-static bool has_dotdot_component(const char *p)
-{
-    while (*p != '\0') {
-        while (*p == '/') p++;
-        const char *start = p;
-        while (*p != '\0' && *p != '/') p++;
-        if (p - start == 2 && start[0] == '.' && start[1] == '.') return true;
-    }
-    return false;
-}
-#endif
-
-/* Ask the kernel to kill every process in the service's cgroup. Unlike
- * kill(-pgid) this also reaches descendants that called setsid() or changed
- * their process group, which upstream lists as an open item in its TODO. */
+/* Ask the kernel to kill every process in the service's own cgroup. Unlike kill(-pgid) this
+ * also reaches descendants that called setsid() or changed their process group, which upstream
+ * lists as an open item in its TODO.
+ *
+ * Only the per-service group created below the configured one is targeted. The configured path
+ * names a group the service is merely attached to, and other workloads may share it; killing it
+ * would terminate them too. When the per-service group could not be created at launch, the
+ * child attached to the configured group instead, no <rel>/dinit-<name>/cgroup.kill exists, and
+ * this returns without touching anything - which is the safe outcome, not a silent failure: the
+ * process-group signal below still applies. */
 static void cgroup_kill_all([[maybe_unused]] base_process_service_t *bps)
 {
 #if SUPPORT_CGROUPS
     if (bps->run_in_cgroup == nullptr || bps->run_in_cgroup[0] == '\0') return;
-    if (cgroups_state_path == nullptr) return;
 
-    const char *rel = bps->run_in_cgroup;
-    while (*rel == '/') rel++;
-    if (has_dotdot_component(rel)) return;
-
+    char cg_rel[PATH_MAX];
+    char cg_sub[PATH_MAX];
     char path[PATH_MAX];
-    int n = snprintf(path, sizeof path, "%s/%s/cgroup.kill", cgroups_state_path, rel);
+    if (!cgroup_rel_path_resolve(bps->run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)) return;
+    if (!cgroup_service_subpath(cg_rel, service_record_get_name(&bps->base), cg_sub, sizeof cg_sub))
+        return;
+
+    /* Same resolution as the child-side entry, including a relative path resolved against the
+     * daemon's own cgroup and an absolute one taken from the cgroup root. */
+    int n = snprintf(path, sizeof path, "/sys/fs/cgroup/%s/cgroup.kill", cg_sub);
     if (n < 0 || (size_t)n >= sizeof path) return;
 
     /* Kernels before 5.14 have no cgroup.kill; failing here is expected and
@@ -2220,28 +2212,32 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
     if (params->run_in_cgroup != nullptr && params->run_in_cgroup[0] != '\0') {
         err.stage = ES_ENTER_CGROUP;
 
+        /* Resolve through the shared helper rather than openat()-ing the configured string:
+         * cgroup_kill_all() resolves the same value and the two must land on the same cgroup.
+         * This also refuses a ".." component here instead of only at cleanup time. */
+        char cg_rel[PATH_MAX];
+        char cg_sub[PATH_MAX];
+        if (!cgroup_rel_path_resolve(params->run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)
+                || !cgroup_service_subpath(cg_rel, service_record_get_name(&bps->base), cg_sub,
+                        sizeof cg_sub)) {
+            errno = EINVAL;
+            child_failure_exit(wpipefd, &err);
+        }
+
         int sys_fs_cgroup_fd = open("/sys/fs/cgroup", O_RDONLY | O_DIRECTORY | O_PATH);
         if (sys_fs_cgroup_fd == -1) child_failure_exit(wpipefd, &err);
 
-        const char *run_cgroup_path = params->run_in_cgroup;
-        if (run_cgroup_path[0] != '/') {
-            if (!have_cgroups_path) {
-                errno = ENOENT;
-                child_failure_exit(wpipefd, &err);
-            }
-            if (cgroups_path != nullptr && cgroups_path[0] != '\0') {
-                int cgrp_root_path = openat(sys_fs_cgroup_fd, cgroups_path,
-                        O_RDONLY | O_DIRECTORY | O_PATH);
-                if (cgrp_root_path == -1) child_failure_exit(wpipefd, &err);
-                close(sys_fs_cgroup_fd);
-                sys_fs_cgroup_fd = cgrp_root_path;
-            }
-        }
-        else {
-            ++run_cgroup_path;
+        /* Give the service a cgroup of its own below the configured one. The configured group is
+         * just where the service is attached, so writing to its cgroup.kill would also terminate
+         * every other workload placed there; a group of our own can be killed without that. If
+         * the parent does not allow creating one (permissions, read-only hierarchy), fall back
+         * to the configured group and leave cgroup_kill_all() with no group of ours to kill. */
+        const char *target = cg_rel;
+        if (mkdirat(sys_fs_cgroup_fd, cg_sub, 0755) == 0 || errno == EEXIST) {
+            target = cg_sub;
         }
 
-        int cgroup_dir_fd = openat(sys_fs_cgroup_fd, run_cgroup_path,
+        int cgroup_dir_fd = openat(sys_fs_cgroup_fd, target,
                 O_RDONLY | O_DIRECTORY | O_PATH);
         if (cgroup_dir_fd == -1) child_failure_exit(wpipefd, &err);
         close(sys_fs_cgroup_fd);

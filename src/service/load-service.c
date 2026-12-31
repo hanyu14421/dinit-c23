@@ -37,6 +37,7 @@
 #include "service/service.h"
 #include "service/service-dir.h"
 #include "service/proc-service.h"
+#include "service/cgroups-state.h"
 #include "env/dinit-env.h"
 #include "core/dinit-iostream.h"
 #include "core/file-input-stack.h"
@@ -2803,6 +2804,16 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
     } break;
 #if SUPPORT_CGROUPS
     case SETTING_RUN_IN_CGROUP: {
+        /* Refused here rather than at entry time: the child-side entry and the cleanup path
+         * resolve this value with the same helper, and both refuse a ".." component, so a
+         * description that reaches the child with one would fail to start anyway - every start,
+         * with the reason visible only in the child's exit status. A ".." names a cgroup outside
+         * the tree the rest of the code assumes, so the description is rejected as a whole. */
+        if (!cgroup_path_valid(ha_string_cstr(&val))) {
+            report_parse_error(position, service_name,
+                    "invalid path '%s' (a '..' component is not allowed)", ha_string_cstr(&val));
+            return;
+        }
         if (!replace_strdup(&s->run_in_cgroup, ha_string_cstr(&val), position, service_name))
             return;
     } break;
@@ -4516,6 +4527,23 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
             return false;
         }
     }
+
+#if SUPPORT_CGROUPS
+    /* The cgroup records where the running process tree was placed. Changing the setting now
+     * would leave the processes in the old group while the force-stop cleanup looks in the new
+     * one, so descendants that escaped the process group would survive; removing the setting
+     * would disable that cleanup altogether. Only a stopped service may change it, because a
+     * stopped service has no process tree to leave behind. */
+    if (service->record_type == ST_PROCESS || service->record_type == ST_BGPROCESS
+            || service->record_type == ST_SCRIPTED) {
+        const base_process_service_t *bps = (const base_process_service_t *)service;
+        if (!nullable_str_equal(bps->run_in_cgroup, settings->run_in_cgroup)) {
+            service_load_error_init(err, name, nullptr, 0,
+                    SERVICE_LOAD_ERROR_DESCRIPTION);
+            return false;
+        }
+    }
+#endif
 
 #if USE_UTMPX
     if (service->record_type == ST_PROCESS) {

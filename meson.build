@@ -437,6 +437,7 @@ if get_option('tests')
     'cptests' : [test_base_noloop,
                  files('tests/unit/cptests.c', 'tests/unit/test-loop.c', 'src/control/control.c')],
     'client-io-tests' : [test_base, files('tests/unit/client-io-tests.c')],
+    'cgroup-path-tests' : [test_base, files('tests/unit/cgroup-path-tests.c')],
   }
 
   test_programs = {}
@@ -554,6 +555,18 @@ if get_option('tests')
         'DINIT_NEW' : meson.current_build_dir(),
       },
       depends : [dinit_exe, dinitctl_exe],
+      timeout : 120)
+
+    # run-in-cgroup: one meaning for the configured value. A ".." component is refused when the
+    # description is read (rather than accepted at entry and skipped by the cgroup-wide kill),
+    # and a running service may not have the setting reloaded under it. Neither case enters a
+    # cgroup, so the test runs on hosts without a usable cgroup hierarchy.
+    test('cgroup-config-tests', find_program('bash'),
+      args : [files('tests/cgroup-config-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+      },
+      depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
       timeout : 120)
 
     # A parameterised instance keeps a placeholder named after its full name; loading it again

@@ -140,6 +140,22 @@ a report quoting an older snapshot costs a verification round and adds nothing.
   so children that `setsid()`'d out of the process group die too. Upstream
   lists this as an open item. Needs kernel 5.14+; on older kernels the write
   fails silently and the process-group signal still applies.
+- **`run-in-cgroup` names a parent, and each service gets a cgroup below it.**
+  The configured value is resolved once - an absolute value from the cgroup
+  root, a relative one below the daemon's own cgroup, with no `..` component
+  in either case - and that rule is shared by the child-side entry and by the
+  force-stop cleanup, so both reach the same cgroup. The service is then placed
+  in `<resolved>/dinit-<service name>`, which is created at start; the
+  force-stop `cgroup.kill` writes only to that group. Attaching a service to a
+  shared group and killing the group would terminate every other workload in
+  it, so this implementation does not do that. If the per-service group cannot
+  be created (permissions, read-only hierarchy) the service is attached to the
+  configured group as before and no cgroup-wide kill is attempted - the
+  process-group signal still applies, and nothing outside the service dies.
+  `run-in-cgroup` is therefore launch-time, not reloadable: a running service
+  keeps the group its process tree was placed in, and a reload that changes or
+  removes the setting is refused until the service is stopped. A `..` component
+  is rejected when the description is read.
 - **Stale cgroup v1 lines are ignored** (same issue as upstream #587): when
   `/proc/self/cgroup` lists v1 controllers but no v1 hierarchy is actually
   mounted in the namespace, the first (v2) line is used instead of refusing to

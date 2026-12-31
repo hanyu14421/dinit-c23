@@ -1278,6 +1278,19 @@ static dinit_rearm_t control_socket_cb(int fd, [[maybe_unused]] unsigned revents
     for (;;) {
         int newfd = dinit_accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (newfd == -1) {
+            if (errno == EINTR) {
+                /* Not the end of the queue: a signal arrived while accept4() was about to
+                 * return a connection. With edge-triggered readiness there is no new edge for
+                 * a connection that is already queued, so giving up here would leave clients
+                 * waiting until some later connection happens to arrive. */
+                continue;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                /* A real accept failure. The listener stays open and the next connection that
+                 * produces an edge retries, but a repeated failure should not be silent. */
+                log_parts(DLOG_ERROR, "Error accepting control connection: ",
+                        strerror(errno), nullptr);
+            }
             break;
         }
 

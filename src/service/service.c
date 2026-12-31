@@ -2622,6 +2622,7 @@ void dep_depth_updater_init(dep_depth_updater_t *updater)
     updater->capacity = 0;
     updater->committed = false;
     updater->processed_count = 0;
+    updater->failed_oom = false;
 }
 
 void dep_depth_updater_destroy(dep_depth_updater_t *updater)
@@ -2671,6 +2672,7 @@ bool dep_depth_updater_add_potential_update(dep_depth_updater_t *updater, servic
 bool dep_depth_updater_process_updates(dep_depth_updater_t *updater)
 {
     updater->processed_count = 0;
+    updater->failed_oom = false;
 
     /* Processing a service can queue its dependents, and an entry can be queued again after
      * it was already visited (the queue grows while it is walked), so repeat until a whole
@@ -2711,11 +2713,13 @@ bool dep_depth_updater_process_updates(dep_depth_updater_t *updater)
              * dependents are still at the old one: a partially applied update that commit()
              * cannot tell from a complete one. */
             if (!service_record_get_dependents(svc, &dependents, &dependent_count)) {
+                updater->failed_oom = true;
                 return false;
             }
             for (size_t d = 0; d < dependent_count; d++) {
                 service_record_t *dept_from = dependents[d]->from;
                 if (!dep_depth_updater_add_potential_update(updater, dept_from)) {
+                    updater->failed_oom = true;
                     return false;
                 }
             }

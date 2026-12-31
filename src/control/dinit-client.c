@@ -202,7 +202,16 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
     uint32_t pktsize;
     cpbuffer_extract(rbuffer, &pktsize, 2, sizeof(uint32_t));
 
-    if (dinit_client_read_to(rbuffer, socknum, 2 + sizeof(uint32_t) * 3) != DINIT_CLIENT_READ_OK) {
+    /* The reply carries its own total size, and everything below has to fit inside it. Without
+     * that bound the count and length fields are taken on trust: a malformed reply could ask for
+     * an arbitrary number of entries (a calloc of gigabytes before anything is read), or a
+     * string length that reaches past the packet into whatever the daemon sent next. Track the
+     * bytes the fields account for and stop as soon as they exceed pktsize. */
+    const size_t header_size = 2 + sizeof(uint32_t) * 3;
+    if (pktsize < header_size) return DINIT_CLIENT_ERR_PROTOCOL;
+    size_t accounted = header_size;
+
+    if (dinit_client_read_to(rbuffer, socknum, header_size) != DINIT_CLIENT_READ_OK) {
         return DINIT_CLIENT_ERR_READ;
     }
 
@@ -210,7 +219,17 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
     uint32_t cwd_len;
     cpbuffer_extract(rbuffer, &path_entries, 2 + sizeof(uint32_t), sizeof(uint32_t));
     cpbuffer_extract(rbuffer, &cwd_len, 2 + sizeof(uint32_t) * 2, sizeof(uint32_t));
-    cpbuffer_consume(rbuffer, 2 + sizeof(uint32_t) * 3);
+    cpbuffer_consume(rbuffer, header_size);
+
+    if ((size_t)cwd_len > (size_t)pktsize - accounted) return DINIT_CLIENT_ERR_PROTOCOL;
+    accounted += cwd_len;
+
+    /* Every entry needs at least its 4-byte length, so the count alone must fit in what is
+     * left; checking that before allocating keeps a bogus count from turning into a huge
+     * allocation. */
+    if ((size_t)path_entries > ((size_t)pktsize - accounted) / sizeof(uint32_t)) {
+        return DINIT_CLIENT_ERR_PROTOCOL;
+    }
 
     _cleanup_free_ char *cwd = read_exact_string(socknum, rbuffer, cwd_len);
     if (cwd == nullptr) return DINIT_CLIENT_ERR_NOMEM;
@@ -233,6 +252,10 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
         cpbuffer_extract(rbuffer, &plen, 0, sizeof(uint32_t));
         cpbuffer_consume(rbuffer, sizeof(uint32_t));
 
+        accounted += sizeof(uint32_t);
+        if ((size_t)plen > (size_t)pktsize - accounted) return DINIT_CLIENT_ERR_PROTOCOL;
+        accounted += plen;
+
         _cleanup_free_ char *rel = read_exact_string(socknum, rbuffer, plen);
         if (rel == nullptr) return DINIT_CLIENT_ERR_NOMEM;
         if (rel[0] == '\0') return DINIT_CLIENT_ERR_PROTOCOL;
@@ -242,6 +265,11 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
         if (full == nullptr) return DINIT_CLIENT_ERR_NOMEM;
         owned.items[owned.count++] = full;
     }
+
+    /* The parser must land exactly on the advertised end. Fewer bytes means the reply is
+     * incomplete or its size field disagrees with its contents, and the bytes it skipped over
+     * would be read as the start of the next packet. */
+    if (accounted != (size_t)pktsize) return DINIT_CLIENT_ERR_PROTOCOL;
 
     *out_paths = owned.items;
     *out_count = owned.count;

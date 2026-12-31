@@ -438,6 +438,7 @@ if get_option('tests')
                  files('tests/unit/cptests.c', 'tests/unit/test-loop.c', 'src/control/control.c')],
     'client-io-tests' : [test_base, files('tests/unit/client-io-tests.c')],
     'cgroup-path-tests' : [test_base, files('tests/unit/cgroup-path-tests.c')],
+    'client-loadmech-tests' : [test_base, files('tests/unit/client-loadmech-tests.c')],
   }
 
   test_programs = {}

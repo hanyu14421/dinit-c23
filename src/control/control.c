@@ -101,6 +101,18 @@ extern int active_control_conns;  /* defined in the main dinit translation unit 
  * Packet queue helpers
  * -------------------------------------------------------------------------- */
 
+/* Report an allocation failure the way the protocol does: CP_RPLY_OOM, then close. The request
+ * is consumed here so the caller can return "handled" and let the reply reach the wire; returning
+ * a handler failure instead would tear the connection down before the OOM byte is flushed, and
+ * the client would read that as a transport error rather than as the resource exhaustion it is. */
+static bool ctl_reply_oom(control_conn_t *conn, unsigned pkt_size)
+{
+    control_conn_do_oom_close(conn);
+    cpbuffer_consume(&conn->rbuf, pkt_size);
+    conn->chklen = 0;
+    return true;
+}
+
 static bool queue_packet_copy(control_conn_t *conn, const char *pkt, unsigned size)
 {
     bool was_empty = dlist_is_empty(&conn->outbuf);
@@ -1811,7 +1823,9 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
 
         dep_record = service_record_add_dep(from_service, to_service, dep_type);
         if (dep_record == nullptr) {
-            return false;
+            /* The only way service_record_add_dep() fails is an allocation failure: it either
+             * cannot grow the record's dependency vector or cannot allocate the edge itself. */
+            return ctl_reply_oom(conn, pkt_size);
         }
 
         dep_depth_updater_t updater;
@@ -1820,16 +1834,22 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
             service_record_rm_dep(from_service, to_service, dep_type);
             dep_depth_updater_destroy(&updater);
             service_set_process_queues(conn->services);
-            return false;
+            return ctl_reply_oom(conn, pkt_size);
         }
         if (!dep_depth_updater_process_updates(&updater)) {
-            /* The new edge would put the graph over MAX_DEP_DEPTH (or the update ran out of
-             * memory). Undo the edge and refuse: committing a half-updated graph would leave
-             * depths that no longer match the links, which is exactly what the limit is
-             * supposed to prevent. */
+            /* The new edge would put the graph over MAX_DEP_DEPTH, an update pass did not settle,
+             * or the update ran out of memory. Undo the edge first: committing a half-updated
+             * graph would leave depths that no longer match the links, which is exactly what the
+             * limit is supposed to prevent. The three causes are then reported differently -
+             * memory exhaustion is the protocol's OOM reply, a depth or cycle rejection is an
+             * ordinary NAK. */
+            bool failed_oom = updater.failed_oom;
             service_record_rm_dep(from_service, to_service, dep_type);
             dep_depth_updater_destroy(&updater);
             service_set_process_queues(conn->services);
+            if (failed_oom) {
+                return ctl_reply_oom(conn, pkt_size);
+            }
             char nak[1] = { (char)CP_RPLY_NAK };
             if (!queue_packet_copy(conn, nak, 1)) {
                 control_conn_do_oom_close(conn);
@@ -1957,22 +1977,34 @@ static bool rm_service_dep(control_conn_t *conn, bool with_status_resp)
         /* A failed snapshot would let the edge be removed while every service depending on
          * from_service keeps the depth it had before the removal. */
         bool ok = service_record_get_dependents(from_service, &dependents, &dept_count);
+        /* Every way this can fail below is an allocation failure - the snapshot, the update
+         * vector, or a dependents snapshot taken while propagating - so the reason is tracked
+         * separately from "the graph was refused", which cannot happen on this path. */
+        bool failed_oom = !ok;
         for (size_t i = 0; ok && i < dept_count; i++) {
             ok = dep_depth_updater_add_potential_update(&updater, dependents[i]->from);
+            if (!ok) failed_oom = true;
         }
         free(dependents);
 
         if (ok) {
             ok = dep_depth_updater_process_updates(&updater);
+            if (!ok) failed_oom = updater.failed_oom;
         }
         if (ok) {
             dep_depth_updater_commit(&updater);
         }
         else {
+            /* The edge is still in place, so the depth that was just written here has to go
+             * back: the rollback inside the updater only covers the records it touched, and
+             * from_service was set directly. */
             service_record_set_dep_depth(from_service, orig_depth);
         }
         dep_depth_updater_destroy(&updater);
         if (!ok) {
+            if (failed_oom) {
+                return ctl_reply_oom(conn, pkt_size);
+            }
             char nak[1] = { (char)CP_RPLY_NAK };
             if (!queue_packet_copy(conn, nak, 1)) {
                 control_conn_do_oom_close(conn);
@@ -2145,6 +2177,17 @@ static bool process_getallenv(control_conn_t *conn)
     size_t data_size = 0;
     for (const char **p = env.env_list; p != nullptr && *p != nullptr; p++) {
         data_size += strlen(*p) + 1;
+    }
+
+    /* The queue carries packet lengths as unsigned, and the reply header's data_size field is
+     * sizeof(size_t) - a mismatch that cannot be resolved here: an environment larger than
+     * UINT_MAX cannot be queued, and truncating the length while the header describes the full
+     * payload would hand the client a packet it cannot parse. Refuse instead, through the same
+     * out-of-memory path the protocol uses for a reply that cannot be built. */
+    if (data_size > (size_t)UINT_MAX - 1 - sizeof(size_t)) {
+        env_map_free(&env);
+        control_conn_do_oom_close(conn);
+        return true;
     }
 
     size_t reply_size = 1 + sizeof(size_t) + data_size;

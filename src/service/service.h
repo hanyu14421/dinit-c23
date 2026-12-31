@@ -745,6 +745,11 @@ typedef struct dep_depth_updater {
     size_t capacity;
     size_t processed_count;
     bool committed;
+    /* Set when process_updates() stopped because an allocation failed, as opposed to the
+     * graph being too deep or an update pass not settling. The two are reported differently
+     * over the control protocol: an allocation failure is an out-of-memory close, a depth or
+     * cycle rejection is an ordinary refusal. */
+    bool failed_oom;
 } dep_depth_updater_t;
 
 void dep_depth_updater_init(dep_depth_updater_t *updater);

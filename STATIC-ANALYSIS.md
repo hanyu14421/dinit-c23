@@ -436,3 +436,47 @@ Valgrind 动态验证（非 test 套件）：
 （原 `failure_out:` 标签正好在 `execvp` 之后），导致无法 exec 的服务被当成启动成功；
 `dinitctl-enable-tests`、`console-tests`、`monitor-tests` 立即暴露，补上 `child_failure_exit` 调用后
 三套均转绿。这再次说明放开 test 套件对重构回归的必要性。
+
+### 5.8 C2y 最高强度静态分析（拉取 `50c7d82` 之后）
+
+按 `-Dc_std=c2y -Dwerror=true` 建三套分析构建，全部 `-j2`、GCC/Clang 分开：
+
+| 工具 | 配置 | 结果 |
+|---|---|---|
+| GCC 16.1.1 `-fanalyzer` | `-Danalyzer=true` + 全部 `-Wanalyzer-*`（`build-c2y-an-g`） | 331/331 编译通过；剩余 21 条告警均为 cleanup-on-return / realloc / dup2 建模误报，门禁 `analyzer-check.sh` 规则 PASS（无新增） |
+| Clang 23.1.7 CSA | `CC=/usr/lib/clang/ccc-analyzer` + `scan-build -analyze-headers --force-analyze-debug-code`（`build-scan-c2y`） | 331/331；66 个去重报告（70 条唯一诊断）：68 条 `unix.Malloc` cleanup 误报 + 1 条 `unix.StdCLibraryFunctions`（`event-loop-tests.c:1210`，源码已有 `if (fr_file < 0) return;` 保护） |
+| Clang 23.1.7 `clang-tidy` | `.clang-tidy` 固定检查集，40 个独立 TU（`build-c2y-c` 编译库） | 90 条唯一诊断：65 条 `unix.Malloc` cleanup 误报、19 条 `bugprone-assignment-in-if-condition`（C2y 风格）、3 条 `Padding`、2 条 `security.ArrayBound`、1 条 `unix.StdCLibraryFunctions`；0 条真缺陷 |
+
+**GCC `-fanalyzer` 发现的 3 个真 bug / 风险（已修复）**：
+
+1. `src/daemon/dinit.c:1359` `open_control_socket`：`_cleanup_free_ struct sockaddr_un *name` 在
+   `sockfd == -1` 分支被手动 `free(name)` 且未置空，函数返回时 cleanup 再次 `free` → **double-free**。
+   删除多余的手动 `free`，交给 cleanup 释放。
+2. `src/service/proc-service.c:1973` `base_process_service_run_child_proc`：
+   `wpipefd = fcntl(wpipefd, F_DUPFD_CLOEXEC, minfd)` 失败时把 `wpipefd` 覆写为 `-1`，随后
+   `child_failure_exit(wpipefd, &err)` 向 `-1` 写错误码失败，父进程只能看到 EOF 而非具体错误。
+   改为 `int new_wpipe = fcntl(...)`，失败时保留原 `wpipefd` 报告错误，成功后 `close(wpipefd)`。
+3. `tests/unit/cptests.c:1510` `make_offsets`：`malloc()` 未检查 NULL 即解引用 `p->start`。
+   补 `if (p == nullptr) { CHECK(false); abort(); }`。
+
+**误报消除与夹具加固**：
+
+- `src/core/dinit-log.c` `log_stream_append_prefix`：把手工 `mark[16]` + `to_dec_digits()` 构造
+  syslog 优先级标记改为 `snprintf(mark, sizeof(mark), "<%d>", slvl)`，消除 GCC 在循环+指针别名上
+  丢失状态导致的 `-Wanalyzer-use-of-uninitialized-value`（数值完全等价，备份
+  `/tmp/dinit-log.before.c2y-an.c`）。
+- `tests/unit/{state-tests,iostreamtests,subproc-buffer-tests,event-loop-tests,proctests}.c`：
+  把 11 处 `int fds[2]` / `int p[2]` 初始化为 `{ -1, -1 }`，消除 `CHECK(pipe(...)==0)` 失败分支的
+  `-Wanalyzer-use-of-uninitialized-value`。
+- `meson.build`：把 `-Wno-error=analyzer-double-free`、`-Wno-error=analyzer-fd-use-without-check`、
+  `-Wno-error=analyzer-out-of-bounds` 并入分析器降级列表（诊断仍以 warning 输出），并同步到
+  `c_args` 绕过块；`tests/analyzer-baseline.txt` 追加 4 条 C2y 下新出现的 cleanup/realloc/dup2
+  误报组合（`dinit-env.h`、`load-service.c`、`service.c`、`proc-service.c`），门禁按
+  `(file, category)` 严格拦截任何新增真缺陷。
+- 实验性精度开关 `-fanalyzer-fine-grained -fanalyzer-transitivity -fanalyzer-call-summaries
+  -Wanalyzer-symbol-too-complex` 试跑结论：在 `__attribute__((cleanup))` 与 opaque 结构上产生
+  大量状态丢失误报（21 条 malloc-leak + 多条 symbol-too-complex），不适合本代码库，最终未启用。
+
+**佐证**：Valgrind `-q --error-exitcode=99 --leak-check=summary` 跑 `iostreamtests`
+（33 checks / 0 failures）、`state-tests`（670 / 0）、`cptests`（1224 / 0），均无无效读写或泄漏，
+佐证 `ha_string` 的 `out-of-bounds` / `double-free` 报告为分析器误报。

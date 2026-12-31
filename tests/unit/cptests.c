@@ -1508,6 +1508,10 @@ static ha_string_t make_command(const char *cmd)
 static setting_part_position_t *make_offsets(size_t len)
 {
     setting_part_position_t *p = malloc(sizeof(setting_part_position_t));
+    if (p == nullptr) {
+        CHECK(false);
+        abort();
+    }
     p->start = 0;
     p->end = (unsigned)len;
     p->next = NULL;

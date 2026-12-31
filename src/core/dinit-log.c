@@ -304,12 +304,10 @@ static void log_stream_append_prefix(log_stream_t *s, loglevel_t lvl,
     if (syslog_mark) {
         int slvl = LOG_DAEMON | log_level_to_syslog_level(lvl);
         char mark[16];
-        char *wp = mark;
-        *wp++ = '<';
-        wp = to_dec_digits(wp, slvl);
-        *wp++ = '>';
-        *wp = '\0';
-        log_stream_append(s, mark, strlen(mark));
+        int n = snprintf(mark, sizeof(mark), "<%d>", slvl);
+        if (n > 0 && (size_t)n < sizeof(mark)) {
+            log_stream_append(s, mark, (size_t)n);
+        }
     }
     if (dinit_prefix) {
         log_stream_append(s, "dinit: ", 7);

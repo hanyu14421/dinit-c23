@@ -11,7 +11,19 @@
 # Remove a line when the diagnostic is genuinely fixed; add one only after the reason is
 # written down. Diagnostics that were fixed by changing the code (path_buf, the ha_string
 # buffer, notify_fd == -1) are deliberately absent: if they come back, the check must fail.
+#
+# C2y strict mode (gcc 16.1.1, -std=c2y -Danalyzer=true) additionally reports these
+# cleanup-on-return / realloc / dup2 modelling blind spots; each was traced to a return
+# path where __attribute__((cleanup)) or ha_string_release() owns the object:
+#   dinit-env.h        ha_string_reserve/realloc symbol lost across cleanup return
+#   load-service.c     ha_string_assign_parts new_data freed by ha_string_free(&line)
+#   service.c          _cleanup_free_ dependents array on early return false
+#   proc-service.c     dup2(notify_fd, force_notify_fd) target just closed by move_reserved_fd
 control.c          -Wanalyzer-null-dereference
 dinit-monitor.c    -Wanalyzer-malloc-leak
 failalloc.c        -Wanalyzer-malloc-leak
 proc-service.c     -Wanalyzer-fd-leak
+proc-service.c     -Wanalyzer-fd-use-without-check
+dinit-env.h        -Wanalyzer-malloc-leak
+load-service.c     -Wanalyzer-malloc-leak
+service.c          -Wanalyzer-malloc-leak

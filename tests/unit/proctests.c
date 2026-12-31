@@ -4044,7 +4044,7 @@ static void case_baseproc_wrappers(void)
     current_case = "baseproc_wrappers";
 
     {
-        int p[2];
+        int p[2] = { -1, -1 };
         CHECK(pipe2(p, O_CLOEXEC) == 0);
         int flags = bp_fcntl(p[0], F_GETFD);
         CHECK(flags >= 0);
@@ -4116,7 +4116,7 @@ static void case_move_fd_same(void)
 {
     current_case = "move_fd_same";
 
-    int p[2];
+    int p[2] = { -1, -1 };
     CHECK(pipe2(p, O_CLOEXEC) == 0);
 
     /* Same number: only the flag changes, the descriptor itself stays open. */

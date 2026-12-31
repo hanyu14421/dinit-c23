@@ -149,7 +149,7 @@ static dinit_rearm_t fd_count_cb(int fd, unsigned revents, void *user)
 
 static void run_high_fd_case(int fd_number, const char *what)
 {
-    int p[2];
+    int p[2] = { -1, -1 };
     if (pipe(p) < 0) {
         CHECK(false, "%s: pipe: %s", what, strerror(errno));
         return;
@@ -742,7 +742,7 @@ static void case_orphan_reap(void)
         return;
     }
 
-    int p[2];
+    int p[2] = { -1, -1 };
     CHECK(pipe(p) == 0, "orphan_reap: pipe: %s", strerror(errno));
 
     pid_t middle = fork();
@@ -1002,7 +1002,7 @@ static dinit_rearm_t pipe_cb(int fd, unsigned revents, void *user)
 
 static void case_pipe_not_emulated(void)
 {
-    int p[2];
+    int p[2] = { -1, -1 };
     CHECK(pipe(p) == 0, "pipe: %s", strerror(errno));
     if (p[0] < 0) return;
 
@@ -1114,7 +1114,7 @@ static void case_emulated_does_not_starve(void)
     if (file < 0) return;
     unlink(path);
 
-    int p[2];
+    int p[2] = { -1, -1 };
     CHECK(pipe(p) == 0, "pipe: %s", strerror(errno));
     if (p[0] < 0) { close(file); return; }
 

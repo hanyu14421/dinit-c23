@@ -81,7 +81,7 @@ int main(void)
     }
 
     static char out[65536];
-    int fds[2];
+    int fds[2] = { -1, -1 };
 
     /* --- 1. plain output goes through unchanged --- */
     CHECK(make_pipe(fds) == 0, "pipe");

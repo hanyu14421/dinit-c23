@@ -70,7 +70,7 @@ static void case_istream_basic(void)
     printf("istream_basic...            ");
 
     const char data[] = "L1\nL2\n\nL3";
-    int fds[2];
+    int fds[2] = { -1, -1 };
     dio_istream_t is;
     dio_istream_init(&is);
 
@@ -112,7 +112,7 @@ static void case_istream_getline_at_eof(void)
     printf("istream_getline_at_eof...   ");
 
     const char data[] = "L1\nL2\n";
-    int fds[2];
+    int fds[2] = { -1, -1 };
     dio_istream_t is;
     dio_istream_init(&is);
     if (!istream_from_pipe(&is, data, sizeof(data) - 1, fds)) return;
@@ -141,7 +141,7 @@ static void case_istream_buffer_boundary(void)
 {
     printf("istream_buffer_boundary... ");
 
-    int fds[2];
+    int fds[2] = { -1, -1 };
     if (make_pipe(fds) != 0) return;
     close(fds[1]); /* immediate EOF, no data from the fd */
 

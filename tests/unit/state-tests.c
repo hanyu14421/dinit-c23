@@ -1608,7 +1608,7 @@ static void test_log1(void)
     init_log(true /* syslog format */);
     enable_console_log(false);          /* keep the test output clean */
 
-    int fds[2];
+    int fds[2] = { -1, -1 };
     CHECK(pipe(fds) == 0);
     setup_main_log(fds[1]);
 

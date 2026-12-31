@@ -245,12 +245,18 @@ if get_option('analyzer')
   #                             two calls (console queue pop) or across an `||` chain plus early
   #                             return (control.c add_service_dep).
   #   -Wanalyzer-malloc-leak    strdup'd array elements freed in a second loop over the same
-  #                             count: the analyser is not index-sensitive there.
+  #                             count: the analyser is not index-sensitive there, and C23/C2y
+  #                             cleanup attributes on return paths are not modelled.
+  #   -Wanalyzer-double-free    realloc() inside ha_string_reserve() is modelled as free+alloc
+  #                             and its moved heap symbol gets confused with the caller's
+  #                             ha_string_release() pointer under -std=c2y.
+  #   -Wanalyzer-fd-use-without-check  dup2(fd, target) legitimately targets a just-closed fd
+  #                             (the notification fd slot after move_reserved_fd).
   # The downgrade is per category, not per location, so a real bug in one of these categories
   # would only produce a warning too. tests/analyzer-check.sh closes that hole: it diffs the
   # analyser output against tests/analyzer-baseline.txt and fails on any (file, category) pair
   # that is not in it. Diagnostics fixed by changing the code are deliberately NOT baselined.
-  foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak']
+  foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak', 'analyzer-double-free', 'analyzer-fd-use-without-check', 'analyzer-out-of-bounds']
     if cc.has_argument('-Wno-error=' + w)
       analyzer_args += '-Wno-error=' + w
     endif
@@ -271,7 +277,7 @@ if not get_option('analyzer')
   foreach a : get_option('c_args')
     if a == '-fanalyzer'
       bypass_args = ['-Wno-error=analyzer-too-complex']
-      foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak']
+      foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak', 'analyzer-double-free', 'analyzer-fd-use-without-check', 'analyzer-out-of-bounds']
         if cc.has_argument('-Wno-error=' + w)
           bypass_args += '-Wno-error=' + w
         endif

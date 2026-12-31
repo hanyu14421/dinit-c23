@@ -1356,8 +1356,7 @@ static bool open_control_socket(bool report_ro_failure)
         int sockfd = dinit_socket(AF_UNIX, SOCK_STREAM, 0, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (sockfd == -1) {
             log_parts(DLOG_ERROR, "Error creating control socket: ", strerror(errno), nullptr);
-            free(name);
-            return false;
+            return false;   /* `name` is released by its cleanup handler */
         }
 
         /* Check if there is already an active control socket (from another instance).

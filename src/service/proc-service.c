@@ -1969,8 +1969,12 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
     }
 
     if (wpipefd < minfd) {
-        wpipefd = fcntl(wpipefd, F_DUPFD_CLOEXEC, minfd);
-        if (wpipefd == -1) child_failure_exit(wpipefd, &err);
+        /* Keep the original descriptor intact until the duplicate succeeds: if fcntl()
+         * fails, child_failure_exit() still needs a valid wpipefd to report the error. */
+        int new_wpipe = fcntl(wpipefd, F_DUPFD_CLOEXEC, minfd);
+        if (new_wpipe == -1) child_failure_exit(wpipefd, &err);
+        close(wpipefd);
+        wpipefd = new_wpipe;
     }
 
     if (csfd != -1 && csfd < minfd) {

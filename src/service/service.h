@@ -44,11 +44,16 @@ struct process_service;
 /* Service dependency record. */
 /* A dependency link. Two records point at the same object: the dependent holds it in its
  * `depends_on`, the dependency in its `dependents`, and `remove_dep_at_index()` is the only code
- * that takes it out of both. `from`/`to` are fixed at creation for the same reason the type is:
- * rewriting an endpoint would leave the other record's index still pointing at the link.
+ * that takes it out of both.
  *
- * `waiting_on` / `holding_acq` are run-time state: whether this edge is currently holding up the
- * dependent, and whether it holds an acquisition on the dependency. */
+ * `from` / `to` are set when the link is created. Exactly two operations retarget them later:
+ * `service_record_absorb_placeholder()` (a placeholder hands the links it was holding back to the
+ * record that replaced it) and `service_record_migrate_ordering_links()` (ordering links move onto
+ * a placeholder when the service unloads, and move back if the reload is rolled back). Both exist
+ * because these particular link objects have to outlive their endpoint across an unload/reload,
+ * and both move the link between the two records' arrays in the same step - so a link is never
+ * left in an array that does not list it. Nothing else may write these two fields. */
+
 typedef struct service_dep {
     struct service_record *from;
     struct service_record *to;
@@ -140,7 +145,9 @@ typedef struct service_record_vtable {
  *     leaves those derived states behind.
  *   - `depends_on` / `dependents` are maintained together by `service_record_add_dep()` and
  *     `service_record_rm_dep()`; a link is one heap object reachable from both arrays, so it can
- *     only be withdrawn from both at once.
+ *     only be withdrawn from both at once. Placeholder migration is the one path allowed to
+ *     retarget a link's endpoints, and it moves the link between the arrays in the same step
+ *     (see service_dep_t).
  *   - Ownership pointers (`service_name`, `socket_path`, `listeners`, the environment map) are
  *     released by `service_record_destroy()` and by nothing else.
  *

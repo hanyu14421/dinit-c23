@@ -1765,7 +1765,7 @@ bool base_process_service_issue_start_interrupt(service_record_t *svc)
             bps->waiting_stopstart_timer = false;
         }
 
-        svc->service_state = SS_STOPPING;
+        service_set_state(svc, SS_STOPPING);
         return false;
     }
 }
@@ -3432,7 +3432,7 @@ static bool scripted_service_bring_up(service_record_t *svc)
 {
     scripted_service_t *ss = (scripted_service_t *)svc;
     if (svc->run_once && ss->has_run) {
-        svc->service_state = SS_STARTING;
+        service_set_state(svc, SS_STARTING);
         service_record_started(svc);
         return true;
     }

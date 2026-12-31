@@ -289,6 +289,9 @@ static const struct service_state_transition service_state_transitions[] = {
      * and a start that lands during stopping and cancels it before the
      * process is gone (SVC_START_NORMAL). All three are legal. */
     { SS_STOPPING, SS_STARTING },
+    /* The stop was cancelled before the process came down: the service never left STARTED in
+     * substance, so it returns there directly rather than passing through STARTING. */
+    { SS_STOPPING, SS_STARTED },
 };
 
 void service_set_state(service_record_t *svc, service_state_t new_state)
@@ -531,6 +534,9 @@ void service_record_get_dependencies(service_record_t *svc, service_dep_t ***out
  * still point at (notably the "before" dependencies which are owned by the *other*
  * service's description).  When the service is loaded again we must reuse those
  * link objects, otherwise the ordering constraints are silently lost. */
+/* One of the two operations allowed to retarget a link's endpoints (see service_dep_t in
+ * service.h): every link the placeholder holds changes hands here, and its entry in the
+ * placeholder's array is moved to the replacement in the same iteration. */
 bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *svc)
 {
     if (ph == nullptr || svc == nullptr || ph == svc) {
@@ -1237,7 +1243,7 @@ static void service_record_do_start(service_record_t *svc)
          * correct transition is straight back to STARTED, then release the dependents that
          * were blocked on this service. Mirrors upstream 5433c9e. */
         service_record_notify_listeners(svc, SEVT_STOPCANCELLED);
-        svc->service_state = SS_STARTED;
+        service_set_state(svc, SS_STARTED);
         for (size_t i = 0; i < svc->dependents_count; i++) {
             service_dep_t *dept = svc->dependents[i];
             if (dept->waiting_on) {
@@ -2081,6 +2087,9 @@ void service_record_count_ordering_links(service_record_t *svc, size_t *n_after,
  * the placeholder and some by a record that is about to be destroyed: the exact shape of "all
  * tests pass, graph broken" this function has to make impossible.
  */
+/* The other operation allowed to retarget endpoints: an ordering link moves onto the placeholder
+ * on unload and back onto the record if the reload is rolled back. Each move also relocates the
+ * link in the two records' arrays, so no array ever lists a link that points elsewhere. */
 bool service_record_migrate_ordering_links(service_record_t *svc, service_record_t *ph,
         size_t reserve_after, size_t reserve_before)
 {

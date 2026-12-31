@@ -22,5 +22,6 @@ build-*/
 tests/lookup-out/
 tests/instant-exit-out/
 tests/orphan-out/
+tests/reload-dep-out/
 env-oom-out.env
 envtests-out*.env

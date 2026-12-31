@@ -4223,7 +4223,14 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
                     ? &settings->waits_for : &settings->depends;
             for (size_t j = 0; j < src->count; j++) {
                 prelim_dep_t *pd = (prelim_dep_t *)dvec_get(src, j);
-                if (pd->to == od->to) { found = true; break; }
+                /* The type is part of the identity here, exactly as in the addition phase
+                 * (service_has_dependency): a reload that changes the kind of dependency on an
+                 * unchanged target has to replace the edge, not keep the old one next to a new
+                 * one of a different kind. */
+                if (pd->to == od->to && pd->dep_type == od->dep_type) {
+                    found = true;
+                    break;
+                }
             }
         }
         if (!found) {

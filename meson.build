@@ -546,6 +546,16 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
       timeout : 300)
 
+    # In-place reload of dependencies: changing the kind of an edge replaces it, and a reload
+    # that would close a cycle is refused before it commits anything.
+    test('reload-dep-tests', find_program('bash'),
+      args : [files('tests/reload-dep-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+      },
+      depends : [dinit_exe, dinitctl_exe],
+      timeout : 120)
+
     # A child that exits immediately must still be seen to exit. The port forks and then
     # registers a watcher (dasynq does both in one operation), so the window is real; 70 real
     # fork/exec cycles have to report their status and not hang.

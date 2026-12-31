@@ -3695,8 +3695,13 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         ent = readdir(dir);
         if (ent == nullptr) break;
         const char *dn = ent->d_name;
-        if (dn[0] == '.') continue;
-        /* An entry named "*.d" is a legitimate service name. */
+        /* The same name rule the rest of the loader uses, and that check_expand_dep_dir()
+         * already applied: a leading '.' or '@' does not start a service name. Filtering only
+         * '.' handed an entry called "@foo" to the loader, which reads the '@' as the instance
+         * separator, ends up with an empty base name and fails the parent's load - while the
+         * offline checker had filtered the entry and reported the description as fine.
+         * An entry named "*.d" is a legitimate service name. */
+        if (!dep_name_is_valid(dn)) continue;
 
         /* Same policy as the default "<service>.d" directory: a name that does not resolve
          * is ignored with a warning rather than failing the whole description. */

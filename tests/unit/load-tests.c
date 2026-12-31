@@ -2303,6 +2303,39 @@ static void case_dep_dir_entry_failure(void)
     CHECK(load("ddbad") == NULL);
 }
 
+/* The runtime dependency-directory scan has to apply the same name rule the rest of the loader
+ * applies (and that the offline checker already applies): a name that starts with '.' or '@' is
+ * not a service name. Only the leading dot was filtered, so an entry called "@weird" - which an
+ * editor or a packaging script can leave behind - was handed to the loader, which reads the '@'
+ * as the instance separator and ends up with an empty base name. The consequence is not a warning
+ * about a stray file: the directory is part of the description, so the parent service failed to
+ * load while `dinit-check` reported it as fine, because the checker had filtered the entry.
+ *
+ * Upstream validates every entry with validate_service_name() before loading it. */
+static void case_dep_dir_ignored_names(void)
+{
+    current_case = "dep-dir-ignored-names";
+
+    write_service("ddi-dep", "type = internal\n");
+    write_service("ddi-deps/ddi-dep", "type = internal\n");
+    write_service("ddi-deps/@weird", "type = internal\n");
+    write_service("ddi-deps/.hidden", "type = internal\n");
+    write_service("ddidir", "type = internal\ndepends-on.d = ddi-deps\n");
+
+    service_record_t *rec = load("ddidir");
+    CHECK(rec != NULL);
+    if (rec != NULL) {
+        service_dep_t **deps = NULL;
+        size_t count = 0;
+        service_record_get_dependencies(rec, &deps, &count);
+        CHECK(count == 1);
+        if (count == 1) {
+            const char *n = service_record_get_name(deps[0]->to);
+            CHECK(n != NULL && strcmp(n, "ddi-dep") == 0);
+        }
+    }
+}
+
 /* A failed duplication of the service-directory descriptor must fail the load. Recording -1
  * instead means "resolve a relative env-file against the daemon's working directory", so the
  * service would either fail with ENOENT or read a same-named file from the wrong place. */
@@ -2521,6 +2554,7 @@ int main(void)
     case_path_env_subst();
     case_dir_env_subst();
     case_dep_dir_entry_failure();
+    case_dep_dir_ignored_names();
     case_env_file_dir_fd_dup_fail();
     case_reload_fd_census();
     case_include_failure();

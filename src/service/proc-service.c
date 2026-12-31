@@ -113,7 +113,7 @@ extern void control_conn_free(control_conn_t *conn);
 
 static void exec_status_pipe_event(base_process_service_t *sr, int fd);
 static void stop_status_pipe_event(process_service_t *sr, int fd);
-static void ready_notify_event(process_service_t *service, int fd);
+static dinit_rearm_t ready_notify_event(process_service_t *service, int fd);
 static void log_output_event(base_process_service_t *service, int fd);
 static void service_child_status_change(base_process_service_t *sr, proc_status_t status);
 static void stop_child_status_change(process_service_t *sr, proc_status_t status);
@@ -121,6 +121,11 @@ static void stop_child_status_change(process_service_t *sr, proc_status_t status
 static void process_timer_callback(void *user)
 {
     base_process_service_t *bps = (base_process_service_t *)user;
+    /* The loop takes a timer out of its queue before dispatching, so this id is dead by the time
+     * the callback runs. Leaving it in the timer object makes a later arm or stop pass a stale id
+     * to the loop, and timer ids are reused after the 31-bit space wraps: that call would then
+     * cancel whatever timer now holds the number. */
+    bps->process_timer.id = DINIT_WATCHER_INVALID;
     base_process_service_timer_expired(bps);
 }
 
@@ -169,8 +174,10 @@ static dinit_rearm_t log_output_fd_callback(int fd, [[maybe_unused]] unsigned re
 static dinit_rearm_t readiness_fd_callback(int fd, [[maybe_unused]] unsigned revents,
         void *user)
 {
-    ready_notify_event((process_service_t *)user, fd);
-    return DINIT_REARM_REARM;
+    /* The interest in this descriptor ends when the notification pipe does: the callback says so
+     * by returning NONE, which the loop reads as "remove the watcher" (the descriptor itself stays
+     * with the service, which closes it). */
+    return ready_notify_event((process_service_t *)user, fd);
 }
 
 static dinit_rearm_t stop_pipe_fd_callback(int fd, [[maybe_unused]] unsigned revents,
@@ -520,7 +527,7 @@ static void stop_status_pipe_event(process_service_t *sr, int fd)
 }
 
 /* The readiness notification descriptor became readable. */
-static void ready_notify_event(process_service_t *service, int fd)
+static dinit_rearm_t ready_notify_event(process_service_t *service, int fd)
 {
     char buf[128];
     if (service_record_get_state(&service->base.base) == SS_STARTING
@@ -600,10 +607,18 @@ static void ready_notify_event(process_service_t *service, int fd)
     else {
         int r = (int)bp_read(fd, buf, sizeof(buf));
         if (r == 0) {
+            /* EOF after the service has left STARTING: the process closed the notification pipe
+             * on its own and may well still be running, so this descriptor has no further use and
+             * must not stay watched. Closing it alone is not enough - the descriptor number can be
+             * handed to another service, and a watcher left registered against it would then
+             * dispatch that service's readiness events here. Upstream returns rearm::DISARM at
+             * this point; NONE is the C spelling of that. */
             bp_close(fd);
             service->base.notification_fd = -1;
+            return DINIT_REARM_NONE;
         }
     }
+    return DINIT_REARM_REARM;
 }
 
 /* The pid of a stop command that is still running, or -1. Scripted services have no stop

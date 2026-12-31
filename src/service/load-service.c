@@ -2923,8 +2923,12 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
  * find_service_file
  * -------------------------------------------------------------------------- */
 
-/* Open the directory containing `path`, for resolving relative includes. Returns
- * AT_FDCWD on failure (resolution then falls back to the process working dir). */
+/* Open the directory containing `path`, for resolving relative includes and env-files.
+ * AT_FDCWD is returned only when the path has no directory part (the file really does live
+ * in the working directory); a directory that cannot be opened is reported as -errno, which
+ * the callers treat as a load failure. Substituting AT_FDCWD for a directory that failed to
+ * open - what this did - resolves relative '@include' and 'env-file' paths against the
+ * daemon's working directory instead, so a same-named file there is silently consumed. */
 static int open_parent_dir_fd(const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -2932,12 +2936,26 @@ static int open_parent_dir_fd(const char *path)
 
     char dir[PATH_MAX];
     size_t len = (slash == path) ? 1 : (size_t)(slash - path);
-    if (len >= sizeof(dir)) return AT_FDCWD;
+    if (len >= sizeof(dir)) return -ENAMETOOLONG;
     memcpy(dir, path, len);
     dir[len] = '\0';
 
+    /* Upstream's open_with_dir() asks for O_PATH on Linux: traversing a directory needs
+     * search permission, not read permission, and O_RDONLY made a service directory that is
+     * searchable but not listable (mode 0711, or a restrictive ACL) look unopenable. The
+     * descriptor is only ever used as the dirfd of openat()/dup, for which O_PATH suffices. */
+#ifdef O_PATH
+    int fd = bp_open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+#else
     int fd = bp_open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    return fd >= 0 ? fd : AT_FDCWD;
+#endif
+    return fd >= 0 ? fd : -errno;
+}
+
+/* True when open_parent_dir_fd() failed outright: every negative value except AT_FDCWD. */
+static inline bool dir_fd_failed(int fd)
+{
+    return fd < 0 && fd != AT_FDCWD;
 }
 
 static int find_service_file(dirload_service_set_t *sset, const char *name, char *full_path,
@@ -4805,6 +4823,24 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * '@include' paths are resolved against the service directory rather than
      * the daemon's working directory. */
     int svc_dir_fd = open_parent_dir_fd(full_path);
+    if (dir_fd_failed(svc_dir_fd)) {
+        /* The description is open, but the directory its relative includes resolve against is
+         * not reachable. Continuing would have resolved them against the working directory. */
+        int dir_errno = -svc_dir_fd;
+        dio_istream_close(&stream);
+        load_log(DLOG_ERROR, "Service '%s': cannot open service directory for '%s': %s",
+                name, full_path, strerror(dir_errno));
+        load_description_errors++;
+        load_error_was_dep = true;
+        if (load_first_error == nullptr) {
+            load_first_error = strdup("cannot read service description");
+        }
+        file_input_stack_destroy(&input_stack);
+        daemon_settings_free(&settings);
+        free(argval);
+        errno = dir_errno;
+        return nullptr;
+    }
     if (!file_input_stack_push(&input_stack, full_path, &stream, svc_dir_fd)) {
         /* Nothing could be read: without this check the loader went on with an empty
          * description and produced a service with no settings at all -- no dependency,
@@ -4878,7 +4914,14 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         file_input_stack_t input_stack2;
         file_input_stack_init(&input_stack2);
         int svc_dir_fd2 = open_parent_dir_fd(full_path);
-        if (!file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2)) {
+        if (dir_fd_failed(svc_dir_fd2)) {
+            /* The real pass resolves includes too; it must not fall back to the working
+             * directory either. */
+            dio_istream_close(&stream2);
+            report_service_error(name, "cannot open service directory: %s",
+                    strerror(-svc_dir_fd2));
+        }
+        else if (!file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2)) {
             /* The real pass must read the whole file too; an empty second pass would
              * silently undo the pre-pass and load a service with no settings. */
             dio_istream_close(&stream2);
@@ -5695,6 +5738,12 @@ int load_service_for_enable(const char *fullname, const char *full_path, const c
     };
 
     int svc_dir_fd = open_parent_dir_fd(full_path);
+    if (dir_fd_failed(svc_dir_fd)) {
+        /* No descriptor to resolve a relative env-file against; do not substitute the
+         * working directory for it. */
+        daemon_settings_free(&settings);
+        return ENABLE_LOOKUP_READ_ERROR;
+    }
     if (svc_dir_fd >= 0) {
         settings.env_file_dir_fd = bp_dup(svc_dir_fd);
         if (settings.env_file_dir_fd == -1) {
@@ -5802,6 +5851,11 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     settings.res_fn = res_fn;
 
     _cleanup_bp_fd_ int svc_dir_fd = open_parent_dir_fd(full_path);
+    if (dir_fd_failed(svc_dir_fd)) {
+        /* Auditing relative includes or env-files against the working directory would check
+         * files the daemon never reads. */
+        return CHECK_LOAD_READ_ERROR;
+    }
     if (svc_dir_fd >= 0) {
         settings.env_file_dir_fd = bp_dup(svc_dir_fd);
         if (settings.env_file_dir_fd == -1) {
@@ -5867,6 +5921,11 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     file_input_stack_t stack2;
     file_input_stack_init(&stack2);
     int svc_dir_fd2 = open_parent_dir_fd(full_path);
+    if (dir_fd_failed(svc_dir_fd2)) {
+        dio_istream_close(&stream2);
+        file_input_stack_destroy(&stack2);
+        return CHECK_LOAD_READ_ERROR;
+    }
     if (!file_input_stack_push(&stack2, full_path, &stream2, svc_dir_fd2)) {
         /* An unpushed file means the parse below sees an empty description, and the export then
          * hands back the defaults as if they were the service's settings: a service with no

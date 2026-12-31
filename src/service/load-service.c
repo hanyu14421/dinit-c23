@@ -3573,8 +3573,10 @@ static bool process_dep_dir(dirload_service_set_t *sset, const char *service_nam
         if (ent == nullptr) break;
         const char *dn = ent->d_name;
         if (dn[0] == '.') continue;
-        size_t len = strlen(dn);
-        if (len >= 3 && strcmp(dn + len - 3, ".d") == 0) continue;
+        /* No '*.d' exclusion: upstream validates each entry with validate_service_name(), which
+         * allows '.', so 'provider.d' is a legitimate dependency name and skipping it silently
+         * left the dependency set smaller than the directory. Entries that do not name a
+         * loadable service are handled below, which is also what upstream does. */
 
         unsigned errs_before = load_description_errors;
         service_record_t *loaded = dirload_service_set_load_service(sset, dn, nullptr, 0);
@@ -3709,8 +3711,7 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         if (ent == nullptr) break;
         const char *dn = ent->d_name;
         if (dn[0] == '.') continue;
-        size_t len = strlen(dn);
-        if (len >= 3 && strcmp(dn + len - 3, ".d") == 0) continue;
+        /* As in process_dep_dir(): an entry named "*.d" is a legitimate service name. */
 
         /* Same policy as the default "<service>.d" directory: a name that does not resolve
          * is ignored with a warning rather than failing the whole description. */

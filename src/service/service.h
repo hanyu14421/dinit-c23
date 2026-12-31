@@ -666,6 +666,9 @@ void service_set_destroy(service_set_t *sset);
 void service_set_start_service(service_set_t *sset, service_record_t *svc);
 void service_set_stop_service(service_set_t *sset, service_record_t *svc);
 service_record_t *service_set_find_service(service_set_t *sset, const char *name, bool find_placeholders);
+/* The record for `name`, or a newly created placeholder registered under it. NULL only when the
+ * placeholder could not be allocated or registered. */
+service_record_t *service_set_get_or_create_placeholder(service_set_t *sset, const char *name);
 service_record_t *service_set_load_service(service_set_t *sset, const char *name);
 service_record_t *service_set_load_service_with_arg(service_set_t *sset, const char *name,
         const char *service_arg);

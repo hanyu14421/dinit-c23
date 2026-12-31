@@ -4551,6 +4551,25 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
  * Split from the commit so that the reload can refuse for every reason it knows about before a
  * single field is written: a reload that fails has to leave the record as it was, and half a
  * rewired pipe is not something the caller can undo. */
+/* Whether `producer` may be the source end of a consumer-of link.
+ *
+ * Upstream validates this before it touches either side of the relationship, and for the same
+ * reasons: only a process-backed type ever owns an output pipe, and it only has one to hand over
+ * when the description asked for `log-type = pipe`. A placeholder is the one exception - nothing
+ * is loaded yet, the link rides on it, and the record that absorbs it is validated at that point.
+ * The "somebody else is already reading it" check is separate, because that depends on which
+ * consumer is asking. */
+static bool producer_can_be_consumed(service_record_t *producer)
+{
+    if (producer->record_type == ST_PLACEHOLDER) {
+        return true;
+    }
+    /* log_type lives on the base process service, which every pipe-capable record embeds. */
+    return (producer->record_type == ST_PROCESS || producer->record_type == ST_BGPROCESS
+            || producer->record_type == ST_SCRIPTED)
+            && ((base_process_service_t *)producer)->log_type == LT_PIPE;
+}
+
 static bool prepare_reload_consumer_of(dirload_service_set_t *sset, process_service_t *ps,
         daemon_settings_t *settings, service_load_error_t *err, service_record_t **want_out)
 {
@@ -4563,8 +4582,7 @@ static bool prepare_reload_consumer_of(dirload_service_set_t *sset, process_serv
             /* The load failure has already been reported against the named service. */
             return false;
         }
-        if (want->record_type != ST_PROCESS && want->record_type != ST_BGPROCESS
-                && want->record_type != ST_SCRIPTED) {
+        if (!producer_can_be_consumed(want)) {
             service_load_error_init(err, service_record_get_name(&ps->base.base), nullptr, 0,
                     SERVICE_LOAD_ERROR_DESCRIPTION);
             return false;
@@ -5179,14 +5197,58 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             if (settings.consumer_of_name != nullptr && rval->record_type == ST_PROCESS) {
                 service_record_t *consumed = dirload_service_set_load_service(sset,
                         settings.consumer_of_name, nullptr, 0);
-                if (consumed != nullptr && (consumed->record_type == ST_PROCESS
-                        || consumed->record_type == ST_BGPROCESS
-                        || consumed->record_type == ST_SCRIPTED)) {
+                if (consumed == nullptr && load_description_errors == errs_before) {
+                    /* Nothing is loaded under that name and no load failure was reported, so
+                     * the producer simply has not been loaded yet. Upstream keeps the
+                     * relationship on a placeholder until it is, rather than dropping it: the
+                     * consumer's stdin would otherwise never be connected, even after the
+                     * producer appears. */
+                    consumed = service_set_get_or_create_placeholder(&sset->base,
+                            settings.consumer_of_name);
+                }
+                bool consumed_ok = consumed != nullptr
+                        && producer_can_be_consumed(consumed)
+                        /* A second consumer would overwrite the producer's back reference while
+                         * the first one still points at it, leaving one of the two believing it
+                         * owns a pipe it does not. */
+                        && (service_record_get_log_consumer(consumed) == nullptr
+                            || (service_record_t *)service_record_get_log_consumer(consumed)
+                                    == rval);
+                if (consumed_ok) {
                     process_service_set_consumer_for((process_service_t *)rval, consumed);
                     /* Record the back reference, so that unloading the consumed service can
                      * hand its output pipe to a placeholder. */
                     service_record_set_log_consumer(consumed, (process_service_t *)rval);
                     consumer_of_svc = consumed;
+                }
+                else {
+                    /* Refuse the load rather than keep a consumer whose stdin will never be
+                     * connected. Upstream validates the producer before it mutates either side
+                     * for the same reason. When the named producer could not be loaded at all,
+                     * that failure has already been recorded and is the better message; the two
+                     * ways a loaded producer can be unusable are reported on their own. */
+                    if (load_description_errors == errs_before) {
+                        const char *why =
+                                (consumed != nullptr
+                                 && service_record_get_log_consumer(consumed) != nullptr
+                                 && (service_record_t *)service_record_get_log_consumer(consumed)
+                                         != rval)
+                                ? "consumer-of target is already read by another service"
+                                : "consumer-of target does not provide an output pipe";
+                        load_log(DLOG_ERROR, "%s: error loading: %s", name, why);
+                        if (load_first_error == nullptr) {
+                            load_first_error = strdup(why);
+                        }
+                        load_description_errors++;
+                        load_error_was_dep = false;
+                    }
+                    load_service_undo_consumer_link(rval, consumer_of_svc);
+                    service_record_prepare_for_unload(rval);
+                    service_set_remove_service(&sset->base, rval);
+                    service_record_destroy_record(rval);
+                    daemon_settings_free(&settings);
+                    free(argval);
+                    return nullptr;
                 }
             }
 

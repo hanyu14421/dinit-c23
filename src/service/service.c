@@ -2070,6 +2070,21 @@ static placeholder_service_t *create_placeholder(service_set_t *sset, const char
     return result;
 }
 
+/* Find the record for `name`, creating a placeholder when nothing is loaded under that name.
+ *
+ * A consumer-of relationship has to survive its producer not being loaded yet: upstream resolves
+ * the name with a placeholder-aware lookup and builds a placeholder, so that the link is carried
+ * until the producer arrives and absorbs it. Returning NULL instead discarded the relationship. */
+service_record_t *service_set_get_or_create_placeholder(service_set_t *sset, const char *name)
+{
+    service_record_t *existing = service_set_find_service(sset, name, true);
+    if (existing != nullptr) {
+        return existing;
+    }
+    placeholder_service_t *ph = create_placeholder(sset, name);
+    return (service_record_t *)ph;
+}
+
 void service_record_count_ordering_links(service_record_t *svc, size_t *n_after, size_t *n_before)
 {
     size_t after = 0;

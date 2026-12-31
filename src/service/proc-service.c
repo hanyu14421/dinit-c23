@@ -2896,7 +2896,12 @@ bool process_service_get_input_fd(base_process_service_t *bps, int *input_fd)
         return true;
     }
 
-    int cfd = process_service_get_output_pipe_fd(ps->consumer_for);
+    /* consumer_for can be a record of any type - notably a placeholder left behind by
+     * an unload, which a consumer loaded before its producer attaches to. Calling the
+     * process-specific helper here would reinterpret that record as a
+     * base_process_service and read a bogus descriptor out of the wrong field, so
+     * dispatch through the vtable as upstream does. */
+    int cfd = ps->consumer_for->vtable->get_output_pipe_fd(ps->consumer_for);
     if (cfd == -1) return false;
     *input_fd = cfd;
     return true;

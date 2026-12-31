@@ -5616,6 +5616,39 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 }
             }
             else {
+                /* The take-over just moved every other description's edge onto `rval`, and the
+                 * depths those dependents hold were computed against the record that is being
+                 * dropped: rval's own depth comes from its *new* description (phase 2.5 of
+                 * update_depenencies()), and a type change is exactly the case where that differs.
+                 * The same-type reload path propagates the change (phase 3 of update_depenencies()
+                 * walks the dependents); without this pass the type-changing path leaves a depth
+                 * graph that never existed, and the next dynamic add/remove starts from a wrong
+                 * baseline, so MAX_DEP_DEPTH either refuses a graph that fits or admits one that
+                 * does not. Depths are a hint: a pass that cannot settle is logged and the reload
+                 * (whose links are already committed) stands. */
+                {
+                    service_dep_t **depth_deps = nullptr;
+                    size_t depth_deps_n = 0;
+                    dep_depth_updater_t updater;
+                    dep_depth_updater_init(&updater);
+                    bool ok = service_record_get_dependents(rval, &depth_deps, &depth_deps_n);
+                    for (size_t i = 0; ok && i < depth_deps_n; i++) {
+                        ok = dep_depth_updater_add_potential_update(&updater, depth_deps[i]->from);
+                    }
+                    free(depth_deps);
+                    if (ok) {
+                        ok = dep_depth_updater_process_updates(&updater);
+                    }
+                    if (ok) {
+                        dep_depth_updater_commit(&updater);
+                    }
+                    dep_depth_updater_destroy(&updater);
+                    if (!ok) {
+                        load_log(DLOG_WARN,
+                                "%s: dependency depth not updated after the type change "
+                                "(cycle or maximum depth exceeded)", name);
+                    }
+                }
                 /* The record's identity is about to end. Anything holding a pointer to it -
                  * the control layer's per-connection handle maps, in particular - is moved onto
                  * the replacement first, so a client that kept a handle from before the reload

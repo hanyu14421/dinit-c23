@@ -1977,6 +1977,50 @@ static void case_include_failure(void)
     CHECK(load_service_description_errors() == 0);
 }
 
+/* A type-changing reload replaces the record, so every service that depends on it has to have
+ * its depth recomputed against the *new* record's depth. The take-over moves those edges in
+ * absorb_links(), and nothing used to re-run the depth pass afterwards: the dependent kept the
+ * number it had computed against the record that was dropped, and the next dynamic add/remove
+ * worked from a baseline that never existed (so MAX_DEP_DEPTH could refuse a graph that fits,
+ * or admit one that does not). The same-type path below and in case_dep_depth() is what made
+ * the gap visible - it propagates through phase 3 of update_depenencies(). */
+static void case_type_change_depth(void)
+{
+    current_case = "type-change-depth";
+    write_service("tcd-leaf", "type = internal\n");
+    write_service("tcd-svc", "type = internal\ndepends-on = tcd-leaf\n");
+    write_service("tcd-dep", "type = internal\ndepends-on = tcd-svc\n");
+
+    CHECK(load("tcd-leaf") != NULL);
+    service_record_t *svc = load("tcd-svc");
+    service_record_t *dep = load("tcd-dep");
+    CHECK(svc != NULL);
+    CHECK(dep != NULL);
+    if (svc == NULL || dep == NULL) return;
+    CHECK(service_record_get_dep_depth(dep) == 2);
+
+    /* Same record type: the record is reloaded in place and phase 3 recomputes the dependent.
+     * Pinned here so both paths are held to the same answer. */
+    write_service("tcd-svc", "type = internal\n");
+    CHECK(dirload_service_set_reload_service(sset, svc) == svc);
+    CHECK(service_record_get_dep_depth(dep) == 1);
+
+    /* Put the chain back, then drop it through a *type change* - the branch that replaces the
+     * record instead of reloading it in place. */
+    write_service("tcd-svc", "type = internal\ndepends-on = tcd-leaf\n");
+    CHECK(dirload_service_set_reload_service(sset, svc) == svc);
+    CHECK(service_record_get_dep_depth(dep) == 2);
+
+    write_service("tcd-svc", "type = process\ncommand = /bin/sleep 100\n");
+    service_record_t *replaced = dirload_service_set_reload_service(sset, svc);
+    CHECK(replaced != NULL);
+    if (replaced == NULL) return;
+    /* The type change really did replace the record; if it did not, this case would be
+     * asserting the path that already worked and prove nothing. */
+    CHECK(replaced != svc);
+    CHECK(service_record_get_dep_depth(dep) == 1);
+}
+
 static void case_ordering_reload(void)
 {
     current_case = "ordering-reload";
@@ -2386,6 +2430,7 @@ int main(void)
     case_reload_fd_census();
     case_include_failure();
     case_ordering_reload();
+    case_type_change_depth();
     case_ordering_placeholder();
 
     /* Release the loaded service set so that an ASan run reports leaks in the loader rather than

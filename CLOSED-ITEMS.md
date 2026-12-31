@@ -138,6 +138,7 @@
 | 129 | 客户端解析 `QUERY_LOAD_MECH` 忽略包自带的长度字段：改为按 `pktsize` 记账，条目数/字符串长度越界即在分配前拒绝，并要求恰好落在包头声明末尾 |
 | 131 | 替换型 reload 销毁旧记录后 handle 会指向已释放内存：按报告路径实际不可达（`has_lone_ref` 用 listener 数当唯一引用，另一连接持有 handle 时 reload 直接 NAK，已在 cptests 里钉住），仍加固为 `service_record_destroy()` 前调用 `control_conn_replace_service()` 把各连接里指向旧记录的 handle 改指新记录并迁移 listener |
 | 132 | `service_record_absorb_placeholder()` 对非管道型替换仍无条件继承 log consumer：管道已关却把 consumer 的 back-link 挂到永远不写数据的新记录；改为只在 PROCESS/BGPROCESS/SCRIPTED 时继承，否则解除 consumer 关系 |
+| 133 | `service_record_absorb_placeholder()` 只搬依赖边、不搬获取/传播状态：`required_by`、`start_explicit`、六个 prop 位与三个队列节点都留在将被销毁的记录里；按本仓守卫该状态下不可达（unload/reload 要求停止+lone ref，ADD_DEP 在目标起不来时回滚并 NAK，已实测），仍补全迁移并在 `service_record_destroy()` 里防御性出队 |
 
 ## 未采纳（4 条）
 

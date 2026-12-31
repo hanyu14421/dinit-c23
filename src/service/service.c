@@ -406,6 +406,26 @@ void service_record_destroy(service_record_t *svc)
         svc->waiting_kill_all = false;
     }
 
+    /* Nothing that is queued may be freed while the queue still points at it: the queue is
+     * walked later in the same event-loop turn. absorb_placeholder() moves the nodes over, so a
+     * record reaching this point still queued means some other path tore it down mid-transition;
+     * dropping the queue entry is the only option that does not leave a pointer into freed
+     * storage. */
+    if (svc->services != nullptr) {
+        if (dlist_node_is_queued(svc, offsetof(service_record_t, prop_queue_node))) {
+            dlist_unlink(&svc->services->prop_queue, svc,
+                    offsetof(service_record_t, prop_queue_node));
+        }
+        if (dlist_node_is_queued(svc, offsetof(service_record_t, stop_queue_node))) {
+            dlist_unlink(&svc->services->stop_queue, svc,
+                    offsetof(service_record_t, stop_queue_node));
+        }
+        if (dlist_node_is_queued(svc, offsetof(service_record_t, console_queue_node))) {
+            dlist_unlink(&svc->services->console_queue, svc,
+                    offsetof(service_record_t, console_queue_node));
+        }
+    }
+
     memset(svc, 0, sizeof(*svc));
 }
 
@@ -580,6 +600,63 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
         svc->dependents[svc->dependents_count++] = dept;
     }
     ph->dependents_count = 0;
+
+    /* What is left is the service's standing obligations and wishes, which belong to the service
+     * and not to the record object that happens to hold the links. Several of the dependent links
+     * just moved here hold an acquisition against this target (`dep->holding_acq`), so the count
+     * backing those holds has to move with them: losing it makes the later release decrement a
+     * count that was never taken (it goes negative and the service is then never considered
+     * released), and drops the start a live dependent has already asked for. `start_explicit`
+     * covers one of those references and travels with it, so the token and the count stay
+     * paired. */
+    svc->required_by += ph->required_by;
+    ph->required_by = 0;
+    if (ph->start_explicit) {
+        svc->start_explicit = true;
+        ph->start_explicit = false;
+    }
+    if (ph->desired_state == SS_STARTED) {
+        svc->desired_state = SS_STARTED;
+    }
+
+    /* Pending propagation work likewise belongs to the service; it is also a pointer into the
+     * record, so it cannot be left behind for the destroy. */
+    svc->prop_require |= ph->prop_require;
+    svc->prop_release |= ph->prop_release;
+    svc->prop_failure |= ph->prop_failure;
+    svc->prop_start |= ph->prop_start;
+    svc->prop_stop |= ph->prop_stop;
+    svc->prop_pin_dpt |= ph->prop_pin_dpt;
+    ph->prop_require = false;
+    ph->prop_release = false;
+    ph->prop_failure = false;
+    ph->prop_start = false;
+    ph->prop_stop = false;
+    ph->prop_pin_dpt = false;
+
+    /* Queue membership is by record pointer. Move it, rather than leaving a node that points into
+     * the record that is about to be freed, and rather than losing the work item. */
+    service_set_t *sset = ph->services != nullptr ? ph->services : svc->services;
+    if (sset != nullptr) {
+        if (dlist_node_is_queued(ph, offsetof(service_record_t, prop_queue_node))) {
+            dlist_unlink(&sset->prop_queue, ph, offsetof(service_record_t, prop_queue_node));
+            service_set_add_prop_queue(sset, svc);
+        }
+        if (dlist_node_is_queued(ph, offsetof(service_record_t, stop_queue_node))) {
+            dlist_unlink(&sset->stop_queue, ph, offsetof(service_record_t, stop_queue_node));
+            if (!dlist_node_is_queued(svc, offsetof(service_record_t, stop_queue_node))) {
+                dlist_append(&sset->stop_queue, svc, offsetof(service_record_t, stop_queue_node));
+            }
+        }
+        if (dlist_node_is_queued(ph, offsetof(service_record_t, console_queue_node))) {
+            /* Swapped in place: going through service_set_append_console_queue() here would
+             * toggle the console-log flag against a queue that is momentarily empty. */
+            dlist_unlink(&sset->console_queue, ph, offsetof(service_record_t, console_queue_node));
+            if (!dlist_node_is_queued(svc, offsetof(service_record_t, console_queue_node))) {
+                dlist_append(&sset->console_queue, svc, offsetof(service_record_t, console_queue_node));
+            }
+        }
+    }
 
     /* The placeholder may also own the output pipe of the unloaded service, so that a log
      * consumer keeps reading across an unload/reload. Move the pipe (and the consumer back

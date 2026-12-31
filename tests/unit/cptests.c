@@ -2026,6 +2026,63 @@ static void cptest_absorb_consumer(void)
     service_record_destroy(ph);
 }
 
+/* The links are not the only thing the replacement has to inherit. A dependent that holds an
+ * acquisition against the absorbed record (`holding_acq`) is backed by that record's
+ * `required_by`; if the count stays behind, the dependent's later release decrements a service
+ * that never counted it and the service is never released again. Pending propagation work is
+ * worse: it is queued by record pointer, so a node left in the record that is about to be freed
+ * puts freed storage in the propagation queue. */
+static void cptest_absorb_state(void)
+{
+    current_case = "absorb-state";
+    service_set_t sset;
+    service_set_init(&sset);
+
+    service_record_vtable_t fake_vtable;
+    memset(&fake_vtable, 0, sizeof(fake_vtable));
+    fake_vtable.transfer_output_pipe = fake_transfer_output_pipe;
+
+    service_record_t *ph = (service_record_t *)calloc(1, sizeof(service_record_t));
+    if (ph == NULL) abort();
+    service_record_init(ph, &sset, "placeholder");
+    ph->record_type = ST_INTERNAL;
+    ph->vtable = &fake_vtable;
+    ph->required_by = 2;
+    ph->start_explicit = true;
+    ph->desired_state = SS_STARTED;
+    ph->prop_start = true;
+    service_set_add_prop_queue(&sset, ph);
+    CHECK(dlist_node_is_queued(ph, offsetof(service_record_t, prop_queue_node)));
+
+    service_record_t *svc = add_sr(&sset, "replacement");
+    CHECK(svc->required_by == 0);
+
+    CHECK(service_record_absorb_placeholder(ph, svc));
+
+    CHECK(svc->required_by == 2);
+    CHECK(svc->start_explicit);
+    CHECK(svc->desired_state == SS_STARTED);
+    CHECK(svc->prop_start);
+    CHECK(ph->required_by == 0);
+    CHECK(!ph->start_explicit);
+    CHECK(!ph->prop_start);
+
+    /* The work item moved, it did not disappear and it does not still name the placeholder. */
+    CHECK(!dlist_node_is_queued(ph, offsetof(service_record_t, prop_queue_node)));
+    CHECK(dlist_node_is_queued(svc, offsetof(service_record_t, prop_queue_node)));
+    service_record_t *queued = dlist_pop_front(&sset.prop_queue,
+            offsetof(service_record_t, prop_queue_node));
+    CHECK(queued == svc);
+    CHECK(dlist_is_empty(&sset.prop_queue));
+
+    /* A record destroyed while queued must not leave its node in the queue. */
+    service_set_add_prop_queue(&sset, svc);
+    CHECK(dlist_node_is_queued(svc, offsetof(service_record_t, prop_queue_node)));
+    service_record_destroy(ph);
+    service_record_destroy(svc);
+    CHECK(dlist_is_empty(&sset.prop_queue));
+}
+
 int main(void)
 {
     setup();
@@ -2064,6 +2121,7 @@ int main(void)
     RUN_TEST(cptest_fuzz_corpus);
     RUN_TEST(cptest_reload_replace);
     RUN_TEST(cptest_absorb_consumer);
+    RUN_TEST(cptest_absorb_state);
 
     printf("\n%d checks, %d failures\n", checks_run, checks_failed);
     fflush(stdout);

@@ -1220,7 +1220,11 @@ static void service_record_do_start(service_record_t *svc)
     if (!was_active) {
         for (size_t i = 0; i < svc->dependents_count; i++) {
             service_dep_t *dept = svc->dependents[i];
-            if (!service_dep_is_hard(dept)) {
+            /* Ordering-only links (`before`/`after`) constrain the order two services start
+             * in; they do not make the ordered service depend on the dependent staying up.
+             * Reacquiring a hold for them would keep a service running that nothing actually
+             * requires — upstream #609. */
+            if (!service_dep_is_hard(dept) && !service_dep_is_only_ordering(dept)) {
                 service_state_t dept_state = dept->from->service_state;
                 if (!dept->holding_acq
                         && (dept_state == SS_STARTED || dept_state == SS_STARTING)) {

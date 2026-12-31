@@ -1893,6 +1893,68 @@ static void test_order4(void)
     CHECK(active_count(&sset) == 0);
 }
 
+/* An ordering-only link constrains start order and nothing else: it must not keep the ordered
+ * service alive, and it must not reacquire a hold on it after it has been restarted. Upstream
+ * dinit #609. */
+static void test_order5(void)
+{
+    current_case = "order5";
+    service_set_t sset; service_set_init(&sset);
+
+    test_service_t *s1 = ts_new(&sset, "test-service-1");
+    test_service_t *s2 = ts_new(&sset, "test-service-2");
+    dep(&s2->base, &s1->base, DT_AFTER);
+    s1->auto_stop = s2->auto_stop = false;
+
+    service_set_start_service(&sset, &s1->base);
+    service_set_start_service(&sset, &s2->base);
+    service_set_process_queues(&sset);
+    BU(s1); NO_BU(s2);
+
+    ts_started(s1);
+    service_set_process_queues(&sset);
+    STATE(&s1->base, SS_STARTED);
+    BU(s2);
+
+    ts_started(s2);
+    service_set_process_queues(&sset);
+    STATE(&s2->base, SS_STARTED);
+    /* One reference: the explicit start of s1 itself. The ordering link from s2 adds none. */
+    CHECK(s1->base.required_by == 1);
+
+    /* The ordering link is not a hold: s1 stops on request while s2 stays up. */
+    service_record_stop(&s1->base, true);
+    service_set_process_queues(&sset);
+    STATE(&s1->base, SS_STOPPING);
+    BD(s1);
+
+    ts_stopped(s1);
+    service_set_process_queues(&sset);
+    STATE(&s1->base, SS_STOPPED);
+    STATE(&s2->base, SS_STARTED);
+
+    /* Restarting s1 must not let s2's ordering link acquire a hold on it again. */
+    service_set_start_service(&sset, &s1->base);
+    service_set_process_queues(&sset);
+    BU(s1);
+
+    ts_started(s1);
+    service_set_process_queues(&sset);
+    STATE(&s1->base, SS_STARTED);
+    /* Still one reference after the restart: s2's ordering link must not reacquire a hold. */
+    CHECK(s1->base.required_by == 1);
+
+    service_record_stop(&s1->base, true);
+    service_set_process_queues(&sset);
+    STATE(&s1->base, SS_STOPPING);
+    BD(s1);
+
+    ts_stopped(s1);
+    service_set_process_queues(&sset);
+    STATE(&s1->base, SS_STOPPED);
+    STATE(&s2->base, SS_STARTED);
+}
+
 /* --------------------------------------------------------------------------
  * restart_stop1..4, release_from_failed, service_failure
  * -------------------------------------------------------------------------- */
@@ -2330,6 +2392,7 @@ int main(void)
     test_order2();
     test_order3();
     test_order4();
+    test_order5();
 
     test_restart_stop1();
     test_restart_stop2();

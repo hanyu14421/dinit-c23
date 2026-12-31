@@ -1001,17 +1001,25 @@ void base_process_service_clear_log_buffer(base_process_service_t *bps)
     bps->log_buf_size = 0;
 }
 
-void base_process_service_set_env_file(base_process_service_t *bps, const char *env_file_p)
+bool base_process_service_set_env_file(base_process_service_t *bps, const char *env_file_p)
 {
-    free(bps->env_file);
-    bps->env_file = strdup(env_file_p);
-    if (bps->env_file == nullptr) {
-        /* Running without the environment file would give the service a different
-         * environment from the one it was configured with. Refuse the start instead. */
-        bps->setup_incomplete = true;
+    /* Copy before releasing the old path. Freeing first - as this used to - replaced a working
+     * configuration with NULL whenever the copy failed, and there was no way back: a reload that
+     * hit it reported success with the env-file gone. */
+    char *copy = strdup(env_file_p);
+    if (copy == nullptr) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't copy environment file name (out of memory)", nullptr);
+        /* A fresh load with no path to fall back on cannot be started and says so; a reload keeps
+         * the path it already has and is refused by its caller instead. */
+        if (bps->env_file == nullptr) {
+            bps->setup_incomplete = true;
+        }
+        return false;
     }
+    free(bps->env_file);
+    bps->env_file = copy;
+    return true;
 }
 
 #if SUPPORT_CGROUPS
@@ -2646,7 +2654,9 @@ void process_service_kill_with_fire(base_process_service_t *bps)
                     " stop command, with pid ", nullptr };
             log_msg_begin_multi(DLOG_WARN, msg_parts);
         }
-        log_msg_part_int(bps->pid);
+        /* The stop command's pid, not the service's: the line above names the stop command, and
+         * the group that is about to be killed below is derived from this same pid. */
+        log_msg_part_int(ps->stop_pid);
         log_msg_end(", exceeded allowed stop time; killing.");
         pid_t pgid = bp_getpgid(ps->stop_pid);
         if (pgid == -1) {

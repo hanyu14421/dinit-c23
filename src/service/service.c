@@ -355,6 +355,11 @@ bool service_record_init_with_deps(service_record_t *svc, service_set_t *set, co
             while (svc->depends_on_count > 0) {
                 remove_dep_at_index(svc, svc->depends_on_count - 1);
             }
+            /* The base record finished its own initialisation before this loop, and the failure
+             * contract for this helper leaves the caller nothing but the object shell to free.
+             * Whatever the record already owns - the copied name, the environment map - has to be
+             * released here, or the shell gets freed with those pointers still live. */
+            service_record_destroy(svc);
             log_simple(DLOG_ERROR, "Out of memory while adding service dependencies");
             return false;
         }

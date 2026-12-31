@@ -2936,7 +2936,9 @@ static int find_service_file(dirload_service_set_t *sset, const char *name, char
  * create_service_from_settings
  * -------------------------------------------------------------------------- */
 
-static void apply_common_proc_settings(base_process_service_t *bps, daemon_settings_t *settings)
+/* Returns false when a setting could not be installed. Callers must not report success then: a
+ * reload that answers "reloaded" while a setting stayed behind is what #72 was about. */
+static bool apply_common_proc_settings(base_process_service_t *bps, daemon_settings_t *settings)
 {
     /* 'stop-command' was previously only applied on the reload path (via
      * update_command_and_dependencies()), so a freshly loaded service silently lost its
@@ -2961,8 +2963,11 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
         settings->working_dir = nullptr;
     }
     if (settings->env_file != nullptr) {
-        base_process_service_set_env_file(bps, settings->env_file);
+        bool env_file_ok = base_process_service_set_env_file(bps, settings->env_file);
         settings->env_file = nullptr;
+        if (!env_file_ok) {
+            return false;
+        }
     }
     if (settings->run_as_uid != (uid_t)-1) {
         bps->run_as_uid = settings->run_as_uid;
@@ -3037,8 +3042,9 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
     base_process_service_set_stop_timeout(bps, &settings->stop_timeout);
     base_process_service_set_start_timeout(bps, &settings->start_timeout);
     bps->base.term_signal = settings->term_signal;
-}
 
+    return true;
+}
 /* Allocate a service record. A failure here is a load error, not "no such service": callers
  * distinguish a missing service from a failed one by load_description_errors, and an entry in a
  * dependency directory that could not be created used to be dropped as if it did not exist. */
@@ -3119,7 +3125,11 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
                 bgproc_service_set_pid_file(bs, settings->pid_file);
                 settings->pid_file = nullptr;
             }
-            apply_common_proc_settings(&bs->base.base, settings);
+            if (!apply_common_proc_settings(&bs->base.base, settings)) {
+                /* Reported through the record: the check below the switch refuses the
+                 * load instead of letting a service start without its env-file. */
+                ((base_process_service_t *)&bs->base.base)->setup_incomplete = true;
+            }
             rval = &bs->base.base.base;
         }
         else if (settings->service_type == ST_SCRIPTED) {
@@ -3135,7 +3145,11 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
                 }
                 return nullptr;
             }
-            apply_common_proc_settings(&ss->base, settings);
+            if (!apply_common_proc_settings(&ss->base, settings)) {
+                /* Reported through the record: the check below the switch refuses the
+                 * load instead of letting a service start without its env-file. */
+                ((base_process_service_t *)&ss->base)->setup_incomplete = true;
+            }
             rval = &ss->base.base;
         }
         else {
@@ -3151,7 +3165,11 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
                 }
                 return nullptr;
             }
-            apply_common_proc_settings(&ps->base, settings);
+            if (!apply_common_proc_settings(&ps->base, settings)) {
+                /* Reported through the record: the check below the switch refuses the
+                 * load instead of letting a service start without its env-file. */
+                ((base_process_service_t *)&ps->base)->setup_incomplete = true;
+            }
 #if USE_UTMPX
             if (settings->inittab_id != nullptr) {
                 process_service_set_utmp_id(ps, settings->inittab_id);
@@ -4686,8 +4704,46 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * its own, so it is not folded into this fix. */
             if (settings.service_type == ST_PROCESS || settings.service_type == ST_BGPROCESS
                     || settings.service_type == ST_SCRIPTED) {
-                apply_common_proc_settings((base_process_service_t *)reload_svc, &settings);
+                /* Settings that belong to the concrete type rather than the shared process
+                 * fields. A stopped service may change both (check_settings_for_reload() only
+                 * guards them for a service that is not stopped), and until now the reload
+                 * accepted the change without applying it. */
+                if (settings.service_type == ST_BGPROCESS && settings.pid_file != nullptr) {
+                    bgproc_service_set_pid_file((bgproc_service_t *)reload_svc, settings.pid_file);
+                    settings.pid_file = nullptr;
+                }
+#if USE_UTMPX
+                if (settings.service_type == ST_PROCESS) {
+                    if (settings.inittab_id != nullptr) {
+                        process_service_set_utmp_id((process_service_t *)reload_svc,
+                                settings.inittab_id);
+                        settings.inittab_id = nullptr;
+                    }
+                    if (settings.inittab_line != nullptr) {
+                        process_service_set_utmp_line((process_service_t *)reload_svc,
+                                settings.inittab_line);
+                        settings.inittab_line = nullptr;
+                    }
+                }
+#endif
+                if (!apply_common_proc_settings((base_process_service_t *)reload_svc, &settings)) {
+                    /* The command and dependency update above is already committed and cannot be
+                     * taken back, but the reload must not answer "reloaded" for settings that
+                     * did not land: the record keeps its previous values and the request fails. */
+                    load_log(DLOG_ERROR, "%s: could not be reloaded: out of memory", name);
+                    load_description_errors++;
+                    load_error_was_dep = false;
+                    if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                    daemon_settings_free(&settings);
+                    free(argval);
+                    service_load_error_free(&err);
+                    return nullptr;
+                }
             }
+
+            /* The reload replaced the record's view of the description, so the timestamp that
+             * clients use to spot a stale load has to move with it. */
+            reload_svc->sdf_mod_time = get_file_mod_time(full_path);
         }
         else {
             load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,

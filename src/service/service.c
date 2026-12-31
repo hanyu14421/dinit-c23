@@ -895,7 +895,14 @@ bool service_record_unload_preconditions_ok(service_record_t *svc, const char **
 
 void service_record_prepare_for_unload(service_record_t *svc)
 {
-    /* Remove all dependencies. */
+    /* Remove all dependencies, and free the link objects with the links.
+     *
+     * dep_remove_ref() only drops the back pointer from the target's `dependents` array; the
+     * service_dep_t itself belongs to this record and was reached through `depends_on`. The
+     * count is zeroed below so that the later destroy does not walk the array twice, and that
+     * same zeroing used to be the only thing that happened to these objects: the destroy loop
+     * is bounded by `depends_on_count`, so every detached link leaked. Unload/reload cycles
+     * grew memory in proportion to the number of removed links. */
     for (size_t i = 0; i < svc->depends_on_count; i++) {
         service_dep_t *dep = svc->depends_on[i];
         service_record_t *dependency = dep->to;
@@ -903,6 +910,7 @@ void service_record_prepare_for_unload(service_record_t *svc)
         if (dependency == nullptr) {
             log_simple(DLOG_WARN,
                     "Dependency graph inconsistency during unload: dependency with no target");
+            free(dep);
             continue;
         }
         if (!dep_remove_ref(dependency, dep)) {
@@ -920,6 +928,9 @@ void service_record_prepare_for_unload(service_record_t *svc)
              * built on purpose. */
             service_record_destroy_record(dependency);
         }
+
+        /* After the branch above, which still reads dep_type: the object is released here. */
+        free(dep);
     }
     svc->depends_on_count = 0;
 
@@ -1923,6 +1934,23 @@ void service_set_init(service_set_t *sset)
 
 void service_set_destroy(service_set_t *sset)
 {
+    /* Detach the log-consumer links before the first record is freed.
+     *
+     * A process consumer records its producer in `consumer_for` and clears the producer's
+     * `log_consumer` in its own destructor. Destroying the records in array order is not safe
+     * for that: if a producer is freed first, the consumer's destructor writes the producer's
+     * `log_consumer` field through a dangling pointer. Clearing every consumer's forward link
+     * here, while both ends are still alive, makes the destructor's `consumer_for != nullptr`
+     * test false and removes the write entirely. The producer's own `log_consumer` field needs
+     * no clearing here: it dies with its record. (This mirrors upstream's ordering hazard; the
+     * consumer side is the only end that writes.) */
+    for (size_t i = 0; i < sset->records_count; i++) {
+        service_record_t *svc = sset->records[i];
+        if (svc != nullptr && svc->record_type == ST_PROCESS) {
+            process_service_set_consumer_for((process_service_t *)svc, nullptr);
+        }
+    }
+
     for (size_t i = 0; i < sset->records_count; i++) {
         service_record_t *svc = sset->records[i];
         service_record_destroy_record(svc);

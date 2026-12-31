@@ -1948,6 +1948,13 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
         if (bps->socket_fd == force_notify_fd) {
             if (move_reserved_fd(&bps->socket_fd, 0) == -1) child_failure_exit(wpipefd, &err);
         }
+        /* The logging pipe's write end is used after this block, when stdout/stderr are wired
+         * up. dup2() below closes whatever sits on the target number, so a force_notify_fd that
+         * lands on output_fd silently turns the service's log output into notification data.
+         * Move it out of the way first; the local variable is what the later setup reads. */
+        if (output_fd == force_notify_fd) {
+            if (move_reserved_fd(&output_fd, minfd) == -1) child_failure_exit(wpipefd, &err);
+        }
 
         /* -1 used to fall through to dup2(-1, force_notify_fd), which fails with EBADF and
          * ends up in the same place; say it here so "no notification pipe but a required fd

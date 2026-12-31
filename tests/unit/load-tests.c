@@ -1977,6 +1977,38 @@ static void case_include_failure(void)
     CHECK(load_service_description_errors() == 0);
 }
 
+static void case_include_subst_position(void)
+{
+    current_case = "include-subst-position";
+
+    load_reset_report_state();
+    last_error_line = 0;
+    last_error_msg[0] = '\0';
+    load_set_report_hook(capture_report, NULL);
+
+    /* Line 2 is a setting whose substitution publishes position 2; line 3 is the include with
+     * a bare '$', which must fail and must be reported at line 3. */
+    write_service("incpos-a",
+            "type = process\n"
+            "command = /bin/echo $nosuchvar\n"
+            "@include $\n");
+    (void)load("incpos-a");
+    CHECK(last_error_line == 3);
+    CHECK(strstr(last_error_msg, "variable name") != NULL);
+
+    /* The same error with no setting before it: the include is line 2 and the position must
+     * not be the previous case's. */
+    last_error_line = 0;
+    last_error_msg[0] = '\0';
+    write_service("incpos-b",
+            "type = process\n"
+            "@include $\n");
+    (void)load("incpos-b");
+    CHECK(last_error_line == 2);
+
+    load_set_report_hook(NULL, NULL);
+}
+
 /* A type-changing reload replaces the record, so every service that depends on it has to have
  * its depth recomputed against the *new* record's depth. The take-over moves those edges in
  * absorb_links(), and nothing used to re-run the depth pass afterwards: the dependent kept the
@@ -2429,6 +2461,7 @@ int main(void)
     case_env_file_dir_fd_dup_fail();
     case_reload_fd_census();
     case_include_failure();
+    case_include_subst_position();
     case_ordering_reload();
     case_type_change_depth();
     case_ordering_placeholder();

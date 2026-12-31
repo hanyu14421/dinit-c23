@@ -1242,6 +1242,11 @@ static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *e
     }
 
     setting_part_position_t *offsets = part_position_new(0, (unsigned)rval.str_len);
+    /* The path is expanded here, not by process_service_line(), so nothing has published this
+     * directive's position: without this the substitution errors below are reported against
+     * whatever setting was expanded last, or against an unset position if the @include comes
+     * first. */
+    load_set_value_pos(input_pos);
     value_var_subst("include", &rval, &offsets, resolve_var, resolve_var_ctx, argval);
 
     char *result = strdup(ha_string_cstr(&rval));

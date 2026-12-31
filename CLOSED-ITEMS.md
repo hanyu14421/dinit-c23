@@ -1,0 +1,122 @@
+# 已结问题清单（CLOSED-ITEMS）
+
+这份清单给**静态审查方**在开新 issue 之前自查用，不是变更日志。
+
+仓库里 90 余条问题全部来自逐行静态对照，没有一条来自真实用户报告。其中真的
+缺陷都已修并被测试钉住，另有一批是误报或已明确拒绝的取舍。重复提交这三类问题
+中的任何一类，成本都不低：一次核对、一次编译、一次回归，全部落在修复方。
+
+开 issue 前请确认三件事：
+
+1. **你读的是 `main` 上的代码**。找一个你已经确认的符号，`git log -1 -- <file>` 看它的最后改动；
+   如果和你手上的行号对不上，你读的是旧快照。
+2. **在下面两张表里查一遍**。同一根因的条目已经合并过（例如 #25/#26），重复没有增量信息。
+3. **先 grep 存在的守卫，再看调用点**。本仓库最常见的误报形态是"调用点没调用 X"，而 X 由
+   上一层或调用者已经做过（#59、#91 都属于这一类）。
+
+## 已修复（87 条）
+
+| # | 标题 |
+|---:|---|
+| 2 | [OOM] Guard null environment index before lookup in environment_build_from_parent |
+| 3 | [Memory leak] Free temporary variable-name buffers after env-map insertion |
+| 4 | [Error handling] Check env_map_table_insert result when applying set_vars |
+| 5 | [Bounds] Add overflow checks to event-loop dynamic-array growth |
+| 6 | [Timer] Preserve 64-bit seconds when reading CLOCK_MONOTONIC |
+| 7 | [Loader] Bound parsed timeout seconds by time_t, not LLONG_MAX |
+| 8 | [Loader] Validate numeric rlimits against rlim_t maximum |
+| 9 | [Loader] Avoid implementation-defined conversion for LLONG_MIN |
+| 10 | Emulated epoll watchers cannot be disabled or re-enabled correctly |
+| 11 | Shutdown output overflow recovery can append the same read buffer repeatedly |
+| 12 | Generic client reply handling may mis-handle variable-length environment event packets |
+| 13 | dinit-check silently skips queued services when pending-array growth fails |
+| 14 | Child fd setup leaves FD_CLOEXEC set when source already equals destination |
+| 15 | Dependency-directory scanning silently drops entries on allocation failure |
+| 16 | Dependency-directory scans treat readdir errors as successful end-of-directory |
+| 17 | PID files with leading-zero decimal PIDs are interpreted as octal |
+| 18 | Failed service-directory fd duplication makes relative env-file paths resolve from the daemon cwd |
+| 19 | dinit-check ignores file_input_stack_push failures and may accept an empty service |
+| 20 | dinit-check does not handle allocation failures while exporting service metadata |
+| 21 | Environment-map rehash leaves a dangling bucket pointer when allocation fails |
+| 22 | Repeated !import directives are incorrectly treated as out-of-memory errors |
+| 23 | Gentle stop can proceed when snapshotting service dependents fails |
+| 24 | Dependency-depth updates can commit incomplete results when dependent snapshot allocation fails |
+| 25 | Removing a dependency can commit stale depths when the dependent snapshot allocation fails |
+| 27 | WAKESERVICE can pin a service after dependent snapshot allocation fails |
+| 28 | Inherited from upstream: rlimit parser accepts trailing junk after hard limit |
+| 29 | Inherited from upstream: timespec parser rejects valid values near the maximum seconds limit |
+| 30 | Service-directory path construction silently ignores allocation failures |
+| 31 | dinit-check silently drops remote service directories when path-list insertion fails |
+| 32 | Inherited from upstream: exec-status pipe treats interrupted or partial reads as successful exec |
+| 33 | Shutdown subprocess output watcher is removed when read is interrupted by EINTR |
+| 34 | Removing a disabled FD watcher leaves its epoll registration behind |
+| 35 | Daemon and shutdown loops ignore fatal event-loop errors and can spin forever |
+| 36 | Daemon ignores failures when registering signal watchers |
+| 37 | System-manager startup ignores failure to register the console input watcher |
+| 38 | Very distant timer deadlines overflow the degraded-loop timeout calculation |
+| 39 | Shutdown proceeds after synchronous child wait fails, potentially leaving the child running |
+| 40 | Shutdown subprocess setup can close redirected stdout or stderr when pipe descriptors overlap standard fds |
+| 41 | System shutdown does not handle event-loop construction failure |
+| 42 | Inherited from upstream: --system bypasses unsupported shutdown-type validation |
+| 43 | Inherited from upstream: DINIT_CS_FD accepts trailing non-numeric characters |
+| 44 | Client reply reader cannot skip environment events larger than its receive buffer |
+| 45 | LISTENENV allocation failure closes the connection without an OOM reply |
+| 46 | Several control reply handlers close the connection on allocation failure without an OOM reply |
+| 47 | LISTSERVICES reports an empty service set when snapshot allocation fails |
+| 48 | Emergency SIGINT shutdown fallback silently skips killing services when snapshot allocation fails |
+| 49 | Emergency shutdown kill bypasses per-service process-kill policy and cgroup cleanup |
+| 50 | Start-timeout timer failure reports startup failure without stopping the already-forked child |
+| 52 | Stop-command argv allocation failure can fork a child that crashes before running the stop command |
+| 53 | Main command argv allocation failure is not detected during service initialization |
+| 54 | Reload can replace valid command argv with NULL after argument-array allocation failure |
+| 55 | Reload can partially commit dependencies or the main command when a later argv allocation fails |
+| 56 | Successful service reload silently ignores many updated settings |
+| 57 | Service-load recursion limit silently drops dependencies from dependency directories |
+| 58 | Cycle detection misses long ordering cycles beyond 200 dependency edges |
+| 60 | Cycle detection can revisit shared dependency subgraphs exponentially |
+| 61 | prepare_for_unload leaks every dependency object owned by the unloaded record |
+| 62 | service_set_destroy can leave a consumer pointing to an already-freed producer |
+| 63 | Forced notification FD can overwrite the service log output FD |
+| 64 | Cycle detection rejects valid dependency graphs with more than 256 visited services |
+| 65 | Cycle-search generation wrap can reuse stale visit stamps |
+| 66 | Cycle-generation wrap clears only the current service set |
+| 67 | C23 service structs drop several C++ encapsulation and immutability constraints |
+| 68 | bgproc_service destructor leaks the owned pid_file string |
+| 69 | service_dep endpoint immutability convention contradicts placeholder migration |
+| 70 | Two process-service paths write service_state without the transition helper |
+| 71 | Failed process-service dependency initialization leaks the partially initialized base record |
+| 72 | In-place reload reports success after env-file allocation failure and discards the old path |
+| 73 | Stopped-service reload silently ignores changed bgprocess pid-file and process UTMPX settings |
+| 74 | In-place reload retains removed process-service settings instead of restoring defaults |
+| 75 | In-place reload does not refresh common service-record settings |
+| 76 | In-place reload does not update or validate consumer-of relationships |
+| 77 | In-place reload leaves the service-description modification time stale |
+| 78 | In-place reload does not refresh the per-service environment map |
+| 79 | Reload accepts consumer-of changes while the service is running |
+| 80 | Stop-command timeout log reports the main service PID instead of the stop-command PID |
+| 81 | Readiness watcher is rearmed after the notification pipe reaches EOF |
+| 82 | Realtime timers are armed relatively, so wall-clock changes do not update their deadlines |
+| 83 | Expired process timers retain watcher IDs and can remove an unrelated timer after ID wraparound |
+| 85 | Env-file allocation failure can leave an in-place reload partially committed |
+| 86 | Ordering-only dependents are incorrectly reacquired as service holds on restart |
+| 87 | Failed in-place reload can leave the service partially reconfigured |
+| 88 | consumer-of setup omits upstream producer validation |
+| 89 | consumer-of does not preserve upstream placeholder handling for unresolved producers |
+| 91 | In-place reload does not check the updated dependency graph for cycles |
+| 92 | Dependency reload cleanup matches targets but not dependency types |
+| 93 | bgprocess can remain stuck in STOPPING when pid-file lookup fails |
+
+## 未采纳（5 条）
+
+| # | 标题 | 结论 |
+|---:|---|---|
+| 26 | Removing a dependency can commit stale depths when the dependent snapshot allocation fails | 与 #25 根因、调用点相同（`rm_service_dep()` 在 dependents 快照分配失败时提交过期深度），两处一起在 `bd25709` 修 |
+| 51 | Failed timer re-arm leaves a stale watcher ID that can later remove an unrelated timer | 误报，开完后由审查方自己改写：`proc_timer_arm_rel()` 把新 ID 直接赋给 `timer->id`，不存在残留 ID |
+| 59 | In-place service reload can commit dependency cycles without checking them | 误报，审查方自己推翻：reload 在 `loading_names` 栈内执行，递归加载回自身时守卫已经拒绝，不需要在 reload 分支单独调 `dep_graph_reaches_self()` |
+| 84 | Consumed child watchers retain stale IDs that can unregister another child after ID wraparound | 误报，审查方自己推翻：`process_child_callback()` / `stop_child_callback()` 都会走到 `proc_child_watch_stop()`，陈旧 ID 不会留下 |
+| 90 | Stopped-service reload rejects service-type changes supported by upstream | 明确限制，不做兼容：记录布局按类型定，upstream 的替换记录路径未移植（`361dc9f` 在日志里说明原因并给出 `unload` + `load` 的等价序列） |
+
+## 提 issue 前建议的写法
+
+每条新 issue 带上是"当前 `main` 的 commit"和"能否用三条命令复现"。前者让时滞问题自己暴露，
+后者区分"我读出来的"和"我验证过的"——这两者的价值差三倍。

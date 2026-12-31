@@ -111,6 +111,13 @@ handful of traps that cost the most time.
 bugs found by differential testing (each with the upstream code path it
 disagreed with), and the remaining known differences.
 
+`CLOSED-ITEMS.md` lists every finding filed against this tree and the conclusion
+it reached: 87 fixed, five not adopted, and the reason for each of the five. It is
+meant to be read before filing a new one — most of what a code reading turns up
+has been answered, and the answers are worth more than another copy of the
+question. The issue template asks for the commit the code was read from, because
+a report quoting an older snapshot costs a verification round and adds nothing.
+
 ## Known differences
 
 - **Deliberate improvement, not a copy artefact:** when a shutdown stalls, this

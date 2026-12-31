@@ -14,7 +14,7 @@
 3. **先 grep 存在的守卫，再看调用点**。本仓库最常见的误报形态是"调用点没调用 X"，而 X 由
    上一层或调用者已经做过（#59、#91 都属于这一类）。
 
-## 已修复（87 条）
+## 已修复（89 条）
 
 | # | 标题 |
 |---:|---|
@@ -105,6 +105,8 @@
 | 91 | In-place reload does not check the updated dependency graph for cycles |
 | 92 | Dependency reload cleanup matches targets but not dependency types |
 | 93 | bgprocess can remain stuck in STOPPING when pid-file lookup fails |
+| 94 | Stop-timeout arming failure can leave a process stop command running indefinitely |
+| 95 | Start-timeout arming failure marks service stopped before child is reaped |
 
 ## 未采纳（5 条）
 

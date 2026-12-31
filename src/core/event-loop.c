@@ -299,30 +299,44 @@ static bool timer_queue_reserve(timer_queue_t *q)
 static void timer_queue_arm(timer_queue_t *q)
 {
     struct itimerspec its = {0};
+    int flags = 0;
     if (q->count > 0) {
-        struct timespec now_ts;
-        clock_gettime(q->clock, &now_ts);
-        dinit_timeval_t now;
-        dinit_timeval_from_timespec(&now, &now_ts);
-
         const dinit_timeval_t *deadline = &q->entries[0].deadline;
-        if (dinit_timeval_compare(deadline, &now) > 0) {
-            dinit_timeval_t diff;
-            diff.sec = deadline->sec - now.sec;
-            diff.nsec = deadline->nsec - now.nsec;
-            if (diff.nsec < 0) {
-                diff.nsec += 1000000000;
-                diff.sec -= 1;
+        if (q->clock == CLOCK_REALTIME) {
+            /* Absolute on the wall-clock queue: the kernel then follows the clock itself, so a
+             * step forward makes the timerfd readable at once instead of leaving the loop to
+             * notice on its next periodic wakeup. A deadline already in the past is expressed as
+             * an absolute time too - timerfd reports that as readable immediately. */
+            its.it_value.tv_sec = (time_t)deadline->sec;
+            its.it_value.tv_nsec = deadline->nsec;
+            flags = TFD_TIMER_ABSTIME;
+        }
+        else {
+            /* CLOCK_MONOTONIC cannot be stepped, so a relative countdown and an absolute
+             * deadline are the same thing here. */
+            struct timespec now_ts;
+            clock_gettime(q->clock, &now_ts);
+            dinit_timeval_t now;
+            dinit_timeval_from_timespec(&now, &now_ts);
+
+            if (dinit_timeval_compare(deadline, &now) > 0) {
+                dinit_timeval_t diff;
+                diff.sec = deadline->sec - now.sec;
+                diff.nsec = deadline->nsec - now.nsec;
+                if (diff.nsec < 0) {
+                    diff.nsec += 1000000000;
+                    diff.sec -= 1;
+                }
+                its.it_value.tv_sec = (time_t)diff.sec;
+                its.it_value.tv_nsec = diff.nsec;
+            } else {
+                /* already expired */
+                its.it_value.tv_sec = 0;
+                its.it_value.tv_nsec = 1;
             }
-            its.it_value.tv_sec = (time_t)diff.sec;
-            its.it_value.tv_nsec = diff.nsec;
-        } else {
-            /* already expired */
-            its.it_value.tv_sec = 0;
-            its.it_value.tv_nsec = 1;
         }
     }
-    if (timerfd_settime(q->fd, 0, &its, nullptr) < 0) {
+    if (timerfd_settime(q->fd, flags, &its, nullptr) < 0) {
         /* Report the transition, not every re-arm: the queue is re-armed after each dispatch,
          * so a permanently failing fd would otherwise write one log line per timer per round. */
         if (!q->degraded) {

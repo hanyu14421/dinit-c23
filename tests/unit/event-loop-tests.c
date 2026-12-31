@@ -652,6 +652,57 @@ static void case_log_null_tail(void)
     CHECK(1, "log_msg_end(NULL) must not crash");
 }
 
+static int realtime_fired;
+
+static void realtime_timer_cb(void *user)
+{
+    (void)user;
+    realtime_fired++;
+}
+
+/* The wall-clock queue is armed against the absolute deadline, so the kernel follows the clock.
+ * A relative arming would ask for the distance from now to the epoch - about 1.8e9 seconds - and
+ * the only thing that would wake the loop in time is its one-second cap, which makes the timer
+ * fire roughly a second late. The accepted window separates those two behaviours. */
+static void case_realtime_timer_deadline(void)
+{
+    dinit_event_loop_t *loop = dinit_event_loop_new();
+    CHECK(loop != nullptr, "loop must be created");
+    if (loop == nullptr) return;
+
+    struct timespec now_rt;
+    clock_gettime(CLOCK_REALTIME, &now_rt);
+
+    dinit_timeval_t deadline;
+    deadline.sec = (int64_t)now_rt.tv_sec;
+    deadline.nsec = (int32_t)now_rt.tv_nsec + 40000000; /* 40 ms from now */
+    if (deadline.nsec >= 1000000000) {
+        deadline.nsec -= 1000000000;
+        deadline.sec += 1;
+    }
+
+    dinit_timer_watcher_t t = dinit_event_loop_add_timer_system(loop, &deadline,
+            realtime_timer_cb, loop);
+    CHECK(t != DINIT_WATCHER_INVALID, "a system timer must register");
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    watchdog(5);
+    CHECK(dinit_event_loop_run(loop) == 0, "loop run must succeed");
+    watchdog_off();
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+
+    CHECK(realtime_fired == 1, "system timer fired %d times, expected 1", realtime_fired);
+    CHECK(elapsed_ms >= 35 && elapsed_ms < 400,
+            "system timer fired after %ld ms (expected ~40 ms; arming the absolute deadline as "
+            "a relative timeout waits for the one-second cap)", elapsed_ms);
+
+    dinit_event_loop_free(loop);
+}
+
 static void case_timerfd_degraded(void)
 {
     dinit_event_loop_t *loop = dinit_event_loop_new();
@@ -1314,6 +1365,7 @@ int main(void)
     case_timer_reentry();
     case_growth_overflow();
     case_log_null_tail();
+    case_realtime_timer_deadline();
     case_timerfd_degraded();
     case_regular_file_emulated();
     case_emulated_disable_enable();

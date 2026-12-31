@@ -1602,6 +1602,27 @@ static void case_passwd_lookup_reason(void)
     environment_free(&env);
 }
 
+#if SUPPORT_CAPABILITIES
+/* issue #145: the caps handler now asks libcap's errno whether the text was ever judged. Two ways
+ * to get "no capabilities" must therefore stay distinguishable, and an empty value - which this
+ * port rejects itself, without asking libcap - must not carry a stale errno along: the handler
+ * would then report an allocation failure for a description that is simply not allowed.
+ * The ENOMEM half needs libcap to fail, which cannot be arranged here; it is covered by the
+ * stub-libcap check recorded in the issue. */
+static void case_cap_parse_errno(void)
+{
+    current_case = "cap-parse-errno";
+    cap_iab_wrapper_t w;
+    cap_iab_wrapper_init(&w);
+
+    errno = ENOMEM;              /* left over from whatever ran before */
+    CHECK(!cap_iab_wrapper_parse(&w, ""));
+    CHECK(errno == 0);
+    CHECK(w.iab == NULL);
+    cap_iab_wrapper_free(&w);
+}
+#endif
+
 /* Ported from loadtests.cc test_settings (rlimit part): a missing hard limit means "only the
  * soft limit was set", and "-:-" means RLIM_INFINITY for both. */
 static void case_rlimit_bounds(void)
@@ -2350,6 +2371,9 @@ int main(void)
     case_continuation_err();
     case_continuation_backslash();
     case_rlimit_bounds();
+#if SUPPORT_CAPABILITIES
+    case_cap_parse_errno();
+#endif
     case_passwd_lookup_reason();
     case_snum_minimum();
     case_timespec_seconds_range();

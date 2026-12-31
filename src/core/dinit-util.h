@@ -543,8 +543,14 @@ static inline bool cap_iab_wrapper_parse(cap_iab_wrapper_t *w, const char *text)
      * "", silently accepting `capabilities =` where the reference errors out.) */
     if (text == nullptr || text[0] == '\0') {
         w->iab = nullptr;
+        errno = 0;   /* not a libcap failure: the caller must not read it as ENOMEM */
         return false;
     }
+    /* libcap reports allocation failure through errno and an invalid text through a null
+     * handle with errno left alone. The two need to stay distinguishable: a transient
+     * allocation failure that is reported as a malformed description sends the reader to fix a
+     * service file that is fine, and upstream treats it as std::bad_alloc (issue #145). */
+    errno = 0;
     w->iab = cap_iab_from_text(text);
     return w->iab != nullptr;
 }

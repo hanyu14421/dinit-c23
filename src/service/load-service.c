@@ -3811,8 +3811,11 @@ static void check_expand_dep_dir(const char *service_name, const char *service_f
         }
         prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(deplist);
         if (pd == nullptr) {
+            /* Same rule as the strdup above: the entry exists on disk, so the checked set must
+             * not come out smaller than the directory. 'continue' dropped it silently. */
             free(dep_name);
-            continue;
+            oom = true;
+            break;
         }
         pd->to = (service_record_t *)dep_name;
         pd->dep_type = dep_type;
@@ -5724,6 +5727,14 @@ static void enable_meta_cb(void *ctx, const char *begin, const char *end)
     }
 
     char *svc = strndup(val, (size_t)(q - val));
+    if (svc == nullptr) {
+        /* enable_via_name_is_valid() starts at s[0]; handing it the result of a failed
+         * allocation crashed 'dinitctl enable' instead of reporting the failure. The
+         * diagnostic itself is best-effort: there is no memory for it either way. */
+        free(c->out->meta_error);
+        c->out->meta_error = strdup("out of memory reading '@meta enable-via'");
+        return;
+    }
     if (!enable_via_name_is_valid(svc)) {
         free(svc);
         free(c->out->meta_error);
@@ -5751,7 +5762,10 @@ int load_service_for_enable(const char *fullname, const char *full_path, const c
 
     daemon_settings_t settings;
     if (!daemon_settings_init(&settings, fullname)) {
-        return false;
+        /* 'false' is zero, which is ENABLE_LOOKUP_OK: reporting an initialisation failure (it
+         * only fails on allocation) as a successful scan left the caller acting on zeroed
+         * metadata - "this service has no waits-for.d" - instead of refusing the operation. */
+        return ENABLE_LOOKUP_READ_ERROR;
     }
     settings.argval = argval;
     settings.res_ctx = res_ctx;
@@ -5798,7 +5812,15 @@ int load_service_for_enable(const char *fullname, const char *full_path, const c
 
     file_input_stack_t stack;
     file_input_stack_init(&stack);
-    file_input_stack_push(&stack, full_path, &stream, svc_dir_fd);
+    if (!file_input_stack_push(&stack, full_path, &stream, svc_dir_fd)) {
+        /* An unpushed file means process_service_file() has nothing to read: it would return
+         * without parsing, and the caller would treat the empty result as a scanned
+         * description. Nothing owns the stream or the directory descriptor on this path. */
+        dio_istream_close(&stream);
+        if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
+        daemon_settings_free(&settings);
+        return ENABLE_LOOKUP_READ_ERROR;
+    }
 
     process_service_file(fullname, &stack, enable_line_cb, &line_ctx, argval,
             res_fn != nullptr ? res_fn : resolve_env_var,
@@ -5806,7 +5828,15 @@ int load_service_for_enable(const char *fullname, const char *full_path, const c
             enable_meta_cb, &line_ctx);
     file_input_stack_destroy(&stack);
 
-    out->waits_for_d = dup_cstr(settings.waits_for_d);
+    if (settings.waits_for_d != nullptr) {
+        out->waits_for_d = dup_cstr(settings.waits_for_d);
+        if (out->waits_for_d == nullptr) {
+            /* Dropping it would read as "no waits-for.d", which is what makes 'enable' create
+             * the dependency elsewhere. */
+            daemon_settings_free(&settings);
+            return ENABLE_LOOKUP_READ_ERROR;
+        }
+    }
     out->multiple_waits_for_d = (line_ctx.waits_for_d_count > 1);
 
     daemon_settings_free(&settings);

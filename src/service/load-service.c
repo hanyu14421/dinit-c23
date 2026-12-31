@@ -5741,12 +5741,9 @@ static void enable_meta_cb(void *ctx, const char *begin, const char *end)
         c->out->meta_error = strdup("invalid '@meta enable-via' setting: malformed service name");
         return;
     }
-    if (c->out->enable_via != nullptr && strcmp(c->out->enable_via, svc) != 0) {
-        free(svc);
-        free(c->out->meta_error);
-        c->out->meta_error = strdup("conflicting '@meta enable-via' settings");
-        return;
-    }
+    /* Repeated directives overwrite: upstream's callback assigns each parsed value in turn and
+     * never compares, so the last one wins. Rejecting a difference would refuse descriptions
+     * that upstream accepts (and that dinit itself loads without complaint). */
     free(c->out->enable_via);
     c->out->enable_via = svc;
 }

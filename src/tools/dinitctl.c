@@ -2320,7 +2320,30 @@ static bool enable_scan_file(const char *name, const char *path, const char *tar
 }
 
 /* Locate a service description file within the configured service directories. */
-static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char *name,
+/* "<dir>/<name>" for a diagnostic. Truncates instead of failing: the result is only ever
+ * printed. (snprintf() with two %s arguments trips -Wformat-truncation here, and the
+ * alternative of refusing to print the path is worse than printing a shortened one.) */
+static void join_path_trunc(char *out, size_t out_size, const char *dir, const char *name)
+{
+    if (out_size == 0) return;
+    size_t dl = strlen(dir);
+    size_t nl = strlen(name);
+    size_t copy = (dl < out_size - 1) ? dl : out_size - 1;
+    memcpy(out, dir, copy);
+    size_t pos = copy;
+    if (pos < out_size - 1) out[pos++] = '/';
+    size_t room = out_size - 1 - pos;
+    size_t copy2 = (nl < room) ? nl : room;
+    memcpy(out + pos, name, copy2);
+    pos += copy2;
+    out[pos] = '\0';
+}
+
+/* Returns 0 when the description was found in one of the configured directories, otherwise a
+ * negative errno. Only -ENOENT means "no directory has it": any other error refers to a
+ * directory that does contain the name but could not be opened, and continuing with the next
+ * directory would silently operate on a different service of the same name. */
+static int locate_service_desc(service_dir_opt_t *service_dir_opts, const char *name,
         char *out_path, size_t out_size)
 {
     /* A service argument ("name@arg") is not part of the description file name. */
@@ -2328,7 +2351,7 @@ static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char 
     const char *at = strchr(name, '@');
     if (at != nullptr) {
         size_t n = (size_t)(at - name);
-        if (n >= sizeof(base_name)) return false;
+        if (n >= sizeof(base_name)) return -ENAMETOOLONG;
         memcpy(base_name, name, n);
         base_name[n] = '\0';
         name = base_name;
@@ -2342,11 +2365,18 @@ static bool locate_service_desc(service_dir_opt_t *service_dir_opts, const char 
             close(fds.file_fd);
             if (fds.parent_fd >= 0) close(fds.parent_fd);
             int n = snprintf(out_path, out_size, "%s/%s", dir, name);
-            if (n < 0 || (size_t)n >= out_size) return false;
-            return true;
+            if (n < 0 || (size_t)n >= out_size) return -ENAMETOOLONG;
+            return 0;
+        }
+        /* The failure is a negative errno in file_fd. */
+        int err = -fds.file_fd;
+        if (err != ENOENT) {
+            /* Name the path in the caller's diagnostic; truncation only affects a message. */
+            join_path_trunc(out_path, out_size, dir, name);
+            return -err;
         }
     }
-    return false;
+    return -ENOENT;
 }
 
 /* Where does a loaded service's description file live? Online the daemon is authoritative:
@@ -2512,13 +2542,24 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     }
 
     char to_path[PATH_MAX];
-    bool to_located = (socknum >= 0)
-            ? locate_service_desc_online(dinit_conn, to_handle, to, to_path, sizeof(to_path))
+    int to_err = (socknum >= 0)
+            ? (locate_service_desc_online(dinit_conn, to_handle, to, to_path, sizeof(to_path))
+                    ? 0 : -ENOENT)
             : locate_service_desc(service_dir_opts, to, to_path, sizeof(to_path));
-    if (!to_located) {
-        fputs(DINITCTL_APPNAME ": could not locate service file for target service '", stderr);
-        fputs(to, stderr);
-        fputs("'\n", stderr);
+    if (to_err != 0) {
+        if (to_err == -ENOENT) {
+            fputs(DINITCTL_APPNAME ": could not locate service file for target service '",
+                    stderr);
+            fputs(to, stderr);
+            fputs("'\n", stderr);
+        }
+        else {
+            fputs(DINITCTL_APPNAME ": could not read service description file '", stderr);
+            fputs(to_path, stderr);
+            fputs("': ", stderr);
+            fputs(strerror(-to_err), stderr);
+            fputs("\n", stderr);
+        }
         env_map_free(&ctl_envmap);
         environment_free(&ctl_env);
         return EXIT_FAILURE;
@@ -2570,14 +2611,23 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     }
 
     char from_path[PATH_MAX];
-    bool from_located = (socknum >= 0)
-            ? locate_service_desc_online(dinit_conn, from_handle, from, from_path,
-                    sizeof(from_path))
+    int from_err = (socknum >= 0)
+            ? (locate_service_desc_online(dinit_conn, from_handle, from, from_path,
+                    sizeof(from_path)) ? 0 : -ENOENT)
             : locate_service_desc(service_dir_opts, from, from_path, sizeof(from_path));
-    if (!from_located) {
-        fputs(DINITCTL_APPNAME ": could not locate service file for service '", stderr);
-        fputs(from, stderr);
-        fputs("'\n", stderr);
+    if (from_err != 0) {
+        if (from_err == -ENOENT) {
+            fputs(DINITCTL_APPNAME ": could not locate service file for service '", stderr);
+            fputs(from, stderr);
+            fputs("'\n", stderr);
+        }
+        else {
+            fputs(DINITCTL_APPNAME ": could not read service description file '", stderr);
+            fputs(from_path, stderr);
+            fputs("': ", stderr);
+            fputs(strerror(-from_err), stderr);
+            fputs("\n", stderr);
+        }
         env_map_free(&ctl_envmap);
         environment_free(&ctl_env);
         return EXIT_FAILURE;
@@ -2655,8 +2705,12 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         return 1;
     }
 
+    /* AT_SYMLINK_NOFOLLOW, as upstream: the question is whether the *link* is there. Only
+     * ENOENT answers "not enabled"; any other failure means the entry could not be inspected,
+     * which is a different statement and must not be reported as "not currently enabled". */
     struct stat st;
-    bool exists = (lstat(link_path, &st) == 0);
+    int link_err = (fstatat(AT_FDCWD, link_path, &st, AT_SYMLINK_NOFOLLOW) == 0) ? 0 : errno;
+    bool exists = (link_err == 0);
     int result = EXIT_SUCCESS;
 
     /* Online mode: the on-disk link alone only takes effect after a reload, so also update the
@@ -2667,24 +2721,59 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     service_state_t to_target = SS_STOPPED;
 
     /* The link target is not important to dinit (the directory entry name is the dependency
-     * name); keep it relative for readability. Link to the description file itself (the
-     * argument part "@arg" is not part of the file name). */
+     * name), but it should be correct: 'waits-for.d' is a configured path and need not be a
+     * single path component below the service directory. A fixed "../<name>" only resolves
+     * when it is, so the target is derived from the actual dependency directory, with the
+     * description's own path as the fallback - the same "reasonable effort" as upstream (a
+     * path containing symlinks or ".." may still produce a target that does not resolve, and
+     * dinit is unaffected either way).
+     * Link to the description file itself (the argument part "@arg" is not part of the file
+     * name). */
     char target[PATH_MAX];
-    const char *atpos = strchr(to, '@');
-    size_t name_len = (atpos != nullptr) ? (size_t)(atpos - to) : strlen(to);
-    /* "../" + name + NUL must fit. Refuse instead of truncating: dinit keys the dependency off
-     * the link *name*, so a truncated target produces a silently broken link that nothing
-     * reports. */
-    if (name_len + 4 > sizeof(target)) {
-        fputs(DINITCTL_APPNAME ": service name too long for a relative link target\n", stderr);
-        result = EXIT_FAILURE;
+    target[0] = '\0';
+    {
+        char waits_for_d_full[PATH_MAX];
+        int wf_n = snprintf(waits_for_d_full, sizeof(waits_for_d_full), "%s/%s", from_dir,
+                waits_for_d);
+        if (wf_n > 0 && (size_t)wf_n < sizeof(waits_for_d_full)) {
+            const char *wf_slash = strrchr(waits_for_d_full, '/');
+            size_t spos = (wf_slash != nullptr) ? (size_t)(wf_slash - waits_for_d_full) : 0;
+            size_t to_len = strlen(to_path);
+            if (wf_slash != nullptr && to_len > spos + 1
+                    && strncmp(waits_for_d_full, to_path, spos) == 0
+                    && to_path[spos] == '/') {
+                int n = snprintf(target, sizeof(target), "../%s", to_path + spos + 1);
+                if (n < 0 || (size_t)n >= sizeof(target)) target[0] = '\0';
+            }
+        }
+        if (target[0] == '\0') {
+            if (to_path[0] == '/') {
+                if (strlen(to_path) >= sizeof(target)) target[0] = '\0';
+                else snprintf(target, sizeof(target), "%s", to_path);
+            }
+            else {
+                const char *atpos = strchr(to, '@');
+                size_t name_len = (atpos != nullptr) ? (size_t)(atpos - to) : strlen(to);
+                int n = snprintf(target, sizeof(target), "../%.*s", (int)name_len, to);
+                if (n < 0 || (size_t)n >= sizeof(target)) target[0] = '\0';
+            }
+        }
+        if (target[0] == '\0') {
+            /* Refuse instead of truncating: dinit keys the dependency off the link *name*, so a
+             * truncated target produces a silently broken link that nothing reports. */
+            fputs(DINITCTL_APPNAME ": service name too long for a relative link target\n",
+                    stderr);
+            result = EXIT_FAILURE;
+        }
     }
-    else {
-        target[0] = '.';
-        target[1] = '.';
-        target[2] = '/';
-        memcpy(target + 3, to, name_len);
-        target[name_len + 3] = '\0';
+
+    if (link_err != 0 && link_err != ENOENT) {
+        fputs(DINITCTL_APPNAME ": checking for existing dependency link: ", stderr);
+        fputs(link_path, stderr);
+        fputs(": ", stderr);
+        fputs(strerror(link_err), stderr);
+        fputs("\n", stderr);
+        result = EXIT_FAILURE;
     }
 
     if (result == EXIT_SUCCESS && enable) {

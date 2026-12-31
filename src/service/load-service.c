@@ -3524,119 +3524,16 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
     return rval;
 }
 
-/* Record the entries of a dependency directory. Returns false when an entry cannot be recorded
- * because an allocation failed: the directory is part of the service description, so silently
- * dropping an entry would start the service with a dependency set that differs from the one on
- * disk. Upstream reports the allocation failure as a failed load (std::list::emplace_back
- * throws), and so does this. */
-static bool process_dep_dir(dirload_service_set_t *sset, const char *service_name,
-        const char *service_filename, dinit_vector_t *deplist, dependency_type_t dep_type,
-        [[maybe_unused]] bool soft)
-{
-    if (service_filename == nullptr) return true;
-    const char *b = base_name(service_filename);
-    size_t base_len = strlen(b);
-    if (base_len < 3 || strcmp(b + base_len - 3, ".d") != 0) return true;
-
-    char depdir_path[PATH_MAX];
-    if (snprintf(depdir_path, sizeof(depdir_path), "%s.d", service_filename) >= (int)sizeof(depdir_path)) {
-        load_log(DLOG_ERROR, "Service '%s': dependency directory path too long", service_name);
-        return true;
-    }
-
-    errno = 0;
-    DIR *dir = opendir(depdir_path);
-    if (dir == nullptr) {
-        int dir_errno = errno;
-        if (dir_errno == 0 || dir_errno == ENOMEM) {
-            /* glibc's opendir() reports its own allocation failure by returning NULL without
-             * setting errno, so "no errno" is an allocation failure too. The dependency set is
-             * unknown in either case. */
-            load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
-                    service_name, depdir_path);
-            return false;
-        }
-        if (dir_errno != ENOENT) {
-            load_log(DLOG_ERROR, "Service '%s': cannot open dependency directory '%s': %s",
-                    service_name, depdir_path, strerror(dir_errno));
-        }
-        /* A directory that does not exist (ENOENT) or cannot be read is a property of the
-         * tree, which upstream only warns about. */
-        return true;
-    }
-
-    bool oom = false;
-    struct dirent *ent;
-    /* errno is the only way to tell the end of the directory from a read error, and the work
-     * done inside the loop changes it: clear it immediately before every readdir() call. */
-    for (;;) {
-        errno = 0;
-        ent = readdir(dir);
-        if (ent == nullptr) break;
-        const char *dn = ent->d_name;
-        if (dn[0] == '.') continue;
-        /* No '*.d' exclusion: upstream validates each entry with validate_service_name(), which
-         * allows '.', so 'provider.d' is a legitimate dependency name and skipping it silently
-         * left the dependency set smaller than the directory. Entries that do not name a
-         * loadable service are handled below, which is also what upstream does. */
-
-        unsigned errs_before = load_description_errors;
-        service_record_t *loaded = dirload_service_set_load_service(sset, dn, nullptr, 0);
-        if (loaded == nullptr && load_description_errors == errs_before) {
-            /* Not found: an entry that does not name a loadable service is ignored with a
-             * warning, as upstream does; it must not make the depending service unloadable. */
-            load_log(DLOG_WARN, "Service '%s': ignoring unresolved dependency '%s' in"
-                    " dependency directory", service_name, dn);
-            continue;
-        }
-        if (loaded == nullptr) {
-            /* The entry exists but could not be loaded. Upstream rethrows that failure and
-             * fails the dependent's load; ignoring the entry would start the service with a
-             * dependency set smaller than the one on disk. */
-            load_log(DLOG_ERROR, "Service '%s': could not load dependency '%s' from dependency"
-                    " directory '%s'", service_name, dn, depdir_path);
-            closedir(dir);
-            return false;
-        }
-
-        char *dep_name = strdup(dn);
-        if (dep_name == nullptr) {
-            oom = true;
-            break;
-        }
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(deplist);
-        if (pd == nullptr) {
-            free(dep_name);
-            oom = true;
-            break;
-        }
-        /* Keep the name; resolve_prelim_dep() loads it again from the (now warm) cache. */
-        pd->to = (service_record_t *)dep_name;
-        pd->dep_type = dep_type;
-    }
-    int read_errno = errno;
-    closedir(dir);
-
-    if (oom) {
-        load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
-                service_name, depdir_path);
-        return false;
-    }
-    if (read_errno != 0) {
-        /* A read that stopped halfway leaves the dependency set unknown: the entries after the
-         * error were never seen. Upstream only warns, but starting the service with some of the
-         * dependencies it lists is worse than not starting it. */
-        load_log(DLOG_ERROR, "Service '%s': error reading dependency directory '%s': %s",
-                service_name, depdir_path, strerror(read_errno));
-        return false;
-    }
-    return true;
-}
-
 /* Scan a dependency directory named explicitly in the service description
  * ("waits-for.d", "depends-on.d", "depends-ms.d"). A relative path is interpreted relative to
- * the directory holding the service description, as upstream does. Returns false on allocation
- * failure, for the reason given at process_dep_dir(). */
+ * the directory holding the service description, as upstream does. These are the only dependency
+ * directories: upstream derives every one of them from a setting (src/load-service.cc passes the
+ * resolved setting value to process_dep_dir), so there is no implicit "<service>.d" beside the
+ * description and nothing is scanned unless the description asks for it.
+ * Returns false when an entry cannot be recorded because an allocation failed: the directory is
+ * part of the service description, so silently dropping an entry would start the service with a
+ * dependency set that differs from the one on disk. Upstream reports the allocation failure as a
+ * failed load (std::list::emplace_back throws), and so does this. */
 static bool process_named_dep_dir(dirload_service_set_t *sset, const char *service_name,
         const char *service_filename, const char *dirpath, dinit_vector_t *deplist,
         dependency_type_t dep_type)
@@ -3680,7 +3577,7 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
     if (dir == nullptr) {
         int dir_errno = errno;
         if (dir_errno == 0 || dir_errno == ENOMEM) {
-            /* Same as in process_dep_dir(): glibc leaves errno unset when opendir()'s own
+            /* glibc leaves errno unset when opendir()'s own
              * allocation fails, and the dependency set is unknown either way. */
             load_log(DLOG_ERROR, "Service '%s': out of memory reading dependency directory '%s'",
                     service_name, depdir_path);
@@ -3705,7 +3602,7 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
 
     bool oom = false;
     struct dirent *ent;
-    /* As in process_dep_dir(): errno immediately before readdir() is the error indicator, and
+    /* errno immediately before readdir() is the error indicator, and
      * the work done in the loop body clobbers it. */
     for (;;) {
         errno = 0;
@@ -3713,7 +3610,7 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         if (ent == nullptr) break;
         const char *dn = ent->d_name;
         if (dn[0] == '.') continue;
-        /* As in process_dep_dir(): an entry named "*.d" is a legitimate service name. */
+        /* An entry named "*.d" is a legitimate service name. */
 
         /* Same policy as the default "<service>.d" directory: a name that does not resolve
          * is ignored with a warning rather than failing the whole description. */
@@ -3891,29 +3788,70 @@ static bool resolve_prelim_dep(dirload_service_set_t *sset, prelim_dep_t *pd,
  * A record's stamp is zero after init, and generation zero is never handed out, so a fresh
  * record cannot look entered. The counter does wrap eventually, and a stale stamp would then
  * collide with the new generation; see next_cycle_search_gen() for what happens at the wrap. */
-static bool dep_graph_reaches_self(service_record_t *node, service_record_t *target,
-        unsigned gen)
+static bool dep_graph_reaches_self(service_record_t *start, service_record_t *target,
+        unsigned gen, bool *unchecked)
 {
-    if (node == nullptr) {
+    if (start == nullptr) {
         return false;
     }
-    if (node->cycle_check_gen == gen) {
-        /* Already entered in this search: its subtree was explored without reaching the
-         * target, so skipping it cannot hide a path. */
-        return false;
-    }
-    node->cycle_check_gen = gen;
 
-    for (size_t i = 0; i < node->depends_on_count; i++) {
-        service_record_t *dep = node->depends_on[i]->to;
-        if (dep == target) {
-            return true;
+    /* The search is an explicit-stack depth-first walk. The recursion it replaces put one stack
+     * frame per edge, and the graph has no depth limit for ordering edges (MAX_DEP_DEPTH applies
+     * to "depends-on"/"waits-for" loading, not to "before"/"after"), so a service whose ordered
+     * chain is longer than the daemon's stack aborted the load with SIGSEGV - a crash where the
+     * search was meant to report a cycle or the absence of one. A chain of ordering links can be
+     * built one link at a time (each "start" loads only the new service), so the depth needed to
+     * reach that point is not limited by the loader's own recursion limit. */
+    dinit_vector_t stack;
+    dvec_init(&stack, sizeof(service_record_t *));
+    bool reached = false;
+
+    service_record_t **slot = (service_record_t **)dvec_push_back(&stack);
+    if (slot == nullptr) {
+        /* The search cannot be run. Report that instead of a cycle: the caller refuses the load
+         * either way, but an allocation failure is not a property of the description. */
+        *unchecked = true;
+        return false;
+    }
+    *slot = start;
+
+    while (stack.count != 0) {
+        service_record_t *node = *(service_record_t **)dvec_get(&stack, stack.count - 1);
+        dvec_pop_back(&stack);
+        if (node == nullptr) {
+            continue;
         }
-        if (dep_graph_reaches_self(dep, target, gen)) {
-            return true;
+        if (node->cycle_check_gen == gen) {
+            /* Already entered in this search: its subtree was explored without reaching the
+             * target, so skipping it cannot hide a path. */
+            continue;
+        }
+        node->cycle_check_gen = gen;
+
+        for (size_t i = 0; i < node->depends_on_count; i++) {
+            service_record_t *dep = node->depends_on[i]->to;
+            if (dep == target) {
+                reached = true;
+                break;
+            }
+            if (dep == nullptr) {
+                continue;
+            }
+            service_record_t **child = (service_record_t **)dvec_push_back(&stack);
+            if (child == nullptr) {
+                /* As above: the walk cannot be completed. */
+                *unchecked = true;
+                break;
+            }
+            *child = dep;
+        }
+        if (reached) {
+            break;
         }
     }
-    return false;
+
+    dvec_free(&stack);
+    return reached;
 }
 static unsigned next_cycle_search_gen(service_set_t *set)
 {
@@ -3943,11 +3881,14 @@ static unsigned next_cycle_search_gen(service_set_t *set)
     return set->cycle_search_gen;
 }
 
-/* One complete search: advance the generation and ask whether `svc` can reach itself. */
-bool dirload_cycle_check(service_record_t *svc)
+/* One complete search: advance the generation and ask whether `svc` can reach itself.
+ * Returns true when it can. Sets *unchecked when the search ran out of memory before it could
+ * finish; the answer is then "no cycle found", and the caller must not start the service. */
+bool dirload_cycle_check(service_record_t *svc, bool *unchecked)
 {
+    *unchecked = false;
     unsigned gen = next_cycle_search_gen(svc->services);
-    return dep_graph_reaches_self(svc, svc, gen);
+    return dep_graph_reaches_self(svc, svc, gen, unchecked);
 }
 
 
@@ -4213,21 +4154,30 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
      * The stale links are still attached at this point (phase 3 drops them), so a reload that
      * both removes and adds can be refused for a cycle it would not really have. That is the
      * same trade the depth check makes: a loud refusal, never a silently wrong graph. */
-    if (dirload_cycle_check(service)) {
+    bool cycle_unchecked = false;
+    bool cycle_found = dirload_cycle_check(service, &cycle_unchecked);
+    if (cycle_found || cycle_unchecked) {
         for (size_t k = undo_n; k > 0; k--) {
             service_record_rm_dep(undo[k - 1].owner, undo[k - 1].target, undo[k - 1].type);
         }
         for (size_t k = added_n; k > 0; k--) {
             service_record_rm_dep(service, added[k - 1]->to, added[k - 1]->dep_type);
         }
-        /* Classified as a dependency error, the same as the cycle checks elsewhere: the
-         * description itself is fine, the graph it asks for is not. */
-        load_log(DLOG_ERROR, "%s: error loading: dependency cycle", svc_name);
+        /* A cycle is classified as a dependency error, the same as the cycle checks elsewhere:
+         * the description itself is fine, the graph it asks for is not. A search that could not
+         * be completed is an allocation failure instead, and must not be reported as one. */
+        if (cycle_found) {
+            load_log(DLOG_ERROR, "%s: error loading: dependency cycle", svc_name);
+        }
+        else {
+            load_log(DLOG_ERROR, "%s: error loading: out of memory checking the dependency graph",
+                    svc_name);
+        }
         if (load_first_error == nullptr) {
-            load_first_error = strdup("dependency cycle");
+            load_first_error = strdup(cycle_found ? "dependency cycle" : "out of memory");
         }
         load_description_errors++;
-        load_error_was_dep = true;
+        load_error_was_dep = cycle_found;
         free(old_deps);
         free(dependents);
         free(after_list);
@@ -4612,7 +4562,7 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
     }
     if (loading_depth >= LOAD_STACK_MAX) {
         /* Reaching the depth bound is a load *failure*, not "service not found". Callers such
-         * as process_dep_dir() and process_named_dep_dir() compare load_description_errors
+         * as process_named_dep_dir() compares load_description_errors
          * before and after the nested load to tell a failed load from an ordinary unresolved
          * entry; returning nullptr without recording an error made them warn and continue,
          * so a dependency that exists on disk was silently dropped and the service loaded
@@ -5011,14 +4961,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     }
     free(take_load_first_error());
 
-    /* Process dependency directories. A scanner only reports failure for an allocation failure;
-     * continuing would start the service with a dependency set that silently differs from the
-     * directory contents. */
+    /* Process the dependency directories named in the description. A scanner only reports failure
+     * for an allocation failure; continuing would start the service with a dependency set that
+     * silently differs from the directory contents. */
     bool dep_dirs_ok =
-            process_dep_dir(sset, name, full_path, &settings.depends, DT_REGULAR, false)
-            && process_dep_dir(sset, name, full_path, &settings.waits_for, DT_WAITS_FOR, true)
-            /* Dependency directories named in the description itself. */
-            && process_named_dep_dir(sset, name, full_path, settings.depends_on_d,
+            process_named_dep_dir(sset, name, full_path, settings.depends_on_d,
                     &settings.depends, DT_REGULAR)
             && process_named_dep_dir(sset, name, full_path, settings.depends_ms_d,
                     &settings.depends, DT_MILESTONE)
@@ -5243,12 +5190,14 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             /* Only the service just added can have introduced a cycle; scanning the whole
              * service set would blame an unrelated earlier cycle on this description. */
             if (load_description_errors == errs_before) {
-                if (dirload_cycle_check(rval)) {
+                bool unchecked = false;
+                bool cycle = dirload_cycle_check(rval, &unchecked);
+                if (cycle || unchecked) {
                     if (load_first_error == nullptr) {
-                        load_first_error = strdup("dependency cycle");
+                        load_first_error = strdup(cycle ? "dependency cycle" : "out of memory");
                     }
                     load_description_errors++;
-                    load_error_was_dep = true;
+                    load_error_was_dep = cycle;
                 }
             }
 
@@ -5259,6 +5208,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 load_log(DLOG_ERROR, "%s: error loading: %s", name,
                         err != nullptr ? err : "service description error");
                 free(err);
+                /* The record already carries the dependencies phase 2 added, and its targets
+                 * carry the matching back-references. Destroying it without unlinking leaves
+                 * those targets holding a pointer into freed memory, which the next depth
+                 * update or dependent walk dereferences. */
+                service_record_prepare_for_unload(rval);
                 service_set_remove_service(&sset->base, rval);
                 service_record_destroy(rval);
                 daemon_settings_free(&settings);

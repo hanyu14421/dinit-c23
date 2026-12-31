@@ -590,6 +590,16 @@ static void test_listener_event(service_listener_t *listener, service_record_t *
  * it wraps eventually; a record stamped in the epoch that just ended carries the number the new
  * epoch is about to reuse, would look already visited, and would hide a cycle through it.
  * Reaching the wrap takes four billion searches, so the counter is driven there directly. */
+/* dirload_cycle_check() also reports a search that ran out of memory before it could finish.
+ * None of the cases below injects an allocation failure, so the flag is only something to pass. */
+static bool cycle_check_test(service_record_t *svc)
+{
+    bool unchecked = false;
+    bool found = dirload_cycle_check(svc, &unchecked);
+    CHECK(!unchecked);
+    return found;
+}
+
 static void case_cycle_search_gen_wrap(void)
 {
     current_case = "cycle_search_gen_wrap";
@@ -616,7 +626,7 @@ static void case_cycle_search_gen_wrap(void)
 
     sset.cycle_search_gen = UINT_MAX;   /* the next advance wraps through zero to 1 */
 
-    CHECK(dirload_cycle_check(&a.base.base));
+    CHECK(cycle_check_test(&a.base.base));
 }
 
 /* The generation belongs to the set, not to the process. A stamp is only ever written by searches
@@ -650,12 +660,12 @@ static void case_cycle_search_gen_wrap_two_sets(void)
     CHECK(service_record_add_dep(&b2.base.base, &b1.base.base, DT_REGULAR) != nullptr);
 
     /* One real search in A, so its records carry a stamp from generation 1. */
-    CHECK(dirload_cycle_check(&a1.base.base));
+    CHECK(cycle_check_test(&a1.base.base));
     CHECK(aset.cycle_search_gen == 1);
 
     /* Drive B to its wrap: B's own records get cleared, and A must be left alone. */
     bset.cycle_search_gen = UINT_MAX;
-    CHECK(dirload_cycle_check(&b1.base.base));
+    CHECK(cycle_check_test(&b1.base.base));
     CHECK(bset.cycle_search_gen == 1);
     CHECK(aset.cycle_search_gen == 1);
     CHECK(a1.base.base.cycle_check_gen == 1);
@@ -663,7 +673,7 @@ static void case_cycle_search_gen_wrap_two_sets(void)
 
     /* A continues on its own sequence: generation 2, which no record carries, so the cycle is
      * found again rather than being skipped by a stamp left over from an earlier epoch. */
-    CHECK(dirload_cycle_check(&a1.base.base));
+    CHECK(cycle_check_test(&a1.base.base));
     CHECK(aset.cycle_search_gen == 2);
 }
 

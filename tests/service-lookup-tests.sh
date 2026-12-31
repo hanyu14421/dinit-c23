@@ -131,6 +131,48 @@ case_dotd_waits_for() {
     boot_loads dotd-waits-for "$d/svc"
 }
 
+# 1c. A "<service>.d" directory is a dependency directory only when the description names
+#     it. Upstream derives every one of them from a setting ('waits-for.d', 'depends-on.d',
+#     'depends-ms.d'), so nothing beside the description is scanned by default; the port
+#     also probed "<description file>.d" unconditionally, which was dead code (its suffix
+#     test compared the last three characters against the two-character ".d").
+case_no_implicit_dep_dir() {
+    local d="$ROOT/no-implicit"
+    mkdir -p "$d/svc/s.d"
+    printf 'type = internal\n' > "$d/svc/boot"
+    printf 'type = internal\n' > "$d/svc/s"
+    printf 'type = process\ncommand = /bin/sh -c "echo ran > %s"\n' "$d/victim_ran" \
+            > "$d/svc/victim"
+    ln -s ../victim "$d/svc/s.d/victim"
+
+    if ! start_daemon "$d/svc" "$d/sock" "$d/log" console; then
+        bad no-implicit "daemon did not come up" "$d/log"
+        stop_daemon "$d/sock"
+        return
+    fi
+    "$NEW/dinitctl" -p "$d/sock" start s > "$d/out" 2>&1
+    local rc=$?
+    sleep 0.4
+    local ran=0 listed=0
+    [ -e "$d/victim_ran" ] && ran=1
+    "$NEW/dinitctl" -p "$d/sock" list 2>/dev/null | grep -q 'victim' && listed=1
+    stop_daemon "$d/sock"
+
+    if [ $rc -ne 0 ]; then
+        bad no-implicit "dinitctl start failed (rc=$rc)" "$d/out"
+        return
+    fi
+    if [ $ran -eq 1 ]; then
+        bad no-implicit "s.d was scanned as a dependency directory: victim ran" "$d/out"
+        return
+    fi
+    if [ $listed -eq 1 ]; then
+        bad no-implicit "s.d was scanned as a dependency directory: victim was loaded" "$d/out"
+        return
+    fi
+    ok no-implicit
+}
+
 # ---------------------------------------------------------------------------
 # 2. A failed dependency load is a *load* error, not a description/OOM error
 # ---------------------------------------------------------------------------
@@ -207,6 +249,7 @@ case_before_self() {
 
 case_dotd_bare
 case_dotd_waits_for
+case_no_implicit_dep_dir
 case_dep_not_found
 case_after_cycle
 case_before_self

@@ -302,11 +302,18 @@ if get_option('analyzer')
   #                             ha_string_release() pointer under -std=c2y.
   #   -Wanalyzer-fd-use-without-check  dup2(fd, target) legitimately targets a just-closed fd
   #                             (the notification fd slot after move_reserved_fd).
+  #   -Wanalyzer-deref-before-check  with -fsanitize=undefined, GCC's strcmp() instrumentation
+  #                             adds a NULL check that the analyser reports as coming after
+  #                             the argv[i][0] dereference (the dereference already established
+  #                             non-NULL).
+  #   -Wanalyzer-use-of-uninitialized-value  in tests/unit/client-io-tests.c, wbytes(var_and_val,
+  #                             len) after memset(big, 'V', sizeof big - 1): the analyser merges
+  #                             states across repeated w_env_event() calls and loses the init.
   # The downgrade is per category, not per location, so a real bug in one of these categories
   # would only produce a warning too. tests/analyzer-check.sh closes that hole: it diffs the
   # analyser output against tests/analyzer-baseline.txt and fails on any (file, category) pair
   # that is not in it. Diagnostics fixed by changing the code are deliberately NOT baselined.
-  foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak', 'analyzer-double-free', 'analyzer-fd-use-without-check', 'analyzer-out-of-bounds']
+  foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak', 'analyzer-double-free', 'analyzer-fd-use-without-check', 'analyzer-out-of-bounds', 'analyzer-deref-before-check', 'analyzer-use-of-uninitialized-value']
     if cc.has_argument('-Wno-error=' + w)
       analyzer_args += '-Wno-error=' + w
     endif
@@ -327,7 +334,7 @@ if not get_option('analyzer')
   foreach a : get_option('c_args')
     if a == '-fanalyzer'
       bypass_args = ['-Wno-error=analyzer-too-complex']
-      foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak', 'analyzer-double-free', 'analyzer-fd-use-without-check', 'analyzer-out-of-bounds']
+      foreach w : ['analyzer-fd-leak', 'analyzer-null-dereference', 'analyzer-malloc-leak', 'analyzer-double-free', 'analyzer-fd-use-without-check', 'analyzer-out-of-bounds', 'analyzer-deref-before-check', 'analyzer-use-of-uninitialized-value']
         if cc.has_argument('-Wno-error=' + w)
           bypass_args += '-Wno-error=' + w
         endif

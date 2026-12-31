@@ -471,7 +471,12 @@ int dinitctl_main(int argc, char **argv)
                 }
             }
             else {
-                *(void **)dvec_push_back(&cmd_args) = argv[i];
+                void **slot = (void **)dvec_push_back(&cmd_args);
+                if (slot == nullptr) {
+                    fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
+                    return 1;
+                }
+                *slot = argv[i];
             }
         }
     }
@@ -1337,12 +1342,22 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             dinit_vector_t handles;
     /* etype=handle_t */
     dvec_init(&handles, sizeof(handle_t));
-            dvec_reserve(&handles, number);
+            if (!dvec_reserve(&handles, number)) {
+                dvec_free(&handles);
+                fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
+                return 1;
+            }
             for (size_t i = 0; i < number; i++) {
                 handle_t hd;
                 cpbuffer_fill_to(rbuffer, socknum, sizeof(handle_t));
                 cpbuffer_extract(rbuffer, &hd, 0, sizeof(hd));
-                *(handle_t *)dvec_push_back(&handles) = hd;
+                handle_t *slot = (handle_t *)dvec_push_back(&handles);
+                if (slot == nullptr) {
+                    dvec_free(&handles);
+                    fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
+                    return 1;
+                }
+                *slot = hd;
                 rbuf_consume(rbuffer, sizeof(hd));
             }
             /* Print the directly affected dependents: */

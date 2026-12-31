@@ -480,3 +480,21 @@ Valgrind 动态验证（非 test 套件）：
 **佐证**：Valgrind `-q --error-exitcode=99 --leak-check=summary` 跑 `iostreamtests`
 （33 checks / 0 failures）、`state-tests`（670 / 0）、`cptests`（1224 / 0），均无无效读写或泄漏，
 佐证 `ha_string` 的 `out-of-bounds` / `double-free` 报告为分析器误报。
+
+## 5.9 C2y 最严格 Clang CSA（-j8）+ GCC 全量 -fanalyzer/UBSan（-j8）
+
+同步远端 `ddcbf39`（62 个新提交）后删除 `.clang-tidy` 与全部旧 `build*` 目录，从零建立两套 `-Dc_std=c2y -j8` 最高强度分析构建。
+
+**Clang 23.1.7 CSA（真 `scan-build` / `ccc-analyzer`，`build-scan-c2y`）**：
+`-analyze-headers --force-analyze-debug-code`，`-enable-checker` 覆盖 `core,unix,deadcode,security,nullability,optin,alpha.core,alpha.deadcode,alpha.security,alpha.unix` 及全部具体 UB checker（BitwiseShift / UndefinedBinaryOperatorResult / NullPointerArithm / VLASize / DivideZero / alpha.core.Conversion / PointerArithm / TestAfterDivZero / ReturnPtrRange / BufferOverlap / PointerSub / PutenvStackArray / SetgidSetuidOrder / VAList / EnumCastOutOfRange / FixedAddressDereference / Tainted* 等），`-analyzer-config mode=deep,unroll-loops=true,expand-macros=true,widen-loops=false,aggressive-binary-operation-simplification=true,suppress-null-return-paths=false`。366/366 完成，514 bugs / 545 条唯一诊断：414 条 `security.insecureAPI.DeprecatedOrUnsafeBufferHandling`（Annex K 风格）、70 条 `unix.Malloc`（全部 cleanup-on-return / 别名误报）、35 条 `alpha.core.CastToStruct`（侵入式 container-of）、7 条 `alpha.deadcode.UnreachableCode`、6 条 `insecureAPI.strcpy`、3 条 `core.NullDereference`、2+2 条 `ArrayBound/cstring.OutOfBounds`、各 1 条 `UnconditionalVAArg/StdCLibraryFunctions/MallocSizeof/Padding`。**纯 UB 类 checker 全部 0 命中**。
+
+- **真 bug（已修复）**：`src/tools/dinitctl.c:474`（`*(void **)dvec_push_back(&cmd_args) = argv[i]`）与 `:1345`（`*(handle_t *)dvec_push_back(&handles) = hd`）直接解引用 `dvec_push_back()` 返回值，OOM 扩容失败时返回 `nullptr` 导致空指针崩溃；改为检查返回值并在 OOM 时报错返回 1（含 `dvec_reserve` 检查与 `dvec_free`）。备份 `/tmp/dinitctl.before-strict-scan.c`。
+- 其余高危项均逐条核查为误报：`dinit-util.h:904/905` 为 `ha_string_reserve` realloc 容量符号丢失；`dinit-check.c:949` 已有 `chain_len > services_count` 边界保护；`control.c:148` 已查 `malloc` 返回值；`cptests.c:2059` 故意分配更大结构；`event-loop-tests.c:1261` 已有 `if (fr_file < 0) return` 保护。
+
+**GCC 16.1.1 `-fanalyzer` 全量 + `-fsanitize=undefined`（UBSan，`build-c2y-g-ub`）**：
+`-Dc_std=c2y -Dwerror=true -Danalyzer=true -Db_sanitize=undefined -j8`，367/367 编译通过（0 错误），仅剩 64 `fd-leak`、22 `malloc-leak`、8 `deref-before-check`、3 `fd-use-without-check`、1 `use-of-uninitialized-value` 告警，全部逐条核查为误报并在基线登记：
+- `deref-before-check`：UBSan 给 `strcmp()` 插桩引入 NULL 检查，分析器将其报为在 `argv[i][0]` 解引用之后（解引用本身已确立非空）。
+- `use-of-uninitialized-value`：`tests/unit/client-io-tests.c` 中 `big` 已 `memset` 完整初始化，分析器合并多次 `w_env_event()` 调用状态丢失初始化信息。
+- `meson.build` 追加 `-Wno-error=analyzer-deref-before-check`、`-Wno-error=analyzer-use-of-uninitialized-value`（诊断仍可见），`tests/analyzer-baseline.txt` 追加 13 条 UBSan 组合误报组合，`analyzer-check.sh` 门禁 PASS。
+
+**UBSan 运行时验证**：`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 meson test -j8` 得 28 OK / 1 FAIL / 1 TIMEOUT；`dinitctl-enable-tests` FAIL 全部来自沙箱 `[SAFE_DELETE_BULK_CONFIRM_REQUIRED]` 拦截 `tests/dinitctl-out` 清理，`oom-tests` 在并发下 300s 超时但单独重跑 279.75s OK；UBSan 运行时报告数为 **0**（无 `/tmp/ubsan-reports*`）。

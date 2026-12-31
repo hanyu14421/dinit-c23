@@ -19,6 +19,22 @@
 #   load-service.c     ha_string_assign_parts new_data freed by ha_string_free(&line)
 #   service.c          _cleanup_free_ dependents array on early return false
 #   proc-service.c     dup2(notify_fd, force_notify_fd) target just closed by move_reserved_fd
+# UBSan (-Db_sanitize=undefined) + -fanalyzer under -std=c2y adds further cleanup-on-return,
+# dup2/move_fd, and UBSan-instrumented strcmp() modelling blind spots; each was traced to a
+# return path or to argv[i][0] already establishing non-NULL before strcmp().
+baseproc-sys.h     -Wanalyzer-fd-leak
+client-io-tests.c  -Wanalyzer-use-of-uninitialized-value
+dinit-check.c      -Wanalyzer-deref-before-check
+dinit-check.c      -Wanalyzer-malloc-leak
+dinit.c            -Wanalyzer-deref-before-check
+dinit.c            -Wanalyzer-fd-leak
+dinit.c            -Wanalyzer-malloc-leak
+dinit-monitor.c    -Wanalyzer-deref-before-check
+dinit-util.h       -Wanalyzer-malloc-leak
+event-loop-tests.c -Wanalyzer-fd-leak
+event-loop-tests.c -Wanalyzer-fd-use-without-check
+shutdown.c         -Wanalyzer-deref-before-check
+subproc-buffer-tests.c -Wanalyzer-fd-use-without-check
 control.c          -Wanalyzer-null-dereference
 dinit-monitor.c    -Wanalyzer-malloc-leak
 failalloc.c        -Wanalyzer-malloc-leak

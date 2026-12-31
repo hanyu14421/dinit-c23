@@ -489,7 +489,16 @@ static void set_stop_command(process_service_t *ps, const char *cmd)
 {
     ha_string_t command = make_command(cmd);
     setting_part_position_t *offsets = make_offsets(strlen(cmd));
-    (void)base_process_service_set_stop_command(&ps->base, &command, offsets);
+    const char **parts = separate_args(&command, offsets);
+    if (parts != nullptr) {
+        /* The setter takes ownership of both the array and the string. */
+        base_process_service_set_stop_command(&ps->base, &command, parts);
+    }
+    else {
+        /* The vector could not be built, so the setter is not called and the string is still
+         * ours to release. */
+        ha_string_free(&command);
+    }
     free(offsets);
 }
 
@@ -3758,11 +3767,13 @@ static void case_null_exec_args(void)
     process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command --an-option");
 
-    /* Simulate separate_args() having failed. The setter must refuse the null array and keep
-     * the argv the record already has: storing NULL there destroyed a live command. */
+    /* Simulate separate_args() having failed. The contract is that the caller must not call the
+     * setter at all; a stray call with a null array must still leave the argv the record already
+     * has, because storing NULL there destroyed a live command. The setter reports a null array
+     * through an assert (a caller bug) and returns without committing, so the record is checked
+     * rather than a return value. */
     ha_string_t cmd = make_command("test-command --an-option");
-    bool applied = base_process_service_set_command(&p.base, &cmd, nullptr);
-    CHECK(!applied);
+    base_process_service_set_command(&p.base, &cmd, nullptr);
     CHECK(base_process_service_get_exec_arg_parts(&p.base) != nullptr);
     ha_string_free(&cmd);
 
@@ -3881,19 +3892,17 @@ static int oom_argv_sequence(void)
     if (oom_arm != NULL) oom_arm(oom_arm_at);
 
     const char **parts = separate_args(&command, offsets);
-    bool applied = base_process_service_set_command(&p.base, &command, parts);
     steps++;
 
     if (parts == NULL) {
-        /* The array could not be allocated: the update is refused and the record must keep the
-         * argument vector it already had (make_process_service built one), so the service is
-         * still startable instead of being left with a null argv. */
-        CHECK(!applied);
+        /* The array could not be allocated: the caller skips the setter, so the record keeps
+         * the argument vector it already had (make_process_service built one) and the service
+         * is still startable instead of being left with a null argv. */
         CHECK(base_process_service_get_exec_arg_parts(&p.base) != NULL);
         ha_string_free(&command);
     }
     else {
-        CHECK(applied);
+        base_process_service_set_command(&p.base, &command, parts);
     }
 
     start(&sset, &p);

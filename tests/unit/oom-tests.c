@@ -144,7 +144,7 @@ static bool rewrite_service_raw(const char *name, const char *body)
 {
     char path[1024];
     snprintf(path, sizeof(path), "%s/%s", svc_dir, name);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return false;
     size_t len = strlen(body);
     ssize_t n = write(fd, body, len);
@@ -211,7 +211,7 @@ static bool loader_init(void)
      * (issue #15). Nothing here reads the entry's contents, so a plain file is enough. */
     char dep_dir_path[700];
     snprintf(dep_dir_path, sizeof(dep_dir_path), "%s/chain-deps", svc_dir);
-    if (mkdir(dep_dir_path, 0o700) != 0) return false;
+    if (mkdir(dep_dir_path, 0700) != 0) return false;
     char dep_entry_path[800];
     snprintf(dep_entry_path, sizeof(dep_entry_path), "%s/d", dep_dir_path);
     FILE *df = fopen(dep_entry_path, "w");

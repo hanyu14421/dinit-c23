@@ -45,11 +45,15 @@ bool base_process_service_init(base_process_service_t *bps, service_set_t *sset,
         const prelim_dep_t *deplist, size_t deplist_count);
 void base_process_service_destroy(base_process_service_t *bps);
 
-/* Setters. */
-[[nodiscard]] bool base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
+/* Setters. Both take an argument vector that separate_args() has already built: a null array
+ * means the build failed, and the caller must not call the setter at all. Once an array is in
+ * hand the setter cannot fail - it performs a single assignment over the previous value - so
+ * it returns nothing and cannot leave the record half-updated. This is what lets the reload
+ * path stage every fallible allocation (both argv arrays) before committing either of them. */
+void base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
         const char **command_parts);
-[[nodiscard]] bool base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
-        const setting_part_position_t *stop_command_offsets);
+void base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
+        const char **stop_command_parts);
 void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,
         int logfile_perms, uid_t logfile_uid, gid_t logfile_gid);
 void base_process_service_set_log_mode(base_process_service_t *bps, log_type_id_t log_type);

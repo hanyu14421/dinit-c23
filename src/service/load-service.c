@@ -2942,12 +2942,16 @@ static void apply_common_proc_settings(base_process_service_t *bps, daemon_setti
      * update_command_and_dependencies()), so a freshly loaded service silently lost its
      * stop command and was stopped with the plain termination signal. */
     if (settings->stop_command.str_len > 0) {
-        if (!base_process_service_set_stop_command(bps, &settings->stop_command,
-                settings->stop_command_offsets)) {
+        const char **stop_parts = separate_args(&settings->stop_command,
+                settings->stop_command_offsets);
+        if (stop_parts == nullptr) {
             /* Keep the settings-owned string out of the record and let the loader reject it:
              * starting a stop command whose argv does not exist only leads to a child that
              * dies before exec, leaving the service stuck in STOPPING. */
             bps->setup_incomplete = true;
+        }
+        else {
+            base_process_service_set_stop_command(bps, &settings->stop_command, stop_parts);
         }
         settings->stop_command_offsets = nullptr;
         ha_string_clear(&settings->stop_command);
@@ -3644,23 +3648,69 @@ static bool resolve_prelim_dep(dirload_service_set_t *sset, prelim_dep_t *pd,
 
 /* Whether the dependency graph contains a cycle. Ordering constraints ("before"/"after")
  * take part in the graph exactly like real dependencies, since they dictate start order. */
-static bool dep_graph_reaches_self(service_record_t *node, service_record_t *target,
-        unsigned depth)
+/* Outcome of one reachability search. "Cannot tell" is its own result, not "no cycle": an
+ * allocation failure while tracking the path must not be reported as a clean graph, and it
+ * must not be reported as a dependency error either - a service with no dependencies at all
+ * would then be blamed on a dependency that does not exist. */
+typedef enum {
+    DEP_REACH_NONE,     /* no path from node back to target */
+    DEP_REACH_CYCLE,    /* a path exists: node can reach target */
+    DEP_REACH_OOM       /* the search could not be completed */
+} dep_reach_t;
+
+/* Depth-first reachability over every depends_on entry, including the DT_BEFORE / DT_AFTER
+ * ordering links: a chain that closes through ordering links still produces an impossible
+ * start order, and that is precisely the case this check exists to reject.
+ *
+ * Termination comes from `visited`, not from a depth bound. The previous version returned
+ * false at depth 200, which silently reported "no cycle" for a longer ordering chain - a false
+ * negative the loader has no other check for, because ordering links are excluded from
+ * service_record_compute_dep_depth() and therefore escape MAX_DEP_DEPTH as well. Re-entering a
+ * node means its subtree was already explored without reaching the target, so skipping it
+ * cannot hide a path. */
+/* Fixed-capacity visited set. A heap vector here would put a new allocation inside the load
+ * path, which is the one thing this check must not add: an allocation failure would have to be
+ * reported as "cannot tell", and the service loader would gain a failure mode it never had.
+ * The cap is well above any sane dependency graph; past it the answer is "cannot tell", never
+ * "no cycle". */
+#define DEP_GRAPH_MAX_VISITED 256
+
+typedef struct {
+    service_record_t *entries[DEP_GRAPH_MAX_VISITED];
+    size_t count;
+} dep_graph_visited_t;
+
+static dep_reach_t dep_graph_reaches_self(service_record_t *node, service_record_t *target,
+        dep_graph_visited_t *visited)
 {
-    if (depth > 200 || node == nullptr) {
-        return false;
+    if (node == nullptr) {
+        return DEP_REACH_NONE;
     }
+
+    for (size_t i = 0; i < visited->count; i++) {
+        if (visited->entries[i] == node) {
+            return DEP_REACH_NONE;
+        }
+    }
+
+    if (visited->count == DEP_GRAPH_MAX_VISITED) {
+        return DEP_REACH_OOM;
+    }
+    visited->entries[visited->count++] = node;
 
     for (size_t i = 0; i < node->depends_on_count; i++) {
         service_record_t *dep = node->depends_on[i]->to;
         if (dep == target) {
-            return true;
+            return DEP_REACH_CYCLE;
         }
-        if (dep != nullptr && dep_graph_reaches_self(dep, target, depth + 1)) {
-            return true;
+        dep_reach_t sub = dep_graph_reaches_self(dep, target, visited);
+        if (sub != DEP_REACH_NONE) {
+            /* CYCLE wins over OOM: an actual cycle is a definite answer even if another branch
+             * ran out of memory. */
+            return sub;
         }
     }
-    return false;
+    return DEP_REACH_NONE;
 }
 
 static bool update_depenencies(service_record_t *service, daemon_settings_t *settings,
@@ -4057,36 +4107,54 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
 static bool update_command_and_dependencies(base_process_service_t *service,
         daemon_settings_t *settings, dinit_vector_t *before_deps)
 {
-    /* Dependencies first: that step allocates and can fail, and a command already written
-     * into a live record cannot be put back. Doing it in this order means a failed update
-     * leaves the record exactly as it was. */
+    /* Stage every fallible step before committing any of them.
+     *
+     * separate_args() is the only part of the command update that allocates, and it also
+     * writes the part terminators into `settings`' strings. Those strings belong to this
+     * reload attempt and are dropped if the reload is refused, so mutating them here is safe:
+     * the live record is not touched until the commit block below.
+     *
+     * The order matters. An earlier version updated dependencies first, then replaced the main
+     * command, then the stop command; if the stop argv build failed, the record kept the new
+     * dependencies and the new main command while the caller reported the reload as refused.
+     * Building both vectors first makes every later step unable to fail. */
+    const char **cmd_parts = nullptr;
+    const char **stop_parts = nullptr;
+
+    if (settings->command.str_len > 0) {
+        cmd_parts = separate_args(&settings->command, settings->command_offsets);
+        if (cmd_parts == nullptr) {
+            return false;
+        }
+    }
+    if (settings->stop_command.str_len > 0) {
+        stop_parts = separate_args(&settings->stop_command, settings->stop_command_offsets);
+        if (stop_parts == nullptr) {
+            free(cmd_parts);
+            return false;
+        }
+    }
+
     if (!update_depenencies(&service->base, settings, before_deps)) {
+        free(cmd_parts);
+        free(stop_parts);
         return false;
     }
 
-    if (service != nullptr) {
-        if (settings->command.str_len > 0) {
-            /* set_command takes ownership of the parts array (it becomes bps->exec_arg_parts):
-             * freeing it here would leave the record with a dangling argv. It refuses a null
-             * array, and refusing here keeps the live record's previous argv intact. */
-            const char **cmd_parts = separate_args(&settings->command, settings->command_offsets);
-            if (!base_process_service_set_command(service, &settings->command, cmd_parts)) {
-                return false;
-            }
-            settings->command_offsets = nullptr;
-        }
-        if (settings->stop_command.str_len > 0) {
-            if (!base_process_service_set_stop_command(service, &settings->stop_command,
-                    settings->stop_command_offsets)) {
-                return false;
-            }
-            settings->stop_command_offsets = nullptr;
-            ha_string_clear(&settings->stop_command);
-        }
-        if (settings->working_dir != nullptr) {
-            base_process_service_set_working_dir(service, settings->working_dir);
-            settings->working_dir = nullptr;
-        }
+    /* Nothing below can fail; the record transitions from the old configuration to the new
+     * one in one step. */
+    if (cmd_parts != nullptr) {
+        base_process_service_set_command(service, &settings->command, cmd_parts);
+        settings->command_offsets = nullptr;
+    }
+    if (stop_parts != nullptr) {
+        base_process_service_set_stop_command(service, &settings->stop_command, stop_parts);
+        settings->stop_command_offsets = nullptr;
+        ha_string_clear(&settings->stop_command);
+    }
+    if (settings->working_dir != nullptr) {
+        base_process_service_set_working_dir(service, settings->working_dir);
+        settings->working_dir = nullptr;
     }
     return true;
 }
@@ -4250,6 +4318,19 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
         }
     }
     if (loading_depth >= LOAD_STACK_MAX) {
+        /* Reaching the depth bound is a load *failure*, not "service not found". Callers such
+         * as process_dep_dir() and process_named_dep_dir() compare load_description_errors
+         * before and after the nested load to tell a failed load from an ordinary unresolved
+         * entry; returning nullptr without recording an error made them warn and continue,
+         * so a dependency that exists on disk was silently dropped and the service loaded
+         * without it. Record the same way the cycle branch above does. */
+        load_log(DLOG_ERROR, "%s: error loading: dependency nesting deeper than %d levels",
+                fullname, LOAD_STACK_MAX);
+        if (load_first_error == nullptr) {
+            load_first_error = strdup("dependency nesting too deep");
+        }
+        load_description_errors++;
+        load_error_was_dep = true;
         return nullptr;
     }
 
@@ -4569,6 +4650,29 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 return nullptr;
             }
             rval = reload_svc;
+
+            /* Apply the settings the fresh-load path applies too. Before this, a successful
+             * in-place reload only refreshed the command, its argv, the stop command, the
+             * working directory and the dependencies. Everything else that the new description
+             * carried - env-file, run-as uid/gid, readiness-fd/var, rlimits, nice / ioprio /
+             * oom-score-adj, cgroup, capabilities, logfile details and log buffer size, restart
+             * interval / count / delay, start and stop timeouts, termination signal - stayed at
+             * its previous value while the reload reported success. Upstream does exactly this
+             * in the block that follows update_command_and_dependencies().
+             *
+             * The overlap with update_command_and_dependencies() is harmless rather than
+             * double-applied: that function consumed settings->stop_command and
+             * settings->working_dir, so the matching conditionals here no longer fire.
+             *
+             * Note the difference from upstream that remains: a setting *removed* from the
+             * description keeps its old value, because every applier here is "apply if
+             * specified". Upstream moves an unset value into place and gets clearing for free.
+             * Rejecting such removals instead of ignoring them would be a behaviour change of
+             * its own, so it is not folded into this fix. */
+            if (settings.service_type == ST_PROCESS || settings.service_type == ST_BGPROCESS
+                    || settings.service_type == ST_SCRIPTED) {
+                apply_common_proc_settings((base_process_service_t *)reload_svc, &settings);
+            }
         }
         else {
             load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,
@@ -4619,13 +4723,27 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * form a cycle; upstream detects this while adding dependencies. */
             /* Only the service just added can have introduced a cycle; scanning the whole
              * service set would blame an unrelated earlier cycle on this description. */
-            if (load_description_errors == errs_before
-                    && dep_graph_reaches_self(rval, rval, 0)) {
-                if (load_first_error == nullptr) {
-                    load_first_error = strdup("dependency cycle");
+            if (load_description_errors == errs_before) {
+                dep_graph_visited_t cycle_visited;
+                cycle_visited.count = 0;
+                dep_reach_t reach = dep_graph_reaches_self(rval, rval, &cycle_visited);
+                if (reach == DEP_REACH_CYCLE) {
+                    if (load_first_error == nullptr) {
+                        load_first_error = strdup("dependency cycle");
+                    }
+                    load_description_errors++;
+                    load_error_was_dep = true;
                 }
-                load_description_errors++;
-                load_error_was_dep = true;
+                else if (reach == DEP_REACH_OOM) {
+                    /* The search itself ran out of memory. Reporting it as a dependency error
+                     * would name a dependency that may not exist, so it is classified as a
+                     * plain out-of-memory load failure. */
+                    if (load_first_error == nullptr) {
+                        load_first_error = strdup("out of memory");
+                    }
+                    load_description_errors++;
+                    load_error_was_dep = false;
+                }
             }
 
             if (load_description_errors != errs_before) {

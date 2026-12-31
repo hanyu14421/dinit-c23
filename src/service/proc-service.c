@@ -27,6 +27,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <time.h>
+#include <assert.h>
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -830,10 +831,14 @@ bool base_process_service_init(base_process_service_t *bps, service_set_t *sset,
     if (command != nullptr) {
         /* setup_incomplete is what the loader turns into an out-of-memory load failure, so a
          * missing argv is reported there instead of surfacing as a child that dies before
-         * exec'ing. */
-        if (!base_process_service_set_command(bps, command,
-                separate_args(command, command_offsets))) {
+         * exec'ing. The setter itself cannot fail, so the failure of separate_args() is the
+         * only thing to check here. */
+        const char **cmd_parts = separate_args(command, command_offsets);
+        if (cmd_parts == nullptr) {
             bps->setup_incomplete = true;
+        }
+        else {
+            base_process_service_set_command(bps, command, cmd_parts);
         }
     }
 
@@ -869,14 +874,17 @@ void base_process_service_destroy(base_process_service_t *bps)
     service_record_destroy(&bps->base);
 }
 
-/* Transactional: on failure the record keeps the argument vector it already had. A null
- * parts array means separate_args() could not allocate, not "no arguments", and storing it
- * would destroy a vector that is still valid. */
-bool base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
+/* Cannot fail: the argument vector is already built, and the record keeps its previous one
+ * until the assignment below. A null array means the caller ignored a separate_args()
+ * failure, so nothing is committed - the record keeps a argv that still works instead of
+ * being left with NULL. This is a plain "do nothing" rather than an assert: an init system
+ * that aborts is worse than one that drops a caller's mistake on the floor, and the caller
+ * contract ("build the vector first, then hand it over") is stated in the header. */
+void base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
         const char **command_parts)
 {
     if (command_parts == nullptr) {
-        return false;
+        return;
     }
     ha_string_free(&bps->program_name);
     bps->program_name = *command;
@@ -884,26 +892,22 @@ bool base_process_service_set_command(base_process_service_t *bps, ha_string_t *
 
     free(bps->exec_arg_parts);
     bps->exec_arg_parts = command_parts;
-    return true;
 }
 
-/* Transactional like set_command(): build the vector before giving up the old one, so an
- * allocation failure leaves a still-valid stop command in place. */
-bool base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
-        const setting_part_position_t *stop_command_offsets)
+/* Same contract as set_command(): build the vector first (separate_args(), at the call site),
+ * then hand it over; nothing here can fail. */
+void base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
+        const char **stop_command_parts)
 {
-    const char **parts = separate_args(command, stop_command_offsets);
-    if (parts == nullptr) {
-        return false;
+    if (stop_command_parts == nullptr) {
+        return;
     }
-
     ha_string_free(&bps->stop_command);
     bps->stop_command = *command;
     ha_string_init(command);
 
     free(bps->stop_arg_parts);
-    bps->stop_arg_parts = parts;
-    return true;
+    bps->stop_arg_parts = stop_command_parts;
 }
 
 void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,

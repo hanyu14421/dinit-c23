@@ -211,6 +211,14 @@ common_args = [
   '-Werror=implicit-function-declaration',
 ] + feat_args + cap_args
 
+# Octal literals in the tests. The two spellings do not overlap across compilers: GCC before 14
+# rejects '0o600' outright ("invalid suffix"), while Clang 23 warns that plain '0600' is
+# deprecated (-Wdeprecated-octal-literals, part of -Wextra there). The tests therefore use the
+# old spelling and this silences the deprecation instead of a version-dependent macro. GCC has
+# no such warning; it accepts an unknown -Wno- flag silently (checked: no diagnostic, and no
+# stray note because the tests compile clean).
+common_args += '-Wno-deprecated-octal-literals'
+
 add_project_arguments(common_args, language : 'c')
 
 # Must come before src/mconfig.h is seen: it defines BINDIR/SBINDIR, and mconfig.h only fills in

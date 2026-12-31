@@ -116,12 +116,36 @@ cap_dep = dependency('', required : false)
 cap_args = []
 cap_opt = get_option('capabilities')
 if cap_opt.allowed()
+  fs = import('fs')
   cap_root = get_option('cap_root')
   cap_inc_dirs = []
   cap_lib_dirs = []
   if cap_root != ''
     cap_inc_dirs += cap_root / 'usr' / 'include'
-    cap_lib_dirs += cap_root / 'usr' / 'lib' / 'x86_64-linux-gnu'
+    # Under a sysroot the library directory is named after the target triplet, and that
+    # triplet is not ours to assume: an aarch64 sysroot says aarch64-linux-gnu, a musl one
+    # aarch64-linux-musl or plain lib. Hard-coding x86_64-linux-gnu meant a sysroot whose
+    # libcap is laid out any other way was reported as "libcap not found" even with the
+    # header and the library both present. Enumerate the layouts upstream's -lcap lookup
+    # accepts, and let -Dcap_libdir override for anything unusual (issue #148).
+    cap_libdir_opt = get_option('cap_libdir')
+    if cap_libdir_opt != ''
+      if fs.is_absolute(cap_libdir_opt)
+        cap_lib_dirs += cap_libdir_opt
+      else
+        cap_lib_dirs += cap_root / cap_libdir_opt
+      endif
+    else
+      triplet = host_machine.cpu_family() + '-' + host_machine.system() + '-gnu'
+      foreach cand : ['usr/lib' / triplet, 'usr/lib', 'lib' / triplet, 'lib']
+        if fs.is_dir(cap_root / cand)
+          cap_lib_dirs += cap_root / cand
+        endif
+      endforeach
+    endif
+    if cap_lib_dirs.length() == 0
+      message('capabilities: no library directory under cap_root, look for libcap elsewhere')
+    endif
   endif
 
   have_cap_header = cc.has_header('sys/capability.h',
@@ -132,8 +156,26 @@ if cap_opt.allowed()
   # "ld: cannot find -lcap" after ~270 objects had been compiled. Ask for a static
   # library up front when the build is static (find_library grew `static:` in 0.63).
   static_link_opt = get_option('static_link')
-  if static_link_opt and meson.version().version_compare('>=0.63')
-    cap_lib = cc.find_library('cap', dirs : cap_lib_dirs, static : true, required : false)
+  cap_lib = dependency('', required : false)
+  if static_link_opt
+    if meson.version().version_compare('>=0.63')
+      cap_lib = cc.find_library('cap', dirs : cap_lib_dirs, static : true, required : false)
+    else
+      # find_library cannot be asked for an archive before 0.63, and its ordinary lookup
+      # accepts a shared libcap - which configures fine and then fails at link time under
+      # the global -static, after the objects are built. Probe the static link directly
+      # instead: -static cannot resolve cap_get_proc() against libcap.so, so a successful
+      # probe means libcap.a is really there (issue #149).
+      probe_args = ['-static']
+      foreach d : cap_lib_dirs
+        probe_args += '-L' + d
+      endforeach
+      probe_args += '-lcap'
+      if cc.links('int cap_get_proc(void);\nint main(void) { return cap_get_proc() == 0; }',
+            args : probe_args, name : 'static libcap')
+        cap_lib = cc.find_library('cap', dirs : cap_lib_dirs, required : false)
+      endif
+    endif
   else
     cap_lib = cc.find_library('cap', dirs : cap_lib_dirs, required : false)
   endif

@@ -4,6 +4,8 @@ option('capabilities', type : 'feature', value : 'auto',
   description : 'Enable libcap-based capabilities support (SUPPORT_CAPABILITIES)')
 option('cap_root', type : 'string', value : '',
   description : 'Sysroot holding the libcap package layout (usr/include, usr/lib/<triplet>)')
+option('cap_libdir', type : 'string', value : '',
+  description : 'Library directory for libcap, relative to cap_root or absolute (default: probe usr/lib/<triplet>, usr/lib, lib/<triplet>, lib)')
 option('ioprio', type : 'boolean', value : true,
   description : 'Enable I/O priority support (SUPPORT_IOPRIO)')
 option('oom_score_adjust', type : 'boolean', value : true,

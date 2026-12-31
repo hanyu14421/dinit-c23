@@ -4357,6 +4357,19 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
     }
 #endif
 
+    /* A consumer's input is the producer's output pipe, bound while the service runs; the
+     * pointer cannot be swapped underneath it. Upstream refuses a change of 'consumer-of' on a
+     * service that is not stopped - and without the check the reload here was accepted while
+     * the change was silently dropped, which reads as "the description is live" to any caller. */
+    if (service->record_type == ST_PROCESS) {
+        service_record_t *current = ((process_service_t *)service)->consumer_for;
+        const char *current_name = current != nullptr ? service_record_get_name(current) : nullptr;
+        if (!nullable_str_equal(current_name, settings->consumer_of_name)) {
+            service_load_error_init(err, name, nullptr, 0, SERVICE_LOAD_ERROR_DESCRIPTION);
+            return false;
+        }
+    }
+
     if (service->record_type == ST_PROCESS || service->record_type == ST_BGPROCESS
             || service->record_type == ST_SCRIPTED) {
         if (base_process_service_get_log_mode((base_process_service_t *)service) != settings->log_type) {
@@ -4430,6 +4443,61 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
     service_record_t *rval = load_reload_inner(sset, fullname, reload_svc, service_arg);
     loading_depth--;
     return rval;
+}
+
+/* Point `ps` at the producer its (possibly new) description names, moving both ends of the link:
+ * the consumer's forward pointer and the producer's log_consumer back reference.
+ *
+ * The old producer is released only after the new relationship is known to be usable, and a
+ * producer that already has a different consumer refuses the reload rather than being
+ * overwritten - an output pipe has one reader, and the previous one would be left holding a pipe
+ * whose back reference no longer points at it.
+ *
+ * Returns false with `err` set to a description error the caller reports. */
+static bool apply_reload_consumer_of(dirload_service_set_t *sset, process_service_t *ps,
+        daemon_settings_t *settings, service_load_error_t *err)
+{
+    service_record_t *current = ps->consumer_for;
+    service_record_t *want = nullptr;
+
+    if (settings->consumer_of_name != nullptr) {
+        want = dirload_service_set_load_service(sset, settings->consumer_of_name, nullptr, 0);
+        if (want == nullptr) {
+            /* The load failure has already been reported against the named service. */
+            return false;
+        }
+        if (want->record_type != ST_PROCESS && want->record_type != ST_BGPROCESS
+                && want->record_type != ST_SCRIPTED) {
+            service_load_error_init(err, service_record_get_name(&ps->base.base), nullptr, 0,
+                    SERVICE_LOAD_ERROR_DESCRIPTION);
+            return false;
+        }
+        if (want != current) {
+            service_record_t *other = (service_record_t *)
+                    service_record_get_log_consumer(want);
+            if (other != nullptr && (service_record_t *)ps != other) {
+                /* Some other service already reads this producer's output. */
+                service_load_error_init(err, service_record_get_name(&ps->base.base), nullptr, 0,
+                        SERVICE_LOAD_ERROR_DESCRIPTION);
+                return false;
+            }
+        }
+    }
+
+    if (want == current) {
+        return true;
+    }
+
+    /* Nothing below can fail. */
+    if (current != nullptr && (service_record_t *)service_record_get_log_consumer(current)
+            == (service_record_t *)ps) {
+        service_record_set_log_consumer(current, nullptr);
+    }
+    process_service_set_consumer_for(ps, want);
+    if (want != nullptr) {
+        service_record_set_log_consumer(want, ps);
+    }
+    return true;
 }
 
 /* Undo the 'consumer-of' link a failed load had already made: the consumed service keeps a
@@ -4818,6 +4886,23 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     service_load_error_free(&err);
                     return nullptr;
                 }
+            }
+
+            /* A stopped service may also change which producer it reads from: the relationship
+             * is part of the record's configuration, and the reload used to accept the new
+             * description while leaving both ends pointing at the old producer. Rejected above
+             * for a service that is not stopped. */
+            if (reload_svc->record_type == ST_PROCESS
+                    && !apply_reload_consumer_of(sset, (process_service_t *)reload_svc, &settings,
+                            &err)) {
+                load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,
+                        load_error_reason(&err));
+                load_description_errors++;
+                load_error_was_dep = false;
+                daemon_settings_free(&settings);
+                free(argval);
+                service_load_error_free(&err);
+                return nullptr;
             }
 
             /* The reload replaced the record's view of the description, so the timestamp that

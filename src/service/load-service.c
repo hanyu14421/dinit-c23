@@ -2938,6 +2938,65 @@ static int find_service_file(dirload_service_set_t *sset, const char *name, char
 
 /* Returns false when a setting could not be installed. Callers must not report success then: a
  * reload that answers "reloaded" while a setting stayed behind is what #72 was about. */
+/* Put every optional setting back to the value a freshly initialised record carries.
+ *
+ * The apply pass below sets only the settings the description actually contains, which is what
+ * makes this necessary: without it, a reload whose description dropped `env-file` (or the working
+ * directory, the readiness variable, the rlimits, the logfile, the privilege overrides, the nice /
+ * ioprio / oom-score-adj adjustments, the cgroup, the capabilities or the stop command) kept the
+ * old value forever while reporting the reload as successful. Upstream gets the same result by
+ * moving an unset value into place.
+ *
+ * Run-time state - pids, the log buffer, the acquisition counts, the exec argv, the recorded
+ * environment - is deliberately left alone. The record may be stopped, but it is not new. */
+static void reset_optional_proc_settings(base_process_service_t *bps)
+{
+    free(bps->working_dir);
+    bps->working_dir = nullptr;
+    free(bps->env_file);
+    bps->env_file = nullptr;
+    free(bps->notification_var);
+    bps->notification_var = nullptr;
+    bps->force_notification_fd = -1;
+
+    dvec_free(&bps->rlimits);
+    dvec_init(&bps->rlimits, sizeof(service_rlimits_t));
+
+#if SUPPORT_CGROUPS
+    free(bps->run_in_cgroup);
+    bps->run_in_cgroup = nullptr;
+#endif
+
+    free(bps->logfile);
+    bps->logfile = nullptr;
+    bps->logfile_perms = 0;
+    bps->logfile_uid = (uid_t)-1;
+    bps->logfile_gid = (gid_t)-1;
+
+    bps->nice = 0;
+    bps->nice_is_set = false;
+#if SUPPORT_OOM_ADJ
+    bps->oom_adj = 0;
+    bps->oom_adj_is_set = false;
+#endif
+#if SUPPORT_IOPRIO
+    bps->ioprio = -1;
+#endif
+
+    bps->run_as_uid = (uid_t)-1;
+    bps->run_as_gid = (gid_t)-1;
+
+#if SUPPORT_CAPABILITIES
+    /* Through the setter: it releases the inherited IAB. Passing NULL means "no capabilities of
+     * our own", which is what a record that never mentioned them has. */
+    base_process_service_set_cap(bps, nullptr, 0);
+#endif
+
+    /* A description that dropped `stop-command` must stop using the old one; the empty argv is
+     * how this layer spells "stop with the termination signal alone". */
+    base_process_service_set_stop_command(bps, nullptr, nullptr);
+}
+
 static bool apply_common_proc_settings(base_process_service_t *bps, daemon_settings_t *settings)
 {
     /* 'stop-command' was previously only applied on the reload path (via
@@ -2963,11 +3022,8 @@ static bool apply_common_proc_settings(base_process_service_t *bps, daemon_setti
         settings->working_dir = nullptr;
     }
     if (settings->env_file != nullptr) {
-        bool env_file_ok = base_process_service_set_env_file(bps, settings->env_file);
+        base_process_service_set_env_file(bps, settings->env_file);
         settings->env_file = nullptr;
-        if (!env_file_ok) {
-            return false;
-        }
     }
     if (settings->run_as_uid != (uid_t)-1) {
         bps->run_as_uid = settings->run_as_uid;
@@ -3058,6 +3114,68 @@ static void *alloc_service_record(size_t size)
         }
     }
     return p;
+}
+
+/* Build the environment a description asks for into `out`, which must already be initialised.
+ *
+ * Split out because both the fresh-load path and the in-place reload path need it: the reload
+ * used to keep the environment of the *previous* description, so a service reloaded after its
+ * environment directives (or its env-file) changed kept starting with the old variables. */
+static bool build_service_environment(const daemon_settings_t *settings, environment_t *out)
+{
+    /* 'load-options': passwd-derived variables and/or the service name, before the env file, so
+     * that a value given in the env file wins (e.g. a service may override SHELL). */
+    if (settings->export_passwd_vars
+            && !fill_environment_userinfo(settings->run_as_uid, settings->name, out)) {
+        return false;
+    }
+    if (settings->export_service_name && !export_service_name_to(out, settings->name)) {
+        return false;
+    }
+    /* The per-service environment must reach the process dinit eventually execs, not only the
+     * load-time substitutions. Applied last so that the env file takes precedence. */
+    return environment_merge_from(out, &settings->settings_env);
+}
+
+/* The settings every record type carries, plus the service environment. Fresh loads and in-place
+ * reloads both come through here.
+ *
+ * The environment is built into a temporary map first: it is the only part of this that allocates
+ * an unpredictable number of things, and a failure part-way through it must leave the record's
+ * current environment alone. The remaining assignments cannot fail except for the two setters
+ * that copy an owned string. */
+static bool apply_common_record_settings(service_record_t *rval, daemon_settings_t *settings)
+{
+    environment_t new_env;
+    environment_init(&new_env);
+    if (!build_service_environment(settings, &new_env)) {
+        environment_free(&new_env);
+        return false;
+    }
+
+    environment_free(&rval->service_env);
+    rval->service_env = new_env;
+
+    rval->auto_restart = settings->auto_restart;
+    rval->smooth_recovery = settings->smooth_recovery;
+    rval->run_once = settings->run_once;
+    rval->onstart_flags = settings->onstart_flags;
+    rval->term_signal = settings->term_signal;
+    rval->failure_conditions = settings->failure_conditions;
+
+    /* Both setters read a NULL argument as "no such setting", which is what a description that
+     * dropped 'socket-listen' or 'chain-to' asks for. A fresh record starts out empty, so the
+     * same call serves both paths. */
+    if (!service_record_set_socket_details(rval, settings->socket_path, settings->socket_perms,
+            settings->socket_uid, settings->socket_gid)) {
+        return false;
+    }
+    if (!service_record_set_chain_to(rval, settings->chain_to_name)) {
+        return false;
+    }
+    free(settings->chain_to_name);
+    settings->chain_to_name = nullptr;
+    return true;
 }
 
 static service_record_t *create_service_from_settings(dirload_service_set_t *sset,
@@ -3248,76 +3366,17 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         return nullptr;
     }
 
-    /* 'load-options': publish passwd-derived variables and/or the service name into the
-     * service environment. Upstream does this in load_service_record *before* reading the
-     * env file, so a value given in the env file wins (e.g. a service may override SHELL). */
-    if (settings->export_passwd_vars) {
-        if (!fill_environment_userinfo(settings->run_as_uid, settings->name,
-                &rval->service_env)) {
-            service_record_destroy(rval);
-            return nullptr;
-        }
-    }
-    if (settings->export_service_name) {
-        bool name_ok = export_service_name_to(&rval->service_env, settings->name);
-        if (!name_ok) {
-            /* 'export-service-name' was asked for and cannot be honoured: refuse the load
-             * rather than start the service with a missing variable. */
-            load_log(DLOG_ERROR,
-                    "%s: error loading: out of memory exporting the service name",
-                    settings->name);
-            load_description_errors++;
-            load_error_was_dep = false;
-            service_record_destroy(rval);
-            return nullptr;
-        }
-    }
-
-    /* The per-service environment (env-file, 'load-options') must reach the process that
-     * dinit eventually execs, not only the load-time substitutions. It is applied last, after
-     * the passwd-derived variables, so that the env file takes precedence. */
-    if (!environment_merge_from(&rval->service_env, &settings->settings_env)) {
-        load_log(DLOG_ERROR, "%s: error loading: out of memory merging the environment",
-                settings->name);
+    /* The environment, the common service flags and the socket / chain-to details. One function
+     * serves this path and the reload path: loading without the socket path (or the chain-to
+     * target) would start a service whose 'socket-listen' was silently dropped, so a failure
+     * here refuses the load. */
+    if (!apply_common_record_settings(rval, settings)) {
+        load_log(DLOG_ERROR, "%s: error loading: out of memory preparing the environment or "
+                "the record's settings", settings->name);
         load_description_errors++;
         load_error_was_dep = false;
         service_record_destroy(rval);
         return nullptr;
-    }
-
-    rval->auto_restart = settings->auto_restart;
-    rval->smooth_recovery = settings->smooth_recovery;
-    rval->run_once = settings->run_once;
-    rval->onstart_flags = settings->onstart_flags;
-    rval->term_signal = settings->term_signal;
-    rval->failure_conditions = settings->failure_conditions;
-
-    if (settings->socket_path != nullptr) {
-        if (!service_record_set_socket_details(rval, settings->socket_path,
-                settings->socket_perms, settings->socket_uid, settings->socket_gid)) {
-            /* Loading without the socket path would start a service whose 'socket-listen' was
-             * silently dropped. Upstream throws out of the loader here. */
-            load_log(DLOG_ERROR,
-                    "%s: error loading: out of memory copying the socket path", settings->name);
-            load_description_errors++;
-            load_error_was_dep = false;
-            service_record_destroy(rval);
-            return nullptr;
-        }
-    }
-
-    if (settings->chain_to_name != nullptr) {
-        if (!service_record_set_chain_to(rval, settings->chain_to_name)) {
-            load_log(DLOG_ERROR,
-                    "%s: error loading: out of memory copying the chain-to service name",
-                    settings->name);
-            load_description_errors++;
-            load_error_was_dep = false;
-            service_record_destroy(rval);
-            return nullptr;
-        }
-        free(settings->chain_to_name);
-        settings->chain_to_name = nullptr;
     }
 
     return rval;
@@ -4664,6 +4723,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             bool updated;
             if (settings.service_type == ST_PROCESS || settings.service_type == ST_BGPROCESS
                     || settings.service_type == ST_SCRIPTED) {
+                /* Everything optional goes back to its default before the new description is
+                 * applied, so that a directive the description dropped is actually gone. This
+                 * cannot fail: it only releases and clears. */
+                reset_optional_proc_settings((base_process_service_t *)reload_svc);
                 updated = update_command_and_dependencies((base_process_service_t *)reload_svc,
                         &settings, nullptr);
             }
@@ -4702,6 +4765,22 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * specified". Upstream moves an unset value into place and gets clearing for free.
              * Rejecting such removals instead of ignoring them would be a behaviour change of
              * its own, so it is not folded into this fix. */
+            /* The environment, the common service flags and the socket / chain-to details. The
+             * reload used to skip all of it, so a stopped service accepted a changed
+             * environment, auto-restart policy, socket or chain-to target and kept using the
+             * previous one. Done before the process settings so that a failure leaves the record
+             * as it was for as much of the configuration as this can control. */
+            if (!apply_common_record_settings(reload_svc, &settings)) {
+                load_log(DLOG_ERROR, "%s: could not be reloaded: out of memory", name);
+                load_description_errors++;
+                load_error_was_dep = false;
+                if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                daemon_settings_free(&settings);
+                free(argval);
+                service_load_error_free(&err);
+                return nullptr;
+            }
+
             if (settings.service_type == ST_PROCESS || settings.service_type == ST_BGPROCESS
                     || settings.service_type == ST_SCRIPTED) {
                 /* Settings that belong to the concrete type rather than the shared process

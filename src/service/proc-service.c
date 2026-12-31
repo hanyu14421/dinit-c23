@@ -914,15 +914,20 @@ void base_process_service_set_command(base_process_service_t *bps, ha_string_t *
 void base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
         const char **stop_command_parts)
 {
-    if (stop_command_parts == nullptr) {
-        return;
-    }
     ha_string_free(&bps->stop_command);
-    bps->stop_command = *command;
-    ha_string_init(command);
-
     free(bps->stop_arg_parts);
     bps->stop_arg_parts = stop_command_parts;
+    if (stop_command_parts == nullptr) {
+        /* No stop command: the service is stopped with the termination signal alone. Clearing
+         * here (rather than returning) is what lets a reload of a description that dropped
+         * `stop-command` actually drop it. */
+        if (command != nullptr) {
+            ha_string_init(command);
+        }
+        return;
+    }
+    bps->stop_command = *command;
+    ha_string_init(command);
 }
 
 void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,
@@ -1016,25 +1021,16 @@ void base_process_service_clear_log_buffer(base_process_service_t *bps)
     bps->log_buf_size = 0;
 }
 
-bool base_process_service_set_env_file(base_process_service_t *bps, const char *env_file_p)
+void base_process_service_set_env_file(base_process_service_t *bps, char *env_file_p)
 {
-    /* Copy before releasing the old path. Freeing first - as this used to - replaced a working
-     * configuration with NULL whenever the copy failed, and there was no way back: a reload that
-     * hit it reported success with the env-file gone. */
-    char *copy = strdup(env_file_p);
-    if (copy == nullptr) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
-                ": can't copy environment file name (out of memory)", nullptr);
-        /* A fresh load with no path to fall back on cannot be started and says so; a reload keeps
-         * the path it already has and is refused by its caller instead. */
-        if (bps->env_file == nullptr) {
-            bps->setup_incomplete = true;
-        }
-        return false;
-    }
+    /* Takes ownership of the path, like every other string setting here (working-dir,
+     * notification-var, logfile, run-in-cgroup). The loader hands over the string it parsed, so
+     * this performs no allocation - which is what makes a reload unable to fail here. The
+     * previous version copied, and a failed copy left the record with no env-file at all while
+     * the reload that caused it still reported success. A NULL argument clears the setting: a
+     * reload of a description that dropped `env-file` has to drop the old path too. */
     free(bps->env_file);
-    bps->env_file = copy;
-    return true;
+    bps->env_file = env_file_p;
 }
 
 #if SUPPORT_CGROUPS

@@ -65,7 +65,7 @@ void base_process_service_get_log_buffer(base_process_service_t *bps, const char
         unsigned *out_len);
 void base_process_service_clear_log_buffer(base_process_service_t *bps);
 /* Returns false when the path could not be copied; the previous path is then kept. */
-bool base_process_service_set_env_file(base_process_service_t *bps, const char *env_file_p);
+void base_process_service_set_env_file(base_process_service_t *bps, char *env_file_p);
 #if SUPPORT_CGROUPS
 void base_process_service_set_cgroup(base_process_service_t *bps, char *run_in_cgroup_p);
 #endif

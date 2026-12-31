@@ -82,7 +82,6 @@ static inline void mb_append_data(membuf_t *m, const void *src, size_t n)
     m->len += n;
 }
 static inline void mb_append_char(membuf_t *m, char c) { mb_append_data(m, &c, 1); }
-static inline void mb_append_u16(membuf_t *m, uint16_t v) { mb_append_data(m, &v, sizeof(v)); }
 static inline void mb_append_handle(membuf_t *m, handle_t v) { mb_append_data(m, &v, sizeof(v)); }
 
 
@@ -481,7 +480,7 @@ int dinitctl_main(int argc, char **argv)
         }
     }
     
-    /* Additional argument checks/processing for various commands: */
+    /* Command-specific validation follows. */
 
     if (command == CTL_CMD_NONE && !show_help) {
         cmdline_error = true;
@@ -516,7 +515,6 @@ int dinitctl_main(int argc, char **argv)
             }
             sig_num = signal_name_to_number(sigstr);
             if (sig_num <= 0) {
-                /* it fails to parse as an integer) */
                 char *pos;
                 sig_num = (int)strtol(sigstr, &pos, 10);
                 if (strlen(sigstr) != (size_t)(pos - sigstr)) {
@@ -645,7 +643,7 @@ int dinitctl_main(int argc, char **argv)
         }
     }
 
-    /* Begin the real work: connect to dinit */
+    /* Now establish the control connection and run the request. */
 
     signal(SIGPIPE, SIG_IGN);
     
@@ -904,8 +902,7 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
         return nullptr;
     }
 
-    /* 1 byte reserved
-     * uint16_t size */
+    /* Byte 0 unused; bytes 1-2 hold a 16-bit name length. */
     fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint16_t));
     uint16_t namesize;
     cpbuffer_extract(rbuffer, &namesize, 2, sizeof(uint16_t));
@@ -1216,7 +1213,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
                         (size_t)((end_name_ptr) - (service_name)));
         if (have_desc && stat(ha_string_cstr(&sd_dir), &sdf_statbuf) == 0) {
 
-            /* Get modification time via SERVICESTATUS6 request: */
+            /* Query the description's mtime with a SERVICESTATUS6 packet. */
             char status_req_id = (char)CP_CMD_SERVICESTATUS6;
             unsigned status_buf_size = STATUS_BUFFER6_SIZE;
 
@@ -1334,7 +1331,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
                 fputs("(only direct dependents are listed. Exercise caution before using '--force' !!)\n", stderr);
 
             }
-            /* size_t number, N * handle_t handles */
+            /* Wire format: a size_t count followed by count handle_t entries. */
             size_t number;
             cpbuffer_fill_to(rbuffer, socknum, sizeof(number));
             cpbuffer_extract(rbuffer, &number, 0, sizeof(number));
@@ -1644,9 +1641,8 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
         int exit_si_code;
         int exit_si_status;
         if (has_pid) {
-            /* 8 = SVCINFO (1) + name length (1)
-             * + current state (1) + target state (1) + flags (1)
-             * + stop reason (1) + exec failure stage (2) */
+            /* 8 bytes precede the pid: SVCINFO tag, name length, current/target state,
+             * flags and stop reason (one each) plus a two-byte exec-stage code. */
             cpbuffer_extract(rbuffer, (char *)&service_pid, 8, sizeof(service_pid));
         }
         else {
@@ -1677,7 +1673,7 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
         fputs("[", stdout);
 
 
-        /* +  if started, 's' if skipped, space otherwise */
+        /* '+' for active entries, 's' for skipped ones, blank otherwise */
         char lbracket = target == SS_STARTED ? '{' : ' ';
         char rbracket = target == SS_STARTED ? '}' : ' ';
         fputc((char)((marked_active ? '[' : lbracket)), stdout);
@@ -1902,8 +1898,8 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
         int exit_si_code = 0;
         int exit_si_status = 0;
         if (has_pid) {
-            /* 6 = current state (1) + target state (1) + flags (1)
-             * + stop reason (1) + exec failure stage (2) */
+            /* 6 bytes precede the pid: current/target state, flags and stop reason
+             * (one each), followed by a two-byte exec-stage code. */
             cpbuffer_extract(rbuffer, (char *)&service_pid, 6, sizeof(service_pid));
         }
         else {
@@ -1942,8 +1938,7 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
                 /* return 0 (success) for started */
                 return current != SS_STARTED;
             }
-            /* IS_FAILED:
-             * return 0 (success) for specific stopped reasons */
+            /* IS_FAILED: selected stop reasons count as a successful query result. */
             if (current == SS_STOPPED) {
                 switch (stop_reason) {
                 case SRD_DEPFAILED:

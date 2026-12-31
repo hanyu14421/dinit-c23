@@ -1,7 +1,4 @@
-/*
- * Wrappers for utmp/wtmp & equivalent database access.
- * Linux-only.
- */
+/* Linux-specific helpers for utmp/wtmp bookkeeping. */
 #ifndef DINIT_UTMP_H_INCLUDED
 #define DINIT_UTMP_H_INCLUDED
 

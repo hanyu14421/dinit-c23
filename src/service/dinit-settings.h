@@ -137,7 +137,7 @@ typedef enum setting_name_kind {
 } setting_name_kind_t;
 
 typedef struct setting_details {
-    const char *setting_str; /* may be null for blank entry */
+    const char *setting_str; /* NULL marks a blank/unused table slot */
     setting_id_t setting_id;
     bool supp_colon : 1;
     bool supp_assign : 1;

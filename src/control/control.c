@@ -1,8 +1,7 @@
-/* Control connection for dinit.
+/* Server half of the dinit control channel.
  *
- * Server-side control protocol implementation. This implements the functionality
- * that allows clients (such as dinitctl) to query service state and issue
- * commands to control services.
+ * Accepts Unix stream connections from clients (dinitctl, dinit-monitor,
+ * shutdown), decodes their requests, and drives the service set accordingly.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.

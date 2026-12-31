@@ -23,25 +23,25 @@ typedef enum service_state {
     SS_STOPPED,    /* service is not running. */
     SS_STARTING,   /* startup in progress; whether it ends in started or failed is not decided yet */
     SS_STARTED,    /* service is running, */
-    SS_STOPPING    /* service script is stopping and will stop. */
+    SS_STOPPING    /* stopping: teardown is under way and completion is pending */
 } service_state_t;
 
 /* Service types */
 typedef enum service_type {
-    ST_PLACEHOLDER,  /* Placeholder service, used for various reasons */
+    ST_PLACEHOLDER,  /* stand-in record kept for ordering or reference purposes */
     ST_PROCESS,      /* Service runs as a process, and can be stopped by
                         sending the process a signal (usually SIGTERM) */
     ST_BGPROCESS,    /* process detaches and keeps running in the background */
     ST_SCRIPTED,     /* Service requires an external command to start,
                         and a second command to stop */
-    ST_INTERNAL,     /* Internal service, runs no external process */
+    ST_INTERNAL,     /* managed entirely inside the daemon, no child process */
     ST_TRIGGERED     /* Externally triggered service */
 } service_type_t;
 
 /* Service events */
 typedef enum service_event {
-    SEVT_STARTED,        /* Service was started (reached STARTED state) */
-    SEVT_STOPPED,        /* Service was stopped (reached STOPPED state) */
+    SEVT_STARTED,        /* transition into the running state completed */
+    SEVT_STOPPED,        /* transition into the inactive state completed */
     SEVT_FAILEDSTART,    /* never reached running state; a dependency may be the cause */
     SEVT_STARTCANCELLED, /* start requested, then cancelled by a stop before it settled */
     SEVT_STOPCANCELLED   /* stop requested, then reversed by a start before it settled */
@@ -55,7 +55,7 @@ typedef enum shutdown_type {
     SDT_POWEROFF,   /* Power off system */
     SDT_REBOOT,     /* Reboot system */
     SDT_SOFTREBOOT, /* Reboot dinit */
-    SDT_KEXEC       /* Reboot with kexec (without firmware reinitialisation) */
+    SDT_KEXEC       /* hand the reboot to kexec, skipping firmware init */
 } shutdown_type_t;
 
 /* Reasons for why service stopped */
@@ -65,7 +65,7 @@ typedef enum stopped_reason {
 
     /* Failures (including start failures) */
     SRD_DEPFAILED,  /* A dependency failed */
-    SRD_FAILED,     /* Failed to start or after starting */
+    SRD_FAILED,     /* start failed, or a running process later failed */
     SRD_EXECFAILED, /* launch failed, so neither the first start nor a restart happened */
     SRD_TIMEDOUT,   /* timed out when (re)starting */
 
@@ -153,7 +153,7 @@ typedef enum dependency_type {
 typedef enum log_type_id {
     LT_NONE,    /* discard all output */
     LT_LOGFILE, /* log to a file */
-    LT_BUFFER,  /* log to a buffer in memory */
+    LT_BUFFER,  /* keep output in an in-memory buffer */
     LT_PIPE     /* pipe to another process (service) */
 } log_type_id_t;
 
@@ -176,7 +176,7 @@ typedef enum auto_restart_mode {
 
 typedef uint8_t failure_conditions_t;
 enum failure_conditions {
-    FC_NONE = 0,               /* Nothing is considered failure (except dependency failure) */
+    FC_NONE = 0,               /* no failure condition enabled (dependencies still count) */
     FC_PROCESS_ERR = 1,        /* process exited badly, or the restart itself failed */
     FC_PROCESS_TERMINATES = 2  /* Process terminates (at all) */
 };

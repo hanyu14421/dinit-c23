@@ -14,9 +14,9 @@
 
 struct service_record;
 
-/* Service event listener vtable.
- * An event occurred on the service being observed.
- * Listeners must not be added or removed during event notification. */
+/* Vtable for watching service state transitions. Dispatch can be nested
+ * inside request handling, so the listener list must stay fixed while
+ * a notification is in progress. */
 typedef struct service_listener {
     void (*service_event)(struct service_listener *listener, struct service_record *service,
             service_event_t event);

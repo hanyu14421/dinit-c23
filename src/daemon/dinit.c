@@ -226,9 +226,9 @@ static void print_version(void);
 
 static dirload_service_set_t *services;
 
-static bool am_system_mgr = false;     /* true if we are PID 1 */
+static bool am_system_mgr = false;     /* running as PID 1 (system manager) */
 static bool am_system_init = false;    
-static bool auto_recovery = false;     /* automatically run recovery service on boot failure */
+static bool auto_recovery = false;     /* start the recovery service when boot fails */
 
 static bool did_log_boot = false;
 static bool control_socket_open = false;
@@ -237,15 +237,15 @@ int socket_ready_fd = -1;
 
 sigset_t orig_signal_mask; /* signal mask when started */
 
-/* Control socket path. We maintain a string (control_socket_str) in case we need
- * to allocate storage, but control_socket_path is the authoritative value. */
+/* Active control socket location: control_socket_str owns any allocated
+ * buffer, while control_socket_path is what callers read. */
 static const char *control_socket_path = SYSCONTROLSOCKET;
 static ha_string_t control_socket_str;
 
 static const char *env_file_path = "/etc/dinit/environment";
 
 static const char *log_path = "/dev/log";
-static bool log_is_syslog = true; /* if false, log is a file */
+static bool log_is_syslog = true; /* cleared when logging goes to a file instead of syslog */
 
 static bool console_input_ready = false;
 
@@ -401,8 +401,8 @@ static int arg_to_loglevel(char **argv, int argc, int *i, const char *option_nam
     }
 }
 
-/* Process a command line argument (and possibly its follow-up value)
- * Returns -1 for clean exit required, 0 for success, 1 for error exit required */
+/* Consume argv[*i] (and its paired value, when present).
+ * Return -1 for a clean exit, 0 to keep parsing, 1 to abort with an error. */
 static int process_commandline_arg(char **argv, int argc, int *i, struct options *opts)
 {
     const char **env_file = &opts->env_file;
@@ -477,8 +477,8 @@ static int process_commandline_arg(char **argv, int argc, int *i, struct options
                     fprintf(stderr, "dinit: '--ready-fd' (-F) requires an open file descriptor\n");
                     return 1;
                 }
-                /* Leave standard file descriptors alone, but make sure
-                 * anything else is not leaked to child processes */
+                /* Keep 0/1/2 intact; mark higher descriptors close-on-exec so spawned
+                 * services do not inherit them. */
                 if (socket_ready_fd > 2) {
                     fcntl(socket_ready_fd, F_SETFD, FD_CLOEXEC | fl);
                 }
@@ -719,8 +719,8 @@ int dinit_main(int argc, char **argv)
     /* Set up signal handlers etc */
     sigset_t sigwait_set;
     if (am_system_mgr) {
-        /* Block all signals in system manager mode - don't want to chance provoking a signal that
-         * will suspend or terminate the process */
+        /* In system-manager mode mask every signal so no stray delivery can
+         * suspend or kill PID 1. */
         sigfillset(&sigwait_set);
     }
     else {
@@ -732,9 +732,8 @@ int dinit_main(int argc, char **argv)
     }
     sigprocmask(SIG_BLOCK, &sigwait_set, &orig_signal_mask);
 
-    /* Terminal access control signals - we ignore these so that dinit can't be
-     * suspended if it writes to the terminal after some other process has claimed
-     * ownership of it. */
+    /* Ignore terminal job-control signals: once another process owns the
+     * controlling terminal, writing to it must not stop the daemon. */
     signal(SIGTSTP, SIG_IGN);
     signal(SIGTTIN, SIG_IGN);
     signal(SIGTTOU, SIG_IGN);
@@ -832,8 +831,8 @@ int dinit_main(int argc, char **argv)
 #if SUPPORT_CGROUPS
     if (!have_cgroups_path) {
         find_cgroup_path();
-        /* We will press on if the cgroup root path could not be identified, since services might
-         * not require cgroups anyway and/or might only specify absolute cgroups paths. */
+        /* Proceed even if no cgroup root is found; a service may never use cgroups
+         * or may name them by absolute path. */
     }
 #endif
 
@@ -842,14 +841,14 @@ int dinit_main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    /* Disable non-critical kernel output to console */
+    /* Quiet non-urgent kernel console messages. */
     if (am_system_mgr) {
         klogctl(6 /* SYSLOG_ACTION_CONSOLE_OFF */, nullptr, 0);
         reboot(RB_DISABLE_CAD);
     }
 
-    /* Mark ourselves as a subreaper. This means that if a process we start double-forks, the
-     * orphaned child will re-parent to us rather than to PID 1 (although that could be us too). */
+    /* Adopt orphaned grandchildren by becoming a child subreaper, so a
+     * double-forking service does not leave its descendants under PID 1. */
     prctl(PR_SET_CHILD_SUBREAPER, 1);
 
     if (!service_dir_opt_build_paths(&opts.service_dir_opts, am_system_init)) {
@@ -918,15 +917,11 @@ int dinit_main(int argc, char **argv)
         else {
             service_set_start_service(&services->base, record);
         }
-        /* Note in general if we fail to start a service we don't need any special error handling,
-         * since we either leave other services running or, if it was the only service, then no
-         * services will be running and we will process normally (reboot if system process,
-         * exit if user process). */
     }
 
-    /* Notify readiness just before the event loop starts (and after services
-     * are scheduled to start). If the socket is not ready yet (may be in case
-     * of read-only file system), we will report it when it is. */
+    /* Announce readiness after boot services have been queued. If the socket
+     * cannot be published yet (for example on a read-only filesystem), retry
+     * the announcement once it becomes available. */
     control_socket_ready();
 
     /* First stall check ten seconds in; the callback re-arms itself. A timer that cannot be
@@ -1013,8 +1008,8 @@ int dinit_main(int argc, char **argv)
             }
 
             if (shutdown_type == SDT_NONE) {
-                /* Services all stopped but there was no shutdown issued. Inform user, wait for ack, and
-                 * re-start boot sequence. */
+                /* All services are down with no shutdown requested: sync, ask the user
+                 * to confirm, then run the boot sequence again. */
                 sync(); 
                 if (auto_recovery) {
                     /* A failed recovery load is not recoverable: report it as an unexpected
@@ -1115,8 +1110,8 @@ int dinit_main(int argc, char **argv)
 }
 
 /* --------------------------------------------------------------------------
- * Get user confirmation before proceeding with restarting boot sequence.
- * Returns after confirmation, possibly with shutdown type altered.
+ * Prompt for confirmation before re-running boot; the chosen shutdown type
+ * may be revised by the operator in the meantime.
  * -------------------------------------------------------------------------- */
 
 static void confirm_restart_boot(void)
@@ -1264,10 +1259,8 @@ static void do_soft_reboot(char **argv)
 static dinit_rearm_t control_socket_cb(int fd, [[maybe_unused]] unsigned revents,
         [[maybe_unused]] void *user)
 {
-    /* Considered keeping a limit the number of active connections, however, there doesn't
-     * seem much to be gained from that. Only root can create connections and not being
-     * able to establish a control connection is as much a denial-of-service as is not being
-     * able to start a service due to lack of fd's. */
+    /* No hard cap on active control connections: only root may open them, and
+     * refusing one is already a service outage comparable to exhausting fds. */
 
     /* Drain the accept queue. The listener is registered edge-triggered, so
      * accepting a single connection per wakeup leaves the rest queued until some
@@ -1347,8 +1340,7 @@ static bool open_control_socket(bool report_ro_failure)
     if (control_socket_open) {
         struct stat stat_buf;
         if (stat(control_socket_path, &stat_buf) != 0 && errno == ENOENT) {
-            /* Looks like our control socket has disappeared from the filesystem. Close our control
-             * socket and re-create it. */
+            /* The socket node disappeared; unregister its watcher and bind a new one. */
             dinit_event_loop_remove_fd(dinit_event_loop, control_socket_watcher);
             close(control_socket_fd);
             control_socket_watcher = DINIT_WATCHER_INVALID;
@@ -1372,10 +1364,9 @@ static bool open_control_socket(bool report_ro_failure)
             return false;   /* `name` is released by its cleanup handler */
         }
 
-        /* Check if there is already an active control socket (from another instance).
-         * Unfortunately, there's no way to check atomically if a socket file is stale. Still, we
-         * will try to check, since the consequences of running a system dinit instance twice are
-         * potentially severe. */
+        /* Try to detect a live listener from another daemon instance. A stale
+         * socket cannot be distinguished atomically, but running two system
+         * managers at once is serious enough to warrant the probe. */
         int connr = connect(sockfd, (struct sockaddr *)name, sockaddr_size);
         if (connr != -1 || errno == EAGAIN) {
             dinit_log(DLOG_ERROR, "Control socket is already active"
@@ -1386,13 +1377,10 @@ static bool open_control_socket(bool report_ro_failure)
             return false;
         }
 
-        /* Unlink any stale control socket file.
-         *
-         * In the worst case, this potentially removes a socket which was not active at the time
-         * we checked (just above) but has since become active; there's just no good API to avoid
-         * this (we'd have to use a file lock, on yet another file). Since that's unlikely to
-         * occur in practice, and because a stale socket will prevent communication with dinit (or
-         * prevent it starting), then we'll take the chance on unlinking here. */
+        /* Remove a leftover socket file before bind(). There is a small race with
+         * a socket that just went live, yet no atomic create-or-replace
+         * primitive exists; leaving the stale node behind would prevent
+         * startup altogether. */
         unlink(saddrname);
 
         if (bind(sockfd, (struct sockaddr *)name, sockaddr_size) == -1) {
@@ -1404,8 +1392,8 @@ static bool open_control_socket(bool report_ro_failure)
             return !have_error;
         }
 
-        /* No connections can be made until we listen, so it is fine to change the permissions now
-         * (and anyway there is no way to atomically create the socket and set permissions): */
+        /* Tighten socket mode before listen(): clients cannot connect yet, and
+         * creating the node with its final permissions is not atomic. */
         if (chmod(saddrname, S_IRUSR | S_IWUSR) == -1) {
             log_parts(DLOG_ERROR, "Error setting control socket permissions: ",
                     strerror(errno), nullptr);
@@ -1472,15 +1460,13 @@ void setup_external_log(void)
 
             if (connect(sockfd, (struct sockaddr *)name, sockaddr_size) == 0
                     || errno == EINPROGRESS) {
-                /* For EINPROGRESS, connection is still being established; however, we can select on
-                 * the file descriptor so we will be notified when it's ready. In other words we can
-                 * basically use it anyway. */
+                /* EINPROGRESS leaves the connection pending, but the descriptor can be
+                 * watched for writability and handed to the log stream right away. */
                 setup_main_log(sockfd);
                 external_log_open = true;
             }
             else {
-                /* Note if connect fails, we haven't warned at all, because the syslog server might not
-                 * have started yet. */
+                /* Stay quiet on failure: the remote syslog service may still be starting. */
                 close(sockfd);
             }
         }
@@ -1559,7 +1545,7 @@ static void find_cgroup_path(void)
     size_t cgroup_line_sz = 64;
     size_t cur_read = 0;
     size_t line_end_pos = (size_t)-1;
-    size_t colon_count = 0; /* how many colons have we seen? */
+    size_t colon_count = 0; /* number of ':' delimiters parsed so far */
     size_t second_colon_pos = 0;
     bool stale_v1_lines = !cgroup_v1_is_usable();
     _cleanup_free_ char *cgroup_line = (char *)malloc(cgroup_line_sz);
@@ -1627,15 +1613,10 @@ static void find_cgroup_path(void)
     }
 
 
-    /* Now extract the path
-     * The group line should look something like:
-     *
-     *    0::/some/path
-     *
-     * We want "some/path", i.e. we'll skip the leading slash. */
+    /* Extract the cgroup path from a "0::/some/path" group entry, stripping
+     * the leading '/' so it is relative to the cgroup mount. */
     if (colon_count < 2 || (line_end_pos - second_colon_pos) == 1
             || cgroup_line[second_colon_pos + 1] != '/') {
-        /* path is from 2nd colon to end */
         dinit_log(DLOG_WARN, "Could not determine cgroup root path");
         return;
     }
@@ -1779,7 +1760,7 @@ static void sigint_reboot_cb([[maybe_unused]] int signo, [[maybe_unused]] void *
     service_set_stop_all_services(&services->base, SDT_REBOOT);
 }
 
-/* handle SIGQUIT (if we are system init) */
+/* SIGQUIT callback (system init only). */
 static void sigquit_cb([[maybe_unused]] int signo, [[maybe_unused]] void *user)
 {
     close_control_socket();

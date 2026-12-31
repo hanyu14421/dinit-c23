@@ -81,7 +81,7 @@ struct control_conn {
     int fd;
 
     bool bad_conn_close; /* close when finished output? */
-    bool oom_close;      /* send final 'out of memory' indicator */
+    bool oom_close;      /* emit a final OOM status once before closing */
     bool oom_replied;    /* the OOM reply has been queued or written */
 
     unsigned chklen;
@@ -128,8 +128,8 @@ control_conn_t *control_conn_create(dinit_event_loop_t *loop, struct service_set
 /* Free a control connection (closes fd, removes watcher, releases handles). */
 void control_conn_free(control_conn_t *conn);
 
-/* Process service event broadcast.
- * Note that this can potentially be called during packet processing. */
+/* Relay a service state change to a registered watcher.
+ * May run re-entrantly while an incoming packet is being decoded. */
 void control_conn_service_event(service_listener_t *listener, struct service_record *service,
         service_event_t event);
 

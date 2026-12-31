@@ -54,7 +54,7 @@ struct environment {
     /* Variables to keep from parent (if keep_parent_env is false). */
     dinit_hashset_t import_from_parent;
 
-    /* Variables to remove (if keep_parent_env is true). */
+    /* Names unset when inheriting the parent environment. */
     dinit_hashset_t undefine;
 
     /* Variables set/modified by this environment object. */

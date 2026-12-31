@@ -1,7 +1,6 @@
-/* shutdown: shut down the system.
+/* shutdown: ask the running dinit daemon to change system state.
  *
- * This utility communicates with the dinit daemon via a unix socket (specified
- * in SYSCONTROLSOCKET).
+ * Talks to the daemon over the Unix control socket at SYSCONTROLSOCKET.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.

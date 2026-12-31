@@ -433,10 +433,10 @@ struct base_process_service {
 
 /* Parameters for process execution. */
 typedef struct run_proc_params {
-    const char * const *args; /* program arguments including executable (args[0]) */
+    const char * const *args; /* argv vector; args[0] is the executable */
     const char *working_dir;  /* working directory */
     const char *logfile;      /* target file for output, or null for stdio; required off-console */
-    const char *env_file;     /* file with environment settings (or nullptr) */
+    const char *env_file;     /* path to an env-file to load, or NULL */
 #if SUPPORT_CGROUPS
     const char *run_in_cgroup; /* cgroup path */
 #endif
@@ -447,18 +447,18 @@ typedef struct run_proc_params {
 #endif
     bool on_console;          /* whether to run on console */
     bool in_foreground;       /* console mode: run in the foreground or hand the terminal over */
-    bool unmask_sigint;       /* if in foreground: whether to unmask SIGINT */
+    bool unmask_sigint;       /* console mode: lift the SIGINT block while in foreground */
     bool nice_is_set;
     int nice;                 /* the process nice value */
 #if SUPPORT_IOPRIO
-    int ioprio;               /* scheduling class and priority for the process */
+    int ioprio;               /* ioprio class plus priority value for the child */
 #endif
 #if SUPPORT_OOM_ADJ
     bool oom_adj_is_set;
     short oom_adj;            /* oom score adjustment value */
 #endif
     int wpipefd;              /* status pipe back to the parent, used when the launch goes wrong */
-    int csfd;                 /* control socket fd (or -1); may be moved */
+    int csfd;                 /* fd for the control socket, passed on or -1 */
     int socket_fd;            /* inherited listening socket, already open; may be relocated */
     int notify_fd;            /* readiness pipe, still to be moved into place */
     int force_notify_fd;      /* the readiness descriptor gets relocated to this number */

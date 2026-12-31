@@ -351,7 +351,7 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
     char *cstr = s->str_data;
     const char *base = (cstr != nullptr) ? cstr : "";
 
-    /* First store nul terminator for each part. */
+    /* NUL-terminate every split segment first. */
     p = arg_indices;
     while (cstr != nullptr && p != nullptr) {
         if (p->end < s->str_len) {

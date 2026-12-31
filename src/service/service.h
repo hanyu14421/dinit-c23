@@ -42,11 +42,23 @@ struct base_process_service;
 struct process_service;
 
 /* Service dependency record. */
+/* A dependency link. Two records point at the same object: the dependent holds it in its
+ * `depends_on`, the dependency in its `dependents`, and `remove_dep_at_index()` is the only code
+ * that takes it out of both. `from`/`to` are fixed at creation for the same reason the type is:
+ * rewriting an endpoint would leave the other record's index still pointing at the link.
+ *
+ * `waiting_on` / `holding_acq` are run-time state: whether this edge is currently holding up the
+ * dependent, and whether it holds an acquisition on the dependency. */
 typedef struct service_dep {
     struct service_record *from;
     struct service_record *to;
     bool waiting_on;
     bool holding_acq;
+    /* Set when the link is created and never rewritten afterwards. A link's type decides how the
+     * edge is counted (hard vs ordering) and what the caller has already committed to on its
+     * behalf, so changing it later would silently invalidate that accounting. C cannot make the
+     * member read-only without giving up the one assignment that construction needs, so this is
+     * held by the single construction point below rather than by the type. */
     dependency_type_t dep_type;
 } service_dep_t;
 
@@ -61,17 +73,23 @@ static inline bool service_dep_is_only_ordering(const service_dep_t *dep)
     return dep->dep_type == DT_BEFORE || dep->dep_type == DT_AFTER;
 }
 
-static inline void service_dep_init(service_dep_t *dep, struct service_record *from,
+/* The only place a link is given its endpoints and type. `dep_type` is const, so the assignment
+ * has to happen in one go, at creation. */
+static inline service_dep_t *service_dep_new(struct service_record *from,
         struct service_record *to, dependency_type_t dep_type)
 {
-    dep->from = from;
-    dep->to = to;
-    dep->waiting_on = false;
-    dep->holding_acq = false;
-    dep->dep_type = dep_type;
+    service_dep_t *dep = (service_dep_t *)malloc(sizeof(service_dep_t));
+    if (dep == nullptr) {
+        return nullptr;
+    }
+    *dep = (service_dep_t){ .from = from, .to = to, .dep_type = dep_type };
+    return dep;
 }
 
-/* Preliminary dependency information. */
+/* Preliminary dependency information: what a description said, before the names have been
+ * resolved. `to` holds a name during parsing and is replaced by the record once the loader
+ * resolves it - the field keeps that two-stage hand-off rather than being const, which is why it
+ * is a separate type from service_dep_t. `dep_type` is fixed once the entry is parsed. */
 typedef struct prelim_dep {
     struct service_record *to;
     dependency_type_t dep_type;
@@ -108,7 +126,26 @@ typedef struct service_record_vtable {
     bool (*did_exit_clean)(service_record_t *svc);
 } service_record_vtable_t;
 
-/* Service record base struct. */
+/* Service record base struct.
+ *
+ * The fields are public because C has no way to keep a struct's layout visible to the code that
+ * embeds it while hiding its members - the concrete service types and the loader all reach in
+ * directly, and moving the definition out of this header would mean an accessor for every field
+ * without making anything safer. What the C++ version expressed with `private`/`const` is
+ * therefore expressed here by convention, and this is the convention:
+ *
+ *   - `service_state` changes only through the transition functions (`service_record_started`,
+ *     `service_record_stopped`, `service_record_failed_to_start`, ...), which also maintain the
+ *     queues, the dependents' pin counts and the console ownership. Storing to it directly
+ *     leaves those derived states behind.
+ *   - `depends_on` / `dependents` are maintained together by `service_record_add_dep()` and
+ *     `service_record_rm_dep()`; a link is one heap object reachable from both arrays, so it can
+ *     only be withdrawn from both at once.
+ *   - Ownership pointers (`service_name`, `socket_path`, `listeners`, the environment map) are
+ *     released by `service_record_destroy()` and by nothing else.
+ *
+ * Fields outside that set are ordinary configuration or bookkeeping and can be written by the
+ * code that owns the record. */
 struct service_record {
     const service_record_vtable_t *vtable;
 

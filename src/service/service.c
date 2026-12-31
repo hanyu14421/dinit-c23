@@ -625,11 +625,10 @@ service_dep_t *service_record_add_dep(service_record_t *svc, service_record_t *t
         return nullptr;
     }
 
-    service_dep_t *dep = (service_dep_t *)malloc(sizeof(service_dep_t));
+    service_dep_t *dep = service_dep_new(svc, to, dep_type);
     if (dep == nullptr) {
         return nullptr;
     }
-    service_dep_init(dep, svc, to, dep_type);
     svc->depends_on[svc->depends_on_count++] = dep;
 
     to->dependents[to->dependents_count++] = dep;

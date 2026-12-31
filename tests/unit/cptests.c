@@ -2138,6 +2138,89 @@ static void cptest_absorb_state(void)
     CHECK(dlist_is_empty(&sset.prop_queue));
 }
 
+/* A stopped service that changes type is replaced by a record built from the same description
+ * text (#90). The replacement has already been given its dependencies from that text, so the old
+ * record's own links must not be added on top: the link would be duplicated (two objects for the
+ * same dependent->target edge, each holding its own acquisition) or, if the file also dropped a
+ * dependency, the drop would be undone. What does move is what belongs to *other* descriptions:
+ * the "before" links recorded on the side that has to start first. */
+static void cptest_take_over_replaced(void)
+{
+    current_case = "take-over-replaced";
+    service_set_t sset;
+    service_set_init(&sset);
+
+    service_record_t *x = add_sr(&sset, "x");
+    service_record_t *y = add_sr(&sset, "y");
+    service_record_t *z = add_sr(&sset, "z");
+    service_record_t *w = add_sr(&sset, "w");
+
+    service_record_vtable_t fake_vtable;
+    memset(&fake_vtable, 0, sizeof(fake_vtable));
+    fake_vtable.transfer_output_pipe = fake_transfer_output_pipe;
+
+    service_record_t *old = (service_record_t *)calloc(1, sizeof(service_record_t));
+    if (old == NULL) abort();
+    service_record_init(old, &sset, "svc");
+    old->record_type = ST_INTERNAL;
+    old->vtable = &fake_vtable;
+    /* Old description: depends-on = x, after = y, before = w. y's description says
+     * 'before = svc', which is the link that must survive. */
+    service_record_add_dep(old, x, DT_REGULAR);
+    service_record_add_dep(old, y, DT_AFTER);
+    service_record_add_dep(old, y, DT_BEFORE);
+    service_record_add_dep(z, old, DT_REGULAR);
+    service_record_add_dep(w, old, DT_BEFORE);
+    CHECK(old->depends_on_count == 3);
+    CHECK(old->dependents_count == 2);
+
+    /* The replacement, built from the new description: the same "depends-on = x". */
+    service_record_t *fresh = add_sr(&sset, "svc-replacement");
+    service_record_add_dep(fresh, x, DT_REGULAR);
+
+    CHECK(service_record_take_over_replaced(old, fresh));
+
+    size_t x_regular = 0;
+    size_t y_after = 0;
+    size_t y_before = 0;
+    for (size_t i = 0; i < fresh->depends_on_count; i++) {
+        service_dep_t *dep = fresh->depends_on[i];
+        if (dep->to == x && dep->dep_type == DT_REGULAR) x_regular++;
+        if (dep->to == y && dep->dep_type == DT_AFTER) y_after++;
+        if (dep->to == y && dep->dep_type == DT_BEFORE) y_before++;
+    }
+    /* Exactly one edge per (dependent, target, type): the kept dependency is not duplicated... */
+    CHECK(x_regular == 1);
+    CHECK(x->dependents_count == 1);
+    /* ... the dependency the new text does not mention is not resurrected ... */
+    CHECK(y_after == 0);
+    /* ... and the link another description owns still points at the service. */
+    CHECK(y_before == 1);
+    CHECK(y->dependents_count == 1);
+    if (y->dependents_count == 1) {
+        CHECK(y->dependents[0]->from == fresh);
+    }
+
+    /* Incoming: z's dependency moves; our own 'before = w' does not, because the new text
+     * declares its own. */
+    CHECK(fresh->dependents_count == 1);
+    if (fresh->dependents_count == 1) {
+        CHECK(fresh->dependents[0]->from == z);
+    }
+    CHECK(w->depends_on_count == 0);
+    CHECK(z->depends_on_count == 1);
+    CHECK(old->depends_on_count == 0);
+    CHECK(old->dependents_count == 0);
+
+    service_record_destroy(old);
+    free(old);
+    service_record_destroy(fresh);
+    service_record_destroy(x);
+    service_record_destroy(y);
+    service_record_destroy(z);
+    service_record_destroy(w);
+}
+
 /* The unload and reload guards decide "may this record be destroyed?" from the number of clients
  * that can still see it. That number is a fact about handles; the service layer only knows about
  * listener registrations. The two are kept in step by the handle allocator, by convention - this
@@ -2250,6 +2333,7 @@ int main(void)
     RUN_TEST(cptest_reload_replace);
     RUN_TEST(cptest_absorb_consumer);
     RUN_TEST(cptest_absorb_state);
+    RUN_TEST(cptest_take_over_replaced);
     RUN_TEST(cptest_handle_invariants);
 
     printf("\n%d checks, %d failures\n", checks_run, checks_failed);

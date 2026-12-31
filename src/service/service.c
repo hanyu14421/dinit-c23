@@ -576,15 +576,81 @@ void service_record_notify_replaced(service_record_t *old_rec, service_record_t 
     }
 }
 
-bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *svc)
+/* Take back the links that the *description* of the record being replaced owned, so that a
+ * type-changing reload cannot carry the old configuration's dependency graph into a record that
+ * was just built from the new one.
+ *
+ * An outgoing link belongs to this record's description unless it is a "before" link: those are
+ * recorded on the side that has to start first, so a DT_BEFORE entry here was created by the
+ * description of the service being ordered against, and that description is not being reloaded.
+ * Everything else (depends-on, waits-for, depends-ms, after, prepared-by) is precisely what
+ * update_depenencies() has just rebuilt on the replacement from the new description; moving the
+ * old copies too either duplicates an edge that still exists - two links from the same dependent
+ * to the same target, each holding its own acquisition - or resurrects one the new description
+ * dropped.
+ *
+ * An incoming DT_BEFORE link is the other half of our own description's "before = <target>": the
+ * new description re-creates it from its own text, so this copy goes, and it has to go through
+ * the other record's array because that is where it is owned from. */
+static void drop_description_owned_links(service_record_t *ph)
+{
+    size_t i = 0;
+    while (i < ph->depends_on_count) {
+        service_dep_t *dep = ph->depends_on[i];
+        if (dep->dep_type == DT_BEFORE) {
+            i++;
+            continue;
+        }
+        /* rm_dep() re-reads the array by identity, so it is safe to call it while walking:
+         * a successful removal shrinks the array under the index and the same index is then
+         * looked at again. A miss means the array is not the owner of the object; leaving it
+         * for the destroy is the only option that does not free somebody else's link. */
+        service_record_t *to = dep->to;
+        dependency_type_t dep_type = dep->dep_type;
+        if (!service_record_rm_dep(ph, to, dep_type)) {
+            i++;
+        }
+    }
+
+    i = 0;
+    while (i < ph->dependents_count) {
+        service_dep_t *dept = ph->dependents[i];
+        if (dept->dep_type != DT_BEFORE) {
+            i++;
+            continue;
+        }
+        service_record_t *from = dept->from;
+        if (!service_record_rm_dep(from, ph, DT_BEFORE)) {
+            i++;
+        }
+    }
+}
+
+/* Shared body of the two take-over operations. `ordering_only` selects the situation:
+ *
+ * - false: a placeholder hands back the links it was holding for an unloaded service (#90). A
+ *   placeholder can only hold "before"/"after" links - unload refuses a record with any other
+ *   kind of dependent - so everything it holds moves, and nothing may be dropped.
+ * - true: a stopped service changed type and the record was replaced (#139). The replacement has
+ *   already been given its dependencies from the new description, so the old record's own links
+ *   must be dropped first (drop_description_owned_links()) and only the ordering links that
+ *   belong to other descriptions move. */
+static bool absorb_links(service_record_t *ph, service_record_t *svc, bool ordering_only)
 {
     if (ph == nullptr || svc == nullptr || ph == svc) {
         return false;
     }
 
+    /* Reserve before anything is dropped: dropping is not reversible, so it may only happen once
+     * the operation can no longer fail. The counts are the pre-drop ones, which is the worst
+     * case - a few spare slots are cheaper than half a take-over. */
     if (!ensure_dep_capacity(svc, svc->depends_on_count + ph->depends_on_count)
             || !ensure_dependent_capacity(svc, svc->dependents_count + ph->dependents_count)) {
         return false;
+    }
+
+    if (ordering_only) {
+        drop_description_owned_links(ph);
     }
 
     for (size_t i = 0; i < ph->depends_on_count; i++) {
@@ -723,6 +789,16 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
     }
 
     return true;
+}
+
+bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *svc)
+{
+    return absorb_links(ph, svc, false);
+}
+
+bool service_record_take_over_replaced(service_record_t *replaced, service_record_t *svc)
+{
+    return absorb_links(replaced, svc, true);
 }
 
 /* Returns false when the snapshot could not be allocated. Callers must not treat that as

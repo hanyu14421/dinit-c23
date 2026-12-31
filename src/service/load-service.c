@@ -5492,7 +5492,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     return nullptr;
                 }
                 service_set_remove_service(&sset->base, absorb_ph);
-                service_record_destroy(absorb_ph);
+                /* Through the vtable: the placeholder is a heap record whose destructor closes
+                 * any pipe it still holds and frees the record itself. */
+                service_record_destroy_record(absorb_ph);
                 absorb_ph = nullptr;
             }
         }
@@ -5507,10 +5509,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
     if (replaced != nullptr) {
         if (rval != nullptr) {
-            /* The links move onto the new record and the old one stops being referenced by
-             * anything: it left the set above, and no dependency, dependent or log consumer
-             * points at it once the move is done. */
-            if (!service_record_absorb_placeholder(replaced, rval)) {
+            /* What moves is not "every link": the replacement already holds the dependencies its
+             * own description asked for, so only the links that belong to *other* descriptions
+             * travel with the service, and the outgoing links of the old description are dropped
+             * (see service_record_take_over_replaced()). */
+            if (!service_record_take_over_replaced(replaced, rval)) {
                 load_log(DLOG_ERROR, "%s: out of memory taking over the replaced record", name);
                 service_record_prepare_for_unload(rval);
                 service_set_remove_service(&sset->base, rval);
@@ -5519,11 +5522,12 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 load_error_was_dep = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 rval = nullptr;
-                /* The old record still holds the links that could not be moved; it goes back
+                /* The old record still owns the links that could not be moved; it goes back
                  * into the set, because a refused reload must not make the service vanish. */
                 if (!service_set_add_service(&sset->base, replaced)) {
                     load_log(DLOG_ERROR, "%s: out of memory restoring the replaced record", name);
-                    service_record_destroy(replaced);
+                    service_record_prepare_for_unload(replaced);
+                    service_record_destroy_record(replaced);
                 }
             }
             else {
@@ -5532,14 +5536,21 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * the replacement first, so a client that kept a handle from before the reload
                  * keeps a usable one instead of a pointer into freed storage. */
                 service_record_notify_replaced(replaced, rval);
-                service_record_destroy(replaced);
+                /* The record is destroyed *through its own vtable*: it is a heap record of a
+                 * type-specific size, and its type-specific destructor is what releases the
+                 * child/timer/watcher/argument state a process-backed record owns. The common
+                 * destroy() only clears the base fields and leaves the allocation and everything
+                 * hanging off it behind - a leak per successful type-changing reload, which is
+                 * every reload that reaches this branch. */
+                service_record_destroy_record(replaced);
             }
         }
         else {
             /* The new description did not load at all: put the old record back. */
             if (!service_set_add_service(&sset->base, replaced)) {
                 load_log(DLOG_ERROR, "%s: out of memory restoring the replaced record", name);
-                service_record_destroy(replaced);
+                service_record_prepare_for_unload(replaced);
+                service_record_destroy_record(replaced);
             }
         }
     }

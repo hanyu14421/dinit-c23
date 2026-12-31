@@ -567,6 +567,16 @@ void service_record_get_dependencies(service_record_t *svc, service_dep_t ***out
  * The placeholder's own link arrays are emptied; on false nothing is changed. */
 bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *svc);
 
+/* Adopt what a *replaced* record still owes and is owed, when a stopped service changed its type
+ * during reload (#90). Unlike the placeholder case this is not "move every link": the
+ * replacement was built from the new description and already holds its dependencies, so only the
+ * links that belong to other services' descriptions may move - the "before" links recorded on the
+ * side that has to start first - and the outgoing links owned by the old description are dropped
+ * instead of being added next to the ones the new description just created (#139).
+ * The standing obligations (requirements, pins, listeners, queue entries, log consumer) move in
+ * both cases; on false nothing is changed. */
+bool service_record_take_over_replaced(service_record_t *replaced, service_record_t *svc);
+
 /* Internal state machine transitions used by process services. */
 void service_record_started(service_record_t *svc);
 void service_record_stopped(service_record_t *svc);

@@ -98,6 +98,8 @@ extern void service_record_started(service_record_t *svc);
 extern void service_record_stopped(service_record_t *svc);
 extern void service_record_failed_to_start(service_record_t *svc, bool dep_failed,
         bool immediate_stop);
+static void process_service_kill_stop_and_main(process_service_t *ps);
+static void base_process_service_fail_start(base_process_service_t *bps);
 extern void service_record_unrecoverable_stop(service_record_t *svc);
 extern void service_record_do_stop(service_record_t *svc, bool with_restart);
 extern bool service_record_stop_check_dependents(service_record_t *svc);
@@ -1290,7 +1292,15 @@ void base_process_service_kill_pg(base_process_service_t *bps, int signo)
         if (pgid == -1) {
             pgid = bps->pid;
         }
-        bp_kill(-pgid, signo);
+        /* A child that has not run its own setpgid() yet is still in the daemon's group, so
+         * getpgid() names that group and signalling -pgid would reach the daemon and every
+         * sibling. Signal the process alone instead; it gets its own group a moment later. */
+        if (pgid == getpgrp()) {
+            bp_kill(bps->pid, signo);
+        }
+        else {
+            bp_kill(-pgid, signo);
+        }
     }
 }
 
@@ -1577,6 +1587,10 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
     }
     else {
         bps->pid = forkpid;
+        /* Set the group here as well as in the child (see run_child_proc): between fork and the
+         * child's own setpgid(), getpgid() reports the daemon's group, and a kill_pg() issued in
+         * that window would signal the daemon and its siblings instead of the service. */
+        (void) setpgid(forkpid, forkpid);
 
         /* Supervise the child: SIGCHLD delivery is turned into a status callback. */
         if (!proc_child_watch_add(&bps->child_listener, bps->pid)) {
@@ -1687,6 +1701,30 @@ bool base_process_service_restart_ps_process(base_process_service_t *bps)
     return true;
 }
 
+/* Report a failed start without publishing STOPPED while the child may still be alive.
+ *
+ * service_record_failed_to_start(..., true) ends by calling service_record_stopped(), which
+ * asserts the process is gone. That is wrong whenever the failure came after the fork: the
+ * SIGKILL is only queued, the child watcher stays armed and bps->pid is still set, so the record
+ * would read STOPPED with a live child behind it and a rapid restart would reuse the same watcher
+ * and pid fields while the old exit is still pending. Passing immediate_stop == false keeps the
+ * transition asynchronous - bring_down() escalates, the child watcher completes the stop - which
+ * is what the start-timeout path already does. */
+static void base_process_service_fail_start(base_process_service_t *bps)
+{
+    if (bps->base.stop_reason == SRD_NORMAL) {
+        bps->base.stop_reason = SRD_FAILED;
+    }
+
+    if (bps->pid != -1) {
+        service_record_failed_to_start(&bps->base, false, false);
+        bps->base.vtable->bring_down(&bps->base);
+    }
+    else {
+        service_record_failed_to_start(&bps->base, false, true);
+    }
+}
+
 bool base_process_service_bring_up(service_record_t *svc)
 {
     base_process_service_t *bps = (base_process_service_t *)svc;
@@ -1698,10 +1736,7 @@ bool base_process_service_bring_up(service_record_t *svc)
     else if (bps->base.start_kind == SVC_START_AUTO_RESTART) {
         start_success = base_process_service_restart_ps_process(bps);
         if (!start_success) {
-            if (bps->base.stop_reason == SRD_NORMAL) {
-                bps->base.stop_reason = SRD_FAILED;
-            }
-            service_record_failed_to_start(svc, false, true);
+            base_process_service_fail_start(bps);
         }
     }
     else {
@@ -1715,10 +1750,7 @@ bool base_process_service_bring_up(service_record_t *svc)
      * dinitctl start would wait for an event that never comes). The auto-restart branch above
      * already reported its own failure, which moved the state out of STARTING. */
     if (!start_success && bps->base.service_state == SS_STARTING) {
-        if (bps->base.stop_reason == SRD_NORMAL) {
-            bps->base.stop_reason = SRD_FAILED;
-        }
-        service_record_failed_to_start(svc, false, true);
+        base_process_service_fail_start(bps);
     }
 
     return start_success;
@@ -1860,7 +1892,7 @@ void base_process_service_timer_expired(base_process_service_t *bps)
     else {
         if (!base_process_service_launch_process(bps)) {
             if (service_record_get_state(&bps->base) == SS_STARTING) {
-                service_record_failed_to_start(&bps->base, false, true);
+                base_process_service_fail_start(bps);
             }
             else {
                 base_process_service_hard_failure(bps);
@@ -2634,11 +2666,13 @@ void process_service_bring_down(service_record_t *svc)
 
         if (!dinit_timeval_is_zero(&bps->stop_timeout)) {
             if (!proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout)) {
-                /* Same reasoning as in the start-interrupt path: escalate immediately rather
-                 * than leave the service in STOPPING with nothing to wake it up. */
+                /* Escalate immediately rather than leave the service in STOPPING with nothing to
+                 * wake it up - and escalate the way the timeout itself would, over both groups.
+                 * Killing only the main group leaves a stop command that is still running with
+                 * no timer behind it: the record then waits for a child that never exits. */
                 log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": cannot arm the stop timeout; out-of-memory", nullptr);
-                base_process_service_kill_pg(bps, SIGKILL);
+                process_service_kill_stop_and_main(ps);
             }
             else {
                 bps->waiting_stopstart_timer = true;
@@ -2654,10 +2688,43 @@ void process_service_bring_down(service_record_t *svc)
     }
 }
 
+/* SIGKILL both groups a stopping process service owns: its own, and the stop command's when one
+ * is still running. The timeout handler and the stop-timeout arming fallback both need the whole
+ * escalation; killing only the main group there leaves the stop command running with no timer
+ * left to escalate it, and the record then waits in SS_STOPPING for a child that never exits. */
+static void process_service_kill_stop_and_main(process_service_t *ps)
+{
+    base_process_service_kill_pg(&ps->base, SIGKILL);
+
+    if (ps->stop_pid > 0) {
+        pid_t pgid = bp_getpgid(ps->stop_pid);
+        if (pgid == -1) {
+            pgid = ps->stop_pid;
+        }
+        /* Same reasoning as in kill_pg(): a stop command that has not reached its own
+         * setpgid() yet still belongs to the daemon's group. */
+        if (pgid == getpgrp()) {
+            bp_kill(ps->stop_pid, SIGKILL);
+        }
+        else {
+            bp_kill(-pgid, SIGKILL);
+        }
+    }
+}
+
 void process_service_kill_with_fire(base_process_service_t *bps)
 {
     process_service_t *ps = (process_service_t *)bps;
-    base_process_service_kill_with_fire(bps);
+
+    if (bps->pid != -1) {
+        {
+            const char *msg_parts[] = { "Service ", service_record_get_name(&bps->base),
+                    " with pid ", nullptr };
+            log_msg_begin_multi(DLOG_WARN, msg_parts);
+        }
+        log_msg_part_int(bps->pid);
+        log_msg_end(" exceeded allowed stop time; killing.");
+    }
 
     if (ps->stop_pid != -1) {
         {
@@ -2669,12 +2736,9 @@ void process_service_kill_with_fire(base_process_service_t *bps)
          * the group that is about to be killed below is derived from this same pid. */
         log_msg_part_int(ps->stop_pid);
         log_msg_end(", exceeded allowed stop time; killing.");
-        pid_t pgid = bp_getpgid(ps->stop_pid);
-        if (pgid == -1) {
-            pgid = ps->stop_pid;
-        }
-        bp_kill(-pgid, SIGKILL);
     }
+
+    process_service_kill_stop_and_main(ps);
 }
 
 /* The stop-command pipe and its watcher while bringing a service down. */
@@ -2782,6 +2846,11 @@ bool process_service_start_stop_process(process_service_t *ps, const char *const
     }
     else {
         ps->stop_pid = forkpid;
+        /* Set the group from this side too. The child calls setpgid(0, 0) itself, but only once
+         * it runs; until then getpgid() reports the daemon's group and a kill from here would
+         * signal the daemon. This call is idempotent with the child's, and failing is expected
+         * (EPERM once it has exec'd, ESRCH once it is gone). */
+        (void) setpgid(forkpid, forkpid);
         if (!proc_child_watch_add_cb(&ps->stop_watcher, forkpid, stop_child_callback, ps)) {
             log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't watch stop process: ", strerror(errno), nullptr);

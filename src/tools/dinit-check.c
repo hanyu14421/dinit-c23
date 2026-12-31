@@ -281,6 +281,53 @@ static void finalise_settings(check_service_info_t *info)
             report_lint(info->name, "option 'log_type' was specified, but ignored for the "
                     "specified (or default) service type.");
         }
+        /* The rest of upstream's block: every setting below is parsed for all service types but
+         * only ever applied to process-type services. A setting this build cannot parse stays
+         * false, so no message appears for it - the same #if-conditional silence upstream has. */
+        if (info->has_run_in_cgroup) {
+            report_lint(info->name, "'run-in-cgroup' specified, but ignored for the specified "
+                    "(or default) service type.");
+        }
+        if (info->has_capabilities) {
+            report_lint(info->name, "'capabilities' specified, but ignored for the specified "
+                    "(or default) service type.");
+        }
+        if (info->has_securebits) {
+            report_lint(info->name, "'securebits' specified, but ignored for the specified "
+                    "(or default) service type.");
+        }
+        if (info->has_inittab) {
+            report_lint(info->name, "'inittab_line' or 'inittab_id' specified, but ignored for "
+                    "the specified (or default) service type.");
+        }
+        if (info->has_signal_options) {
+            report_lint(info->name, "signal options were specified, but ignored for the "
+                    "specified (or default) service type.");
+        }
+        if (info->has_pass_cs_fd) {
+            report_lint(info->name, "option 'pass_cs_fd' was specified, but ignored for the "
+                    "specified (or default) service type.");
+        }
+        if (info->has_skippable) {
+            report_lint(info->name, "option 'skippable' was specified, but ignored for the "
+                    "specified (or default) service type.");
+        }
+        if (info->has_no_new_privs) {
+            report_lint(info->name, "option 'no_new_privs' was specified, but ignored for the "
+                    "specified (or default) service type.");
+        }
+        if (info->has_nice) {
+            report_lint(info->name, "option 'nice' was specified, but ignored for the "
+                    "specified (or default) service type.");
+        }
+        if (info->has_ioprio) {
+            report_lint(info->name, "option 'ioprio' was specified, but ignored for the "
+                    "specified (or default) service type.");
+        }
+        if (info->has_oom_score_adj) {
+            report_lint(info->name, "option 'oom-score-adj' was specified, but ignored for the "
+                    "specified (or default) service type.");
+        }
     }
 
     /* Upstream tests the string, not the pointer: `logfile = ` (set, but empty) is not a

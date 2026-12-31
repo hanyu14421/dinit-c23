@@ -366,6 +366,19 @@ typedef struct check_service_info {
     bool has_working_dir;
     bool has_run_as;
     bool has_socket_listen;
+    /* Present-but-ignored settings for the service type: upstream's finalise() lints them for
+     * internal/triggered services. A setting that cannot be parsed in this build stays false. */
+    bool has_run_in_cgroup;
+    bool has_capabilities;
+    bool has_securebits;
+    bool has_inittab;
+    bool has_ioprio;
+    bool has_oom_score_adj;
+    bool has_signal_options;
+    bool has_pass_cs_fd;
+    bool has_skippable;
+    bool has_no_new_privs;
+    bool has_nice;
     char *pid_file;
     bool has_pid_file;
     bool has_ready_notification;

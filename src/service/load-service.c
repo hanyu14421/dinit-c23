@@ -1916,6 +1916,7 @@ typedef struct daemon_settings {
 #endif
 #if SUPPORT_IOPRIO
     int ioprio;                  /* ioprio */
+    bool ioprio_is_set;          /* 'ioprio = none' encodes as 0, the default */
 #endif
 #if SUPPORT_OOM_ADJ
     short oom_adj;
@@ -2850,6 +2851,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
 #if SUPPORT_IOPRIO
     case SETTING_IOPRIO: {
         const char *v = ha_string_cstr(&val);
+        s->ioprio_is_set = true;
         if (strcmp(v, "none") == 0) {
             s->ioprio = 0;
         }
@@ -6026,6 +6028,32 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     out->has_working_dir = settings.working_dir != nullptr;
     out->has_run_as = settings.run_as_uid != (uid_t)-1 || settings.run_as_gid != (gid_t)-1;
     out->has_socket_listen = settings.socket_path != nullptr;
+    /* Settings that only affect process-type services. The checker reports them when they are
+     * set on an internal/triggered service, as upstream's finalise() does; each one is
+     * exported under the same guard that makes it parseable at all. */
+#if SUPPORT_CGROUPS
+    out->has_run_in_cgroup = settings.run_in_cgroup != nullptr;
+#endif
+#if SUPPORT_CAPABILITIES
+    out->has_capabilities = settings.capabilities.iab != nullptr;
+    out->has_securebits = settings.secbits != 0;
+    out->has_no_new_privs = settings.onstart_flags.no_new_privs;
+#endif
+#if USE_UTMPX
+    out->has_inittab = (settings.inittab_id != nullptr && settings.inittab_id[0] != '\0')
+            || (settings.inittab_line != nullptr && settings.inittab_line[0] != '\0');
+#endif
+#if SUPPORT_IOPRIO
+    out->has_ioprio = settings.ioprio_is_set;
+#endif
+#if SUPPORT_OOM_ADJ
+    out->has_oom_score_adj = settings.oom_adj_is_set;
+#endif
+    out->has_signal_options = settings.onstart_flags.signal_process_only
+            || settings.onstart_flags.start_interruptible;
+    out->has_pass_cs_fd = settings.onstart_flags.pass_cs_fd;
+    out->has_skippable = settings.onstart_flags.skippable;
+    out->has_nice = settings.nice_is_set;
     out->pid_file = dup_cstr(settings.pid_file);
     out->has_pid_file = settings.pid_file != nullptr;
     out->has_ready_notification = settings.readiness_fd != -1

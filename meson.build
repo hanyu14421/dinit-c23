@@ -34,6 +34,15 @@ if get_option('c_std') == 'none'
   if c23_flag == ''
     error('dinit-c23 needs a C23 compiler (gcc >= 13 or clang >= 16).')
   endif
+  # Accepting the flag is not the same as implementing the language. gcc 11
+  # accepts -std=c2x and then treats `typeof` as an implicit function call, so
+  # the build dies later inside c23_ext.h with errors that name the macro rather
+  # than the compiler. Probe the features the tree actually relies on.
+  if not cc.compiles('int main(void){ int x = 1; typeof(x) y = x; auto z = y; return z; }',
+                     args : [c23_flag])
+    error(('dinit-c23: @0@ accepts @1@ but does not implement C23 `typeof`/`auto`. '
+           + 'A real C23 compiler is required (gcc >= 13 or clang >= 16).').format(cc.get_id(), c23_flag))
+  endif
   add_project_arguments(c23_flag, language : 'c')
 endif
 

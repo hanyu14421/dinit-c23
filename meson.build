@@ -556,6 +556,16 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe],
       timeout : 120)
 
+    # A parameterised instance keeps a placeholder named after its full name; loading it again
+    # must adopt that placeholder instead of adding a second record with the same name.
+    test('param-absorb-tests', find_program('bash'),
+      args : [files('tests/param-absorb-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+      },
+      depends : [dinit_exe, dinitctl_exe],
+      timeout : 120)
+
     # Loading a service that reads another service's output: the target must really produce a
     # pipe, only one consumer may read it, and a consumer loaded before its producer keeps a
     # placeholder record that the producer adopts later.

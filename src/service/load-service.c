@@ -4787,7 +4787,13 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * reload). */
     service_record_t *absorb_ph = nullptr;
     if (reload_svc == nullptr) {
-        service_record_t *ex = service_set_find_service(&sset->base, name, true);
+        /* By full name: a parameterised instance's placeholder is named 'worker@blue', like
+         * every other record, so looking up the bare base name 'worker' never finds it. The
+         * placeholder then survives next to the freshly loaded instance as a second record
+         * with the same name, holding the "before" links that other services still reference,
+         * and the instance that was asked for gets none of them. Upstream looks up
+         * string(fullname) here. */
+        service_record_t *ex = service_set_find_service(&sset->base, fullname, true);
         if (ex != nullptr && service_record_get_type(ex) == ST_PLACEHOLDER) {
             absorb_ph = ex;
         }

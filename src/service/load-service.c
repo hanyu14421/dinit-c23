@@ -4374,10 +4374,16 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
     const char *name = service_record_get_name(service);
 
     if (service->service_state == SS_STOPPED) {
-        /* A stopped service can be reloaded in place (upstream may create a replacement
-         * record when the type changes; the type is part of the record layout here, so we
-         * just reject the change). */
+        /* A stopped service can be reloaded in place, including every record-type-independent
+         * setting. The record type itself is the exception: upstream replaces the record and
+         * moves dependencies, dependents, consumer-of state and pipe ownership onto the new one,
+         * while here the layout of the record is fixed by its type. Refusing is the honest
+         * answer - mutating a record of the wrong shape is undefined - and the log says which
+         * operation does work, because a bare NAK leaves the administrator guessing. */
         if (settings->service_type != service->record_type) {
+            load_log(DLOG_ERROR,
+                    "%s: cannot change service type while it is loaded; unload the service "
+                    "and load it again", name);
             service_load_error_init(err, name, nullptr, 0,
                     SERVICE_LOAD_ERROR_DESCRIPTION);
             return false;

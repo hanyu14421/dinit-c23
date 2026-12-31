@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -583,6 +584,41 @@ static void test_listener_event(service_listener_t *listener, service_record_t *
 /* --------------------------------------------------------------------------
  * Cases
  * -------------------------------------------------------------------------- */
+
+/* The cycle search stamps records with a generation number instead of carrying a visited set,
+ * which is what lets it walk a wide graph without a capacity limit. The counter is unsigned, so
+ * it wraps eventually; a record stamped in the epoch that just ended carries the number the new
+ * epoch is about to reuse, would look already visited, and would hide a cycle through it.
+ * Reaching the wrap takes four billion searches, so the counter is driven there directly. */
+static void case_cycle_search_gen_wrap(void)
+{
+    current_case = "cycle_search_gen_wrap";
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t a;
+    process_service_t b;
+    make_process_service(&a, &sset, "gena", "test-command");
+    make_process_service(&b, &sset, "genb", "test-command");
+    /* The reset at the wrap walks the set's records, so both have to be in it. */
+    service_set_add_service(&sset, &a.base.base);
+    service_set_add_service(&sset, &b.base.base);
+
+    /* a -> b -> a */
+    CHECK(service_record_add_dep(&a.base.base, &b.base.base, DT_REGULAR) != nullptr);
+    CHECK(service_record_add_dep(&b.base.base, &a.base.base, DT_REGULAR) != nullptr);
+
+    /* Both records already carry the stamp the next generation will use. Without the reset that
+     * the wrap performs, the search stops at `a` as "already visited" and reports no cycle. */
+    a.base.base.cycle_check_gen = 1;
+    b.base.base.cycle_check_gen = 1;
+
+    extern unsigned dinit_cycle_search_gen;
+    dinit_cycle_search_gen = UINT_MAX;   /* the next advance wraps through zero to 1 */
+
+    CHECK(dirload_cycle_check(&a.base.base));
+}
 
 static void case_proc_service_start(void)
 {
@@ -4201,6 +4237,7 @@ int main(int argc, char **argv)
         return oom_main();
     }
 
+    case_cycle_search_gen_wrap();
     case_proc_service_start();
     case_null_exec_args();
     case_proc_notify_start();

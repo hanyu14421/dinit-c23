@@ -126,6 +126,16 @@ typedef enum ctl_cmd {
 struct dinit_conn { int fd; cpbuffer_t buffer; uint16_t protocol_version; };
 typedef struct dinit_conn dinit_conn_t;
 
+/* The connection lives for the whole of dinitctl_main and every command path leaves through a
+ * plain `return`, so the buffer is released by scope cleanup rather than by a free before each
+ * of the ~30 returns. Without this, every invocation of the tool reports a 4 KiB leak, which
+ * also poisons the output comparisons of the shell test suites that run it. */
+c23_always_inline void dinit_conn_cleanup(void *p)
+{
+    cpbuffer_free(&((dinit_conn_t *)p)->buffer);
+}
+#define _cleanup_dinit_conn_ c23_cleanup(dinit_conn_cleanup) c23_unused
+
 static bool write_all_x(int fd, const void *buf, size_t count);
 
 /* cpbuffer's offset/length parameters are 'unsigned' while most lengths computed here are
@@ -617,7 +627,7 @@ int dinitctl_main(int argc, char **argv)
         return signal_list();
     }
 
-    dinit_conn_t dinit_conn_storage;
+    _cleanup_dinit_conn_ dinit_conn_t dinit_conn_storage = {0};
     dinit_conn_t *dinit_conn = &dinit_conn_storage;
 
     /* Service directories: the explicit '--services-dir' list when given, otherwise the

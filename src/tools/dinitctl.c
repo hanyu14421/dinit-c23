@@ -2914,7 +2914,10 @@ static int signal_send(dinit_conn_t *dinit_conn, const char *service_name, sig_n
     membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SIGNAL);
-    mb_append_u16(&m, (uint16_t)sig_num);
+    /* The protocol carries the signal as dinit_sig_num_t / sig_num_t, an int: the daemon
+     * extracts sizeof(int) bytes here. A 16-bit field shifted the handle two bytes early, so
+     * every 'dinitctl signal' request was malformed. Upstream appends the same int. */
+    mb_append_data(&m, &sig_num, sizeof(sig_num));
     mb_append_handle(&m, handle);
 
     write_all_x(socknum, m.data, m.len);
@@ -3151,12 +3154,12 @@ static bool wait_for_info(cpbuffer_t *rbuffer, int fd)
 
 static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd)
 {
-    uint16_t cpversion = 0;
-    if (dinit_client_check_protocol_version(minversion, maxversion, rbuffer, fd, &cpversion)
-            != DINIT_CLIENT_OK) {
-        return 0;
-    }
-    return cpversion;
+    /* dinit_client_check_version() reports the specific cause (write failure, read failure,
+     * protocol error, client too old, server too old) and exits; flattening every failure to
+     * version 0 and returning normally meant the caller dispatched the requested command
+     * anyway, so a daemon that never answered the version query was still sent packets.
+     * Upstream treats a failed negotiation as fatal. */
+    return dinit_client_check_version(DINITCTL_APPNAME, minversion, maxversion, rbuffer, fd);
 }
 
 static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t length)

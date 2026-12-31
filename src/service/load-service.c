@@ -3137,24 +3137,81 @@ static bool build_service_environment(const daemon_settings_t *settings, environ
     return environment_merge_from(out, &settings->settings_env);
 }
 
-/* The settings every record type carries, plus the service environment. Fresh loads and in-place
- * reloads both come through here.
+/* The settings every record type carries, plus the service environment, gathered here while
+ * nothing has been written to the record yet.
  *
- * The environment is built into a temporary map first: it is the only part of this that allocates
- * an unpredictable number of things, and a failure part-way through it must leave the record's
- * current environment alone. The remaining assignments cannot fail except for the two setters
- * that copy an owned string. */
-static bool apply_common_record_settings(service_record_t *rval, daemon_settings_t *settings)
+ * The reload path needs this split: reporting a failed reload has to mean the record is exactly as
+ * it was, and the settings below used to be committed one setter at a time, so a failure in the
+ * second copy left the first one already applied. Preparing the owned strings and the environment
+ * up front and committing them in one non-failing step removes that window. */
+typedef struct common_record_prep {
+    environment_t env;
+    char *socket_path;
+    char *chain_to_name;
+} common_record_prep_t;
+
+static void common_record_prep_init(common_record_prep_t *prep)
 {
-    environment_t new_env;
-    environment_init(&new_env);
-    if (!build_service_environment(settings, &new_env)) {
-        environment_free(&new_env);
+    environment_init(&prep->env);
+    prep->socket_path = nullptr;
+    prep->chain_to_name = nullptr;
+}
+
+static void common_record_prep_free(common_record_prep_t *prep)
+{
+    environment_free(&prep->env);
+    free(prep->socket_path);
+    free(prep->chain_to_name);
+    prep->socket_path = nullptr;
+    prep->chain_to_name = nullptr;
+}
+
+static bool prepare_common_record_settings(const daemon_settings_t *settings,
+        common_record_prep_t *prep)
+{
+    if (!build_service_environment(settings, &prep->env)) {
         return false;
     }
+    /* NULL means "no such setting", which is what a description that dropped 'socket-listen' or
+     * 'chain-to' asks for; a fresh record starts out empty, so the same value serves both paths. */
+    if (settings->socket_path != nullptr) {
+        prep->socket_path = strdup(settings->socket_path);
+        if (prep->socket_path == nullptr) {
+            return false;
+        }
+    }
+    if (settings->chain_to_name != nullptr) {
+        prep->chain_to_name = strdup(settings->chain_to_name);
+        if (prep->chain_to_name == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Commit what prepare_common_record_settings() gathered. Free and assign only: nothing here can
+ * fail, which is the point of the split.
+ *
+ * Deliberately not routed through service_record_set_socket_details()/set_chain_to(): those copy
+ * their argument so that a failed copy leaves the old value in place, and calling them here would
+ * put a second allocation back into the commit, reintroducing the very window this split closes. */
+static void commit_common_record_settings(service_record_t *rval, common_record_prep_t *prep,
+        daemon_settings_t *settings)
+{
+    free(rval->socket_path);
+    rval->socket_path = prep->socket_path;
+    prep->socket_path = nullptr;
+    rval->socket_perms = settings->socket_perms;
+    rval->socket_uid = settings->socket_uid;
+    rval->socket_gid = settings->socket_gid;
+
+    free(rval->start_on_completion);
+    rval->start_on_completion = prep->chain_to_name;
+    prep->chain_to_name = nullptr;
 
     environment_free(&rval->service_env);
-    rval->service_env = new_env;
+    rval->service_env = prep->env;
+    environment_init(&prep->env);
 
     rval->auto_restart = settings->auto_restart;
     rval->smooth_recovery = settings->smooth_recovery;
@@ -3163,18 +3220,22 @@ static bool apply_common_record_settings(service_record_t *rval, daemon_settings
     rval->term_signal = settings->term_signal;
     rval->failure_conditions = settings->failure_conditions;
 
-    /* Both setters read a NULL argument as "no such setting", which is what a description that
-     * dropped 'socket-listen' or 'chain-to' asks for. A fresh record starts out empty, so the
-     * same call serves both paths. */
-    if (!service_record_set_socket_details(rval, settings->socket_path, settings->socket_perms,
-            settings->socket_uid, settings->socket_gid)) {
-        return false;
-    }
-    if (!service_record_set_chain_to(rval, settings->chain_to_name)) {
-        return false;
-    }
     free(settings->chain_to_name);
     settings->chain_to_name = nullptr;
+}
+
+/* The two steps together, for the fresh-load path: there is no previous record to preserve, so
+ * preparing and committing back to back is all it needs. */
+static bool apply_common_record_settings(service_record_t *rval, daemon_settings_t *settings)
+{
+    common_record_prep_t prep;
+    common_record_prep_init(&prep);
+    if (!prepare_common_record_settings(settings, &prep)) {
+        common_record_prep_free(&prep);
+        return false;
+    }
+    commit_common_record_settings(rval, &prep, settings);
+    common_record_prep_free(&prep);
     return true;
 }
 
@@ -4201,17 +4262,22 @@ static bool update_command_and_dependencies(base_process_service_t *service,
 {
     /* Stage every fallible step before committing any of them.
      *
-     * separate_args() is the only part of the command update that allocates, and it also
-     * writes the part terminators into `settings`' strings. Those strings belong to this
-     * reload attempt and are dropped if the reload is refused, so mutating them here is safe:
-     * the live record is not touched until the commit block below.
+     * separate_args() is the only part of the command update that allocates, and it also writes
+     * the part terminators into `settings`' strings. Those strings belong to this reload attempt
+     * and are dropped if the reload is refused, so mutating them here is safe: the live record is
+     * not touched until the commit block below. update_depenencies() stages its own work the same
+     * way and rolls back if it cannot finish.
+     *
+     * The stop command and the working directory are deliberately *not* handled here. The reload
+     * path resets every optional process setting before applying the new description, and that
+     * reset runs after this function; a stop command or working directory set here would be
+     * cleared again by the reset, so both are applied by apply_common_proc_settings() instead,
+     * which runs on the cleared record.
      *
      * The order matters. An earlier version updated dependencies first, then replaced the main
      * command, then the stop command; if the stop argv build failed, the record kept the new
-     * dependencies and the new main command while the caller reported the reload as refused.
-     * Building both vectors first makes every later step unable to fail. */
+     * dependencies and the new main command while the caller reported the reload as refused. */
     const char **cmd_parts = nullptr;
-    const char **stop_parts = nullptr;
 
     if (settings->command.str_len > 0) {
         cmd_parts = separate_args(&settings->command, settings->command_offsets);
@@ -4219,17 +4285,9 @@ static bool update_command_and_dependencies(base_process_service_t *service,
             return false;
         }
     }
-    if (settings->stop_command.str_len > 0) {
-        stop_parts = separate_args(&settings->stop_command, settings->stop_command_offsets);
-        if (stop_parts == nullptr) {
-            free(cmd_parts);
-            return false;
-        }
-    }
 
     if (!update_depenencies(&service->base, settings, before_deps)) {
         free(cmd_parts);
-        free(stop_parts);
         return false;
     }
 
@@ -4238,15 +4296,6 @@ static bool update_command_and_dependencies(base_process_service_t *service,
     if (cmd_parts != nullptr) {
         base_process_service_set_command(service, &settings->command, cmd_parts);
         settings->command_offsets = nullptr;
-    }
-    if (stop_parts != nullptr) {
-        base_process_service_set_stop_command(service, &settings->stop_command, stop_parts);
-        settings->stop_command_offsets = nullptr;
-        ha_string_clear(&settings->stop_command);
-    }
-    if (settings->working_dir != nullptr) {
-        base_process_service_set_working_dir(service, settings->working_dir);
-        settings->working_dir = nullptr;
     }
     return true;
 }
@@ -4454,8 +4503,13 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
  * whose back reference no longer points at it.
  *
  * Returns false with `err` set to a description error the caller reports. */
-static bool apply_reload_consumer_of(dirload_service_set_t *sset, process_service_t *ps,
-        daemon_settings_t *settings, service_load_error_t *err)
+/* Prepare moving a reloaded service onto a different producer, without touching either end.
+ *
+ * Split from the commit so that the reload can refuse for every reason it knows about before a
+ * single field is written: a reload that fails has to leave the record as it was, and half a
+ * rewired pipe is not something the caller can undo. */
+static bool prepare_reload_consumer_of(dirload_service_set_t *sset, process_service_t *ps,
+        daemon_settings_t *settings, service_load_error_t *err, service_record_t **want_out)
 {
     service_record_t *current = ps->consumer_for;
     service_record_t *want = nullptr;
@@ -4484,11 +4538,20 @@ static bool apply_reload_consumer_of(dirload_service_set_t *sset, process_servic
         }
     }
 
-    if (want == current) {
-        return true;
-    }
+    *want_out = want;
+    return true;
+}
 
-    /* Nothing below can fail. */
+/* Move the service onto the prepared producer. Free and assign only: nothing here can fail, which
+ * is why the reload calls it after every other setting has been accepted. */
+static void commit_reload_consumer_of(process_service_t *ps, service_record_t *want)
+{
+    service_record_t *current = ps->consumer_for;
+    if (want == current) {
+        return;
+    }
+    /* Only clear the old producer's back reference if it still points here: a linkage left over
+     * from an earlier load must not be removed from a record it no longer refers to. */
     if (current != nullptr && (service_record_t *)service_record_get_log_consumer(current)
             == (service_record_t *)ps) {
         service_record_set_log_consumer(current, nullptr);
@@ -4497,7 +4560,6 @@ static bool apply_reload_consumer_of(dirload_service_set_t *sset, process_servic
     if (want != nullptr) {
         service_record_set_log_consumer(want, ps);
     }
-    return true;
 }
 
 /* Undo the 'consumer-of' link a failed load had already made: the consumed service keeps a
@@ -4788,79 +4850,114 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         service_load_error_t err;
         service_load_error_init(&err, nullptr, nullptr, 0, SERVICE_LOAD_ERROR_GENERIC);
         if (check_settings_for_reload(reload_svc, &settings, &err)) {
-            bool updated;
-            if (settings.service_type == ST_PROCESS || settings.service_type == ST_BGPROCESS
-                    || settings.service_type == ST_SCRIPTED) {
-                /* Everything optional goes back to its default before the new description is
-                 * applied, so that a directive the description dropped is actually gone. This
-                 * cannot fail: it only releases and clears. */
-                reset_optional_proc_settings((base_process_service_t *)reload_svc);
-                updated = update_command_and_dependencies((base_process_service_t *)reload_svc,
-                        &settings, nullptr);
-            }
-            else {
-                updated = update_depenencies(reload_svc, &settings, nullptr);
+            /* Two phases, and the boundary between them is strict: everything that can fail runs
+             * first and writes nothing to the live record, then every remaining step is a free or
+             * an assignment.
+             *
+             * This is what "the reload failed" has to mean. The earlier shape reset the optional
+             * process settings, then updated the command and dependencies, then committed the
+             * environment and the common flags one setter at a time; a failure anywhere left the
+             * service with a mixture of the old and the new description, while the caller was
+             * told nothing had been applied. */
+            common_record_prep_t prep;
+            common_record_prep_init(&prep);
+            service_record_t *want_consumer = nullptr;
+            bool prepared = prepare_common_record_settings(&settings, &prep);
+            if (prepared && reload_svc->record_type == ST_PROCESS) {
+                prepared = prepare_reload_consumer_of(sset, (process_service_t *)reload_svc,
+                        &settings, &err, &want_consumer);
             }
 
-            if (!updated) {
-                /* The dependency update rolled itself back and the command update runs after
-                 * it, so nothing has been applied: the live record is exactly as it was and
-                 * the reload is simply refused. */
+            /* 'stop-command' is applied by the shared proc-settings pass, which runs after the
+             * reset in the commit phase. Building its argv there would put an allocation back
+             * into the commit, where the only thing left to do with a failure is mark the record
+             * incomplete - a record changed by a reload that reported failure. Build it here, so
+             * that a failed build refuses the reload and leaves the old stop command alone. */
+            const char **stop_parts = nullptr;
+            if (prepared && (reload_svc->record_type == ST_PROCESS
+                    || reload_svc->record_type == ST_BGPROCESS
+                    || reload_svc->record_type == ST_SCRIPTED)
+                    && settings.stop_command.str_len > 0) {
+                stop_parts = separate_args(&settings.stop_command, settings.stop_command_offsets);
+                if (stop_parts == nullptr) {
+                    prepared = false;
+                    if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                }
+            }
+
+            bool updated = false;
+            if (prepared) {
+                if (reload_svc->record_type == ST_PROCESS
+                        || reload_svc->record_type == ST_BGPROCESS
+                        || reload_svc->record_type == ST_SCRIPTED) {
+                    updated = update_command_and_dependencies(
+                            (base_process_service_t *)reload_svc, &settings, nullptr);
+                }
+                else {
+                    updated = update_depenencies(reload_svc, &settings, nullptr);
+                }
+            }
+
+            if (!prepared || !updated) {
+                /* The command update stages its own work and the dependency update rolls itself
+                 * back, so nothing has been written: the live record is exactly as it was and the
+                 * reload is simply refused. */
                 load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,
                         load_error_reason(&err));
-                daemon_settings_free(&settings);
-                free(argval);
-                service_load_error_free(&err);
-                return nullptr;
-            }
-            rval = reload_svc;
-
-            /* Apply the settings the fresh-load path applies too. Before this, a successful
-             * in-place reload only refreshed the command, its argv, the stop command, the
-             * working directory and the dependencies. Everything else that the new description
-             * carried - env-file, run-as uid/gid, readiness-fd/var, rlimits, nice / ioprio /
-             * oom-score-adj, cgroup, capabilities, logfile details and log buffer size, restart
-             * interval / count / delay, start and stop timeouts, termination signal - stayed at
-             * its previous value while the reload reported success. Upstream does exactly this
-             * in the block that follows update_command_and_dependencies().
-             *
-             * The overlap with update_command_and_dependencies() is harmless rather than
-             * double-applied: that function consumed settings->stop_command and
-             * settings->working_dir, so the matching conditionals here no longer fire.
-             *
-             * Note the difference from upstream that remains: a setting *removed* from the
-             * description keeps its old value, because every applier here is "apply if
-             * specified". Upstream moves an unset value into place and gets clearing for free.
-             * Rejecting such removals instead of ignoring them would be a behaviour change of
-             * its own, so it is not folded into this fix. */
-            /* The environment, the common service flags and the socket / chain-to details. The
-             * reload used to skip all of it, so a stopped service accepted a changed
-             * environment, auto-restart policy, socket or chain-to target and kept using the
-             * previous one. Done before the process settings so that a failure leaves the record
-             * as it was for as much of the configuration as this can control. */
-            if (!apply_common_record_settings(reload_svc, &settings)) {
-                load_log(DLOG_ERROR, "%s: could not be reloaded: out of memory", name);
                 load_description_errors++;
                 load_error_was_dep = false;
-                if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                if (load_first_error == nullptr && !prepared
+                        && err.type == SERVICE_LOAD_ERROR_GENERIC) {
+                    /* The only generic failure left in the preparation phase is an allocation. */
+                    load_first_error = strdup("out of memory");
+                }
+                common_record_prep_free(&prep);
+                free(stop_parts);
                 daemon_settings_free(&settings);
                 free(argval);
                 service_load_error_free(&err);
                 return nullptr;
             }
 
-            if (settings.service_type == ST_PROCESS || settings.service_type == ST_BGPROCESS
-                    || settings.service_type == ST_SCRIPTED) {
+            /* ---- Commit. Nothing below can fail. ---- */
+
+            /* The environment, the common flags and the socket / chain-to details. */
+            commit_common_record_settings(reload_svc, &prep, &settings);
+            common_record_prep_free(&prep);
+
+            if (reload_svc->record_type == ST_PROCESS || reload_svc->record_type == ST_BGPROCESS
+                    || reload_svc->record_type == ST_SCRIPTED) {
+                base_process_service_t *bps = (base_process_service_t *)reload_svc;
+
+                /* Every optional process setting goes back to the value a freshly created record
+                 * has, before the new description is applied, so that a directive the description
+                 * dropped is actually gone. It has to happen after the command and dependency
+                 * update and before the application below: before the update, a failed update
+                 * would have destroyed these settings for a reload that never happened; after the
+                 * application, it would erase what the application just set. Releases and clears
+                 * only, so it cannot fail. */
+                reset_optional_proc_settings(bps);
+
+                /* The argv was built in the preparation phase and the reset above has just
+                 * cleared the old stop command; handing it over here keeps the shared pass from
+                 * rebuilding it (its settings string is cleared below, so its condition no
+                 * longer fires). */
+                if (stop_parts != nullptr) {
+                    base_process_service_set_stop_command(bps, &settings.stop_command, stop_parts);
+                    settings.stop_command_offsets = nullptr;
+                    ha_string_clear(&settings.stop_command);
+                    stop_parts = nullptr;
+                }
+
                 /* Settings that belong to the concrete type rather than the shared process
                  * fields. A stopped service may change both (check_settings_for_reload() only
-                 * guards them for a service that is not stopped), and until now the reload
-                 * accepted the change without applying it. */
-                if (settings.service_type == ST_BGPROCESS && settings.pid_file != nullptr) {
+                 * guards them for a service that is not stopped). */
+                if (reload_svc->record_type == ST_BGPROCESS && settings.pid_file != nullptr) {
                     bgproc_service_set_pid_file((bgproc_service_t *)reload_svc, settings.pid_file);
                     settings.pid_file = nullptr;
                 }
 #if USE_UTMPX
-                if (settings.service_type == ST_PROCESS) {
+                if (reload_svc->record_type == ST_PROCESS) {
                     if (settings.inittab_id != nullptr) {
                         process_service_set_utmp_id((process_service_t *)reload_svc,
                                 settings.inittab_id);
@@ -4873,41 +4970,30 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     }
                 }
 #endif
-                if (!apply_common_proc_settings((base_process_service_t *)reload_svc, &settings)) {
-                    /* The command and dependency update above is already committed and cannot be
-                     * taken back, but the reload must not answer "reloaded" for settings that
-                     * did not land: the record keeps its previous values and the request fails. */
-                    load_log(DLOG_ERROR, "%s: could not be reloaded: out of memory", name);
-                    load_description_errors++;
-                    load_error_was_dep = false;
-                    if (load_first_error == nullptr) load_first_error = strdup("out of memory");
-                    daemon_settings_free(&settings);
-                    free(argval);
-                    service_load_error_free(&err);
-                    return nullptr;
-                }
+                /* Everything the description carries for a process-like record: env-file,
+                 * run-as uid/gid, readiness-fd/var, rlimits, nice / ioprio / oom-score-adj,
+                 * cgroup, capabilities, logfile details and log buffer size, restart interval /
+                 * count / delay, start and stop timeouts, termination signal, stop command,
+                 * working directory.
+                 *
+                 * A stop command whose argv cannot be built is not a reload failure: it is
+                 * recorded on the service, and the start is refused rather than run with a stop
+                 * command that does not exist. */
+                apply_common_proc_settings(bps, &settings);
             }
 
             /* A stopped service may also change which producer it reads from: the relationship
              * is part of the record's configuration, and the reload used to accept the new
-             * description while leaving both ends pointing at the old producer. Rejected above
+             * description while leaving both ends pointing at the old producer. Rejected earlier
              * for a service that is not stopped. */
-            if (reload_svc->record_type == ST_PROCESS
-                    && !apply_reload_consumer_of(sset, (process_service_t *)reload_svc, &settings,
-                            &err)) {
-                load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,
-                        load_error_reason(&err));
-                load_description_errors++;
-                load_error_was_dep = false;
-                daemon_settings_free(&settings);
-                free(argval);
-                service_load_error_free(&err);
-                return nullptr;
+            if (reload_svc->record_type == ST_PROCESS) {
+                commit_reload_consumer_of((process_service_t *)reload_svc, want_consumer);
             }
 
             /* The reload replaced the record's view of the description, so the timestamp that
              * clients use to spot a stale load has to move with it. */
             reload_svc->sdf_mod_time = get_file_mod_time(full_path);
+            rval = reload_svc;
         }
         else {
             load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,

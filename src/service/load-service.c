@@ -1665,6 +1665,16 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 if (name_i != name_end && *name_i == ':') {
                     colon = true;
                     name_i++;
+                    /* The colon is only meaningful as the introducer of ':' and ':+' (and
+                     * their '-' forms): upstream rejects anything else with "invalid syntax
+                     * in variable substitution". Without this check '${foo:}' parsed as a
+                     * plain reference, so a typo intended as a conditional expansion loaded
+                     * and ran with the unmodified value instead of failing. */
+                    if (name_i == name_end || (*name_i != '+' && *name_i != '-')) {
+                        report_parse_error(current_value_pos, nullptr,
+                                "%s: invalid syntax in variable substitution", setting_name);
+                        return;
+                    }
                 }
                 if (name_i != name_end && (*name_i == '+' || *name_i == '-')) {
                     altmode = *name_i;

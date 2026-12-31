@@ -127,8 +127,9 @@
 | 116 | 环检测递归按边深度爆栈；改为显式栈 DFS，并把"未完成的搜索"与"发现环"分开（`7107840`） |
 | 119 | before/after 只用于排序的目标被急切加载：目标描述及其依赖全被读入，目标里一条坏依赖甚至会让**引用方**加载失败；改为占位记录（`67b7719`） |
 | 120 | `consumer-of` 也急切加载生产者；改为占位记录，关系挂在占位上等真记录吸收（`1990ba6`） |
+| 90 | 停止态改服务类型被拒（上游支持）：记录布局按类型定，改走"旧记录出集合 → 新记录走新建路径 → `absorb_placeholder` 搬链接 → 销毁旧记录"，失败把旧记录放回集合（`f2d96d0`） |
 
-## 未采纳（5 条）
+## 未采纳（4 条）
 
 | # | 标题 | 结论 |
 |---:|---|---|
@@ -136,7 +137,6 @@
 | 51 | Failed timer re-arm leaves a stale watcher ID that can later remove an unrelated timer | 误报，开完后由审查方自己改写：`proc_timer_arm_rel()` 把新 ID 直接赋给 `timer->id`，不存在残留 ID |
 | 59 | In-place service reload can commit dependency cycles without checking them | 误报，审查方自己推翻：reload 在 `loading_names` 栈内执行，递归加载回自身时守卫已经拒绝，不需要在 reload 分支单独调 `dep_graph_reaches_self()` |
 | 84 | Consumed child watchers retain stale IDs that can unregister another child after ID wraparound | 误报，审查方自己推翻：`process_child_callback()` / `stop_child_callback()` 都会走到 `proc_child_watch_stop()`，陈旧 ID 不会留下 |
-| 90 | Stopped-service reload rejects service-type changes supported by upstream | 明确限制，不做兼容：记录布局按类型定，upstream 的替换记录路径未移植（`361dc9f` 在日志里说明原因并给出 `unload` + `load` 的等价序列） |
 
 ## 提 issue 前建议的写法
 

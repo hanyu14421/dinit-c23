@@ -614,10 +614,57 @@ static void case_cycle_search_gen_wrap(void)
     a.base.base.cycle_check_gen = 1;
     b.base.base.cycle_check_gen = 1;
 
-    extern unsigned dinit_cycle_search_gen;
-    dinit_cycle_search_gen = UINT_MAX;   /* the next advance wraps through zero to 1 */
+    sset.cycle_search_gen = UINT_MAX;   /* the next advance wraps through zero to 1 */
 
     CHECK(dirload_cycle_check(&a.base.base));
+}
+
+/* The generation belongs to the set, not to the process. A stamp is only ever written by searches
+ * in its own set, so a wrap has to invalidate exactly that set's records - and one set driving its
+ * counter to the wrap has no business moving another set's counter or clearing its stamps. */
+static void case_cycle_search_gen_wrap_two_sets(void)
+{
+    current_case = "cycle_search_gen_wrap_two_sets";
+
+    service_set_t aset;
+    service_set_init(&aset);
+    service_set_t bset;
+    service_set_init(&bset);
+
+    process_service_t a1;
+    process_service_t a2;
+    make_process_service(&a1, &aset, "seta1", "test-command");
+    make_process_service(&a2, &aset, "seta2", "test-command");
+    service_set_add_service(&aset, &a1.base.base);
+    service_set_add_service(&aset, &a2.base.base);
+    CHECK(service_record_add_dep(&a1.base.base, &a2.base.base, DT_REGULAR) != nullptr);
+    CHECK(service_record_add_dep(&a2.base.base, &a1.base.base, DT_REGULAR) != nullptr);
+
+    process_service_t b1;
+    process_service_t b2;
+    make_process_service(&b1, &bset, "setb1", "test-command");
+    make_process_service(&b2, &bset, "setb2", "test-command");
+    service_set_add_service(&bset, &b1.base.base);
+    service_set_add_service(&bset, &b2.base.base);
+    CHECK(service_record_add_dep(&b1.base.base, &b2.base.base, DT_REGULAR) != nullptr);
+    CHECK(service_record_add_dep(&b2.base.base, &b1.base.base, DT_REGULAR) != nullptr);
+
+    /* One real search in A, so its records carry a stamp from generation 1. */
+    CHECK(dirload_cycle_check(&a1.base.base));
+    CHECK(aset.cycle_search_gen == 1);
+
+    /* Drive B to its wrap: B's own records get cleared, and A must be left alone. */
+    bset.cycle_search_gen = UINT_MAX;
+    CHECK(dirload_cycle_check(&b1.base.base));
+    CHECK(bset.cycle_search_gen == 1);
+    CHECK(aset.cycle_search_gen == 1);
+    CHECK(a1.base.base.cycle_check_gen == 1);
+    CHECK(a2.base.base.cycle_check_gen == 1);
+
+    /* A continues on its own sequence: generation 2, which no record carries, so the cycle is
+     * found again rather than being skipped by a stamp left over from an earlier epoch. */
+    CHECK(dirload_cycle_check(&a1.base.base));
+    CHECK(aset.cycle_search_gen == 2);
 }
 
 static void case_proc_service_start(void)
@@ -4238,6 +4285,7 @@ int main(int argc, char **argv)
     }
 
     case_cycle_search_gen_wrap();
+    case_cycle_search_gen_wrap_two_sets();
     case_proc_service_start();
     case_null_exec_args();
     case_proc_notify_start();

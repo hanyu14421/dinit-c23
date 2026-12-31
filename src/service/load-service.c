@@ -3666,7 +3666,7 @@ static bool resolve_prelim_dep(dirload_service_set_t *sset, prelim_dep_t *pd,
  * recursion depth cannot exceed the number of records.
  *
  * A record's stamp is zero after init, and generation zero is never handed out, so a fresh
- * record cannot look visited. The counter does wrap eventually, and a stale stamp would then
+ * record cannot look entered. The counter does wrap eventually, and a stale stamp would then
  * collide with the new generation; see next_cycle_search_gen() for what happens at the wrap. */
 static bool dep_graph_reaches_self(service_record_t *node, service_record_t *target,
         unsigned gen)
@@ -3692,28 +3692,32 @@ static bool dep_graph_reaches_self(service_record_t *node, service_record_t *tar
     }
     return false;
 }
-/* Not static: the unit test drives the counter to its wrap point. The loader itself only ever
- * advances it, so the value is otherwise an implementation detail. */
-unsigned dinit_cycle_search_gen;
-
 static unsigned next_cycle_search_gen(service_set_t *set)
 {
-    if (++dinit_cycle_search_gen == 0) {
-        /* Wrapped. Every stamp in the set is now four billion generations old, and the number
-         * the new epoch will use is one of the ones already sitting in those records - a record
-         * stamped back then would look visited by the search that is about to start, and a cycle
-         * through it would be missed. Clear them. It costs one pass over the records, once per
-         * four billion searches. */
-        if (set != nullptr) {
-            for (size_t i = 0; i < set->records_count; i++) {
-                if (set->records[i] != nullptr) {
-                    set->records[i]->cycle_check_gen = 0;
-                }
+    if (set == nullptr) {
+        /* Every record is initialised with the set it belongs to, so this is not expected; a
+         * counter that simply never repeats keeps the caller safe without clearing anything. */
+        static unsigned loose_gen;
+        if (++loose_gen == 0) {
+            loose_gen = 1;   /* zero means "never entered"; never hand it out */
+        }
+        return loose_gen;
+    }
+
+    if (++set->cycle_search_gen == 0) {
+        /* Wrapped. Every stamp in this set is now four billion generations old, and the number
+         * the new generation will use is one of the ones already sitting in those records - a
+         * record stamped back then would look entered by the search that is about to start, and
+         * a cycle through it would be missed. Clear them. Because the counter belongs to the
+         * set, this pass reaches every record that could hold such a stamp. */
+        for (size_t i = 0; i < set->records_count; i++) {
+            if (set->records[i] != nullptr) {
+                set->records[i]->cycle_check_gen = 0;
             }
         }
-        dinit_cycle_search_gen = 1;   /* zero means "never visited"; never hand it out */
+        set->cycle_search_gen = 1;   /* zero means "never entered"; never hand it out */
     }
-    return dinit_cycle_search_gen;
+    return set->cycle_search_gen;
 }
 
 /* One complete search: advance the generation and ask whether `svc` can reach itself. */

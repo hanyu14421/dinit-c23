@@ -605,6 +605,12 @@ struct service_set {
     bool restart_enabled;
     shutdown_type_t shutdown_type;
 
+    /* Generation of the last dependency-cycle search run over this set. It lives here rather
+     * than in the loader because the stamps it is compared against live in this set's records:
+     * a generation only has to be unique among them, and the wrap that reuses a number has to
+     * invalidate exactly them and nothing else. */
+    unsigned cycle_search_gen;
+
     dlist_t console_queue;
     dlist_t prop_queue;
     dlist_t stop_queue;

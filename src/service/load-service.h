@@ -447,9 +447,9 @@ void enable_lookup_info_free(enable_lookup_info_t *info);
 struct service_record;
 
 /* Whether `svc` can reach itself through its dependencies (including the before/after ordering
- * links), i.e. whether keeping it would build a cycle. Advances the search's generation, so a
- * record is walked at most once per call. Exposed because the generation wrap cannot be reached
- * by running the loader: the unit test drives the counter to it. */
+ * links), i.e. whether keeping it would build a cycle. Advances the set's search generation, so
+ * a record is walked at most once per call. Exposed because the generation wrap cannot be
+ * reached by running the loader: the unit test drives the counter to it. */
 bool dirload_cycle_check(struct service_record *svc);
 
 /* Set the file/line used to report substitution errors found by value_var_subst(). */

@@ -122,6 +122,7 @@
 | 112 | 依赖目录条目入向量失败被 `continue` 静默丢弃（`104d2ad`） |
 | 113 | `svc_add_dep` grow 失败在三处调用点全被忽略（`104d2ad`） |
 | 114 | chain-to / consumer-of 的 strdup 失败丢关系（`104d2ad`） |
+| 117 | placeholder 吸收按基础名查找参数化实例，留下同名幽灵记录（`f157982`） |
 
 ## 未采纳（5 条）
 

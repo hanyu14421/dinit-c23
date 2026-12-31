@@ -690,6 +690,35 @@ static void case_bgproc_pid_file_destroy(void)
     service_set_destroy(&sset);
 }
 
+/* A bgprocess whose launcher exits cleanly while a stop is pending, with a pid file that cannot
+ * be read: there is no daemon left to signal and nothing that would produce a later event, so the
+ * stop has to complete. Returning early left the record in SS_STOPPING for good. */
+static void case_bgproc_stop_pidfile_unreadable(void)
+{
+    current_case = "bgproc_stop_pidfile_unreadable";
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    bgproc_service_t bs;
+    make_bgproc_service(&bs, &sset, "bgstoppid", "test-command", "/nonexistent/dinit-bg.pid");
+    service_set_add_service(&sset, &bs.base.base.base);
+
+    base_process_service_t *bps = &bs.base.base;
+    bps->exit_status.did_exit = true;
+    bps->exit_status.was_signalled = false;
+    bps->exit_status.exit_status = 0;
+    bps->base.waiting_for_execstat = false;
+    bps->base.desired_state = SS_STOPPED;
+    bs.monitoring_daemon = false;
+    bs.base.stop_pid = -1;
+    bps->base.service_state = SS_STOPPING;
+
+    bgproc_service_handle_exit_status(&bs);
+
+    STATE(&bps->base, SS_STOPPED);
+}
+
 static void case_proc_service_start(void)
 {
     current_case = "proc_service_start";
@@ -4310,6 +4339,7 @@ int main(int argc, char **argv)
     case_cycle_search_gen_wrap();
     case_cycle_search_gen_wrap_two_sets();
     case_bgproc_pid_file_destroy();
+    case_bgproc_stop_pidfile_unreadable();
     case_proc_service_start();
     case_null_exec_args();
     case_proc_notify_start();

@@ -3205,12 +3205,10 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
                     service_set_process_queues(bps->base.services);
                     return;
                 }
-                /* Read failed / daemon already gone: nothing to signal. Fall through so dependents
-                 * stopping can complete the transition. */
-                if (pid_result == PID_RESULT_FAILED) {
-                    service_set_process_queues(bps->base.services);
-                    return;
-                }
+                /* Read failed / daemon already gone: nothing to signal, so there is nothing left
+                 * to wait for either. Fall through to complete the stop: the record has no
+                 * process of its own to produce a later event, and returning here used to leave
+                 * it in SS_STOPPING for good. */
             }
 
             if (ps->stop_pid == -1 && !bps->base.waiting_for_execstat) {

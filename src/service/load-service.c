@@ -4116,6 +4116,42 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         load_log(DLOG_ERROR, "%s: out of memory adding dependency", svc_name);
         return false;
     }
+    /* ---- Phase 2.5: what the graph looks like now ---- */
+
+    /* A graph that closes on itself has no depth worth computing: service_record_compute_dep_depth()
+     * derives a number from whatever the immediate dependencies already carry, so a cycle gets
+     * ordinary values and sails through the depth check below. Upstream rejects the cycle from
+     * inside its dependency update, and this is the same place for the same reason - the reload
+     * path comes through here too and had no cycle check of its own, so reloading B to depend on
+     * a service that already depends on B used to commit the cycle.
+     *
+     * The stale links are still attached at this point (phase 3 drops them), so a reload that
+     * both removes and adds can be refused for a cycle it would not really have. That is the
+     * same trade the depth check makes: a loud refusal, never a silently wrong graph. */
+    if (dirload_cycle_check(service)) {
+        for (size_t k = undo_n; k > 0; k--) {
+            service_record_rm_dep(undo[k - 1].owner, undo[k - 1].target, undo[k - 1].type);
+        }
+        for (size_t k = added_n; k > 0; k--) {
+            service_record_rm_dep(service, added[k - 1]->to, added[k - 1]->dep_type);
+        }
+        /* Classified as a dependency error, the same as the cycle checks elsewhere: the
+         * description itself is fine, the graph it asks for is not. */
+        load_log(DLOG_ERROR, "%s: error loading: dependency cycle", svc_name);
+        if (load_first_error == nullptr) {
+            load_first_error = strdup("dependency cycle");
+        }
+        load_description_errors++;
+        load_error_was_dep = true;
+        free(old_deps);
+        free(dependents);
+        free(after_list);
+        free(before_list);
+        free(undo);
+        free(added);
+        return false;
+    }
+
     /* ---- Phase 2.5: dependency depth ---- */
 
     /* Nothing initialised this before: every freshly loaded record kept the 0 from its

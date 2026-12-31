@@ -144,6 +144,8 @@
 | 136 | `consumer-of` 只对 `ST_PROCESS` 生效，上游对 `PROCESS`/`BGPROCESS` 一视同仁：新增 `service_record_can_consume()`，把新载入连接、`check_settings_for_reload()`、reload 准备/提交、`load_service_undo_consumer_link()`、`base_process_service_get_input_fd()`、`service_set_destroy()` 六处统一改用；BGPROCESS 消费端现已真正拿到 producer 输出 |
 | 137 | `control_conn_replace_service()` 忽略 `service_record_add_listener()` 的返回值：新记录注册失败时会留下"有句柄无 listener"的连接；改为在 absorb 里整体搬 listener 数组（无分配、不会失败），并对残留失败走连接 OOM 关闭，绝不让句柄活得比 listener 长 |
 | 138 | absorb 不搬 `dept_pinned_started`（以及 `pinned_started`/`pinned_stopped`）：计算的传递性 pin 在下一次传播前没人重算，期间被依赖方释放就会意外解除 pin；三者一并迁移 |
+| 139 | 类型变更的替换型 reload 把所有旧链接都搬到新记录，而新记录已按新描述建好了自己的依赖：仍保留的依赖变成两条同源边（各持一次获取），被删掉的依赖被复活；改为只搬属于"其他服务描述"的 before 边，旧描述自己拥有的出边先撤销（撤销放在容量预留成功之后，失败即不改动） |
+| 140 | 替换掉的旧记录用 `service_record_destroy()` 销毁，不走 vtable 析构、也不释放记录本身：进程类记录的子进程/定时器/watcher/argv/env 全部泄漏，每次成功的类型变更 reload 约 1 kB；改用 `service_record_destroy_record()`（absorb 的 placeholder 路径同改） |
 
 ## 未采纳（4 条）
 

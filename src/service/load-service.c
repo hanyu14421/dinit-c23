@@ -3546,7 +3546,12 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
                 "the record's settings", settings->name);
         load_description_errors++;
         load_error_was_dep = false;
-        service_record_destroy(rval);
+        /* The record is a complete concrete object here - its type-specific init already ran and
+         * installed the vtable - so it has to go through its own destructor, the way upstream's
+         * destruction of the throwing load does. The common cleanup only clears the base fields
+         * and frees the base arrays; the enclosing allocation and everything that type's
+         * destructor owns would be abandoned. */
+        service_record_destroy_record(rval);
         return nullptr;
     }
 
@@ -5166,7 +5171,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                      * it, so undo it instead of leaving a record for a name no description in the
                      * set mentions. */
                     service_set_remove_service(&sset->base, created_consumer_ph);
-                    service_record_destroy(created_consumer_ph);
+                    /* A placeholder is an allocation of its own with its own destructor (it owns
+                     * a pipe fd when nothing took it over); the common cleanup would leave the
+                     * object itself unreleased. */
+                    service_record_destroy_record(created_consumer_ph);
                 }
                 daemon_settings_free(&settings);
                 free(argval);
@@ -5267,7 +5275,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 load_description_errors++;
                 load_error_was_dep = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
-                service_record_destroy(rval);
+                /* Nothing links to the record yet, but it is a complete object of its declared
+                 * type: destroy it through that type's destructor. */
+                service_record_destroy_record(rval);
                 daemon_settings_free(&settings);
                 free(argval);
                 return nullptr;
@@ -5289,7 +5299,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 load_error_was_dep = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 service_set_remove_service(&sset->base, rval);
-                service_record_destroy(rval);
+                /* update_depenencies() rolled back the links it had added, so the record is out
+                 * of the graph; what is left is a complete concrete object to destruct. */
+                service_record_destroy_record(rval);
                 daemon_settings_free(&settings);
                 free(argval);
                 return nullptr;
@@ -5324,7 +5336,8 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * update or dependent walk dereferences. */
                 service_record_prepare_for_unload(rval);
                 service_set_remove_service(&sset->base, rval);
-                service_record_destroy(rval);
+                /* Links detached first, then the record is destructed by its own type. */
+                service_record_destroy_record(rval);
                 daemon_settings_free(&settings);
                 free(argval);
                 return nullptr;

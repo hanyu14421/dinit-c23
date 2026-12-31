@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -2217,6 +2218,72 @@ static void case_ioprio_none(void)
 }
 #endif
 
+/* run-as and the group the child ends up with: an explicit run-as-group always wins, and
+ * without one the gid is left at the sentinel so the child can resolve the account and call
+ * initgroups(). The sentinel case is what #144 is about -- a numeric id used to be given the
+ * daemon's own primary gid here, which selected the explicit-group branch in the child and
+ * dropped the account's supplementary groups. */
+static void case_run_as_group(void)
+{
+    current_case = "run-as-group";
+
+    /* The numeric form has to name an account that exists, because the load also exports
+     * USER/HOME/SHELL from the passwd entry. root is the one account every test host has,
+     * and its group is 0, so an unset run_as_gid here is not a coincidence of values. */
+    struct passwd *pw = getpwnam("root");
+    CHECK(pw != NULL);
+    if (pw == NULL) return;
+    char uidbuf[32];
+    snprintf(uidbuf, sizeof(uidbuf), "%u", (unsigned)pw->pw_uid);
+
+    char desc[256];
+    snprintf(desc, sizeof(desc), "type = process\ncommand = /bin/sleep 1\nrun-as = %s\n", uidbuf);
+    write_service("ra1", "%s", desc);
+    base_process_service_t *bps = load_proc("ra1");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(bps->run_as_uid == pw->pw_uid);
+        /* Unset sentinel: the child resolves the account and calls initgroups(). */
+        CHECK(bps->run_as_gid == (gid_t)-1);
+    }
+
+    /* A numeric id with an explicit group takes the explicit-group path. */
+    snprintf(desc, sizeof(desc), "type = process\ncommand = /bin/sleep 1\n"
+            "run-as = %s\nrun-as-group = 4242\n", uidbuf);
+    write_service("ra2", "%s", desc);
+    bps = load_proc("ra2");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(bps->run_as_uid == pw->pw_uid);
+        CHECK(bps->run_as_gid == (gid_t)4242);
+    }
+
+    /* A named user also stays at the sentinel, which is this port's established behaviour
+     * (upstream passes the account's primary group through and the child then clears the
+     * supplementary ones; that divergence is tracked separately, not changed here). */
+    write_service("ra3", "type = process\ncommand = /bin/sleep 1\nrun-as = root\n");
+    bps = load_proc("ra3");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(bps->run_as_uid == pw->pw_uid);
+#if USE_INITGROUPS
+        /* The child resolves the account and calls initgroups(). */
+        CHECK(bps->run_as_gid == (gid_t)-1);
+#else
+        /* Without initgroups() the child can only apply a literal group, so the account's
+         * primary group has to be resolved at load time. */
+        CHECK(bps->run_as_gid == pw->pw_gid);
+#endif
+    }
+
+    /* An explicit group also wins over the account's own group. */
+    write_service("ra4", "type = process\ncommand = /bin/sleep 1\n"
+            "run-as = root\nrun-as-group = 4242\n");
+    bps = load_proc("ra4");
+    CHECK(bps != NULL);
+    if (bps != NULL) CHECK(bps->run_as_gid == (gid_t)4242);
+}
+
 int main(void)
 {
     const char *tmp_root = getenv("TMPDIR");
@@ -2245,6 +2312,7 @@ int main(void)
 #if SUPPORT_IOPRIO
     case_ioprio_none();
 #endif
+    case_run_as_group();
     case_run_once_bool();
     case_extra_settings();
     case_console_options();

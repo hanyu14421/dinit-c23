@@ -145,7 +145,7 @@
 | 137 | `control_conn_replace_service()` 忽略 `service_record_add_listener()` 的返回值：新记录注册失败时会留下"有句柄无 listener"的连接；改为在 absorb 里整体搬 listener 数组（无分配、不会失败），并对残留失败走连接 OOM 关闭，绝不让句柄活得比 listener 长 |
 | 138 | absorb 不搬 `dept_pinned_started`（以及 `pinned_started`/`pinned_stopped`）：计算的传递性 pin 在下一次传播前没人重算，期间被依赖方释放就会意外解除 pin；三者一并迁移 |
 | 139 | 类型变更的替换型 reload 把所有旧链接都搬到新记录，而新记录已按新描述建好了自己的依赖：仍保留的依赖变成两条同源边（各持一次获取），被删掉的依赖被复活；改为只搬属于"其他服务描述"的 before 边，旧描述自己拥有的出边先撤销（撤销放在容量预留成功之后，失败即不改动） |
-| 140 | 替换掉的旧记录用 `service_record_destroy()` 销毁，不走 vtable 析构、也不释放记录本身：进程类记录的子进程/定时器/watcher/argv/env 全部泄漏，每次成功的类型变更 reload 约 1 kB；改用 `service_record_destroy_record()`（absorb 的 placeholder 路径同改） |
+| 140 | 替换掉的旧记录用 `service_record_destroy()` 销毁，不走 vtable 析构、也不释放记录本身：进程类记录的子进程/定时器/watcher/argv/env 全部泄漏，每次成功的类型变更 reload 约 1 kB；改用 `service_record_destroy_record()`（absorb 的 placeholder 路径同改）。重新打开后补完的另外五处回滚路径（`apply_common_record_settings` 失败、`service_set_add_service` 失败、`update_depenencies` OOM 回滚、依赖错误回滚、rejected reload 的 `created_consumer_ph`）同改；依赖错误回滚这条实测每次失败加载约 1.3 kB，2000 次 2.6 MB |
 | 142 | 数字解析比上游宽松：`parse_uint_internal()` 在数字后跳过空白仍判成功（引号包裹的 `"5 "` 会被接受，上游 `stoull` 因 `ind != length` 拒绝），`parse_snum_param()` 剥掉负号后把 `+1` 交给无符号解析（`-+1` 被接受，上游 `stoll` 拒绝）；改为数字后必须正好到末尾，负号后必须紧跟数字 |
 | 143 | `ioprio = none` 被丢弃：`none` 编码为 0，与"未设置"同值，`apply_common_proc_settings()` 用 `settings->ioprio > 0` 判断，显式重置永远不生效、子进程继续继承守护进程的 I/O 优先级；改为按 `ioprio_is_set` 判断（上游把 -1 当未设置、>= 0 一律应用） |
 
@@ -162,3 +162,4 @@
 
 每条新 issue 带上是"当前 `main` 的 commit"和"能否用三条命令复现"。前者让时滞问题自己暴露，
 后者区分"我读出来的"和"我验证过的"——这两者的价值差三倍。
+| 144 | 数字形式的 `run-as` 被塞进守护进程的主组：`apply_common_proc_settings()` 在 uid 与 gid 都"未显式"时写 `bps->run_as_gid = getgid()`，于是子进程走显式组分支（`setgroups(0)` + `setregid(守护进程组)`），目标账号的主组和附加组全丢；上游数字化 `parse_uid_param()` 不动 `group_p`，子进程用 `getpwuid()` + `initgroups()` 解析账号。改为不再代入守护进程 gid（`!USE_INITGROUPS` 构建仍在这里解析主组） |

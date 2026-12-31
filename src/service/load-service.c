@@ -3132,15 +3132,18 @@ static bool apply_common_proc_settings(base_process_service_t *bps, daemon_setti
     }
     if (settings->run_as_uid != (uid_t)-1) {
         bps->run_as_uid = settings->run_as_uid;
-#if USE_INITGROUPS
-        /* A user given by name leaves run_as_gid unset on purpose: the child then calls
-         * initgroups() and picks up the supplementary groups from /etc/group. A user given by
-         * number has no group information, so suppress the supplementary groups the same way
-         * upstream does (run_as_gid = the daemon's own group). */
-        if (settings->run_as_gid == (gid_t)-1 && settings->run_as_uid_gid == (gid_t)-1) {
-            bps->run_as_gid = getgid();
-        }
-#else
+#if !USE_INITGROUPS
+        /* Without initgroups() the child can only apply a literal group, so the account's
+         * primary group has to be resolved here; parse_uid_param() supplies it only when
+         * `run-as` named a user.
+         * With initgroups() the child decides from the sentinel alone: a group means "set this
+         * group and drop the supplementary ones", unset means "resolve the account with
+         * getpwuid() and call initgroups()". So nothing is filled in here.
+         * In particular a numeric id must leave it unset -- upstream's numeric branch of
+         * parse_uid_param() does not touch group_p either. Substituting the daemon's own gid
+         * for the sentinel put every `run-as = <uid>` service into the explicit-group branch,
+         * so it ran with the daemon's primary group and none of the account's supplementary
+         * groups. */
         if (settings->run_as_gid == (gid_t)-1) {
             bps->run_as_gid = settings->run_as_uid_gid;
         }

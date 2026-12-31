@@ -181,6 +181,100 @@ static size_t count_handles_for_service(const control_conn_t *conn, const servic
     return count;
 }
 
+/* How many handles refer to `svc`, across every live connection. This is the quantity the unload
+ * and reload guards actually need: whether exactly one client can still see the record. It is
+ * counted here rather than inferred from `service_record_has_lone_ref()`'s listener count, because
+ * that count is a proxy - the correspondence between "this connection holds a handle" and "this
+ * connection's listener is registered on the record" is maintained by allocate_service_handle() and
+ * close_service_handle(), not by anything in the service layer. */
+static size_t count_handles_all_conns(const service_record_t *svc)
+{
+    size_t total = 0;
+    for (const control_conn_t *conn = conn_list; conn != nullptr; conn = conn->next_tracked) {
+        total += count_handles_for_service(conn, svc);
+    }
+    return total;
+}
+
+/* True when `conn` is the only connection referring to `svc`, and refers to it by exactly one
+ * handle. The guards use this rather than trusting that one listener means one holder. */
+bool control_conn_is_only_holder(control_conn_t *conn, service_record_t *svc)
+{
+    return count_handles_for_service(conn, svc) == 1 && count_handles_all_conns(svc) == 1;
+}
+
+/* Verify the invariant the guards rely on, connection by connection: the two handle maps have one
+ * entry each per (connection, record) pair and agree with each other, and every connection that
+ * holds a handle is registered as a listener on that record. The other direction - a registration
+ * with no handle behind it - cannot be seen from here, because a connection keeps no list of the
+ * records it is registered on; pairing has to be checked from the handle side.
+ * Exposed for the unit tests, so that a change to handle allocation shows up as a failed case
+ * instead of silently changing what unload and reload mean. */
+bool control_check_handle_invariants(void)
+{
+    for (control_conn_t *conn = conn_list; conn != nullptr; conn = conn->next_tracked) {
+        if (conn->service_keys_count != conn->key_services_count) {
+            log_simple(DLOG_ERROR, "control: handle maps have different sizes");
+            return false;
+        }
+
+        for (size_t i = 0; i < conn->service_keys_count; i++) {
+            service_record_t *svc = conn->service_keys[i].service;
+            dinit_handle_t handle = conn->service_keys[i].handle;
+
+            /* One entry per record: the allocator deduplicates, and the guards depend on it. */
+            size_t seen = 0;
+            for (size_t j = 0; j < conn->service_keys_count; j++) {
+                if (conn->service_keys[j].service == svc) seen++;
+            }
+            if (seen != 1) {
+                log_simple(DLOG_ERROR, "control: one record mapped by more than one handle");
+                return false;
+            }
+
+            /* Both maps describe the same pair. */
+            bool mapped = false;
+            for (size_t j = 0; j < conn->key_services_count; j++) {
+                if (conn->key_services[j].handle != handle) continue;
+                if (conn->key_services[j].service != svc) {
+                    log_simple(DLOG_ERROR, "control: handle maps disagree about the record");
+                    return false;
+                }
+                mapped = true;
+            }
+            if (!mapped) {
+                log_simple(DLOG_ERROR, "control: handle without a reverse entry");
+                return false;
+            }
+
+            /* The record knows this connection, so the events for it reach the client holding the
+             * handle - which is what makes "one listener" mean "one client". */
+            if (!service_record_has_listener(svc, &conn->service_listener)) {
+                log_simple(DLOG_ERROR,
+                        "control: connection holds a handle but is not registered as a listener");
+                return false;
+            }
+        }
+
+        for (size_t i = 0; i < conn->key_services_count; i++) {
+            dinit_handle_t handle = conn->key_services[i].handle;
+            bool mapped = false;
+            for (size_t j = 0; j < conn->service_keys_count; j++) {
+                if (conn->service_keys[j].handle == handle) {
+                    mapped = true;
+                    break;
+                }
+            }
+            if (!mapped) {
+                log_simple(DLOG_ERROR, "control: reverse entry without a handle");
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 static dinit_handle_t allocate_service_handle(control_conn_t *conn, service_record_t *record)
 {
     bool have_service = false;
@@ -1453,6 +1547,7 @@ static bool process_unload_service(control_conn_t *conn)
     }
 
     if (!service_record_has_lone_ref(service, true)
+            || !control_conn_is_only_holder(conn, service)
             || service_record_get_state(service) != SS_STOPPED) {
         char nak[1] = { (char)CP_RPLY_NAK };
         if (!queue_packet_copy(conn, nak, 1)) {
@@ -1543,7 +1638,8 @@ static bool process_reload_service(control_conn_t *conn)
         return true;
     }
 
-    if (!service_record_has_lone_ref(service, false)) {
+    if (!service_record_has_lone_ref(service, false)
+            || !control_conn_is_only_holder(conn, service)) {
         char nak[1] = { (char)CP_RPLY_NAK };
         if (!queue_packet_copy(conn, nak, 1)) {
                 control_conn_do_oom_close(conn);

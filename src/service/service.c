@@ -857,6 +857,19 @@ bool service_record_has_lone_ref(service_record_t *svc, bool check_deps)
     return svc->listener_count == 1;
 }
 
+bool service_record_has_listener(const service_record_t *svc, const service_listener_t *listener)
+{
+    if (listener == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < svc->listener_count; i++) {
+        if (svc->listeners[i] == listener) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool service_record_is_unrefd(service_record_t *svc)
 {
     return svc->depends_on_count == 0 && svc->dependents_count == 0

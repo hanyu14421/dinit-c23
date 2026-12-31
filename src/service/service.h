@@ -523,7 +523,23 @@ bool service_record_is_stop_pinned(service_record_t *svc);
 bool service_record_was_start_skipped(service_record_t *svc);
 bool service_record_add_listener(service_record_t *svc, service_listener_t *listener);
 void service_record_remove_listener(service_record_t *svc, service_listener_t *listener);
+/* Whether the record may lose its identity (unload, or a replacing reload): the dependency shape
+ * has to allow it - BEFORE/AFTER ordering links survive an unload as a placeholder, real
+ * dependencies do not - and exactly one client must still be able to see the record.
+ *
+ * "One client" is expressed here as `listener_count == 1`, because a registration is the only
+ * trace this layer keeps of an outside holder. The unit a client actually refers by is a
+ * *handle*, which lives in the control layer, and a connection could in principle hold several.
+ * The two counts coincide only as long as the control layer keeps them in step
+ * (allocate_service_handle() registers on the first handle, close_service_handle() unregisters
+ * with the last); the control layer therefore checks holders directly as well
+ * (control_conn_is_only_holder()) rather than trusting this proxy for the question that decides
+ * whether a record may be destroyed. */
 bool service_record_has_lone_ref(service_record_t *svc, bool check_deps);
+
+/* Whether `listener` is currently registered on `svc`. Lets the control layer verify that its own
+ * handle bookkeeping and this layer's listener set describe the same connection. */
+bool service_record_has_listener(const service_record_t *svc, const service_listener_t *listener);
 bool service_record_is_unrefd(service_record_t *svc);
 bool service_record_unload_preconditions_ok(service_record_t *svc, const char **why);
 void service_record_prepare_for_unload(service_record_t *svc);

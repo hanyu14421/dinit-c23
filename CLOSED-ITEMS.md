@@ -139,6 +139,7 @@
 | 131 | 替换型 reload 销毁旧记录后 handle 会指向已释放内存：按报告路径实际不可达（`has_lone_ref` 用 listener 数当唯一引用，另一连接持有 handle 时 reload 直接 NAK，已在 cptests 里钉住），仍加固为 `service_record_destroy()` 前调用 `control_conn_replace_service()` 把各连接里指向旧记录的 handle 改指新记录并迁移 listener |
 | 132 | `service_record_absorb_placeholder()` 对非管道型替换仍无条件继承 log consumer：管道已关却把 consumer 的 back-link 挂到永远不写数据的新记录；改为只在 PROCESS/BGPROCESS/SCRIPTED 时继承，否则解除 consumer 关系 |
 | 133 | `service_record_absorb_placeholder()` 只搬依赖边、不搬获取/传播状态：`required_by`、`start_explicit`、六个 prop 位与三个队列节点都留在将被销毁的记录里；按本仓守卫该状态下不可达（unload/reload 要求停止+lone ref，ADD_DEP 在目标起不来时回滚并 NAK，已实测），仍补全迁移并在 `service_record_destroy()` 里防御性出队 |
+| 135 | `has_lone_ref()` 用 listener 数当"只有一个客户端持有"的替身，句柄与 listener 的对应全靠 `control.c` 的约定、无处校验：新增 `control_conn_is_only_holder()`（跨连接数句柄）供 unload/reload 守卫直接用，并新增 `control_check_handle_invariants()` 双向校验句柄映射与 listener 注册（cptests 里含人为失配的反例） |
 
 ## 未采纳（4 条）
 

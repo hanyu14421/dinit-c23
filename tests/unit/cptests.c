@@ -1902,6 +1902,34 @@ static void cptest_fuzz_corpus(void)
     }
 }
 
+/* Second connection sharing an existing service set, so a test can put two clients in front of
+ * the same records. */
+static void ctx_init_shared(cpt_t *c, service_set_t *sset)
+{
+    memset(c, 0, sizeof(*c));
+    c->sset = *sset;
+    c->loop = dinit_event_loop_new();
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) abort();
+    set_nonblock(sv[0]);
+    set_nonblock(sv[1]);
+    c->peer = sv[0];
+    c->fd = sv[1];
+    c->conn = control_conn_create(c->loop, &c->sset, c->fd);
+    if (c->conn == NULL) abort();
+}
+
+static void ctx_free_shared(cpt_t *c)
+{
+    if (c->conn != NULL) {
+        control_conn_free(c->conn);
+        c->conn = NULL;
+    }
+    close(c->peer);
+    dinit_event_loop_free(c->loop);
+    c->loop = NULL;
+}
+
 /* A reload can replace the service record itself (a stopped service changing type). The loader
  * destroys the old record, so every handle minted for it - in any connection, not just the one
  * that asked for the reload - has to be moved onto the replacement first. Otherwise the next
@@ -1917,16 +1945,7 @@ static void cptest_reload_replace(void)
     /* Second connection with a handle for the same service: handles are per connection, so this
        is the case the reloading connection cannot see. */
     cpt_t b;
-    memset(&b, 0, sizeof(b));
-    b.sset = a.sset;
-    b.loop = dinit_event_loop_new();
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) abort();
-    set_nonblock(sv[0]);
-    set_nonblock(sv[1]);
-    b.peer = sv[0];
-    b.fd = sv[1];
-    b.conn = control_conn_create(b.loop, &b.sset, b.fd);
+    ctx_init_shared(&b, &a.sset);
     CHECK(b.conn != NULL);
 
     dinit_handle_t ha = find_service(&a, "replaced", SS_STOPPED, SS_STOPPED);
@@ -1978,9 +1997,7 @@ static void cptest_reload_replace(void)
     CHECK(r.len > 0 && r.buf[0] == (unsigned char)CP_RPLY_SERVICESTATUS);
 
     ctx_free(&a);
-    control_conn_free(b.conn);
-    close(b.peer);
-    dinit_event_loop_free(b.loop);
+    ctx_free_shared(&b);
     service_record_destroy(old_rec);
 }
 
@@ -2083,6 +2100,79 @@ static void cptest_absorb_state(void)
     CHECK(dlist_is_empty(&sset.prop_queue));
 }
 
+/* The unload and reload guards decide "may this record be destroyed?" from the number of clients
+ * that can still see it. That number is a fact about handles; the service layer only knows about
+ * listener registrations. The two are kept in step by the handle allocator, by convention - this
+ * case pins the convention, so a change on either side fails here instead of silently widening
+ * what unload and reload are allowed to destroy. */
+static void cptest_handle_invariants(void)
+{
+    current_case = "handle-invariants";
+    cpt_t a;
+    ctx_init(&a);
+
+    service_record_t *one = add_sr(&a.sset, "one");
+    add_sr(&a.sset, "two");
+    dinit_handle_t h1 = find_service(&a, "one", SS_STOPPED, SS_STOPPED);
+    CHECK(h1 != 0);
+    CHECK(control_check_handle_invariants());
+
+    cpt_t b;
+    ctx_init_shared(&b, &a.sset);
+    dinit_handle_t hb1 = find_service(&b, "one", SS_STOPPED, SS_STOPPED);
+    dinit_handle_t hb2 = find_service(&b, "two", SS_STOPPED, SS_STOPPED);
+    CHECK(hb1 != 0 && hb2 != 0 && hb1 != hb2);
+    CHECK(control_check_handle_invariants());
+
+    /* A second holder must make unload refuse, for the same reason a second holder makes reload
+     * refuse: the record is about to be destroyed and that connection would be left with a handle
+     * into freed storage. */
+    unsigned char un[1 + sizeof(dinit_handle_t)];
+    un[0] = (unsigned char)CP_CMD_UNLOADSERVICE;
+    memcpy(un + 1, &h1, sizeof(h1));
+    feed(&a, un, sizeof(un));
+    pump(&a);
+    rbuf_t r;
+    collect(&a, &r);
+    CHECK(r.len == 1 && r.buf[0] == (unsigned char)CP_RPLY_NAK);
+    CHECK(control_check_handle_invariants());
+
+    /* Closing the other connection's handle restores the single-holder state. */
+    unsigned char cl[1 + sizeof(dinit_handle_t)];
+    cl[0] = (unsigned char)CP_CMD_CLOSEHANDLE;
+    memcpy(cl + 1, &hb1, sizeof(hb1));
+    feed(&b, cl, sizeof(cl));
+    pump(&b);
+    CHECK(!service_record_has_listener(one, &b.conn->service_listener));
+    CHECK(service_record_has_listener(one, &a.conn->service_listener));
+    CHECK(control_check_handle_invariants());
+    CHECK(control_conn_is_only_holder(a.conn, one));
+    CHECK(!control_conn_is_only_holder(b.conn, one));
+
+    /* A handle whose listener registration was lost is exactly the desynchronisation the checker
+     * exists to catch - and the state a reload would then be allowed to destroy under. */
+    service_record_t *ghost = add_sr(&a.sset, "ghost");
+    size_t keys_before = a.conn->service_keys_count;
+    size_t ks_before = a.conn->key_services_count;
+    dinit_handle_t ghost_handle = 1000;
+    a.conn->service_keys[a.conn->service_keys_count++] =
+            (service_key_entry_t){ ghost, ghost_handle };
+    a.conn->key_services[a.conn->key_services_count++] =
+            (key_service_entry_t){ ghost_handle, ghost };
+    CHECK(!control_check_handle_invariants());
+
+    CHECK(service_record_add_listener(ghost, &a.conn->service_listener));
+    CHECK(control_check_handle_invariants());
+
+    /* Undo the manual entries so the connection's teardown does not free what it never allocated. */
+    service_record_remove_listener(ghost, &a.conn->service_listener);
+    a.conn->service_keys_count = keys_before;
+    a.conn->key_services_count = ks_before;
+
+    ctx_free(&a);
+    ctx_free_shared(&b);
+}
+
 int main(void)
 {
     setup();
@@ -2122,6 +2212,7 @@ int main(void)
     RUN_TEST(cptest_reload_replace);
     RUN_TEST(cptest_absorb_consumer);
     RUN_TEST(cptest_absorb_state);
+    RUN_TEST(cptest_handle_invariants);
 
     printf("\n%d checks, %d failures\n", checks_run, checks_failed);
     fflush(stdout);

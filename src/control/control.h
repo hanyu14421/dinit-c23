@@ -145,6 +145,15 @@ bool control_conn_send_data(control_conn_t *conn);
 /* Set input/output watches appropriately. */
 void control_conn_set_watches(control_conn_t *conn);
 
+/* Whether `conn` is the only connection referring to `svc`, and refers to it by exactly one
+ * handle. Unload and a replacing reload destroy the record, so they need this as a fact about
+ * holders, not as an inference from the service layer's listener count. */
+bool control_conn_is_only_holder(control_conn_t *conn, struct service_record *svc);
+
+/* Verify that the per-connection handle maps and the records' listener sets describe the same set
+ * of (connection, record) pairs. Exposed for the unit tests. */
+bool control_check_handle_invariants(void);
+
 /* A reload replaced one service record with another: every handle that referred to `old_rec`
  * refers to `new_rec` afterwards, for every live connection, and the listener registration moves
  * with the handles. Called before the old record is destroyed, so no handle is left pointing at

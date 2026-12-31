@@ -1977,6 +1977,69 @@ static void case_include_failure(void)
     CHECK(load_service_description_errors() == 0);
 }
 
+/* 'load-options = export-passwd-vars' has to add the passwd-derived variables ($HOME, $USER,
+ * $SHELL, $UID, $GID) to the *substitution* environment before the real parse, not only to the
+ * child's environment: upstream fills the service environment before finalise(), so a command
+ * line may use them. Getting this wrong is easy to miss, because the runtime export keeps
+ * working while substitution quietly resolves to nothing. (#100) */
+static void case_export_passwd_subst(void)
+{
+    current_case = "export-passwd-subst";
+
+    struct passwd *pw = getpwuid(getuid());
+    CHECK(pw != NULL);
+    if (pw == NULL || pw->pw_dir == NULL) return;
+
+    char uid_str[32];
+    snprintf(uid_str, sizeof(uid_str), "%lu", (unsigned long)getuid());
+
+    /* $HOME and $UID alone would not discriminate: both are already in the parent environment,
+     * so they substitute whether or not the passwd block ran. Replace the parent's USER with a
+     * value the passwd database cannot produce, so the two sources disagree and the assertion
+     * below says which one won. */
+    char *saved_user = nullptr;
+    (void)environment_get(&main_env, "USER", &saved_user);
+    environment_set_var(&main_env, "USER=parent-env-user", true);
+
+    write_service("pwv1",
+            "load-options = export-passwd-vars\n"
+            "type = process\n"
+            "command = /bin/echo $USER $UID\n");
+    base_process_service_t *bps = load_proc("pwv1");
+    CHECK(bps != NULL);
+    if (bps == NULL) {
+        if (saved_user != nullptr) {
+            environment_set_var(&main_env, saved_user, true);
+            free(saved_user);
+        }
+        return;
+    }
+    check_str("arg1", pw->pw_name, arg_at(bps, 1));
+    check_str("arg2", uid_str, arg_at(bps, 2));
+
+    /* Without the option neither name comes from the passwd block, so the parent's value is
+     * what substitutes. Pinned so the first half cannot pass for the wrong reason (a loader
+     * that always exports the daemon's own environment to every description). */
+    write_service("pwv2",
+            "type = process\n"
+            "command = /bin/echo $USER\n");
+    base_process_service_t *bps2 = load_proc("pwv2");
+    CHECK(bps2 != NULL);
+    if (bps2 != NULL) {
+        check_str("arg1", "parent-env-user", arg_at(bps2, 1));
+    }
+
+    if (saved_user != nullptr) {
+        environment_set_var(&main_env, saved_user, true);
+        free(saved_user);
+    }
+}
+
+/* The path of an @include is expanded inside read_include_path(), which is not
+ * process_service_line(): nothing publishes the directive's own position there, so a
+ * substitution error used to be reported against whatever setting was expanded last (or
+ * against an unset position when the include came first). The reported line has to be the
+ * include's. */
 static void case_include_subst_position(void)
 {
     current_case = "include-subst-position";
@@ -2462,6 +2525,7 @@ int main(void)
     case_reload_fd_census();
     case_include_failure();
     case_include_subst_position();
+    case_export_passwd_subst();
     case_ordering_reload();
     case_type_change_depth();
     case_ordering_placeholder();

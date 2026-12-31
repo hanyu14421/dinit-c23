@@ -4561,7 +4561,7 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
      * pointer cannot be swapped underneath it. Upstream refuses a change of 'consumer-of' on a
      * service that is not stopped - and without the check the reload here was accepted while
      * the change was silently dropped, which reads as "the description is live" to any caller. */
-    if (service->record_type == ST_PROCESS) {
+    if (service_record_can_consume(service)) {
         service_record_t *current = ((process_service_t *)service)->consumer_for;
         const char *current_name = current != nullptr ? service_record_get_name(current) : nullptr;
         if (!nullable_str_equal(current_name, settings->consumer_of_name)) {
@@ -4744,7 +4744,7 @@ static void commit_reload_consumer_of(process_service_t *ps, service_record_t *w
  * back pointer to the record about to be destroyed, and the record points back at it. */
 static void load_service_undo_consumer_link(service_record_t *rval, service_record_t *consumed)
 {
-    if (consumed == nullptr || rval->record_type != ST_PROCESS) return;
+    if (consumed == nullptr || !service_record_can_consume(rval)) return;
     if ((service_record_t *)service_record_get_log_consumer(consumed) == rval) {
         service_record_set_log_consumer(consumed, nullptr);
     }
@@ -5092,7 +5092,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             service_record_t *want_consumer = nullptr;
             service_record_t *created_consumer_ph = nullptr;
             bool prepared = prepare_common_record_settings(&settings, &prep);
-            if (prepared && reload_svc->record_type == ST_PROCESS) {
+            if (prepared && service_record_can_consume(reload_svc)) {
                 prepared = prepare_reload_consumer_of(sset, (process_service_t *)reload_svc,
                         &settings, &err, &want_consumer, &created_consumer_ph);
             }
@@ -5223,7 +5223,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * is part of the record's configuration, and the reload used to accept the new
              * description while leaving both ends pointing at the old producer. Rejected earlier
              * for a service that is not stopped. */
-            if (reload_svc->record_type == ST_PROCESS) {
+            if (service_record_can_consume(reload_svc)) {
                 commit_reload_consumer_of((process_service_t *)reload_svc, want_consumer);
             }
 
@@ -5377,7 +5377,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * the output pipe of the service it consumes). This is not a dependency: the
              * consumed service can be started and stopped independently. */
             service_record_t *consumer_of_svc = nullptr;
-            if (settings.consumer_of_name != nullptr && rval->record_type == ST_PROCESS) {
+            if (settings.consumer_of_name != nullptr && service_record_can_consume(rval)) {
                 /* The producer is looked up as a name, not asked to load. Upstream uses
                  * find_service(name, true) and creates a placeholder when nothing is loaded
                  * under the name, so declaring 'consumer-of' reads no description and attaches

@@ -634,6 +634,32 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
     ph->prop_stop = false;
     ph->prop_pin_dpt = false;
 
+    /* The pins are what the dependents asked of this service, not properties of the record object
+     * that happens to hold them: a pinned service that changes type stays pinned, and
+     * `dept_pinned_started` is a *computed* transitive pin that nothing recomputes until the next
+     * propagation runs, so leaving it behind silently unpins the service in between. */
+    svc->pinned_stopped |= ph->pinned_stopped;
+    svc->pinned_started |= ph->pinned_started;
+    svc->dept_pinned_started |= ph->dept_pinned_started;
+    ph->pinned_stopped = false;
+    ph->pinned_started = false;
+    ph->dept_pinned_started = false;
+
+    /* Registrations belong to the service too: a connection that holds a handle must keep
+     * receiving its events after the swap, and the listener objects are live connection state, so
+     * moving the array costs nothing and cannot fail. Moving it here is also what makes the
+     * control layer's handle remap allocation-free - a fresh replacement record has no listener
+     * capacity, and re-registering would allocate on the path that runs while the old record is
+     * already being taken apart. */
+    if (svc->listener_count == 0 && ph->listener_count > 0) {
+        svc->listeners = ph->listeners;
+        svc->listener_count = ph->listener_count;
+        svc->listener_capacity = ph->listener_capacity;
+        ph->listeners = nullptr;
+        ph->listener_count = 0;
+        ph->listener_capacity = 0;
+    }
+
     /* Queue membership is by record pointer. Move it, rather than leaving a node that points into
      * the record that is about to be freed, and rather than losing the work item. */
     service_set_t *sset = ph->services != nullptr ? ph->services : svc->services;
@@ -2073,7 +2099,7 @@ void service_set_destroy(service_set_t *sset)
      * consumer side is the only end that writes.) */
     for (size_t i = 0; i < sset->records_count; i++) {
         service_record_t *svc = sset->records[i];
-        if (svc != nullptr && svc->record_type == ST_PROCESS) {
+        if (svc != nullptr && service_record_can_consume(svc)) {
             process_service_set_consumer_for((process_service_t *)svc, nullptr);
         }
     }

@@ -535,6 +535,15 @@ void service_record_remove_listener(service_record_t *svc, service_listener_t *l
  * with the last); the control layer therefore checks holders directly as well
  * (control_conn_is_only_holder()) rather than trusting this proxy for the question that decides
  * whether a record may be destroyed. */
+/* Whether this record can be the consumer end of a 'consumer-of' link. The relationship is a
+ * `process_service_t` field (the producer it reads from) plus that record's stdin being the
+ * producer's output pipe, so it is the process-backed types - PROCESS and BGPROCESS, which embeds
+ * process_service_t - and upstream treats exactly those two alike. */
+static inline bool service_record_can_consume(const service_record_t *svc)
+{
+    return svc->record_type == ST_PROCESS || svc->record_type == ST_BGPROCESS;
+}
+
 bool service_record_has_lone_ref(service_record_t *svc, bool check_deps);
 
 /* Whether `listener` is currently registered on `svc`. Lets the control layer verify that its own

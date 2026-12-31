@@ -504,6 +504,54 @@ static void case_finalise_rules(void)
     CHECK(load_proc("bp4") != NULL);
 }
 
+/* "extra": 'consumer-of' is a process-backed relationship, and BGPROCESS is process-backed -
+ * bgproc_service_t embeds process_service_t, whose `consumer_for` field and stdin wiring are what
+ * the relationship consists of. Upstream commits and validates the relationship for PROCESS and
+ * BGPROCESS alike; this port only ever did it for PROCESS, so a BGPROCESS consumer never received
+ * its producer's output, and a reload of one silently ignored a changed 'consumer-of'. */
+static void case_consumer_of_bgprocess(void)
+{
+    current_case = "consumer_of_bgprocess";
+    write_service("cp-prod", "type = process\ncommand = /bin/echo hello\nlog-type = pipe\n");
+    write_service("cp-cons", "type = bgprocess\ncommand = /bin/sh -c 'cat'\n"
+            "pid-file = /run/cp-cons.pid\nconsumer-of = cp-prod\n");
+
+    service_record_t *prod = load("cp-prod");
+    CHECK(prod != NULL);
+    service_record_t *cons = load("cp-cons");
+    CHECK(cons != NULL);
+    if (prod == NULL || cons == NULL) return;
+    CHECK(cons->record_type == ST_BGPROCESS);
+    CHECK(service_record_can_consume(cons));
+
+    /* Both ends of the relationship are in place. */
+    CHECK(((process_service_t *)cons)->consumer_for == prod);
+    CHECK((service_record_t *)service_record_get_log_consumer(prod) == cons);
+
+    /* And the child's stdin is wired to the producer's output pipe, which is the part that
+     * actually delivers data: without the type fix this returned -1. */
+    int input_fd = -1;
+    CHECK(base_process_service_get_input_fd((base_process_service_t *)cons, &input_fd));
+    CHECK(input_fd != -1);
+
+    /* A running consumer may not change which producer it reads from. */
+    cons->service_state = SS_STARTED;
+    write_service("cp-cons", "type = bgprocess\ncommand = /bin/sh -c 'cat'\n"
+            "pid-file = /run/cp-cons.pid\nconsumer-of = cp-other\n");
+    CHECK(dirload_service_set_reload_service(sset, cons) == NULL);
+
+    /* A stopped one may, and the change is applied rather than merely accepted: the old producer
+     * stops being consumed and the new one is. */
+    cons->service_state = SS_STOPPED;
+    service_record_t *reloaded = dirload_service_set_reload_service(sset, cons);
+    CHECK(reloaded != NULL);
+    if (reloaded == NULL) return;
+    service_record_t *other = service_set_find_service(&sset->base, "cp-other", true);
+    CHECK(other != NULL);
+    CHECK(((process_service_t *)reloaded)->consumer_for == other);
+    CHECK((service_record_t *)service_record_get_log_consumer(prod) == NULL);
+}
+
 /* Ported from loadtests.cc test_includes */
 static void case_include(void)
 {
@@ -2122,6 +2170,7 @@ int main(void)
     case_plus_assign();
     case_plus_assign_command();
     case_finalise_rules();
+    case_consumer_of_bgprocess();
     case_include();
     case_settings();
     case_run_once_bool();

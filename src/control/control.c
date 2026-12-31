@@ -398,11 +398,17 @@ void control_conn_replace_service(service_record_t *old_rec, service_record_t *n
             }
         }
         if (had_handles) {
-            /* The registration cannot fail in a way that leaves the connection broken: a failed
-             * allocation leaves the new record without this listener, which is what a reload of
-             * a service nobody listens to looks like, and the old listener is dropped either
-             * way so the freed record is not left on a list. */
-            service_record_add_listener(new_rec, &conn->service_listener);
+            /* The common path cannot fail: absorb_placeholder() moves the record's listener array
+             * onto the replacement, and re-registering an already-registered listener is a no-op.
+             * If it does fail anyway - a replacement that arrived with listeners of its own, and
+             * no memory to grow the array - then the handles now name a record this connection
+             * will not receive events for, and a client waiting on those events has no way to
+             * find out. Closing the connection is the answer this layer gives to every other
+             * bookkeeping failure; its handles go with it, so no handle outlives its listener. */
+            if (!service_record_add_listener(new_rec, &conn->service_listener)) {
+                control_conn_do_oom_close(conn);
+                continue;
+            }
             service_record_remove_listener(old_rec, &conn->service_listener);
         }
     }

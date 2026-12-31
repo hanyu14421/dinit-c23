@@ -4335,6 +4335,52 @@ static void case_cloexec_fail_start(void)
     }
 }
 
+/* The restart rate limit's interval boundary. Upstream's check is `int_diff < restart_interval`,
+ * so an elapsed time exactly equal to the interval starts a *new* interval and resets the counter;
+ * the port had `<=`, which counted the boundary as still inside the old interval and inhibited one
+ * restart upstream allows. The loop clock is faked here, so the exact boundary is reachable. */
+static void case_restart_interval_boundary(void)
+{
+    current_case = "restart_interval_boundary";
+    setup_loop();
+
+    service_set_t sset;
+    service_set_init(&sset);
+
+    process_service_t p;
+    make_process_service(&p, &sset, "bounded", "bounded-command");
+    struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_restart_interval(&p.base, &interval, 1);
+    service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
+
+    /* The limit has already been used once in this interval. */
+    dinit_event_loop_get_time(dinit_event_loop, &p.base.restart_interval_time);
+    p.base.restart_interval_count = 1;
+
+    /* One nanosecond inside the interval: still rate-limited. */
+    test_loop_advance(9, 999999999);
+    CHECK(!process_service_check_restart(&p));
+    CHECK(p.base.restart_interval_count == 1);
+
+    /* Exactly at the interval: not rate-limited, and a fresh interval starts now. */
+    test_loop_advance(0, 1);
+    p.base.base.desired_state = SS_STARTED;   /* the refused check above asked it to stop */
+    dinit_timeval_t before;
+    dinit_event_loop_get_time(dinit_event_loop, &before);
+    CHECK(process_service_check_restart(&p));
+    CHECK(p.base.restart_interval_count == 0);
+    CHECK(p.base.restart_interval_time.sec == before.sec
+            && p.base.restart_interval_time.nsec == before.nsec);
+
+    /* Past the interval: same answer, and the interval restarts from now. */
+    p.base.restart_interval_count = 1;
+    test_loop_advance(11, 0);
+    CHECK(process_service_check_restart(&p));
+    CHECK(p.base.restart_interval_count == 0);
+
+    teardown_loop();
+}
+
 int main(int argc, char **argv)
 {
     case_baseproc_wrappers();
@@ -4346,6 +4392,7 @@ int main(int argc, char **argv)
         return oom_main();
     }
 
+    case_restart_interval_boundary();
     case_cycle_search_gen_wrap();
     case_cycle_search_gen_wrap_two_sets();
     case_bgproc_pid_file_destroy();

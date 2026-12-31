@@ -319,6 +319,14 @@ static bool dinit_timeval_leq(const dinit_timeval_t *a, const dinit_timeval_t *b
     return dinit_timeval_compare(a, b) <= 0;
 }
 
+/* Strict comparison, for the places where the boundary itself belongs to the new state rather
+ * than the old one (the restart rate-limit interval: upstream starts a fresh interval at exactly
+ * `restart-interval`, so an elapsed time equal to it must not be counted as "still inside"). */
+static bool dinit_timeval_lt(const dinit_timeval_t *a, const dinit_timeval_t *b)
+{
+    return dinit_timeval_compare(a, b) < 0;
+}
+
 /* ========================================================================
  * Argument separation
  * ======================================================================== */
@@ -1314,9 +1322,11 @@ bool process_service_get_input_fd(base_process_service_t *bps, int *input_fd);
 
 bool base_process_service_get_input_fd(base_process_service_t *bps, int *input_fd)
 {
-    /* A process service which is the log consumer of another service reads its stdin from
-     * that service's output pipe. */
-    if (bps->base.record_type == ST_PROCESS) {
+    /* A process-backed service which is the log consumer of another service reads its stdin
+     * from that service's output pipe. BGPROCESS embeds process_service_t and has the same
+     * `consumer_for` field and the same stdin wiring, which is why upstream applies the
+     * relationship to both types. */
+    if (service_record_can_consume(&bps->base)) {
         return process_service_get_input_fd(bps, input_fd);
     }
     *input_fd = -1;
@@ -2899,7 +2909,9 @@ bool process_service_check_restart(process_service_t *ps)
         dinit_timeval_t int_diff;
         dinit_timeval_sub(&current_time, &bps->restart_interval_time, &int_diff);
 
-        if (dinit_timeval_leq(&int_diff, &bps->restart_interval)) {
+        /* Strict: at exactly `restart-interval` upstream starts a new interval and resets the
+         * counter, so an inclusive test here inhibited one restart upstream would allow. */
+        if (dinit_timeval_lt(&int_diff, &bps->restart_interval)) {
             if (bps->restart_interval_count >= bps->max_restart_interval_count) {
                 log_parts(DLOG_ERROR, "Service ", service_record_get_name(&bps->base),
                         " restarting too quickly; stopping.", nullptr);

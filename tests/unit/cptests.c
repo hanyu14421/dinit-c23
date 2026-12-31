@@ -2092,6 +2092,44 @@ static void cptest_absorb_state(void)
     CHECK(queued == svc);
     CHECK(dlist_is_empty(&sset.prop_queue));
 
+    /* Pins travel with the service, including the computed transitive one: nothing recomputes it
+     * until the next propagation, so a dependent that releases in between would unpin a service
+     * that the graph still pins. */
+    service_record_t *pinned_ph = (service_record_t *)calloc(1, sizeof(service_record_t));
+    if (pinned_ph == NULL) abort();
+    service_record_init(pinned_ph, &sset, "pinned-placeholder");
+    pinned_ph->record_type = ST_INTERNAL;
+    pinned_ph->vtable = &fake_vtable;
+    pinned_ph->dept_pinned_started = true;
+    pinned_ph->pinned_started = true;
+    service_record_t *pinned_svc = add_sr(&sset, "pinned-replacement");
+    CHECK(service_record_absorb_placeholder(pinned_ph, pinned_svc));
+    CHECK(pinned_svc->dept_pinned_started);
+    CHECK(pinned_svc->pinned_started);
+    CHECK(!pinned_ph->dept_pinned_started);
+    service_record_destroy(pinned_ph);
+
+    /* Registrations move with the record, without an allocation: the transfer has to work on the
+     * path where a replacement record is fresh (no listener capacity) and the old one is already
+     * being taken apart. */
+    static int dummy_listener_storage;
+    service_listener_t *listener = (service_listener_t *)&dummy_listener_storage;
+    service_record_t *reg_ph = (service_record_t *)calloc(1, sizeof(service_record_t));
+    if (reg_ph == NULL) abort();
+    service_record_init(reg_ph, &sset, "registered-placeholder");
+    reg_ph->record_type = ST_INTERNAL;
+    reg_ph->vtable = &fake_vtable;
+    CHECK(service_record_add_listener(reg_ph, listener));
+    service_record_t *reg_svc = add_sr(&sset, "registered-replacement");
+    CHECK(service_record_absorb_placeholder(reg_ph, reg_svc));
+    CHECK(reg_svc->listener_count == 1);
+    if (reg_svc->listener_count == 1) {
+        CHECK(reg_svc->listeners[0] == listener);
+    }
+    CHECK(reg_ph->listener_count == 0);
+    CHECK(reg_ph->listeners == NULL);
+    service_record_destroy(reg_ph);
+
     /* A record destroyed while queued must not leave its node in the queue. */
     service_set_add_prop_queue(&sset, svc);
     CHECK(dlist_node_is_queued(svc, offsetof(service_record_t, prop_queue_node)));

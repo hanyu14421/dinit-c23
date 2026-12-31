@@ -127,16 +127,20 @@ static check_svc_t *add_svc(const char *name)
     return result;
 }
 
-static bool svc_add_dep(check_svc_t *svc, const char *name, dependency_type_t type)
+/* Recording an edge is bookkeeping the checker cannot do without: an edge it failed to
+ * record is an edge it will not validate, and the report would then be about a different
+ * graph than the one on disk. Like the rest of the checker's own allocation, a failure here
+ * ends the run instead of quietly shrinking the graph (upstream throws). The previous
+ * boolean result was ignored by all three callers. */
+static void svc_add_dep(check_svc_t *svc, const char *name, dependency_type_t type)
 {
     if (svc->deps_count == svc->deps_cap
             && !c23_array_grow(svc->deps, svc->deps_cap, 8)) {
-        return false;
+        check_oom();
     }
     svc->deps[svc->deps_count].name = check_alloc(strdup(name));
     svc->deps[svc->deps_count].dep_type = type;
     svc->deps_count++;
-    return true;
 }
 
 /* Services still to be checked, together with the dependency depth at which they were first
@@ -403,8 +407,11 @@ static check_svc_t *load_service(const char *name)
 
     svc->service_type = info.service_type;
     svc->log_type = info.log_type;
-    svc->chain_to = info.chain_to != nullptr ? strdup(info.chain_to) : nullptr;
-    svc->consumer_of = info.consumer_of != nullptr ? strdup(info.consumer_of) : nullptr;
+    /* 'info' is released below, so a lost copy is a lost relationship: the checker would then
+     * neither load nor validate the referenced service. check_alloc() reports and exits. */
+    svc->chain_to = info.chain_to != nullptr ? check_alloc(strdup(info.chain_to)) : nullptr;
+    svc->consumer_of = info.consumer_of != nullptr
+            ? check_alloc(strdup(info.consumer_of)) : nullptr;
     svc->smooth_recovery = info.smooth_recovery;
 
     for (size_t i = 0; i < info.deps_count; i++) {

@@ -14,6 +14,13 @@
 # likely to land. No number means 1. More than the number fails the check; fewer is only a
 # note. Bump a number only with the reason written down.
 #
+# The pairs and the counts are recorded for gcc 16.1.1 in C2y strict mode, which is the
+# toolchain the entries below were traced with. Another compiler reports a different number of
+# instances of the same check - gcc 11 reports eight -Wanalyzer-malloc-leak diagnostics in
+# dinit-check.c and four in c23_ext.h where gcc 16 reports one and none - so a run with a
+# different compiler fails as a whole, not line by line. Reconcile the whole file for that
+# compiler rather than bumping numbers one at a time in response to its log.
+#
 # Remove a line when the diagnostic is genuinely fixed; add one only after the reason is
 # written down. Diagnostics that were fixed by changing the code (path_buf, the ha_string
 # buffer, notify_fd == -1) are deliberately absent: if they come back, the check must fail.

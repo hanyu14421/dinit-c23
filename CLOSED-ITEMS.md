@@ -14,7 +14,7 @@
 3. **先 grep 存在的守卫，再看调用点**。本仓库最常见的误报形态是"调用点没调用 X"，而 X 由
    上一层或调用者已经做过（#59、#91 都属于这一类）。
 
-## 已修复（91 条）
+## 已修复（92 条）
 
 | # | 标题 |
 |---:|---|
@@ -109,6 +109,7 @@
 | 95 | Start-timeout arming failure marks service stopped before child is reaped |
 | 96 | no-new-privs is accepted but ignored when capabilities support is disabled |
 | 98 | Variable substitution accepts malformed ${NAME:} syntax |
+| 99 | Repeated env-file settings accumulate variables instead of using the final file |
 
 ## 未采纳（5 条）
 

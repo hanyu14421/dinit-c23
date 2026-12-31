@@ -1933,6 +1933,7 @@ typedef struct daemon_settings {
     const char *argval;          /* service argument (for '$1' substitution) */
     service_set_t *get_service_set;
     bool env_only_pass;          /* pre-pass: only collect load-options / env-file */
+    bool env_file_vars;          /* settings_env currently holds variables of an env file */
     /* Optional caller-supplied variable resolver (used by dinit-check, which must resolve
      * against the daemon's environment rather than the service's own). NULL = default. */
     void *res_ctx;
@@ -2000,6 +2001,7 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     dvec_init(&s->after_svcs, sizeof(char *));
     dvec_init(&s->rlimits, sizeof(service_rlimits_t));
     environment_init(&s->settings_env);
+    s->env_file_vars = false;
     s->settings_envmap = environment_build(&main_env);
     /* The settings environment is the base every substitution is resolved against; a failed
      * build would silently resolve against nothing. */
@@ -2437,6 +2439,33 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         }
     } break;
     case SETTING_ENV_FILE: {
+        /* Only the last setting counts: upstream stores the path and reads that single file
+         * once the description is complete. This loader reads each file as soon as it sees it
+         * so that later settings can be substituted from it, which means a later env-file -
+         * or an empty one, standing for "no file" - has to withdraw whatever the previous one
+         * contributed. Without that, a service kept variables from an env file that its final
+         * description no longer selected, in the environment passed to the child as well as in
+         * substitution. */
+        if (s->env_file_vars) {
+            environment_free(&s->settings_env);
+            environment_init(&s->settings_env);
+            s->env_file_vars = false;
+            /* DINIT_SERVICE lives in the same map but does not come from the file. */
+            if (s->export_service_name
+                    && !export_service_name_to(&s->settings_env, service_name)) {
+                report_parse_error(position, service_name,
+                        "out of memory exporting the service name");
+                return;
+            }
+            if (!s->env_only_pass) {
+                env_map_free(&s->settings_envmap);
+                s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);
+                if (env_map_failed(&s->settings_envmap)) {
+                    report_service_error(service_name, "out of memory building the environment");
+                    return;
+                }
+            }
+        }
         if (ha_string_cstr(&val)[0] == '\0') {
             /* Empty means "no environment file": upstream's read_env_file_inline on an
              * empty name is a no-op, and treating it as a path to open made a blank line
@@ -2451,6 +2480,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
          * follow it, layered over the daemon environment. */
         if (read_env_file(ha_string_cstr(&val), s->env_file_dir_fd, true, &s->settings_env,
                 true)) {
+            s->env_file_vars = true;
             if (!s->env_only_pass) {
                 env_map_free(&s->settings_envmap);
                 s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);

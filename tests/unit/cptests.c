@@ -2043,6 +2043,55 @@ static void cptest_absorb_consumer(void)
     service_record_destroy(ph);
 }
 
+/* A record abandoned by a failed type-changing reload is freed while the service set keeps
+ * running, so nothing else will ever cut its 'consumer-of' links: the dependency half is handled by
+ * prepare_for_unload(), the consumer half has to be done explicitly, from both ends (issue #141).
+ * Each direction is checked separately because each one leaves a different record dangling. */
+static void cptest_detach_consumer_links(void)
+{
+    current_case = "detach-consumer-links";
+    service_set_t sset;
+    service_set_init(&sset);
+
+    service_record_t *producer = add_sr(&sset, "producer");
+    /* The consumer is a process record (that is the only kind that can consume), but only the
+     * fields the link needs are set. */
+    service_record_t *consumer_sr = (service_record_t *)calloc(1, sizeof(process_service_t));
+    if (consumer_sr == NULL) abort();
+    consumer_sr->record_type = ST_PROCESS;
+    process_service_t *consumer = (process_service_t *)consumer_sr;
+
+    /* As a producer: the consumer's back pointer goes, or it would read a pipe that no longer
+     * exists, and the record stops claiming a consumer. */
+    process_service_set_consumer_for(consumer, producer);
+    service_record_set_log_consumer(producer, consumer);
+    service_record_detach_consumer_links(producer);
+    CHECK(service_record_get_log_consumer(producer) == NULL);
+    CHECK(consumer->consumer_for == NULL);
+
+    /* As a consumer: the producer stops pointing at the record that is about to be freed, and the
+     * consumer's own field is cleared too, so its destructor no longer writes through it. */
+    process_service_set_consumer_for(consumer, producer);
+    service_record_set_log_consumer(producer, consumer);
+    service_record_detach_consumer_links(consumer_sr);
+    CHECK(consumer->consumer_for == NULL);
+    CHECK(service_record_get_log_consumer(producer) == NULL);
+
+    /* A producer whose owner has meanwhile been pointed elsewhere must be left alone: clearing it
+     * would drop a link that now belongs to a different record. */
+    service_record_t *other = add_sr(&sset, "other-producer");
+    process_service_set_consumer_for(consumer, other);
+    service_record_set_log_consumer(producer, consumer);
+    service_record_set_log_consumer(other, consumer);
+    service_record_detach_consumer_links(producer);
+    CHECK(service_record_get_log_consumer(producer) == NULL);
+    CHECK(service_record_get_log_consumer(other) == consumer);
+    CHECK(consumer->consumer_for == other);
+
+    free(consumer_sr);
+    service_set_destroy(&sset);
+}
+
 /* The links are not the only thing the replacement has to inherit. A dependent that holds an
  * acquisition against the absorbed record (`holding_acq`) is backed by that record's
  * `required_by`; if the count stays behind, the dependent's later release decrements a service
@@ -2332,6 +2381,7 @@ int main(void)
     RUN_TEST(cptest_fuzz_corpus);
     RUN_TEST(cptest_reload_replace);
     RUN_TEST(cptest_absorb_consumer);
+    RUN_TEST(cptest_detach_consumer_links);
     RUN_TEST(cptest_absorb_state);
     RUN_TEST(cptest_take_over_replaced);
     RUN_TEST(cptest_handle_invariants);

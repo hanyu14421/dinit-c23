@@ -506,6 +506,9 @@ bool service_record_set_socket_details(service_record_t *svc, const char *socket
 bool service_record_set_chain_to(service_record_t *svc, const char *chain_to);
 void service_record_set_log_consumer(service_record_t *svc, process_service_t *consumer);
 process_service_t *service_record_get_log_consumer(service_record_t *svc);
+/* Drop both ends of the record's 'consumer-of' relationships. Needed before freeing a record that
+ * is being abandoned outside service_set_unload_service() (issue #141). */
+void service_record_detach_consumer_links(service_record_t *svc);
 void service_record_set_failure_conditions(service_record_t *svc, failure_conditions_t conditions);
 const char *service_record_get_name(const service_record_t *svc);
 service_state_t service_record_get_state(const service_record_t *svc);

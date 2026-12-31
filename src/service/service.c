@@ -511,6 +511,47 @@ void service_record_set_log_consumer(service_record_t *svc, process_service_t *c
     svc->log_consumer = consumer;
 }
 
+/* Drop both ends of every 'consumer-of' relationship this record is part of, so that the record
+ * can be freed without leaving the other side pointing at it.
+ *
+ * service_record_prepare_for_unload() handles the dependency graph and nothing else: a
+ * 'consumer-of' link is not a service_dep_t, it is the pair (`log_consumer`, `consumer_for`), and
+ * whoever frees one record has to cut both ends. Upstream never has to: a record it means to
+ * dispose of goes through service_set_unload_service() first, which hands the pipe over. This port
+ * can abandon a record in place when a type-changing reload fails and the old record cannot be put
+ * back (see the replacement rollback in load-service.c), and nothing else removes the link there.
+ *
+ * The two directions both need doing:
+ *  - as a producer, this record holds `log_consumer`, and the consumer holds this record in
+ *    `consumer_for`; the consumer's stdin pipe belongs to this record and dies with it, so only
+ *    clearing the back reference would leave the consumer reading from freed storage;
+ *  - as a consumer, the producer holds this record in `log_consumer`, and clearing *that* first
+ *    keeps this record's own destructor (`consumer_for != nullptr` clears the producer's field)
+ *    from writing into a record that may already be gone. */
+void service_record_detach_consumer_links(service_record_t *svc)
+{
+    process_service_t *consumer = service_record_get_log_consumer(svc);
+    if (consumer != nullptr) {
+        /* Only if the link is still this record's: a consumer that has since been pointed at
+         * another producer belongs to that one, and clearing its back pointer here would cut a
+         * link between two live records. */
+        if (consumer->consumer_for == svc) {
+            process_service_set_consumer_for(consumer, nullptr);
+        }
+        service_record_set_log_consumer(svc, nullptr);
+    }
+
+    if (service_record_can_consume(svc)) {
+        process_service_t *ps = (process_service_t *)svc;
+        service_record_t *consumed = ps->consumer_for;
+        if (consumed != nullptr
+                && (service_record_t *)service_record_get_log_consumer(consumed) == svc) {
+            service_record_set_log_consumer(consumed, nullptr);
+        }
+        process_service_set_consumer_for(ps, nullptr);
+    }
+}
+
 process_service_t *service_record_get_log_consumer(service_record_t *svc)
 {
     return svc->log_consumer;

@@ -2877,7 +2877,17 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         const char *list = ha_string_cstr(&val);
         cap_iab_wrapper_free(&s->capabilities);
         if (!cap_iab_wrapper_parse(&s->capabilities, list)) {
-            report_parse_error(position, service_name, "invalid capabilities: %s", list);
+            /* Capture first: reporting goes through code that may set errno itself. */
+            int parse_errno = errno;
+            if (parse_errno == ENOMEM) {
+                /* libcap could not allocate, so the text was never judged: the load fails as an
+                 * allocation failure, matching upstream's bad_alloc, rather than claiming the
+                 * description is malformed (issue #145). */
+                report_oom_in_description(position, service_name);
+            }
+            else {
+                report_parse_error(position, service_name, "invalid capabilities: %s", list);
+            }
         }
     } break;
     case SETTING_SECUREBITS: {
@@ -5593,7 +5603,14 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 /* The old record still owns the links that could not be moved; it goes back
                  * into the set, because a refused reload must not make the service vanish. */
                 if (!service_set_add_service(&sset->base, replaced)) {
+                    /* The record cannot be put back, so it is abandoned in place - and abandoning
+                     * it means taking it out of the graph first, in both kinds of edge it can
+                     * have. prepare_for_unload() detaches the dependency links; a 'consumer-of'
+                     * link is not one of those, so it goes first, while both ends are still
+                     * alive. Freeing the record with either end attached leaves another record
+                     * pointing at storage that is gone (issue #141). */
                     load_log(DLOG_ERROR, "%s: out of memory restoring the replaced record", name);
+                    service_record_detach_consumer_links(replaced);
                     service_record_prepare_for_unload(replaced);
                     service_record_destroy_record(replaced);
                 }
@@ -5616,7 +5633,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         else {
             /* The new description did not load at all: put the old record back. */
             if (!service_set_add_service(&sset->base, replaced)) {
+                /* Same abandonment as above: out of the graph before out of existence. */
                 load_log(DLOG_ERROR, "%s: out of memory restoring the replaced record", name);
+                service_record_detach_consumer_links(replaced);
                 service_record_prepare_for_unload(replaced);
                 service_record_destroy_record(replaced);
             }

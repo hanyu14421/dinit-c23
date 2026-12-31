@@ -4458,20 +4458,10 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
     const char *name = service_record_get_name(service);
 
     if (service->service_state == SS_STOPPED) {
-        /* A stopped service can be reloaded in place, including every record-type-independent
-         * setting. The record type itself is the exception: upstream replaces the record and
-         * moves dependencies, dependents, consumer-of state and pipe ownership onto the new one,
-         * while here the layout of the record is fixed by its type. Refusing is the honest
-         * answer - mutating a record of the wrong shape is undefined - and the log says which
-         * operation does work, because a bare NAK leaves the administrator guessing. */
-        if (settings->service_type != service->record_type) {
-            load_log(DLOG_ERROR,
-                    "%s: cannot change service type while it is loaded; unload the service "
-                    "and load it again", name);
-            service_load_error_init(err, name, nullptr, 0,
-                    SERVICE_LOAD_ERROR_DESCRIPTION);
-            return false;
-        }
+        /* Every setting is fair game for a stopped service. A change of record type is not
+         * checked here: load_reload_inner() replaces the record instead of filling it (the
+         * layout of a record is fixed by its type), so it never reaches this function with a
+         * type that differs from the loaded one. */
         return true;
     }
 
@@ -5037,6 +5027,24 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         return nullptr;
     }
 
+    /* A stopped service whose description changes its type is replaced, not reloaded in place.
+     * The record layout is fixed by the type - a process record has child, pipe and log fields
+     * that an internal record does not - so there is nothing sane to mutate; upstream loads a
+     * new record and moves the old one's links across. Do the same: take the old record out of
+     * the set (so the new one can take its name and be found by it) and hand its links over once
+     * the new record exists.
+     *
+     * Only a stopped service is replaced. A running one keeps its type, because its process,
+     * its output pipe and its control-protocol handle all belong to the record that is running;
+     * check_settings_for_reload() refuses that case before this point. */
+    service_record_t *replaced = nullptr;
+    if (reload_svc != nullptr && reload_svc->service_state == SS_STOPPED
+            && settings.service_type != reload_svc->record_type) {
+        replaced = reload_svc;
+        service_set_remove_service(&sset->base, replaced);
+        reload_svc = nullptr;
+    }
+
     service_record_t *rval = nullptr;
     if (reload_svc != nullptr) {
         service_load_error_t err;
@@ -5465,6 +5473,40 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             if (err != nullptr) {
                 load_log(DLOG_ERROR, "%s: error loading: %s", name, err);
                 free(err);
+            }
+        }
+    }
+
+    if (replaced != nullptr) {
+        if (rval != nullptr) {
+            /* The links move onto the new record and the old one stops being referenced by
+             * anything: it left the set above, and no dependency, dependent or log consumer
+             * points at it once the move is done. */
+            if (!service_record_absorb_placeholder(replaced, rval)) {
+                load_log(DLOG_ERROR, "%s: out of memory taking over the replaced record", name);
+                service_record_prepare_for_unload(rval);
+                service_set_remove_service(&sset->base, rval);
+                service_record_destroy_record(rval);
+                load_description_errors++;
+                load_error_was_dep = false;
+                if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                rval = nullptr;
+                /* The old record still holds the links that could not be moved; it goes back
+                 * into the set, because a refused reload must not make the service vanish. */
+                if (!service_set_add_service(&sset->base, replaced)) {
+                    load_log(DLOG_ERROR, "%s: out of memory restoring the replaced record", name);
+                    service_record_destroy(replaced);
+                }
+            }
+            else {
+                service_record_destroy(replaced);
+            }
+        }
+        else {
+            /* The new description did not load at all: put the old record back. */
+            if (!service_set_add_service(&sset->base, replaced)) {
+                load_log(DLOG_ERROR, "%s: out of memory restoring the replaced record", name);
+                service_record_destroy(replaced);
             }
         }
     }

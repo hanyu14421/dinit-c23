@@ -3788,6 +3788,30 @@ static bool resolve_prelim_dep(dirload_service_set_t *sset, prelim_dep_t *pd,
  * A record's stamp is zero after init, and generation zero is never handed out, so a fresh
  * record cannot look entered. The counter does wrap eventually, and a stale stamp would then
  * collide with the new generation; see next_cycle_search_gen() for what happens at the wrap. */
+/* Is `dep` the node the search is looking for?
+ *
+ * A placeholder and the record it stands in for are the same service in two objects: an
+ * ordering-only target becomes a placeholder, and that placeholder is only absorbed by the real
+ * record after its dependencies have been updated. So when the cycle check runs, an edge can
+ * still point at the placeholder where the real record is the one being checked - 'a after = b'
+ * plus 'b after = a', with neither loaded beforehand, gives exactly that, and comparing object
+ * identity alone missed the cycle and let the pair through to a start that waits forever.
+ * Upstream never sees it because it turns the placeholder into the very record it is loading
+ * before the dependencies are updated. Comparing names while the dep is still a placeholder
+ * recovers the same answer without moving the absorption. */
+static bool dep_is_target(service_record_t *dep, service_record_t *target)
+{
+    if (dep == target) {
+        return true;
+    }
+    if (dep == nullptr || target == nullptr || dep->record_type != ST_PLACEHOLDER) {
+        return false;
+    }
+    const char *dep_name = service_record_get_name(dep);
+    const char *target_name = service_record_get_name(target);
+    return dep_name != nullptr && target_name != nullptr && strcmp(dep_name, target_name) == 0;
+}
+
 static bool dep_graph_reaches_self(service_record_t *start, service_record_t *target,
         unsigned gen, bool *unchecked)
 {
@@ -3830,7 +3854,7 @@ static bool dep_graph_reaches_self(service_record_t *start, service_record_t *ta
 
         for (size_t i = 0; i < node->depends_on_count; i++) {
             service_record_t *dep = node->depends_on[i]->to;
-            if (dep == target) {
+            if (dep_is_target(dep, target)) {
                 reached = true;
                 break;
             }
@@ -4637,16 +4661,25 @@ static bool producer_can_be_consumed(service_record_t *producer)
 }
 
 static bool prepare_reload_consumer_of(dirload_service_set_t *sset, process_service_t *ps,
-        daemon_settings_t *settings, service_load_error_t *err, service_record_t **want_out)
+        daemon_settings_t *settings, service_load_error_t *err, service_record_t **want_out,
+        service_record_t **created_out)
 {
     service_record_t *current = ps->consumer_for;
     service_record_t *want = nullptr;
+    *created_out = nullptr;
 
     if (settings->consumer_of_name != nullptr) {
-        want = dirload_service_set_load_service(sset, settings->consumer_of_name, nullptr, 0);
+        /* Same rule as the new-record path: a 'consumer-of' name is resolved, not loaded. A
+         * reload must not read the producer's description or pull in its dependencies either,
+         * and it must not fail because a producer that is not loaded has a broken description. */
+        want = service_set_find_service(&sset->base, settings->consumer_of_name, true);
         if (want == nullptr) {
-            /* The load failure has already been reported against the named service. */
-            return false;
+            want = service_set_get_or_create_placeholder(&sset->base, settings->consumer_of_name);
+            if (want == nullptr) {
+                if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                return false;
+            }
+            *created_out = want;
         }
         if (!producer_can_be_consumed(want)) {
             service_load_error_init(err, service_record_get_name(&ps->base.base), nullptr, 0,
@@ -5004,12 +5037,6 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         return nullptr;
     }
 
-    /* Resolve 'after' services first so they are available. */
-    for (size_t i = 0; i < settings.after_svcs.count; i++) {
-        char **pp = (char **)dvec_get(&settings.after_svcs, i);
-        dirload_service_set_load_service(sset, *pp, nullptr, 0);
-    }
-
     service_record_t *rval = nullptr;
     if (reload_svc != nullptr) {
         service_load_error_t err;
@@ -5027,10 +5054,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             common_record_prep_t prep;
             common_record_prep_init(&prep);
             service_record_t *want_consumer = nullptr;
+            service_record_t *created_consumer_ph = nullptr;
             bool prepared = prepare_common_record_settings(&settings, &prep);
             if (prepared && reload_svc->record_type == ST_PROCESS) {
                 prepared = prepare_reload_consumer_of(sset, (process_service_t *)reload_svc,
-                        &settings, &err, &want_consumer);
+                        &settings, &err, &want_consumer, &created_consumer_ph);
             }
 
             /* 'stop-command' is applied by the shared proc-settings pass, which runs after the
@@ -5078,6 +5106,14 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 }
                 common_record_prep_free(&prep);
                 free(stop_parts);
+                if (created_consumer_ph != nullptr
+                        && service_record_get_log_consumer(created_consumer_ph) == nullptr) {
+                    /* The refused reload created this placeholder and nothing has been linked to
+                     * it, so undo it instead of leaving a record for a name no description in the
+                     * set mentions. */
+                    service_set_remove_service(&sset->base, created_consumer_ph);
+                    service_record_destroy(created_consumer_ph);
+                }
                 daemon_settings_free(&settings);
                 free(argval);
                 service_load_error_free(&err);
@@ -5306,16 +5342,25 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * consumed service can be started and stopped independently. */
             service_record_t *consumer_of_svc = nullptr;
             if (settings.consumer_of_name != nullptr && rval->record_type == ST_PROCESS) {
-                service_record_t *consumed = dirload_service_set_load_service(sset,
-                        settings.consumer_of_name, nullptr, 0);
-                if (consumed == nullptr && load_description_errors == errs_before) {
-                    /* Nothing is loaded under that name and no load failure was reported, so
-                     * the producer simply has not been loaded yet. Upstream keeps the
-                     * relationship on a placeholder until it is, rather than dropping it: the
-                     * consumer's stdin would otherwise never be connected, even after the
-                     * producer appears. */
+                /* The producer is looked up as a name, not asked to load. Upstream uses
+                 * find_service(name, true) and creates a placeholder when nothing is loaded
+                 * under the name, so declaring 'consumer-of' reads no description and attaches
+                 * none of the producer's dependencies: a broken dependency inside a producer
+                 * that is not even in use made the *consumer* fail to load. A valid but
+                 * not-yet-loaded producer was loaded outright, which also changed the service
+                 * set as a side effect of a different service's description. The placeholder
+                 * carries the relationship until the real record is loaded and absorbs it. */
+                service_record_t *consumed =
+                        service_set_find_service(&sset->base, settings.consumer_of_name, true);
+                if (consumed == nullptr) {
                     consumed = service_set_get_or_create_placeholder(&sset->base,
                             settings.consumer_of_name);
+                    if (consumed == nullptr) {
+                        load_log(DLOG_ERROR, "%s: error loading: out of memory", name);
+                        load_description_errors++;
+                        load_error_was_dep = false;
+                        if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                    }
                 }
                 bool consumed_ok = consumed != nullptr
                         && producer_can_be_consumed(consumed)

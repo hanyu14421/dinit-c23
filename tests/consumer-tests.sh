@@ -3,7 +3,9 @@
 #
 # Case 1: the target has to actually produce an output pipe. A process service without
 # `log-type = pipe` has none, so reading from it used to be accepted and then failed at
-# run time with a bogus descriptor.
+# run time with a bogus descriptor. The check only applies to a producer that is loaded:
+# declaring 'consumer-of' does not load the producer (upstream defers through a placeholder),
+# so there is nothing to inspect yet - case 3 covers that path and shows the link is kept.
 #
 # Case 2: an output pipe has a single reading end. A second consumer used to be accepted,
 # and both processes then raced over the same descriptors.
@@ -63,7 +65,13 @@ case_producer_needs_pipe() {
 
     printf 'type = process\ncommand = /bin/sleep 300\n' > "$d/svc/plain"
     printf 'type = process\ncommand = /bin/cat\nconsumer-of = plain\n' > "$d/svc/reader"
-    local out
+    local out warm
+    warm=$(ctl start plain)
+    if [ "${warm#*started}" = "$warm" ]; then
+        bad consumer-pipe "producer did not start: $warm"
+        stop_daemon "$d"
+        return
+    fi
     out=$(ctl start reader)
     if grep -q 'does not provide an output pipe' "$d.log"; then
         ok consumer-pipe
@@ -99,7 +107,7 @@ case_placeholder_survives() {
     if ! start_daemon "$d"; then bad consumer-placeholder "daemon did not come up"; return; fi
 
     printf 'type = process\ncommand = /bin/sh -c "echo hi; sleep 300"\nlog-type = pipe\n' > "$d/svc/prod"
-    printf 'type = process\ncommand = /bin/cat\nconsumer-of = prod\n' > "$d/svc/reader"
+    printf 'type = process\ncommand = /bin/sh -c "cat > %s; sleep 300"\nconsumer-of = prod\n' "$d/marker" > "$d/svc/reader"
 
     local out
     out=$(ctl start reader)
@@ -109,24 +117,35 @@ case_placeholder_survives() {
         return
     fi
 
-    # The producer must still be represented, as a record without a process of its own.
+    # The producer is not loaded by the consumer's description: it is a placeholder, which
+    # 'list' does not show (as upstream). What matters is that the link is still there, and
+    # the check below proves it end to end by watching data flow through it.
     local listing line
     listing=$(ctl list)
     line=$(printf '%s\n' "$listing" | grep -E '(^|[[:space:]])prod( |$)')
-    if [ -z "$line" ] || [ "${line#*pid:}" != "$line" ]; then
-        bad consumer-placeholder "no placeholder record for prod: '$line'"
+    if [ -n "$line" ]; then
+        bad consumer-placeholder "consumer loaded the producer: '$line'"
         stop_daemon "$d"
         return
     fi
 
-    # Loading the real description adopts that record; the consumer must keep running.
+    # Loading the real description adopts the placeholder, and the consumer - already running,
+    # with its stdin bound to the placeholder's pipe - starts receiving the producer's output.
     out=$(ctl start prod)
-    listing=$(ctl list)
-    line=$(printf '%s\n' "$listing" | grep -E '(^|[[:space:]])prod( |$)')
-    if [ "${out#*started}" = "$out" ] || [ "${line#*pid:}" = "$line" ]; then
-        bad consumer-placeholder "producer did not adopt the placeholder: '$out' / '$line'"
-    else
+    if [ "${out#*started}" = "$out" ]; then
+        bad consumer-placeholder "producer did not start: '$out'"
+        stop_daemon "$d"
+        return
+    fi
+    local i
+    for i in $(seq 1 40); do
+        [ -s "$d/marker" ] && break
+        sleep 0.1
+    done
+    if [ "$(cat "$d/marker" 2> /dev/null)" = "hi" ]; then
         ok consumer-placeholder
+    else
+        bad consumer-placeholder "data did not reach the consumer: '$(cat "$d/marker" 2> /dev/null)'"
     fi
     stop_daemon "$d"
 }

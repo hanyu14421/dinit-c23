@@ -1,4 +1,4 @@
-# Baselines for tests/analyzer-check.sh -- one "file -Wanalyzer-category" per line.
+# Baselines for tests/analyzer-check.sh -- one "file -Wanalyzer-category [count]" per line.
 #
 # A line here means: "this diagnostic is a known false positive (or a deliberately injected
 # failure in tests/unit/failalloc.c), with the reason recorded in CONVERSION-REPORT.md item
@@ -7,6 +7,12 @@
 #
 # The list is per file and per category, not per line number: line numbers move whenever a
 # file is edited, and a baseline that has to be re-pinned on every edit stops being read.
+#
+# The optional third column is how many diagnostics of that pair were accepted. It exists
+# because a pair-only key cannot tell a *second* finding from the one already accepted - and
+# the broad pairs (dinit.c fd-leak, proc-service.c fd-leak) are where a regression is most
+# likely to land. No number means 1. More than the number fails the check; fewer is only a
+# note. Bump a number only with the reason written down.
 #
 # Remove a line when the diagnostic is genuinely fixed; add one only after the reason is
 # written down. Diagnostics that were fixed by changing the code (path_buf, the ha_string

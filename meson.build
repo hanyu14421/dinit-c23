@@ -619,6 +619,14 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
       timeout : 120)
 
+    # The analyser baseline gate's own behaviour: a second diagnostic in a file/category pair the
+    # baseline already accepts has to fail the check. The gate compares counts for exactly that
+    # reason, and until this test existed nothing ever fed it a log to prove it does - the gate
+    # itself was the thing that could regress silently.
+    test('analyzer-gate-tests', find_program('bash'),
+      args : [files('tests/analyzer-gate-tests.sh')],
+      timeout : 60)
+
     # A parameterised instance keeps a placeholder named after its full name; loading it again
     # must adopt that placeholder instead of adding a second record with the same name.
     test('param-absorb-tests', find_program('bash'),

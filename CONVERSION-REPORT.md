@@ -4026,13 +4026,18 @@ $ new/dinit-check -d svc x        # No problems found
 上游 `dinit-check` 构造 record 时不收 `chain-to`，所以 `finalise()` 里那段检查是死代码：
 `chain-to = nosuch` 得到 `No problems found`，等运行时才失败，而那时服务已经跑过一遍了。
 本移植在检查阶段就加载目标。本轮把这条行为从"矩阵里的一条已知差异"升级为**自己的回归测试**：
-`tests/check-chain-tests.sh`（7 项）钉住
+`tests/check-chain-tests.sh`（12 项）钉住
 
 - 目标缺失 → exit 1 + `Unable to load service 'nosuch': service description not found.`（上游 exit 0）；
 - 目标存在但描述坏了 → 那条错误被报出来（证明链边真的走到底，不是只看名字）；
 - 目标正常 → `No problems found`，且输出里出现 `Checking service: next...`；
 - 空值与非法名（`@bad`）在写它的那一行被拒绝；
-- `q1`/`q2` 互相 `chain-to` 必须终止、不递归不挂（结论是 `No problems found`，这一条上游也不报，是已知缺口，按缺口记着而不是冒充检查）；
+- **`chain-to` 成环被诊断**（本轮补上，之前是"按已知缺口记着"）：`chain-to` 是"停下来就拉起下一个"，
+  一圈环意味着这组服务永远停不下来。上游连链边都不看，自然也看不到环；本移植顺着链走并报出环本身
+  —— 两节点环 `q1 -> q2 -> q1.`、三节点环 `r1 -> r2 -> r3 -> r1.`、自链 `selfie -> selfie.`
+  都得到 exit 1 + `Found chain-to cycle:`，而正常终止的链仍然 `No problems found`。
+  运行时（daemon）不额外拦截：环的语义就是"按描述执行"，能在静态检查阶段报出来就到顶了，
+  这一点写在这里而不是让 checker 与 daemon 给出两套判决；
 
 外加 daemon 侧两个用例：目标缺失时日志出现 `Couldn't chain to service nosuch`，目标存在时
 日志出现 `service next started`（`restart = no` 才成立 —— 会被重启的不是"停下来"，

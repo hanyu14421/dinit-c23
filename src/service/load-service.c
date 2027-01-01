@@ -476,24 +476,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
     while (*i != end) {
         char c = **i;
 
-        if (c == '\'') {
-            /* Single quotes: everything up to the closing quote is taken verbatim. */
-            if (new_part) {
-                part_start = (unsigned)setting_val->str_len;
-                new_part = false;
-            }
-            (*i)++;
-            while (*i != end && **i != '\'') {
-                if (!ha_string_append_char(setting_val, **i)) return read_setting_value_oom(input_pos);
-                (*i)++;
-            }
-            if (*i == end) {
-                report_parse_error(input_pos, nullptr, "unterminated quoted string");
-                input_pos.line_num = line_num;
-                return false;
-            }
-        }
-        else if (c == '"') {
+        if (c == '"') {
             if (new_part) {
                 part_start = (unsigned)setting_val->str_len;
                 new_part = false;

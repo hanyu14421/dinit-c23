@@ -349,15 +349,20 @@ static void case_quoting(void)
     current_case = "quoting";
     write_service("q1",
             "type = process\n"
-            "command = /bin/echo \"a b\" 'c d' e\\ f\n");
+            "command = /bin/echo \"a b\" 'c d' e\\ f it's\n");
 
     base_process_service_t *bps = load_proc("q1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
     check_str("double-quoted", "a b", arg_at(bps, 1));
-    check_str("single-quoted", "c d", arg_at(bps, 2));
-    check_str("escaped-space", "e f", arg_at(bps, 3));
-    CHECK(arg_at(bps, 4) == NULL);
+    /* Only " quotes; an apostrophe is an ordinary character (upstream read_setting_value has
+     * no single-quote branch), so 'c d' is two words that keep their apostrophes and it's is
+     * one word that keeps its. */
+    check_str("apostrophe-opens", "'c", arg_at(bps, 2));
+    check_str("apostrophe-closes", "d'", arg_at(bps, 3));
+    check_str("escaped-space", "e f", arg_at(bps, 4));
+    check_str("apostrophe-inside-word", "it's", arg_at(bps, 5));
+    CHECK(arg_at(bps, 6) == NULL);
 }
 
 /* "extra": a comment must be preceded by whitespace, and is not part of the value. */

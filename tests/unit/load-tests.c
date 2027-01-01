@@ -2336,9 +2336,12 @@ static void case_dep_dir_ignored_names(void)
     }
 }
 
-/* A failed duplication of the service-directory descriptor must fail the load. Recording -1
- * instead means "resolve a relative env-file against the daemon's working directory", so the
- * service would either fail with ENOENT or read a same-named file from the wrong place. */
+/* A failed duplication of the descriptor a relative env-file is anchored to must fail the
+ * load. Recording -1 instead means "resolve a relative env-file against the daemon's working
+ * directory", so the service would either fail with ENOENT or read a same-named file from the
+ * wrong place. The duplicate is taken when the directive is parsed (anchored to the directory
+ * of the file it appears in), so only a description that actually names a relative env-file
+ * reaches it -- a description without one must not depend on dup() succeeding at all. */
 static int fail_dup(int oldfd)
 {
     (void)oldfd;
@@ -2350,7 +2353,8 @@ static void case_env_file_dir_fd_dup_fail(void)
 {
     current_case = "env-file-dir-fd-dup-fail";
 
-    write_service("dupdir-svc", "type = internal\n");
+    write_service("dupdir-svc", "type = internal\nenv-file = dupdir.env\n");
+    write_service("dupdir.env", "V=1\n");
 
     int (*saved_dup)(int) = bp_sys.dup;
     bp_sys.dup = fail_dup;

@@ -99,6 +99,16 @@ unsigned load_service_description_errors(void)
 /* Optional hook used by dinit-check to print each problem as it is found. */
 static const char *current_service_name;
 
+/* Directory of the file the current line came from, i.e. the resolve directory of the
+ * topmost input frame. A relative 'env-file' is anchored to *this* directory, not to the
+ * service description's (upstream: input_pos.get_resolve_fd()), so an env-file named inside
+ * an '@include' fragment resolves beside that fragment. */
+static int current_input_dir_fd = -1;
+
+/* Set while a pre-load construct is being substituted: '@include' paths and the dependency
+ * name settings resolve against the daemon environment (see resolve_var_service()). */
+static bool subst_pre_load_phase;
+
 static load_report_fn report_hook;
 static void *report_hook_ctx;
 
@@ -1272,6 +1282,9 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
 
     while (file_input_stack_getline(service_input, &line)) {
         unsigned line_num = file_input_stack_current_line(service_input);
+        /* The frame this line came from: a relative env-file inside an included fragment is
+         * anchored to that fragment's directory, not to the service description's. */
+        current_input_dir_fd = file_input_stack_current_resolve_dir(service_input);
 
         /* Read with the const view (a cleared line has no buffer at all), then take the
          * writable pointer: the line parser terminates values in place. It is non-NULL here
@@ -1366,8 +1379,13 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 file_pos_ref_t input_pos;
                 file_pos_ref_init(&input_pos,
                         file_input_stack_current_file_name(service_input), line_num);
+                /* An '@include' path is a pre-load construct: upstream resolves it with the
+                 * daemon environment while reading, before any env-file is read, so a
+                 * variable defined only by the service env file cannot redirect the include. */
+                subst_pre_load_phase = true;
                 char *include_name = read_include_path(input_pos, &i, end, argval,
                         resolve_var, resolve_var_ctx);
+                subst_pre_load_phase = false;
                 if (include_name != nullptr) {
                     const char *include_name_base = base_name(include_name);
                     const char *include_name_dir;
@@ -1971,10 +1989,18 @@ typedef struct daemon_settings {
 
     environment_t settings_env;  /* per-service environment from 'env-file' */
     env_map_t settings_envmap;   /* settings_env layered over the main environment */
+    /* The pre-load substitution environment: upstream builds this as
+     * 'srv_envmap = main_env.build()' and keeps it for the constructs it resolves while the
+     * description is still being read ('@include' paths and the dependency-name settings),
+     * before any env-file has been consulted. Built only when the description actually has an
+     * env-file or load-options; otherwise settings_envmap already is the daemon environment
+     * and the two are the same. */
+    env_map_t pre_envmap;
+    bool pre_envmap_valid;
+    bool subst_pre_load;         /* currently substituting a pre-load construct */
     const char *argval;          /* service argument (for '$1' substitution) */
     service_set_t *get_service_set;
     bool env_only_pass;          /* pre-pass: only collect load-options / env-file */
-    bool env_file_vars;          /* settings_env currently holds variables of an env file */
     /* Optional caller-supplied variable resolver (used by dinit-check, which must resolve
      * against the daemon's environment rather than the service's own). NULL = default. */
     void *res_ctx;
@@ -2042,7 +2068,9 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     dvec_init(&s->after_svcs, sizeof(char *));
     dvec_init(&s->rlimits, sizeof(service_rlimits_t));
     environment_init(&s->settings_env);
-    s->env_file_vars = false;
+    env_map_init(&s->pre_envmap);
+    s->pre_envmap_valid = false;
+    s->subst_pre_load = false;
     s->settings_envmap = environment_build(&main_env);
     /* The settings environment is the base every substitution is resolved against; a failed
      * build would silently resolve against nothing. */
@@ -2099,6 +2127,8 @@ static void daemon_settings_free(daemon_settings_t *s)
     dvec_free(&s->rlimits);
     environment_free(&s->settings_env);
     env_map_free(&s->settings_envmap);
+    env_map_free(&s->pre_envmap);
+    s->pre_envmap_valid = false;
 }
 
 c23_always_inline void c23_daemon_settings_cleanup(void *p)
@@ -2141,6 +2171,27 @@ static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency
  * reproduced below.
  *
  * Returns false when the value was rejected (the error has been reported). */
+/* Variable resolver for the real parse pass. Which map a reference is resolved against
+ * depends on what is being substituted, not on where the line sits in the file:
+ *
+ *   - pre-load constructs ('@include' paths, dependency names, the env-file path) use the
+ *     daemon environment, exactly as upstream does while the description is still being
+ *     read -- a variable that only the service env file defines must not be able to select a
+ *     dependency or redirect an include;
+ *   - every other setting uses the service environment, which is what upstream's finalise()
+ *     substitutes with.
+ *
+ * When the description has no env-file and no load-options the two maps are identical and
+ * pre_envmap is not built at all. */
+static const char *resolve_var_service(void *ctx, const char *name)
+{
+    daemon_settings_t *s = (daemon_settings_t *)ctx;
+    if ((s->subst_pre_load || subst_pre_load_phase) && s->pre_envmap_valid) {
+        return resolve_env_var(&s->pre_envmap, name);
+    }
+    return resolve_env_var(&s->settings_envmap, name);
+}
+
 static bool validate_name_setting(const setting_details_t *details, const char *value,
         const char *service_name, file_pos_ref_t position)
 {
@@ -2412,9 +2463,11 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         return;
     }
 
-    if (s->env_only_pass && sid != SETTING_LOAD_OPTIONS && sid != SETTING_ENV_FILE) {
+    if (s->env_only_pass && !(details != nullptr && details->env_pre_pass)) {
         /* Pre-pass: only the settings which define the substitution environment matter
-         * here; the value has been consumed so that parsing continues in step. */
+         * here; the value has been consumed so that parsing continues in step. Which
+         * settings those are is a property of the settings table (env_pre_pass), so adding
+         * one there cannot leave the pre-pass behind. */
         return;
     }
 
@@ -2427,7 +2480,13 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         value_var_subst(setting, &val, &parts, s->res_fn, s->res_ctx, s->argval);
     }
     else {
-        value_var_subst(setting, &val, &parts, resolve_env_var, &s->settings_envmap, s->argval);
+        /* Which environment this value is substituted from is a property of the setting, not
+         * of its position in the file: upstream resolves the dependency-name settings and the
+         * env-file path while reading (main environment only) and everything else in
+         * finalise() (service environment). See resolve_var_service(). */
+        s->subst_pre_load = (details != nullptr) && details->pre_load_subst;
+        value_var_subst(setting, &val, &parts, resolve_var_service, s, s->argval);
+        s->subst_pre_load = false;
     }
     if (load_description_errors != errs_before_subst) {
         /* Upstream throws out of the line at this point, so nothing from a value whose
@@ -2475,27 +2534,12 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
                 s->export_passwd_vars = true;
             }
             else if (len == 19 && strncmp(opt, "export-service-name", 19) == 0) {
+                /* Only the flag is recorded here. The variable itself is put into the
+                 * substitution environment by build_subst_environment(), which runs after the
+                 * pre-pass and in upstream's order (passwd vars, then DINIT_SERVICE, then the
+                 * selected env-file), so '$DINIT_SERVICE' is visible to every setting in the
+                 * file and an env-file may still override it. */
                 s->export_service_name = true;
-                /* Make the name visible to '$DINIT_SERVICE' substitution in this file. */
-                bool name_ok = export_service_name_to(&s->settings_env, service_name);
-                if (!name_ok) {
-                    report_parse_error(position, service_name,
-                            "out of memory exporting the service name");
-                }
-                else if (!s->env_only_pass) {
-                    /* The variable goes into settings_env, but substitution reads the layered
-                     * settings_envmap, which was built from settings_env before this line was
-                     * reached. Without rebuilding it here '$DINIT_SERVICE' expanded to nothing
-                     * in exactly the settings this option exists to expose it to; upstream adds
-                     * the name to its environment before finalise(), so its substitutions see
-                     * it. */
-                    env_map_free(&s->settings_envmap);
-                    s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);
-                    if (env_map_failed(&s->settings_envmap)) {
-                        report_service_error(service_name, "out of memory building the environment");
-                        return;
-                    }
-                }
             }
             else if (len == 8 && strncmp(opt, "sub-vars", 8) == 0) {
                 /* no-op: accepted for backwards compatibility (upstream does the same) */
@@ -2511,63 +2555,45 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         }
     } break;
     case SETTING_ENV_FILE: {
-        /* Only the last setting counts: upstream stores the path and reads that single file
-         * once the description is complete. This loader reads each file as soon as it sees it
-         * so that later settings can be substituted from it, which means a later env-file -
-         * or an empty one, standing for "no file" - has to withdraw whatever the previous one
-         * contributed. Without that, a service kept variables from an env file that its final
-         * description no longer selected, in the environment passed to the child as well as in
-         * substitution. */
-        if (s->env_file_vars) {
-            environment_free(&s->settings_env);
-            environment_init(&s->settings_env);
-            s->env_file_vars = false;
-            /* DINIT_SERVICE lives in the same map but does not come from the file. */
-            if (s->export_service_name
-                    && !export_service_name_to(&s->settings_env, service_name)) {
-                report_parse_error(position, service_name,
-                        "out of memory exporting the service name");
-                return;
-            }
-            if (!s->env_only_pass) {
-                env_map_free(&s->settings_envmap);
-                s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);
-                if (env_map_failed(&s->settings_envmap)) {
-                    report_service_error(service_name, "out of memory building the environment");
-                    return;
-                }
-            }
+        /* Only the last setting counts, and nothing is opened here: upstream stores the path
+         * (plus the directory it was resolved against) and reads that single file once the
+         * whole description is complete. Reading it at the directive instead meant an
+         * env-file that a later line overrides -- or clears with an empty value -- could
+         * still fail the load, which upstream never even opens.
+         *
+         * The file is read by build_subst_environment(), after the env-only pre-pass has
+         * found the final selection. */
+        if (s->env_file_dir_fd >= 0) {
+            bp_close(s->env_file_dir_fd);
+            s->env_file_dir_fd = -1;
         }
         if (ha_string_cstr(&val)[0] == '\0') {
-            /* Empty means "no environment file": upstream's read_env_file_inline on an
-             * empty name is a no-op, and treating it as a path to open made a blank line
-             * a hard error. */
+            /* Empty means "no environment file": upstream's read on an empty name is a
+             * no-op, and treating it as a path to open made a blank line a hard error. */
             free(s->env_file);
             s->env_file = nullptr;
             break;
         }
         if (!replace_strdup(&s->env_file, ha_string_cstr(&val), position, service_name))
             return;
-        /* Variables from the env file take part in substitution of settings that
-         * follow it, layered over the daemon environment. */
-        if (read_env_file(ha_string_cstr(&val), s->env_file_dir_fd, true, &s->settings_env,
-                true)) {
-            s->env_file_vars = true;
-            if (!s->env_only_pass) {
-                env_map_free(&s->settings_envmap);
-                s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);
-                if (env_map_failed(&s->settings_envmap)) {
-                    report_service_error(service_name, "out of memory building the environment");
-                    return;
-                }
+        /* A relative path is anchored to the directory of the file the directive appears in,
+         * which is the current input frame's resolve directory -- not the service
+         * description's directory and not the daemon's working directory. Upstream duplicates
+         * input_pos.get_resolve_fd() here for the same reason: the frame is gone by the time
+         * the file is read. */
+        if (s->env_file[0] != '/' && current_input_dir_fd >= 0) {
+            s->env_file_dir_fd = bp_dup(current_input_dir_fd);
+            if (s->env_file_dir_fd == -1) {
+                /* Falling back to -1 would resolve the path against the daemon's working
+                 * directory: the load would fail with ENOENT, or silently read a same-named
+                 * file that has nothing to do with this service. */
+                int dup_errno = errno;
+                report_service_error(service_name,
+                        "cannot duplicate service directory descriptor: %s",
+                        strerror(dup_errno));
+                errno = dup_errno;
+                return;
             }
-        }
-        else {
-            /* Upstream throws service_load_exc here, which the daemon reports as
-             *   <service>: error loading: could not load environment file: <path>: <error> */
-            int env_errno = errno;
-            report_service_error(service_name, "could not load environment file: %s",
-                    strerror(env_errno != 0 ? env_errno : ENOENT));
         }
     } break;
     case SETTING_SOCKET_LISTEN: {
@@ -4698,6 +4724,14 @@ static struct timespec get_file_mod_time(const char *path)
 static const char *loading_names[LOAD_STACK_MAX];
 static size_t loading_depth;
 
+/* The spellings this scanner recognises. Exported so that settings-tests can check them
+ * against the settings table: an entry with env_pre_pass that is missing here would silently
+ * stop triggering the pre-pass, and the description would substitute against an environment it
+ * asked for and did not get. */
+const char *const load_env_prepass_needles[] = { "load-options", "env-file", "@include" };
+const size_t load_env_prepass_needle_count =
+        sizeof(load_env_prepass_needles) / sizeof(load_env_prepass_needles[0]);
+
 /* A service description can only change the substitution environment through 'load-options'
  * (export-service-name / export-passwd-vars) or 'env-file', or by pulling such settings in via
  * an '@include'. When none of those can occur, the env-only pre-pass reads and parses the very
@@ -4710,7 +4744,11 @@ static bool service_file_has_subst_env_settings(int fd)
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
     if (st.st_size <= 0) return false;
     if ((uintmax_t)st.st_size > 64 * 1024) return true;
-    size_t size = (size_t)st.st_size;
+    /* Read to the limit rather than to the size fstat reported: a description rewritten
+     * between the fstat and the read (an editor saving it, dinitctl reload racing an
+     * administrator) would otherwise leave the new tail unscanned, and a missed 'env-file'
+     * there is not a missed optimisation but a wrong substitution environment. */
+    size_t size = 64 * 1024;
     char *buf = malloc(size);
     if (buf == nullptr) return true;
     size_t got = 0;
@@ -4724,12 +4762,12 @@ static bool service_file_has_subst_env_settings(int fd)
         if (n == 0) break;
         got += (size_t)n;
     }
-    static const char *const needles[] = { "load-options", "env-file", "@include" };
     bool found = false;
-    for (size_t k = 0; k < sizeof(needles) / sizeof(needles[0]) && !found; k++) {
-        size_t nlen = strlen(needles[k]);
+    for (size_t k = 0; k < load_env_prepass_needle_count && !found; k++) {
+        size_t nlen = strlen(load_env_prepass_needles[k]);
         for (size_t i = 0; i + nlen <= got; i++) {
-            if (buf[i] == needles[k][0] && memcmp(buf + i, needles[k], nlen) == 0) {
+            if (buf[i] == load_env_prepass_needles[k][0]
+                    && memcmp(buf + i, load_env_prepass_needles[k], nlen) == 0) {
                 found = true;
                 break;
             }
@@ -4737,6 +4775,55 @@ static bool service_file_has_subst_env_settings(int fd)
     }
     free(buf);
     return found;
+}
+
+/* Build the environment the real parse substitutes from, in upstream's order:
+ *
+ *   passwd-derived variables ('load-options = export-passwd-vars'), then DINIT_SERVICE
+ *   ('load-options = export-service-name'), then the selected env-file -- which overrides
+ *   both, because upstream reads it last -- and finally the layered map.
+ *
+ * Everything here happens after the env-only pre-pass has determined *which* env-file the
+ * description finally selects (a later or empty 'env-file' wins), so a path that was
+ * overridden is never opened. Returns false after reporting the problem. */
+static bool build_subst_environment(daemon_settings_t *s, const char *name)
+{
+    if (s->export_passwd_vars
+            && !fill_environment_userinfo(s->run_as_uid, name, &s->settings_env)) {
+        report_service_error(name, "out of memory building the environment");
+        return false;
+    }
+    if (s->export_service_name && !export_service_name_to(&s->settings_env, name)) {
+        report_service_error(name, "out of memory exporting the service name");
+        return false;
+    }
+    if (s->env_file != nullptr
+            && !read_env_file(s->env_file, s->env_file_dir_fd, true, &s->settings_env, true)) {
+        /* Upstream throws service_load_exc here; the daemon reports the same wording it has
+         * always used for an env-file it cannot read. */
+        int env_errno = errno;
+        report_service_error(name, "could not load environment file: %s",
+                strerror(env_errno != 0 ? env_errno : ENOENT));
+        return false;
+    }
+
+    env_map_free(&s->settings_envmap);
+    s->settings_envmap = environment_build_from_parent(&s->settings_env, &main_env);
+    if (env_map_failed(&s->settings_envmap)) {
+        report_service_error(name, "out of memory building the environment");
+        return false;
+    }
+
+    /* The pre-load constructs keep resolving against the daemon environment, exactly as
+     * upstream's 'srv_envmap = main_env.build()' did before it read the env-file. */
+    env_map_free(&s->pre_envmap);
+    s->pre_envmap = environment_build(&main_env);
+    if (env_map_failed(&s->pre_envmap)) {
+        report_service_error(name, "out of memory building the environment");
+        return false;
+    }
+    s->pre_envmap_valid = true;
+    return true;
 }
 
 static service_record_t *load_reload_inner(dirload_service_set_t *sset,
@@ -5043,28 +5130,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     }
 
     settings.argval = argval;
-    if (svc_dir_fd >= 0) {
-        settings.env_file_dir_fd = bp_dup(svc_dir_fd);
-        if (settings.env_file_dir_fd == -1) {
-            /* A relative env-file is resolved against this descriptor. Turning a failed
-             * duplication into -1 would resolve it against the daemon's working directory
-             * instead: the load would fail with ENOENT, or silently read a same-named file
-             * that has nothing to do with this service. */
-            int saved_errno = errno;
-            load_log(DLOG_ERROR, "Service '%s': cannot duplicate service directory descriptor: %s",
-                    name, strerror(saved_errno));
-            load_description_errors++;
-            load_error_was_dep = false;
-            if (load_first_error == nullptr) {
-                load_first_error = strdup("cannot read service description");
-            }
-            file_input_stack_destroy(&input_stack);
-            daemon_settings_free(&settings);
-            free(argval);
-            errno = saved_errno;
-            return nullptr;
-        }
-    }
+    /* 'env_file_dir_fd' is not preset: SETTING_ENV_FILE anchors a relative env-file to the
+     * directory of the file the directive appears in (current_input_dir_fd), which also makes
+     * an env-file named inside an '@include' fragment resolve beside that fragment. */
     unsigned errs_before = load_description_errors;
 
     /* The substitution environment ('env-file' plus 'load-options') applies to the whole
@@ -5081,21 +5149,16 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
         settings.env_only_pass = false;
 
-        /* 'export-passwd-vars' is applied here rather than only in
-         * build_service_environment(): the values it adds take part in substitution as well
-         * (upstream fills the service environment before finalise()), so they have to be present
-         * when the real pass substitutes. Doing it here, after the pre-pass, also lets 'run-as'
-         * - which may appear anywhere in the file - choose the account they describe. */
-        if (settings.export_passwd_vars
-                && !fill_environment_userinfo(settings.run_as_uid, name, &settings.settings_env)) {
-            report_service_error(name, "out of memory building the environment");
-        }
-
-        /* ... then rebuild the mapping and parse the file for real. */
-        env_map_free(&settings.settings_envmap);
-        settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
-        if (env_map_failed(&settings.settings_envmap)) {
-            report_service_error(name, "out of memory building the environment");
+        /* The pre-pass recorded which env-file the description finally selects and whether
+         * the load-options export anything. Building the environment here - after the whole
+         * file has been read, and in upstream's order - is what makes an overridden env-file
+         * harmless (it is never opened) and makes the exported variables visible to the real
+         * pass whatever their line order. */
+        if (!build_subst_environment(&settings, name)) {
+            file_input_stack_destroy(&input_stack);
+            daemon_settings_free(&settings);
+            free(argval);
+            return nullptr;
         }
 
         dio_istream_t stream2;
@@ -6096,19 +6159,6 @@ int load_service_for_enable(const char *fullname, const char *full_path, const c
         daemon_settings_free(&settings);
         return ENABLE_LOOKUP_READ_ERROR;
     }
-    if (svc_dir_fd >= 0) {
-        settings.env_file_dir_fd = bp_dup(svc_dir_fd);
-        if (settings.env_file_dir_fd == -1) {
-            /* See dirload_service_set_load_service(): -1 would resolve a relative env-file
-             * against the daemon's working directory instead of the service directory. */
-            int saved_errno = errno;
-            bp_close(svc_dir_fd);
-            daemon_settings_free(&settings);
-            errno = saved_errno;
-            return ENABLE_LOOKUP_READ_ERROR;
-        }
-    }
-
     dio_istream_t stream;
     dio_istream_init(&stream);
     int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
@@ -6224,14 +6274,9 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
          * files the daemon never reads. */
         return CHECK_LOAD_READ_ERROR;
     }
-    if (svc_dir_fd >= 0) {
-        settings.env_file_dir_fd = bp_dup(svc_dir_fd);
-        if (settings.env_file_dir_fd == -1) {
-            /* -1 would resolve a relative env-file against the daemon's working directory
-             * rather than the service directory; the checker must not audit the wrong file. */
-            return CHECK_LOAD_READ_ERROR;
-        }
-    }
+    /* 'env_file_dir_fd' is not preset here: SETTING_ENV_FILE anchors a relative env-file to
+     * the directory of the file the directive appears in (see current_input_dir_fd), which is
+     * the same rule the daemon follows. */
 
     /* First pass: collect 'load-options' / 'env-file' so that variable substitution sees the
      * right environment. Problems are not reported in this pass - the second pass reports them
@@ -6264,8 +6309,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
                 report_hook_ctx = nullptr;
                 settings.env_only_pass = true;
                 process_service_file(fullname, &stack, process_service_line, &settings, argval,
-                        res_fn ? res_fn : resolve_env_var,
-                        res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta,
+                        res_fn ? res_fn : resolve_var_service,
+                        res_fn ? res_ctx : (void *)&settings, null_process_meta,
                         nullptr);
                 settings.env_only_pass = false;
                 report_hook = saved_hook;
@@ -6275,8 +6320,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
                 /* No setting in the description can alter the substitution environment: this
                  * single pass is the real parse, so diagnostics are reported here. */
                 process_service_file(fullname, &stack, process_service_line, &settings, argval,
-                        res_fn ? res_fn : resolve_env_var,
-                        res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta,
+                        res_fn ? res_fn : resolve_var_service,
+                        res_fn ? res_ctx : (void *)&settings, null_process_meta,
                         nullptr);
                 parsed_single = true;
             }
@@ -6294,19 +6339,10 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     }
 
     if (needs_env_prepass) {
-        /* Same ordering as the loader: the exported passwd variables are part of the substitution
-         * environment, so the checker must see them too or it audits different values than the
-         * daemon would use. */
-        if (settings.export_passwd_vars
-                && !fill_environment_userinfo(settings.run_as_uid, fullname,
-                        &settings.settings_env)) {
+        /* Same environment and same ordering as the loader, or the checker audits values the
+         * daemon would never use. */
+        if (!build_subst_environment(&settings, fullname)) {
             return CHECK_LOAD_OUT_OF_MEMORY;
-        }
-        env_map_free(&settings.settings_envmap);
-        settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
-        if (env_map_failed(&settings.settings_envmap)) {
-            report_service_error(fullname, "out of memory building the environment");
-            return CHECK_LOAD_READ_ERROR;
         }
 
         /* Second pass: the real parse, reporting every problem as it is found. */
@@ -6337,8 +6373,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         }
 
         process_service_file(fullname, &stack2, process_service_line, &settings, argval,
-                res_fn ? res_fn : resolve_env_var,
-                res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta, nullptr);
+                res_fn ? res_fn : resolve_var_service,
+                res_fn ? res_ctx : (void *)&settings, null_process_meta, nullptr);
         file_input_stack_destroy(&stack2);
     }
 

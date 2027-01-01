@@ -143,6 +143,21 @@ typedef struct setting_details {
     bool supp_assign : 1;
     bool supp_plus_assign : 1;
     unsigned name_kind : 2; /* setting_name_kind_t */
+    /* Two properties of the environment handling, kept here rather than in the switch bodies
+     * so that "a setting that can change the substitution environment" is one fact in one
+     * place. Missing one of them is otherwise silent: the loader simply substitutes with an
+     * environment the description asked for and did not get.
+     *
+     *   env_pre_pass:   the env-only pre-pass must handle this setting (it is one of the ways
+     *                   a description selects its own substitution environment). A settings
+     *                   table entry with this bit must also be spelled out in the pre-pass
+     *                   scanner's needle list -- tests/unit/load-env-prepass-tests.c checks
+     *                   that, so a new entry cannot silently miss it.
+     *   pre_load_subst: the value is substituted from the daemon environment while the
+     *                   description is read, before any env-file is consulted. Upstream does
+     *                   this for dependency names, '@include' paths and the env-file path. */
+    bool env_pre_pass : 1;
+    bool pre_load_subst : 1;
 } setting_details_t;
 
 extern setting_details_t all_settings[];

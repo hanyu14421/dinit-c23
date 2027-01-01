@@ -251,6 +251,13 @@ static inline const char *resolve_env_var(void *ctx, const char *name)
     return env_map_lookup(envmap, &sv);
 }
 
+/* The spellings the env-only pre-pass scanner looks for in a description's raw bytes.
+ * Every all_settings[] entry with env_pre_pass must appear here, or the pre-pass silently
+ * stops being triggered for it -- see settings-tests.c, which checks exactly that.
+ * "@include" is listed too because an included fragment may carry such a setting. */
+extern const char *const load_env_prepass_needles[];
+extern const size_t load_env_prepass_needle_count;
+
 /* Count of service-description errors reported by the loader so far. */
 unsigned load_service_description_errors(void);
 

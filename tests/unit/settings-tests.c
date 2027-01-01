@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "service/dinit-settings.h"
+#include "service/load-service.h"
 
 static int checks_run = 0;
 static int checks_failed = 0;
@@ -269,6 +270,55 @@ static void test_name_kinds(void)
     }
 }
 
+/* The env-only pre-pass runs over descriptions whose raw bytes contain one of the scanner's
+ * needles, and then handles the settings whose table entry says env_pre_pass. If those two
+ * facts drift apart, the failure is silent in both directions: a needle without a table entry
+ * costs a second parse forever, and a table entry without a needle means the pre-pass never
+ * runs, so the description substitutes against the daemon environment instead of the one it
+ * asked for -- a command line or dependency name that differs from upstream with no
+ * diagnostic anywhere. Both directions are checked here. */
+static void test_env_prepass_needles(void)
+{
+    for (size_t i = 0; all_settings[i].setting_str != nullptr; i++) {
+        if (!all_settings[i].env_pre_pass) continue;
+        bool found = false;
+        for (size_t k = 0; k < load_env_prepass_needle_count; k++) {
+            if (strcmp(all_settings[i].setting_str, load_env_prepass_needles[k]) == 0) {
+                found = true;
+                break;
+            }
+        }
+        CHECK_MSG(found,
+                "'%s' is handled by the env pre-pass but not in the scanner's needle list",
+                all_settings[i].setting_str);
+    }
+
+    /* Every needle is either a setting that the pre-pass handles, or '@include' (a directive,
+     * not a setting, which matters because an included fragment can carry either). */
+    for (size_t k = 0; k < load_env_prepass_needle_count; k++) {
+        const char *n = load_env_prepass_needles[k];
+        if (strcmp(n, "@include") == 0) continue;
+        const setting_details_t *d = lookup_setting(n);
+        CHECK_MSG(d != nullptr && d->env_pre_pass,
+                "scanner needle '%s' has no settings entry with env_pre_pass", n);
+    }
+
+    /* Counted explicitly rather than derived, so that dropping the bit from a table entry is a
+     * failure here and not a quiet reduction of coverage. */
+    size_t flagged = 0;
+    for (size_t i = 0; all_settings[i].setting_str != nullptr; i++) {
+        if (all_settings[i].env_pre_pass) flagged++;
+    }
+    CHECK_MSG(flagged == 2, "expected exactly 2 env-pre-pass settings, counted %zu", flagged);
+
+    /* 'env-file' is also substituted before the pre-pass (its path may not depend on the file
+     * it names); 'load-options' carries only literal option words and is not. */
+    const setting_details_t *env_file = lookup_setting(DINIT_SETTING_ENV_FILE);
+    const setting_details_t *load_opts = lookup_setting(DINIT_SETTING_LOAD_OPTIONS);
+    CHECK(env_file != nullptr && env_file->pre_load_subst);
+    CHECK(load_opts != nullptr && !load_opts->pre_load_subst);
+}
+
 int main(void)
 {
     test_sentinel();
@@ -279,6 +329,7 @@ int main(void)
     test_colon_assign_are_descriptive_only();
     test_port_only_settings();
     test_name_kinds();
+    test_env_prepass_needles();
 
     printf("----\n%d checks, %d failures\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;

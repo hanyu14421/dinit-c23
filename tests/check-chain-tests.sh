@@ -83,11 +83,35 @@ printf 'type = process\ncommand = /bin/true\nchain-to = @bad\n' > "$ROOT/badname
 check_case bad-name "$ROOT/badname" a 1 "invalid chain-to service name '@bad'"
 
 # Two services chaining to each other: the walk must terminate (no recursion, no hang).
+# A loop of chain-to links: each service starts the next one when it stops, so the loop never
+# settles. Upstream does not see it (chain-to is not part of its check at all); this port reports
+# it, with the loop spelled out.
 mkdir -p "$ROOT/cycle"
 printf 'type = internal\n' > "$ROOT/cycle/boot"
 printf 'type = process\ncommand = /bin/true\nchain-to = q2\n' > "$ROOT/cycle/q1"
 printf 'type = process\ncommand = /bin/true\nchain-to = q1\n' > "$ROOT/cycle/q2"
-check_case cycle-terminates "$ROOT/cycle" q1 0 "No problems found."
+check_case cycle-two "$ROOT/cycle" q1 1 "Found chain-to cycle:"
+check_case cycle-two-names "$ROOT/cycle" q1 1 "q1 -> q2 -> q1."
+
+# Three services in a ring, and a service that chains to itself.
+mkdir -p "$ROOT/cycle3"
+printf 'type = internal\n' > "$ROOT/cycle3/boot"
+printf 'type = process\ncommand = /bin/true\nchain-to = r2\n' > "$ROOT/cycle3/r1"
+printf 'type = process\ncommand = /bin/true\nchain-to = r3\n' > "$ROOT/cycle3/r2"
+printf 'type = process\ncommand = /bin/true\nchain-to = r1\n' > "$ROOT/cycle3/r3"
+check_case cycle-three "$ROOT/cycle3" r1 1 "r1 -> r2 -> r3 -> r1."
+
+mkdir -p "$ROOT/cycle-self"
+printf 'type = internal\n' > "$ROOT/cycle-self/boot"
+printf 'type = process\ncommand = /bin/true\nchain-to = selfie\n' > "$ROOT/cycle-self/selfie"
+check_case cycle-self "$ROOT/cycle-self" selfie 1 "selfie -> selfie."
+
+# A chain that ends: no cycle, and nothing is reported.
+mkdir -p "$ROOT/chain-ends"
+printf 'type = internal\n' > "$ROOT/chain-ends/boot"
+printf 'type = process\ncommand = /bin/true\nchain-to = t2\n' > "$ROOT/chain-ends/t1"
+printf 'type = process\ncommand = /bin/true\n' > "$ROOT/chain-ends/t2"
+check_case chain-ends "$ROOT/chain-ends" t1 0 "No problems found."
 
 # The daemon-side counterpart: a chain target that cannot be found is logged when the service it
 # belongs to finishes, instead of the chain being silently dropped.

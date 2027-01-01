@@ -1026,6 +1026,60 @@ int main(int argc, char **argv)
         fprintf(stderr, "    %s.\n", chain[0]->name);
     }
 
+    /* 'chain-to' is not a dependency: dinit follows it when a service stops, so a loop of
+     * chain-to links never settles - each service starts the next one, and the last one starts
+     * the first again. Upstream's checker cannot see this at all (its service record is built
+     * without chain_to, so the check that would have used it is dead code); the target is loaded
+     * here, which makes the loop visible. */
+    {
+        size_t path_cap = services_count + 1;
+        _cleanup_free_ check_svc_t **path = check_alloc(calloc(path_cap, sizeof(check_svc_t *)));
+
+        for (size_t i = 0; i < services_count && !errors_found; i++) {
+            check_svc_t *start = services[i];
+            if (start == nullptr || start->chain_to == nullptr || start->chain_to[0] == '\0') {
+                continue;
+            }
+
+            size_t len = 0;
+            path[len++] = start;
+            check_svc_t *walk = start;
+            while (walk != nullptr && walk->chain_to != nullptr && walk->chain_to[0] != '\0') {
+                check_svc_t *next = find_svc(walk->chain_to);
+                if (next == nullptr) {
+                    break;      /* already reported by the loader if it matters */
+                }
+
+                size_t repeat = len;
+                for (size_t k = 0; k < len; k++) {
+                    if (path[k] == next) {
+                        repeat = k;
+                        break;
+                    }
+                }
+                if (repeat != len) {
+                    /* A loop: print it from where it comes back round. */
+                    fprintf(stderr, "Found chain-to cycle:\n");
+                    fprintf(stderr, "    %s", path[repeat]->name);
+                    for (size_t k = repeat + 1; k < len; k++) {
+                        fprintf(stderr, " -> %s", path[k]->name);
+                    }
+                    fprintf(stderr, " -> %s.\n", next->name);
+                    errors_found = true;
+                    break;
+                }
+
+                if (len == path_cap) {
+                    /* Cannot happen for a finite service set: a path longer than the set has
+                     * already repeated. Cheap insurance against a heap overrun if it does. */
+                    break;
+                }
+                path[len++] = next;
+                walk = next;
+            }
+        }
+    }
+
     fprintf(stderr, "Secondary checks complete.\n");
 
     if (!errors_found) {

@@ -35,4 +35,24 @@ bool cgroup_rel_path_resolve(const char *configured, const char *base, char *out
  * the original name so distinct services do not collide on one cgroup. */
 bool cgroup_service_subpath(const char *rel, const char *service_name, char *out, size_t out_size);
 
+/* Where the cgroup hierarchy is mounted. Callers pass this through rather than having the helper
+ * spell it out, so tests can drive the lifecycle below against an ordinary directory. */
+#define CGROUP_FS_ROOT "/sys/fs/cgroup"
+
+/* Give the service a cgroup of its own below `rel` and report where its children must attach.
+ * `out` receives "<rel>/dinit-<name>" when the group is available (created now, or already there
+ * from an earlier run of the same service, which is still that service's group by name), and
+ * `rel` itself when the parent refuses to create a directory (permissions, read-only hierarchy).
+ * Returns true exactly when `out` names a group this daemon may kill and remove as a whole.
+ * Called from the daemon side, before the fork, so the answer is recorded before anything runs:
+ * a group made in the child could not be told apart from a leftover somebody else owns. */
+bool cgroup_service_group_enter(const char *root, const char *rel, const char *service_name,
+        char *out, size_t out_size);
+
+/* Remove the per-service group again once the service's own processes are gone. A directory that
+ * still has something in it (a descendant that escaped the process group, a stop command that is
+ * still running) is left alone: the rmdir fails with EBUSY/ENOTEMPTY and that is the intended
+ * outcome, not an error to report. */
+void cgroup_service_group_leave(const char *root, const char *rel, const char *service_name);
+
 #endif

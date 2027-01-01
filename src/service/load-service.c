@@ -2913,6 +2913,18 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
             report_parse_error(position, service_name, "run-in-cgroup cannot be empty");
             return;
         }
+        /* "/" (or any run of slashes) names the cgroup root. The daemon refuses to start a
+         * service placed there - a cgroup-wide kill would reach every process on the system -
+         * and a checker that says "No problems found" for a description the daemon will not
+         * start is the wrong half to be lenient. */
+        const char *cg_val = ha_string_cstr(&val);
+        const char *cg_p = cg_val;
+        while (*cg_p == '/') cg_p++;
+        if (*cg_p == '\0') {
+            report_parse_error(position, service_name,
+                    "run-in-cgroup cannot name the cgroup root");
+            return;
+        }
         if (!cgroup_path_valid(ha_string_cstr(&val))) {
             report_parse_error(position, service_name,
                     "invalid path '%s' (a '..' component is not allowed)", ha_string_cstr(&val));

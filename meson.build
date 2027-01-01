@@ -631,6 +631,29 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
       timeout : 120)
 
+    # What an empty value means, per setting: the four time settings are read as 0 like
+    # upstream (the port used to refuse them), an empty dependency directory means "no
+    # directory" (upstream reads every sibling as a dependency and then reports a cycle against
+    # itself), and an empty run-in-cgroup is refused by both halves.
+    test('empty-value-tests', find_program('bash'),
+      args : [files('tests/empty-value-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+      },
+      depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
+      timeout : 120)
+
+    # chain-to is loaded and checked, where upstream's checker drops it (its record ignores the
+    # argument, so the finalise() check is dead code and "No problems found" is printed for a
+    # target that does not exist). Both the checker and the daemon-side chain are pinned here.
+    test('check-chain-tests', find_program('bash'),
+      args : [files('tests/check-chain-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+      },
+      depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
+      timeout : 120)
+
     # The analyser baseline gate's own behaviour: a second diagnostic in a file/category pair the
     # baseline already accepts has to fail the check. The gate compares counts for exactly that
     # reason, and until this test existed nothing ever fed it a log to prove it does - the gate

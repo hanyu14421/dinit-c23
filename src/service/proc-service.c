@@ -639,6 +639,27 @@ static pid_t bps_pending_stop_pid(base_process_service_t *bps)
     return -1;
 }
 
+#if SUPPORT_CGROUPS
+/* Drop the per-service group once this service's own processes are gone. Called at every exit
+ * point: the removal is refused while anything is still attached (a descendant that escaped the
+ * process group, a stop command still running), so an early attempt is harmless and the last one
+ * to find the group empty is the one that removes it. */
+static void cgroup_release_own_group(base_process_service_t *sr)
+{
+    if (!sr->cgroup_group_owned) return;
+    if (sr->run_in_cgroup == nullptr || sr->run_in_cgroup[0] == '\0') {
+        sr->cgroup_group_owned = false;
+        return;
+    }
+
+    char cg_rel[PATH_MAX];
+    if (cgroup_rel_path_resolve(sr->run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)) {
+        cgroup_service_group_leave(CGROUP_FS_ROOT, cg_rel, service_record_get_name(&sr->base));
+    }
+    sr->cgroup_group_owned = false;
+}
+#endif
+
 /* The service's child terminated. */
 static void service_child_status_change(base_process_service_t *sr, proc_status_t status)
 {
@@ -646,6 +667,12 @@ static void service_child_status_change(base_process_service_t *sr, proc_status_
     sr->exit_status = status;
 
     proc_child_watch_stop(&sr->child_listener);
+
+#if SUPPORT_CGROUPS
+    /* The record may be restarted, which re-creates the group; between the two the directory
+     * would otherwise sit there empty for the lifetime of the daemon. */
+    cgroup_release_own_group(sr);
+#endif
 
     if (sr->base.waiting_for_execstat) {
         /* The process is gone but its exec() status has not been read yet, and that pending
@@ -672,6 +699,12 @@ static void stop_child_status_change(process_service_t *sr, proc_status_t status
     sr->stop_pid = -1;
     sr->stop_status = status;
     proc_child_watch_stop(&sr->stop_watcher);
+
+#if SUPPORT_CGROUPS
+    /* Last chance to drop the group: the main process may already be gone, in which case the
+     * attempt at its exit found the stop command still inside. */
+    if (sr->base.pid <= 0) cgroup_release_own_group(&sr->base);
+#endif
 
     if (sr->base.base.waiting_for_execstat) {
         return;
@@ -807,6 +840,7 @@ bool base_process_service_init(base_process_service_t *bps, service_set_t *sset,
 
 #if SUPPORT_CGROUPS
     bps->run_in_cgroup = nullptr;
+    bps->cgroup_group_owned = false;
 #endif
 
     bps->child_listener.id = DINIT_WATCHER_INVALID;
@@ -1245,10 +1279,44 @@ bool base_process_service_open_socket(base_process_service_t *bps)
  * child attached to the configured group instead, no <rel>/dinit-<name>/cgroup.kill exists, and
  * this returns without touching anything - which is the safe outcome, not a silent failure: the
  * process-group signal below still applies. */
+#if SUPPORT_CGROUPS
+/* Resolve where this service's children attach: the per-service group when it is ours, the
+ * configured group otherwise. `buf` has to outlive the params it is put in. Returns NULL when
+ * the service has no cgroup setting or the value cannot be resolved, which is also what the
+ * daemon-side entry decides before it forks. */
+static const char *cgroup_child_target(const base_process_service_t *bps, char *buf, size_t size)
+{
+    if (bps->run_in_cgroup == nullptr || bps->run_in_cgroup[0] == '\0') return nullptr;
+
+    char cg_rel[PATH_MAX];
+    if (!cgroup_rel_path_resolve(bps->run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)) {
+        return nullptr;
+    }
+    if (bps->cgroup_group_owned) {
+        char cg_sub[PATH_MAX];
+        if (cgroup_service_subpath(cg_rel, service_record_get_name(&bps->base), cg_sub,
+                sizeof cg_sub)) {
+            size_t len = strlen(cg_sub);
+            if (len + 1 <= size) {
+                memcpy(buf, cg_sub, len + 1);
+                return buf;
+            }
+        }
+    }
+    size_t len = strlen(cg_rel);
+    if (len + 1 > size) return nullptr;
+    memcpy(buf, cg_rel, len + 1);
+    return buf;
+}
+#endif
+
 static void cgroup_kill_all([[maybe_unused]] base_process_service_t *bps)
 {
 #if SUPPORT_CGROUPS
     if (bps->run_in_cgroup == nullptr || bps->run_in_cgroup[0] == '\0') return;
+    /* Only a group this daemon created is killed. The configured group may be shared with other
+     * workloads; killing it would terminate them too. */
+    if (!bps->cgroup_group_owned) return;
 
     char cg_rel[PATH_MAX];
     char cg_sub[PATH_MAX];
@@ -1533,8 +1601,40 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
     }
     ctx.child_status_registered = true;
 
+#if SUPPORT_CGROUPS
+    /* Decide the group before forking, so that "this group is ours" is a recorded fact rather
+     * than something the child would have to report back, and so that a parent that refuses
+     * directory creation is discovered before a process is running in the wrong place. */
+    char cg_rel_buf[PATH_MAX];
+    char cg_target_buf[PATH_MAX];
+    const char *cg_target = nullptr;
+    if (bps->run_in_cgroup != nullptr && bps->run_in_cgroup[0] != '\0') {
+        if (!cgroup_rel_path_resolve(bps->run_in_cgroup, cgroup_base(), cg_rel_buf,
+                sizeof cg_rel_buf)) {
+            /* The value names no group this daemon can reach (a ".." component, the cgroup root
+             * itself, or no base to resolve a relative value against). Refusing the start here
+             * is what the child used to do after the fork; doing it before keeps the reason
+             * visible in the parent's log rather than as an exec-stage failure. */
+            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                    ": unusable run-in-cgroup value '", bps->run_in_cgroup, "'", nullptr);
+            return false;
+        }
+        bps->cgroup_group_owned = cgroup_service_group_enter(CGROUP_FS_ROOT, cg_rel_buf,
+                service_record_get_name(&bps->base), cg_target_buf, sizeof cg_target_buf);
+        if (cg_target_buf[0] != '\0') cg_target = cg_target_buf;
+    }
+#endif
+
     pid_t forkpid = bp_fork();
     if (forkpid == -1) {
+#if SUPPORT_CGROUPS
+        /* Nothing ran in the group; do not leave an empty one behind. */
+        if (bps->cgroup_group_owned) {
+            cgroup_service_group_leave(CGROUP_FS_ROOT, cg_rel_buf,
+                    service_record_get_name(&bps->base));
+            bps->cgroup_group_owned = false;
+        }
+#endif
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": could not fork: ", strerror(errno), nullptr);
         return false;
@@ -1571,6 +1671,7 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
         run_params.nice = bps->nice;
 #if SUPPORT_CGROUPS
         run_params.run_in_cgroup = bps->run_in_cgroup;
+        run_params.cgroup_dir = cg_target;
 #endif
 #if SUPPORT_CAPABILITIES
         run_params.cap_iab = bps->cap_iab;
@@ -2219,42 +2320,33 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 #endif
 
 #if SUPPORT_CGROUPS
-    if (params->run_in_cgroup != nullptr && params->run_in_cgroup[0] != '\0') {
+    if (params->run_in_cgroup != nullptr && params->run_in_cgroup[0] != '\0'
+            && params->cgroup_dir != nullptr) {
         err.stage = ES_ENTER_CGROUP;
 
-        /* Resolve through the shared helper rather than openat()-ing the configured string:
-         * cgroup_kill_all() resolves the same value and the two must land on the same cgroup.
-         * This also refuses a ".." component here instead of only at cleanup time. */
-        char cg_rel[PATH_MAX];
-        char cg_sub[PATH_MAX];
-        if (!cgroup_rel_path_resolve(params->run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)
-                || !cgroup_service_subpath(cg_rel, service_record_get_name(&bps->base), cg_sub,
-                        sizeof cg_sub)) {
+        /* The group is decided before the fork, by the shared helpers: the per-service subgroup
+         * when the daemon could create it, the configured group otherwise. Creating it here would
+         * mean a leftover directory could not be told apart from one this run made, and only the
+         * daemon-side record decides whether cgroup.kill and the removal may touch it. The parent
+         * also refuses to start a service whose value cannot be resolved, so a null target never
+         * reaches an ordinary launch; for a stop command it only means "not our group to enter",
+         * and not entering is the right answer. */
+        const char *target = params->cgroup_dir;
+        if (!cgroup_path_valid(target)) {
             errno = EINVAL;
             child_failure_exit(wpipefd, &err);
         }
 
-        int sys_fs_cgroup_fd = open("/sys/fs/cgroup", O_RDONLY | O_DIRECTORY | O_PATH);
-        if (sys_fs_cgroup_fd == -1) child_failure_exit(wpipefd, &err);
+        int cgroup_root_fd = open(CGROUP_FS_ROOT, O_RDONLY | O_DIRECTORY | O_PATH);
+        if (cgroup_root_fd == -1) child_failure_exit(wpipefd, &err);
 
-        /* Give the service a cgroup of its own below the configured one. The configured group is
-         * just where the service is attached, so writing to its cgroup.kill would also terminate
-         * every other workload placed there; a group of our own can be killed without that. If
-         * the parent does not allow creating one (permissions, read-only hierarchy), fall back
-         * to the configured group and leave cgroup_kill_all() with no group of ours to kill. */
-        const char *target = cg_rel;
-        if (mkdirat(sys_fs_cgroup_fd, cg_sub, 0755) == 0 || errno == EEXIST) {
-            target = cg_sub;
-        }
+        int target_fd = openat(cgroup_root_fd, target, O_RDONLY | O_DIRECTORY | O_PATH);
+        close(cgroup_root_fd);
+        if (target_fd == -1) child_failure_exit(wpipefd, &err);
 
-        int cgroup_dir_fd = openat(sys_fs_cgroup_fd, target,
-                O_RDONLY | O_DIRECTORY | O_PATH);
-        if (cgroup_dir_fd == -1) child_failure_exit(wpipefd, &err);
-        close(sys_fs_cgroup_fd);
-
-        int cgroup_procs_fd = openat(cgroup_dir_fd, "cgroup.procs", O_WRONLY);
+        int cgroup_procs_fd = openat(target_fd, "cgroup.procs", O_WRONLY);
+        close(target_fd);
         if (cgroup_procs_fd == -1) child_failure_exit(wpipefd, &err);
-        close(cgroup_dir_fd);
 
         char pidbuf[32];
         char *end_ptr = buf_print_int(pidbuf, getpid());
@@ -2796,6 +2888,14 @@ bool process_service_start_stop_process(process_service_t *ps, const char *const
     }
     ctx.watch_registered = true;
 
+#if SUPPORT_CGROUPS
+    /* The stop command belongs to the same service, so it belongs in the same cgroup: that keeps
+     * the group non-empty while it runs, which is what stops the removal in
+     * service_child_status_change() from deleting a directory that is still in use. */
+    char stop_cg_buf[PATH_MAX];
+    const char *stop_cg_target = cgroup_child_target(bps, stop_cg_buf, sizeof stop_cg_buf);
+#endif
+
     pid_t forkpid = bp_fork();
     if (forkpid == -1) {
         log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
@@ -2834,6 +2934,7 @@ bool process_service_start_stop_process(process_service_t *ps, const char *const
         run_params.nice = bps->nice;
 #if SUPPORT_CGROUPS
         run_params.run_in_cgroup = bps->run_in_cgroup;
+        run_params.cgroup_dir = stop_cg_target;
 #endif
 #if SUPPORT_CAPABILITIES
         run_params.cap_iab = bps->cap_iab;

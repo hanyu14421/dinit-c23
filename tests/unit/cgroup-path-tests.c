@@ -17,8 +17,12 @@
 #define _GNU_SOURCE
 #endif
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "service/cgroups-state.h"
 
@@ -193,6 +197,96 @@ static void test_service_subpath()
     CHECK(!cgroup_service_subpath("g", "svc", sub, 8), "an undersized buffer is refused");
 }
 
+
+/* The lifecycle of the per-service group, driven over an ordinary directory in place of
+ * /sys/fs/cgroup: mkdirat/unlinkat behave the same, and a directory that still has an entry in
+ * it refuses AT_REMOVEDIR exactly as a cgroup with processes in it does (EBUSY / ENOTEMPTY).
+ *
+ * This is the half of "cgroup.kill only touches this service" that cannot be observed from a
+ * container without a writable hierarchy: whether the group exists, whether it is the group the
+ * service was told to attach to, and whether it is removed when empty instead of accumulating
+ * one empty directory per service for the lifetime of the daemon. */
+static void test_group_lifecycle()
+{
+    char tmpl[] = "/tmp/dinit-cgroup-lifecycle-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL, "mkdtemp failed: %s", strerror(errno));
+    if (root == NULL) return;
+
+    char parent[512];
+    snprintf(parent, sizeof parent, "%s/parent", root);
+    CHECK(mkdir(parent, 0755) == 0, "mkdir parent: %s", strerror(errno));
+
+    char expect[512];
+    snprintf(expect, sizeof expect, "parent/dinit-svc");
+
+    char target[512];
+    target[0] = '\0';
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", target, sizeof target),
+            "creating the group below an existing parent succeeds");
+    CHECK(strcmp(target, expect) == 0, "target is the per-service group (%s)", target);
+
+    char path[1024];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", root, expect);
+    CHECK(stat(path, &st) == 0 && S_ISDIR(st.st_mode), "the group directory exists on disk");
+
+    /* A second start (restart) finds the group already there: still ours, no change. */
+    char again[512];
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", again, sizeof again),
+            "an existing group of the same service is reused, still owned");
+    CHECK(strcmp(again, expect) == 0, "and resolves to the same path (%s)", again);
+
+    /* A different service gets a different group. */
+    char other[512];
+    CHECK(cgroup_service_group_enter(root, "parent", "svc2", other, sizeof other), "second service");
+    CHECK(strcmp(other, "parent/dinit-svc2") == 0, "distinct groups (%s)", other);
+    cgroup_service_group_leave(root, "parent", "svc2");
+
+    /* Removal while something is still inside must not remove it: this is the "a stop command
+     * or a detached child is still there" case, and deleting the group then would leave those
+     * processes in an unlinked cgroup. */
+    snprintf(path, sizeof path, "%s/%s/leftover", root, expect);
+    CHECK(mkdir(path, 0755) == 0, "nested group: %s", strerror(errno));
+    cgroup_service_group_leave(root, "parent", "svc");
+    snprintf(path, sizeof path, "%s/%s", root, expect);
+    CHECK(stat(path, &st) == 0, "a group that is still in use survives the removal");
+
+    snprintf(path, sizeof path, "%s/%s/leftover", root, expect);
+    rmdir(path);
+    cgroup_service_group_leave(root, "parent", "svc");
+    snprintf(path, sizeof path, "%s/%s", root, expect);
+    CHECK(stat(path, &st) != 0, "an empty group is removed once the service is done with it");
+    CHECK(errno == ENOENT, "removed, not merely unreadable (%s)", strerror(errno));
+
+    /* A parent that refuses directory creation (the read-only / unprivileged case): the service
+     * still has somewhere to run, and that place is explicitly NOT ours to kill or remove. */
+    char ro_root[512];
+    snprintf(ro_root, sizeof ro_root, "%s/ro", root);
+    CHECK(mkdir(ro_root, 0555) == 0, "mkdir read-only root: %s", strerror(errno));
+    char ro_target[512];
+    CHECK(!cgroup_service_group_enter(ro_root, "", "svc", ro_target, sizeof ro_target),
+            "an empty relative path is refused");
+    CHECK(!cgroup_service_group_enter(ro_root, "parent", "svc", ro_target, sizeof ro_target),
+            "creation refused by the parent is reported as not owned");
+    CHECK(strcmp(ro_target, "parent") == 0,
+            "and the fallback is the configured group, never a per-service path (%s)", ro_target);
+    chmod(ro_root, 0755);
+
+    /* No hierarchy at all: still falls back rather than pretending to own a group. */
+    char missing_root[512];
+    snprintf(missing_root, sizeof missing_root, "%s/absent", root);
+    char miss_target[512];
+    CHECK(!cgroup_service_group_enter(missing_root, "parent", "svc", miss_target, sizeof miss_target),
+            "a missing cgroup root is not owned");
+    CHECK(strcmp(miss_target, "parent") == 0, "fallback path (%s)", miss_target);
+
+    snprintf(path, sizeof path, "%s/parent", root);
+    rmdir(path);
+    rmdir(ro_root);
+    rmdir(root);
+}
+
 static void test_base_state()
 {
     /* cgroup_base() decides whether a relative value can be resolved at all. */
@@ -217,6 +311,7 @@ int main()
     test_refusals();
     test_service_subpath();
     test_base_state();
+    test_group_lifecycle();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

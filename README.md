@@ -176,6 +176,23 @@ a report quoting an older snapshot costs a verification round and adds nothing.
   be created (permissions, read-only hierarchy) the service is attached to the
   configured group as before and no cgroup-wide kill is attempted - the
   process-group signal still applies, and nothing outside the service dies.
+
+  The group is decided and created by the daemon **before** the fork, so "this group is ours"
+  is a recorded fact rather than something the child reports back: a directory the child made
+  could not be told apart from a leftover somebody else owns, and the kill and the removal must
+  never be aimed at a group that is not ours. The stop command is put in the same group as the
+  service, so the group stays non-empty while the service is still being brought down. When the
+  service's own processes are gone the group is removed again - an empty directory that still
+  has an escaped descendant or a running stop command in it refuses the removal (`EBUSY` /
+  `ENOTEMPTY`) and stays, which is the intended outcome rather than an error. Without this the
+  daemon leaked one empty cgroup per service for its whole lifetime. `tests/unit/cgroup-path-tests.c`
+  drives the create/reuse/remove/fallback lifecycle over a temporary directory in place of
+  `/sys/fs/cgroup`, since a container without a writable hierarchy cannot exercise it for real.
+
+  A value the daemon cannot resolve is refused when the description is read, by the checker and
+  the daemon alike: a `..` component, an empty value, and `/` (or any run of slashes - the cgroup
+  root, where a cgroup-wide kill would reach every process on the machine). The last one used to
+  pass the checker and fail only at start, which is the half that matters least.
   `run-in-cgroup` is therefore launch-time, not reloadable: a running service
   keeps the group its process tree was placed in, and a reload that changes or
   removes the setting is refused until the service is stopped. A `..` component
@@ -185,10 +202,16 @@ a report quoting an older snapshot costs a verification round and adds nothing.
   mounted in the namespace, the first (v2) line is used instead of refusing to
   resolve a path. Decided with `statfs` on `/sys/fs/cgroup/*`, not by parsing
   `/proc/self/mountinfo`. Only applies when the first line really is the v2 one.
-- **An empty `stop-timeout` is refused.** Upstream parses an empty value as `0`,
-  and `0` means "wait forever", so a line truncated by an editor turns into a
-  stop that never completes without anything in the log to explain it. Every
-  other malformed value is rejected by both implementations with the same text.
+- **Empty values are read as `0`, exactly as upstream reads them** — including
+  `stop-timeout`, where `0` means "wait forever". The port used to refuse the empty form of the
+  four time settings (`stop-timeout`, `start-timeout`, `restart-limit-interval`,
+  `restart-delay`); that refusal is gone, because a description has to load the same way on both
+  implementations. Two empty values are still refused, both because upstream's reading of them
+  is demonstrably wrong: an empty `depends-on.d`/`depends-ms.d`/`waits-for.d` (upstream joins the
+  parent path with `""` and then loads every sibling service as a dependency, which in the
+  checker usually surfaces as a dependency cycle against the service itself) and an empty
+  `run-in-cgroup` (upstream resolves it to the cgroup root). Both are recorded in
+  `tests/diff/known-divergences.txt` as deliberate refusals rather than left implicit.
 - **Value validation is table-driven.** Which settings hold a service name, and
   which kind of name, is a column in `all_settings[]`
   (`SV_NONE`/`SV_SERVICE_NAME`/`SV_CHAIN_TO_NAME`/`SV_DEP_NAME`), and the parser

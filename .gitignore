@@ -11,6 +11,8 @@ tests/monitor-out/
 tests/dinitctl-out/
 tests/env-file-out/
 tests/cgroup-config-out/
+tests/check-chain-out/
+tests/empty-value-out/
 tests/pid1-out/
 tests/run*/
 *.o

@@ -3991,3 +3991,66 @@ $ new/dinit-check -d svc x        # No problems found
 - 每服务 cgroup 子组、`dinitctl enable` 的链接目标（上游写的是悬空目标）、`chain-to` 死代码、
   `@include` 里 `x.d` 的相对锚点、mtime 取 fd、两趟一致性拒绝 —— 这些是上游缺陷类修正，
   按"不保留上游的坏行为"保留。
+
+---
+
+## 上游确凿缺陷的修复补完
+
+"语法与语义对齐上游"只对齐上游**没写坏**的那部分。剩下这批是上游自己写坏了的地方，
+保留它的行为等于把缺陷抄成规范，所以这里继续按"修好"处理，本轮把每一处补到完整：
+有确定的落点、有能复跑的验证、有写在 README 里的边界说明。
+
+### 1. `run-in-cgroup`：每个服务一个 cgroup，且这个 cgroup 有完整生命周期
+
+之前只做了"建组 + 只对自己那组 `cgroup.kill`"，三处不完整，本轮补齐：
+
+| 之前 | 现在 |
+|------|------|
+| 子进程在 fork 之后 `mkdirat` 建组 | 父进程在 fork **之前**建组并记录 `cgroup_group_owned`，子进程只按父进程给的目标 `openat(target)/cgroup.procs` |
+| 建成功与否只在子进程里知道，父进程无从判断能不能 kill | "这组是不是我们的"是一条父进程记录；`cgroup.kill` 与回收都只看这条记录 |
+| 组一建就不再回收，daemon 每跑一个 run-in-cgroup 服务就漏一个空 cgroup | 服务自己的进程全部退出后 `rmdir`；里面还有东西（逃出进程组的孙进程、还在跑的 stop 命令）时 `EBUSY`/`ENOTEMPTY`，组留住，这是预期结果 |
+| stop 命令落在配置的那组（或没进组） | stop 命令与服务同组，服务停止期间组一直非空，回收自然不会把在用的组删掉 |
+| 值解析失败时在子进程 exec 阶段失败 | 父进程 fork 之前就拒绝并在日志里写原因；checker 与 daemon 现在对同一个值给同一个判决 |
+
+`run-in-cgroup = /`（指向 cgroup 根）此前 **checker 说 `No problems found`、daemon 拒绝启动** ——
+两个半边的判决不一致，而且宽松的那半边是 checker。现在解析期就拒绝
+（`run-in-cgroup cannot name the cgroup root`），`/` 与 `///` 都覆盖。
+
+验证：`tests/unit/cgroup-path-tests.c` 的 `test_group_lifecycle`（70 checks 里的那一段）用临时目录
+冒充 `/sys/fs/cgroup`，覆盖"建组成功 / 重启动复用 / 不同服务不同组 / 里面有东西时拒绝删除 /
+空组删除 / 父目录不许建时回退到配置那组且明确不是我们的 / 根本没有 hierarchy"七种情形。
+本机 `/sys/fs/cgroup` 只读，真 cgroup 上跑不动，这一点在 README 里写明了。
+
+### 2. `chain-to`：checker 真的会去加载目标
+
+上游 `dinit-check` 构造 record 时不收 `chain-to`，所以 `finalise()` 里那段检查是死代码：
+`chain-to = nosuch` 得到 `No problems found`，等运行时才失败，而那时服务已经跑过一遍了。
+本移植在检查阶段就加载目标。本轮把这条行为从"矩阵里的一条已知差异"升级为**自己的回归测试**：
+`tests/check-chain-tests.sh`（7 项）钉住
+
+- 目标缺失 → exit 1 + `Unable to load service 'nosuch': service description not found.`（上游 exit 0）；
+- 目标存在但描述坏了 → 那条错误被报出来（证明链边真的走到底，不是只看名字）；
+- 目标正常 → `No problems found`，且输出里出现 `Checking service: next...`；
+- 空值与非法名（`@bad`）在写它的那一行被拒绝；
+- `q1`/`q2` 互相 `chain-to` 必须终止、不递归不挂（结论是 `No problems found`，这一条上游也不报，是已知缺口，按缺口记着而不是冒充检查）；
+
+外加 daemon 侧两个用例：目标缺失时日志出现 `Couldn't chain to service nosuch`，目标存在时
+日志出现 `service next started`（`restart = no` 才成立 —— 会被重启的不是"停下来"，
+这条规则上游一样）。
+
+### 3. 空值：哪些读成 0，哪些仍然拒绝
+
+`tests/empty-value-tests.sh`（18 项）把两类决定都钉住了：
+
+- 四个时间设置（`stop-timeout`、`start-timeout`、`restart-limit-interval`、`restart-delay`）
+  的空值与纯空白读成 0，与上游一致，checker 与 daemon 都接受；
+- 空的 `depends-on.d`/`depends-ms.d`/`waits-for.d` = "没有这个目录"，什么都不加。上游把父目录
+  与 `""` 拼起来，然后把这行描述旁边的每个服务都当依赖读进来，在它自己的 checker 里表现为
+  `Found dependency cycle: t2 -> t2 -> t2.` —— 这条实测对拍写在测试注释里；
+- 空的 `run-in-cgroup` 与指向根的值拒绝，两个半边判决一致。
+
+### 4. 顺带修掉的一处不一致
+
+`SERVICE_LOAD` 阶段对 `run-in-cgroup` 只检查"非空 + 无 `..`"，所以 `/` 能过 checker 却在
+启动时失败。现在同一条规则（`cgroup_rel_path_resolve` 的"不能指向根"）在解析期也生效。
+

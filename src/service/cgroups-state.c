@@ -8,14 +8,22 @@
  * implementation of "what does this run-in-cgroup value mean" in a single place is what makes the
  * two agree; tests/unit/cgroup-path-tests.c drives it directly.
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "service/cgroups-state.h"
+
+/* Long enough for any configured path plus the 99-character per-service component; the only
+ * strings built here are "<rel>/dinit-<name>", so nothing else has to fit. */
+#define CGROUP_SUB_MAX 4096
 
 char *cgroups_state_path = NULL;
 bool cgroups_state_have_path = false;
@@ -160,4 +168,60 @@ bool cgroup_service_subpath(const char *rel, const char *service_name, char *out
         return false;
     }
     return true;
+}
+
+bool cgroup_service_group_enter(const char *root, const char *rel, const char *service_name,
+        char *out, size_t out_size)
+{
+    if (root == NULL || rel == NULL || rel[0] == '\0' || service_name == NULL) return false;
+    if (out == NULL || out_size < 2) return false;
+    out[0] = '\0';
+
+    char sub[CGROUP_SUB_MAX];
+    if (!cgroup_service_subpath(rel, service_name, sub, sizeof sub)) {
+        /* A path this long cannot be placed in a cgroup anyway; attaching to the configured
+         * group keeps the service startable and keeps the kill path away from it. */
+        if (strlen(rel) + 1 > out_size) return false;
+        memcpy(out, rel, strlen(rel) + 1);
+        return false;
+    }
+
+    /* The configured group itself has to exist, and a relative `rel` is resolved against the
+     * daemon's own cgroup, so the walk below starts at the root. */
+    int root_fd = open(root, O_RDONLY | O_DIRECTORY | O_PATH | O_CLOEXEC);
+    if (root_fd == -1) {
+        if (strlen(rel) + 1 > out_size) return false;
+        memcpy(out, rel, strlen(rel) + 1);
+        return false;
+    }
+
+    bool owned = false;
+    if (mkdirat(root_fd, sub, 0755) == 0 || errno == EEXIST) {
+        owned = true;
+    }
+    close(root_fd);
+
+    const char *chosen = owned ? sub : rel;
+    size_t len = strlen(chosen);
+    if (len + 1 > out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    memcpy(out, chosen, len + 1);
+    return owned;
+}
+
+void cgroup_service_group_leave(const char *root, const char *rel, const char *service_name)
+{
+    if (root == NULL || rel == NULL || rel[0] == '\0' || service_name == NULL) return;
+
+    char sub[CGROUP_SUB_MAX];
+    if (!cgroup_service_subpath(rel, service_name, sub, sizeof sub)) return;
+
+    int root_fd = open(root, O_RDONLY | O_DIRECTORY | O_PATH | O_CLOEXEC);
+    if (root_fd == -1) return;
+    /* EBUSY (something still attached) and ENOTEMPTY (a nested group survived) both mean the
+     * group is still in use; ENOTDIR means it was already removed. None of them is an error. */
+    (void) unlinkat(root_fd, sub, AT_REMOVEDIR);
+    close(root_fd);
 }

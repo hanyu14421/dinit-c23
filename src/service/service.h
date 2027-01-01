@@ -383,6 +383,11 @@ struct base_process_service {
 
 #if SUPPORT_CGROUPS
     char *run_in_cgroup;
+    /* True when "<configured>/dinit-<name>" is a group this daemon created and may therefore
+     * kill and remove as a whole. False when the parent refused to create one: the service is
+     * attached to the configured group, which other workloads may share, so neither
+     * cgroup.kill nor the removal may ever be aimed at it. */
+    bool cgroup_group_owned;
 #endif
 
     /* Watchers, registered with the event loop while the process is running. */
@@ -430,7 +435,9 @@ typedef struct run_proc_params {
     const char *logfile;      /* target file for output, or null for stdio; required off-console */
     const char *env_file;     /* path to an env-file to load, or NULL */
 #if SUPPORT_CGROUPS
-    const char *run_in_cgroup; /* cgroup path */
+    const char *run_in_cgroup; /* cgroup path, as configured */
+    const char *cgroup_dir;    /* resolved group to attach to; NULL to attach to run_in_cgroup
+                                * itself (the daemon-side entry always fills it in) */
 #endif
 #if SUPPORT_CAPABILITIES
     cap_iab_t cap_iab;

@@ -8,6 +8,7 @@
  * implementation of "what does this run-in-cgroup value mean" in a single place is what makes the
  * two agree; tests/unit/cgroup-path-tests.c drives it directly.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -15,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -24,6 +26,9 @@
 /* Long enough for any configured path plus the 99-character per-service component; the only
  * strings built here are "<rel>/dinit-<name>", so nothing else has to fit. */
 #define CGROUP_SUB_MAX 4096
+
+/* Tolerated-by-design errno set, spelled once so the four sites below cannot drift apart. */
+#define IN_SET_ERRNO(e, a, b, c) ((e) == (a) || (e) == (b) || (e) == (c))
 
 char *cgroups_state_path = NULL;
 bool cgroups_state_have_path = false;
@@ -211,6 +216,93 @@ bool cgroup_service_group_enter(const char *root, const char *rel, const char *s
     return owned;
 }
 
+/* Depth-first removal of one directory and everything below it, done through directory
+ * descriptors so that nothing here depends on the process-wide working directory, and so that a
+ * name that disappears under us is harmless.
+ *
+ * The child names are collected before anything is removed: readdir() while unlinking entries of
+ * the same directory may skip entries, and a skipped subgroup makes the parent unremovable.
+ * Entries this function cannot delete - a file the service left behind, a directory it may not
+ * modify - are simply left in place; the caller's rmdir then fails with ENOTEMPTY, which is the
+ * answer "this group is still in use".
+ *
+ * This mirrors systemd's cg_trim(): recurse, tolerate ENOENT/ENOTEMPTY/EBUSY, never report them.
+ */
+static bool trim_dir_at(int dir_fd)
+{
+    /* Snapshot of the child names. Allocation is fine here: the daemon side calls this, never
+     * the post-fork child. */
+    char **names = NULL;
+    size_t count = 0, cap = 0;
+    bool removed_everything = true;
+
+    int scan_fd = openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (scan_fd == -1) return false;
+    DIR *d = fdopendir(scan_fd);
+    if (d == NULL) {
+        close(scan_fd);
+        return false;
+    }
+
+    errno = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        /* cgroup control files (cgroup.procs, cgroup.events, ...) are not directories; a service
+         * may also have created plain directories inside its group for its own purposes, and those
+         * are removed the same way. */
+        int child_fd = openat(dir_fd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child_fd == -1) {
+            if (errno == ENOTDIR) continue;      /* a control file: nothing to recurse into */
+            removed_everything = false;          /* something we may not even look at */
+            continue;
+        }
+        close(child_fd);
+
+        if (count == cap) {
+            size_t new_cap = cap ? cap * 2 : 8;
+            char **grown = realloc(names, new_cap * sizeof *grown);
+            if (grown == NULL) {
+                removed_everything = false;
+                break;
+            }
+            names = grown;
+            cap = new_cap;
+        }
+        char *copy = strdup(de->d_name);
+        if (copy == NULL) {
+            removed_everything = false;
+            break;
+        }
+        names[count++] = copy;
+        errno = 0;
+    }
+    closedir(d);
+
+    for (size_t i = 0; i < count; i++) {
+        int child_fd = openat(dir_fd, names[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child_fd != -1) {
+            if (trim_dir_at(child_fd)) {
+                if (unlinkat(dir_fd, names[i], AT_REMOVEDIR) < 0
+                        && !IN_SET_ERRNO(errno, ENOENT, ENOTEMPTY, EBUSY)) {
+                    removed_everything = false;
+                }
+            }
+            else {
+                /* Its own subtree could not be cleared; leave this level too. */
+                removed_everything = false;
+            }
+            close(child_fd);
+        }
+        else if (errno != ENOENT && errno != ENOTDIR) {
+            removed_everything = false;
+        }
+        free(names[i]);
+    }
+    free(names);
+    return removed_everything;
+}
+
 void cgroup_service_group_leave(const char *root, const char *rel, const char *service_name)
 {
     if (root == NULL || rel == NULL || rel[0] == '\0' || service_name == NULL) return;
@@ -220,8 +312,116 @@ void cgroup_service_group_leave(const char *root, const char *rel, const char *s
 
     int root_fd = open(root, O_RDONLY | O_DIRECTORY | O_PATH | O_CLOEXEC);
     if (root_fd == -1) return;
-    /* EBUSY (something still attached) and ENOTEMPTY (a nested group survived) both mean the
-     * group is still in use; ENOTDIR means it was already removed. None of them is an error. */
+
+    int group_fd = openat(root_fd, sub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (group_fd == -1) {
+        /* Already gone (ENOENT) is the outcome we wanted; anything else is not ours to solve. */
+        close(root_fd);
+        return;
+    }
+
+    bool cleared = trim_dir_at(group_fd);
+    close(group_fd);
+    if (!cleared) {
+        /* Something inside survived, so the group is still in use: EBUSY/ENOTEMPTY from the rmdir
+         * below is the expected answer, not a failure to handle. */
+    }
     (void) unlinkat(root_fd, sub, AT_REMOVEDIR);
     close(root_fd);
+}
+
+/* Every pid attached to this group and to the groups below it, in walk order. Kernel threads are
+ * not listed in cgroup.procs; the caller still has to skip its own pid.
+ *
+ * Recursion is not optional here: cgroup.kill (the atomic path) reaches the whole subtree, so the
+ * fallback has to reach it too, or a service that started its own nested manager leaves processes
+ * running after a force-stop. systemd does the same thing for the same reason - see
+ * cg_kill_recursive() next to cg_kill() in src/basic/cgroup-util.c.
+ *
+ * The write bound is honoured: whatever does not fit in `max` is picked up by the caller's next
+ * pass, which is why the caller repeats until a pass yields nothing.
+ */
+static size_t collect_pids_at(int dir_fd, pid_t *pids, size_t count, size_t max)
+{
+    int procs_fd = openat(dir_fd, "cgroup.procs", O_RDONLY | O_CLOEXEC);
+    if (procs_fd >= 0) {
+        FILE *f = fdopen(procs_fd, "re");
+        if (f != NULL) {
+            long pid;
+            while (count < max && fscanf(f, "%ld", &pid) == 1) {
+                if (pid <= 0) continue;
+                pids[count++] = (pid_t)pid;
+            }
+            fclose(f);
+        }
+        else {
+            close(procs_fd);
+        }
+    }
+
+    if (count >= max) return count;
+
+    /* Child groups. Names are collected before recursing so that a scan cannot be disturbed by a
+     * directory appearing or disappearing under it. */
+    int scan_fd = openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (scan_fd == -1) return count;
+    DIR *d = fdopendir(scan_fd);
+    if (d == NULL) {
+        close(scan_fd);
+        return count;
+    }
+
+    char **names = NULL;
+    size_t n_names = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int child_fd = openat(dir_fd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child_fd == -1) continue;
+        close(child_fd);
+
+        if (n_names == cap) {
+            size_t new_cap = cap ? cap * 2 : 8;
+            char **grown = realloc(names, new_cap * sizeof *grown);
+            if (grown == NULL) break;
+            names = grown;
+            cap = new_cap;
+        }
+        char *copy = strdup(de->d_name);
+        if (copy == NULL) break;
+        names[n_names++] = copy;
+    }
+    closedir(d);
+
+    for (size_t i = 0; i < n_names && count < max; i++) {
+        int child_fd = openat(dir_fd, names[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child_fd != -1) {
+            count = collect_pids_at(child_fd, pids, count, max);
+            close(child_fd);
+        }
+        free(names[i]);
+    }
+    free(names);
+    return count;
+}
+
+int cgroup_service_group_pids(const char *root, const char *rel, const char *service_name,
+        pid_t *pids, size_t max)
+{
+    if (root == NULL || rel == NULL || rel[0] == '\0' || service_name == NULL) return -1;
+    if (pids == NULL || max == 0) return -1;
+
+    char sub[CGROUP_SUB_MAX];
+    if (!cgroup_service_subpath(rel, service_name, sub, sizeof sub)) return -1;
+
+    int root_fd = open(root, O_RDONLY | O_DIRECTORY | O_PATH | O_CLOEXEC);
+    if (root_fd == -1) return -1;
+
+    int group_fd = openat(root_fd, sub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(root_fd);
+    if (group_fd == -1) return -1;
+
+    size_t count = collect_pids_at(group_fd, pids, 0, max);
+    close(group_fd);
+    return (int)count;
 }

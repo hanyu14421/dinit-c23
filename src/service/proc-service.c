@@ -1327,15 +1327,39 @@ static void cgroup_kill_all([[maybe_unused]] base_process_service_t *bps)
 
     /* Same resolution as the child-side entry, including a relative path resolved against the
      * daemon's own cgroup and an absolute one taken from the cgroup root. */
-    int n = snprintf(path, sizeof path, "/sys/fs/cgroup/%s/cgroup.kill", cg_sub);
+    int n = snprintf(path, sizeof path, "%s/%s/cgroup.kill", CGROUP_FS_ROOT, cg_sub);
     if (n < 0 || (size_t)n >= sizeof path) return;
 
-    /* Kernels before 5.14 have no cgroup.kill; failing here is expected and
-     * harmless, the process-group signal below still applies. */
+    /* Kernel 5.14 and later: one atomic write, which also catches a process that forks while the
+     * kill is in flight. */
     int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    if (write(fd, "1", 1) < 0) { /* ignore */ }
-    close(fd);
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, "1", 1);
+        (void)ignored;
+        close(fd);
+        return;
+    }
+
+    /* Older kernels have no cgroup.kill. systemd's cg_kill() falls back to walking the pid list
+     * and signalling each entry, repeating the walk until it stops yielding new pids - a single
+     * pass loses a process that forked between the read and the kill. The same shape here, bounded
+     * so a fork bomb cannot keep the daemon in this loop: the process-group SIGKILL that follows
+     * is the backstop, and it covers everything that has not changed its own group. */
+    pid_t pids[256];
+    for (int pass = 0; pass < 8; pass++) {
+        int count = cgroup_service_group_pids(CGROUP_FS_ROOT, cg_rel,
+                service_record_get_name(&bps->base), pids, sizeof pids / sizeof pids[0]);
+        if (count <= 0) return;
+
+        bool killed_any = false;
+        for (int i = 0; i < count; i++) {
+            /* Never signal ourselves, and never PID 1 (which cannot be a member of a service
+             * group, but a corrupted read must not be able to aim there). */
+            if (pids[i] == getpid() || pids[i] <= 1) continue;
+            if (kill(pids[i], SIGKILL) == 0 || errno != ESRCH) killed_any = true;
+        }
+        if (!killed_any) return;
+    }
 #endif
 }
 

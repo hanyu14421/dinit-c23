@@ -4054,3 +4054,29 @@ $ new/dinit-check -d svc x        # No problems found
 `SERVICE_LOAD` 阶段对 `run-in-cgroup` 只检查"非空 + 无 `..`"，所以 `/` 能过 checker 却在
 启动时失败。现在同一条规则（`cgroup_rel_path_resolve` 的"不能指向根"）在解析期也生效。
 
+---
+
+## 对照 systemd 262.2 复核 cgroup 的这两处
+
+把 systemd-262.2 的源码拉下来核对了同一件事的官方做法，只取与本项目职责相关的两条，其余
+（delegation、`cgroup.subtree_control`、资源控制器、`cgroup.events` 异步事件源、scope 层次）
+不抄 —— dinit 不是 cgroup 分配器，服务描述给的就是一个已经存在的父组。
+
+| 问题 | systemd 的做法 | 本项目原来的做法 | 现在 |
+|---|---|---|---|
+| 组里被服务自己建了子组，怎么删除 | `cg_trim()`（`src/shared/cgroup-setup.c:77`）：`recurse_dir_at()` 深度优先，每个内层 `unlinkat(AT_REMOVEDIR)` 只容忍 `ENOENT`/`ENOTEMPTY`/`EBUSY`，最后再删顶层 | 只对顶层 `unlinkat(AT_REMOVEDIR)` 一次；子组一存在，这组就永久留着 | 深度优先递归，同一条容忍集；名字先快照再删（`readdir` 边读边删会跳条目），删不掉的层级让上层 `ENOTEMPTY` 保留 |
+| 内核 < 5.14 没有 `cgroup.kill` | `cg_kill_kernel_sigkill()` 先试 `cgroup.kill`；`cg_kill()` 枚举 `cgroup.procs` 逐个 `SIGKILL`，**重复直到这一趟没有新 pid**，并跳过自 pid 与内核线程；`cg_kill_recursive()` 再递归子组 | 只写 `cgroup.kill`，文件不存在就静默什么都不做（老内核上"强杀"退化成只发进程组信号） | `cgroup.kill` 失败后回落到枚举 `cgroup.procs`（**含子组**，与 `cgroup.kill` 的原子范围一致）逐个 `SIGKILL`，最多 8 趟、每趟 256 个 pid，跳过自身与 pid ≤ 1 |
+
+两处一致的设计选择，理由写在代码注释里，不再重复。补充两条差异是**有意为之**：
+
+- **命名**：systemd 用 unit 名的 escaped 形式（unit 名本身唯一，不需要哈希）；这里服务名是
+  文件名，`inst/1` 与 `inst_1` 会撞，所以保留 `<sanitised>+<16-hex hash>` 与 `+` 命名空间标记。
+- **父组缺失**：`cg_create()` 会 `mkdir_parents()` 把父链建出来；这里**不建**，因为
+  `run-in-cgroup` 指的是"已经存在的那个父组"，替描述补齐一条它写错的路径等于把配置错误
+  变成静默成功。父组不存在时启动失败，与上游一致。
+
+验证：`cgroup-path-tests` 97 checks（新增 `test_group_trim`：两层子组全清、有不可删条目的
+子组连同父组一起保留、条目消失后同一次调用完成删除；`test_group_pids`：自身与子组的 pid
+都读到、`max` 上界、`0`/负数条目被跳过而不变成信号）。真 cgroup 路径在本机仍无法跑
+（`/sys/fs/cgroup` 只读），见 README 的说明。
+

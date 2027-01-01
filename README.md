@@ -193,6 +193,26 @@ a report quoting an older snapshot costs a verification round and adds nothing.
   the daemon alike: a `..` component, an empty value, and `/` (or any run of slashes - the cgroup
   root, where a cgroup-wide kill would reach every process on the machine). The last one used to
   pass the checker and fail only at start, which is the half that matters least.
+
+  Two details are taken from systemd, which solved the same two problems in
+  `cg_trim()` and `cg_kill()`/`cg_kill_recursive()`:
+
+  - Removal walks the **whole subtree**, not just the top directory. A service may create its own
+    subgroups inside its group (a nested container runtime, another service manager); a top-level
+    `rmdir` alone leaves those behind and then the group cannot be removed for the rest of the
+    daemon's life. Like `cg_trim()`, the walk is depth first and tolerates `ENOENT`/`ENOTEMPTY`/
+    `EBUSY`, because a directory that still holds something must stay - making a live cgroup
+    unreachable is worse than leaving it where it is.
+  - The SIGKILL escalation has a fallback for kernels **before 5.14**, which have no
+    `cgroup.kill`. There, the pids of the group and of the groups below it are read from
+    `cgroup.procs` and signalled one by one, and the walk repeats until it yields nothing new,
+    because a single pass loses a process that forks between the read and the kill. The loop is
+    bounded; the process-group signal that follows is the backstop.
+
+  A stale group with the service's own name (a leftover of a previous daemon that was killed
+  outright) is adopted rather than refused: the name is the service's, so its processes are the
+  service's, and a force-stop kills them together with the current ones. That is the same property
+  systemd relies on when a unit's cgroup is found populated from a previous run.
   `run-in-cgroup` is therefore launch-time, not reloadable: a running service
   keeps the group its process tree was placed in, and a reload that changes or
   removes the setting is refused until the service is stopped. A `..` component

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/types.h>
 
 /* cgroups root path (dinit's own cgroup), used to resolve relative paths.
  * The string is owned by the daemon main code. */
@@ -49,10 +50,21 @@ bool cgroup_service_subpath(const char *rel, const char *service_name, char *out
 bool cgroup_service_group_enter(const char *root, const char *rel, const char *service_name,
         char *out, size_t out_size);
 
-/* Remove the per-service group again once the service's own processes are gone. A directory that
- * still has something in it (a descendant that escaped the process group, a stop command that is
- * still running) is left alone: the rmdir fails with EBUSY/ENOTEMPTY and that is the intended
- * outcome, not an error to report. */
+/* Remove the per-service group again once the service's own processes are gone, including any
+ * subgroups the service itself created inside it (a nested container runtime, another service
+ * manager - a cgroup is a hierarchy, and leaving those behind makes the parent unremovable for
+ * the rest of the daemon's life). Removal is depth first and each level tolerates ENOENT,
+ * ENOTEMPTY and EBUSY, the same set systemd's cg_trim() tolerates: a directory that still has a
+ * process in it, or an entry this function may not delete, stays - that is the intended outcome,
+ * not an error to report. */
 void cgroup_service_group_leave(const char *root, const char *rel, const char *service_name);
+
+/* The pids attached to the per-service group's `cgroup.procs`, written into `pids` (at most `max`).
+ * Returns the number written, or -1 when the group cannot be read. Used as the SIGKILL fallback on
+ * kernels without cgroup.kill (before 5.14): cgroup.kill is one atomic write, but a plain pid list
+ * has to be re-read until it stops changing, because a process may fork while the list is walked.
+ * Kernel threads are never listed there; the caller still has to skip its own pid. */
+int cgroup_service_group_pids(const char *root, const char *rel, const char *service_name,
+        pid_t *pids, size_t max);
 
 #endif

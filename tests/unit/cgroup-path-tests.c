@@ -248,10 +248,18 @@ static void test_group_lifecycle()
      * processes in an unlinked cgroup. */
     snprintf(path, sizeof path, "%s/%s/leftover", root, expect);
     CHECK(mkdir(path, 0755) == 0, "nested group: %s", strerror(errno));
+    /* A subgroup alone does not mean "in use": an empty one is trimmed away with its parent (see
+     * test_group_trim). Something that cannot be deleted is what keeps the group alive. */
+    char busy[1024];
+    snprintf(busy, sizeof busy, "%s/%s/leftover/busy", root, expect);
+    FILE *busyf = fopen(busy, "w");
+    CHECK(busyf != NULL, "create an undeletable entry: %s", strerror(errno));
+    if (busyf != NULL) fclose(busyf);
     cgroup_service_group_leave(root, "parent", "svc");
     snprintf(path, sizeof path, "%s/%s", root, expect);
     CHECK(stat(path, &st) == 0, "a group that is still in use survives the removal");
 
+    unlink(busy);
     snprintf(path, sizeof path, "%s/%s/leftover", root, expect);
     rmdir(path);
     cgroup_service_group_leave(root, "parent", "svc");
@@ -287,6 +295,160 @@ static void test_group_lifecycle()
     rmdir(root);
 }
 
+
+/* Removal of the group has to reach the subgroups a service created inside it (a nested
+ * container runtime, another service manager): a top-level rmdir alone leaves them behind and
+ * then the group is unremovable for the rest of the daemon's life. This is the shape systemd's
+ * cg_trim() has - recurse, tolerate ENOENT/ENOTEMPTY/EBUSY, never report them. */
+static void test_group_trim()
+{
+    char tmpl[] = "/tmp/dinit-cgroup-trim-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL, "mkdtemp failed: %s", strerror(errno));
+    if (root == NULL) return;
+
+    char parent[512], path[1024], deeper[1024];
+    snprintf(parent, sizeof parent, "%s/parent", root);
+    CHECK(mkdir(parent, 0755) == 0, "mkdir parent: %s", strerror(errno));
+
+    char group[512];
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group), "create group");
+
+    /* Two subgroups below the service's own group, one of them two levels down. */
+    snprintf(path, sizeof path, "%s/%s/sub", root, group);
+    CHECK(mkdir(path, 0755) == 0, "nested subgroup: %s", strerror(errno));
+    snprintf(deeper, sizeof deeper, "%s/%s/sub/deeper", root, group);
+    CHECK(mkdir(deeper, 0755) == 0, "deeper subgroup: %s", strerror(errno));
+
+    cgroup_service_group_leave(root, "parent", "svc");
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", root, group);
+    CHECK(stat(path, &st) != 0, "the group and its empty subgroups are all removed");
+    CHECK(errno == ENOENT, "gone, not unreadable (%s)", strerror(errno));
+
+    /* A subgroup that still holds something has to keep the whole chain: a rmdir that "succeeds"
+     * by making a live cgroup unreachable is worse than one that leaves it in place. */
+    CHECK(cgroup_service_group_enter(root, "parent", "svc2", group, sizeof group), "create svc2 group");
+    snprintf(path, sizeof path, "%s/%s/sub", root, group);
+    CHECK(mkdir(path, 0755) == 0, "svc2 subgroup: %s", strerror(errno));
+    char marker[1024];
+    snprintf(marker, sizeof marker, "%s/%s/sub/keep", root, group);
+    FILE *f = fopen(marker, "w");
+    CHECK(f != NULL, "create a file inside the subgroup: %s", strerror(errno));
+    if (f != NULL) fclose(f);
+
+    cgroup_service_group_leave(root, "parent", "svc2");
+    snprintf(path, sizeof path, "%s/%s/sub/keep", root, group);
+    CHECK(stat(path, &st) == 0, "an entry that cannot be deleted keeps its subgroup");
+    snprintf(path, sizeof path, "%s/%s/sub", root, group);
+    CHECK(stat(path, &st) == 0, "and the subgroup keeps the group");
+    snprintf(path, sizeof path, "%s/%s", root, group);
+    CHECK(stat(path, &st) == 0, "which therefore survives too");
+
+    /* Once the entry is gone the same call finishes the job: this is the "stop command has finally
+     * exited" case, where the first attempt found the group still in use. */
+    unlink(marker);
+    cgroup_service_group_leave(root, "parent", "svc2");
+    snprintf(path, sizeof path, "%s/%s", root, group);
+    CHECK(stat(path, &st) != 0, "a later attempt removes it once nothing is inside");
+
+    snprintf(path, sizeof path, "%s/parent", root);
+    rmdir(path);
+    rmdir(root);
+}
+
+/* The SIGKILL fallback for kernels without cgroup.kill reads this list. Parsing is the part that
+ * can be tested without a hierarchy: mangle the file and see what the reader makes of it. */
+static void test_group_pids()
+{
+    char tmpl[] = "/tmp/dinit-cgroup-pids-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL, "mkdtemp failed: %s", strerror(errno));
+    if (root == NULL) return;
+
+    char path[1024];
+    snprintf(path, sizeof path, "%s/parent", root);
+    CHECK(mkdir(path, 0755) == 0, "mkdir parent: %s", strerror(errno));
+
+    pid_t pids[8];
+
+    /* No group yet: unreadable, which the caller treats as "nothing left to kill". */
+    CHECK(cgroup_service_group_pids(root, "parent", "svc", pids, 8) == -1,
+            "a missing group yields -1");
+
+    char group[512];
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group), "create group");
+    snprintf(path, sizeof path, "%s/%s/cgroup.procs", root, group);
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL, "write cgroup.procs: %s", strerror(errno));
+    if (f != NULL) {
+        fputs("1234\n5678\n", f);
+        fclose(f);
+    }
+    int n = cgroup_service_group_pids(root, "parent", "svc", pids, 8);
+    CHECK(n == 2, "two pids read (%d)", n);
+    if (n == 2) {
+        CHECK(pids[0] == 1234 && pids[1] == 5678, "pids in file order (%d, %d)",
+                (int)pids[0], (int)pids[1]);
+    }
+
+    /* The buffer bound is honoured rather than overflowed: a group with more processes than the
+     * array can hold simply yields the first `max`, and the caller loops. */
+    f = fopen(path, "w");
+    if (f != NULL) {
+        fputs("1\n2\n3\n4\n", f);
+        fclose(f);
+    }
+    CHECK(cgroup_service_group_pids(root, "parent", "svc", pids, 2) == 2,
+            "at most `max` pids are written");
+
+    /* Subgroups are walked: cgroup.kill (the atomic path) reaches the whole subtree, so the pid
+     * fallback has to reach it too, or a service that started its own nested manager leaves
+     * processes alive after a force-stop. */
+    char subdir[1024];
+    snprintf(subdir, sizeof subdir, "%s/%s/nested", root, group);
+    CHECK(mkdir(subdir, 0755) == 0, "nested group for pids: %s", strerror(errno));
+    snprintf(subdir, sizeof subdir, "%s/%s/nested/cgroup.procs", root, group);
+    f = fopen(subdir, "w");
+    if (f != NULL) {
+        fputs("91011\n", f);
+        fclose(f);
+    }
+    snprintf(path, sizeof path, "%s/%s/cgroup.procs", root, group);
+    f = fopen(path, "w");
+    if (f != NULL) {
+        fputs("1234\n", f);
+        fclose(f);
+    }
+    n = cgroup_service_group_pids(root, "parent", "svc", pids, 8);
+    CHECK(n == 2, "the group's own pids and its subgroup's are both read (%d)", n);
+    if (n == 2) {
+        CHECK(pids[0] == 1234 && pids[1] == 91011, "parent first, then the subgroup (%d, %d)",
+                (int)pids[0], (int)pids[1]);
+    }
+    /* Remove the nested group again (its cgroup.procs file first, then the directory), so the
+     * removal at the end of this case sees an ordinary empty group. */
+    unlink(subdir);
+    char nested[1024];
+    snprintf(nested, sizeof nested, "%s/%s/nested", root, group);
+    rmdir(nested);
+
+    /* Garbage and non-positive entries are skipped, not turned into signals aimed at 0 or -1. */
+    f = fopen(path, "w");
+    if (f != NULL) {
+        fputs("0\n-5\n4242\n", f);
+        fclose(f);
+    }
+    n = cgroup_service_group_pids(root, "parent", "svc", pids, 8);
+    CHECK(n == 1 && pids[0] == 4242, "only positive pids survive parsing (%d)", n);
+
+    unlink(path);
+    cgroup_service_group_leave(root, "parent", "svc");
+    snprintf(path, sizeof path, "%s/parent", root);
+    rmdir(path);
+    rmdir(root);
+}
+
 static void test_base_state()
 {
     /* cgroup_base() decides whether a relative value can be resolved at all. */
@@ -312,6 +474,8 @@ int main()
     test_service_subpath();
     test_base_state();
     test_group_lifecycle();
+    test_group_trim();
+    test_group_pids();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

@@ -24,7 +24,10 @@ norm() {
 
 case_dir() { echo "$ROOT/$1"; }
 
-# run2 <name> <dir> "<cmd1;cmd2;...>"   ('!' prefix => raw shell, $BINDIR expanded)
+# run2 <name> <dir> "<cmd1;cmd2;...>"
+#   ('!' prefix => raw shell, $BINDIR expanded; a bare dinitctl subcommand cannot run shell
+#   builtins, so any delay inside a case must be written as "!sleep N" — plain "sleep N" is
+#   sent to dinitctl and errors out, which silently turns a timed case into an untimed one)
 run2() {
     local name=$1 dir=$2 cmds=$3
     mkdir -p "$dir"

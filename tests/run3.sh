@@ -9,7 +9,7 @@ prep() { echo "$ROOT/$1"; }
 d=$(prep ordering); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sh -c "echo B >> %s/order.txt; sleep 300"\n' "$d" > "$d/svc/b"
 printf 'type = process\ncommand = /bin/sh -c "echo A >> %s/order.txt; sleep 300"\nafter = b\n' "$d" > "$d/svc/a"
-run2 ordering "$d" "start --no-wait a;sleep 1;!cat $DIR/order.txt;stop a;stop b"
+run2 ordering "$d" "start --no-wait a;!sleep 1;!cat $DIR/order.txt;stop a;stop b"
 
 # ---- 2. dinit-check: dependency cycle + missing dependency
 d=$(prep checkcycle); mkdir -p "$d/svc"
@@ -26,7 +26,12 @@ run2 sockfd "$d" "start app;!sleep 0.4; pgrep -x dinit >/dev/null;stop app"
 # ---- 4. restart limit
 d=$(prep restartlimit); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sh -c "exit 1"\nrestart = yes\nrestart-delay = 0.1\nrestart-limit-count = 2\nrestart-limit-interval = 10\n' > "$d/svc/app"
-run2 restartlimit "$d" "start --no-wait app;sleep 2;status app"
+# The settle time matters: for ~150ms after the third attempt the record is STARTING, and inside
+# that window upstream may still report the pid of a child that already exited (we clear it in
+# FAILURE-CONTRACT.md section 3, item 4). That window is too short to compare reliably, so this
+# case compares the settled state, where both implementations agree line for line.
+run2 restartlimit "$d" "start --no-wait app;!sleep 1;status app"
+
 
 # ---- 5. offline dinitctl (no daemon): show-dependencies / status
 d=$(prep offline); mkdir -p "$d/svc"
@@ -47,7 +52,7 @@ run2 reload2 "$d" "start app;!printf 'type = process\\ncommand = /bin/sleep 400\
 # ---- 8. catlog clear / signal --list
 d=$(prep misc); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sh -c "echo XX; sleep 300"\nlog-type = buffer\n' > "$d/svc/app"
-run2 misc "$d" "start app;sleep 0.3;catlog --clear app;catlog app;signal --list | head -3"
+run2 misc "$d" "start app;!sleep 0.3;catlog --clear app;catlog app;signal --list | head -3"
 
 echo
 # ---- 9. load-time substitution in service descriptions (env-file, $VAR, ${VAR:-x}, $$, $/, $/{x})

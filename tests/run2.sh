@@ -26,7 +26,7 @@ run2 addrmdep "$d" "add-dep regular app b1;start --no-wait app;status b1;rm-dep 
 d=$(prep waitsfor); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sh -c "sleep 1; exit 0"\n' > "$d/svc/slow"
 printf 'type = process\ncommand = /bin/sleep 300\nwaits-for = slow\n' > "$d/svc/app"
-run2 waitsfor "$d" "start --no-wait app;status app;sleep 2;status app;stop app"
+run2 waitsfor "$d" "start --no-wait app;status app;!sleep 2;status app;stop app"
 
 # ---- E. status --verbose
 d=$(prep verbose); mkdir -p "$d/svc"
@@ -56,8 +56,11 @@ run2 socketact "$d" "start app;!test -S $DIR/app.sock && echo HAVE-SOCKET || ech
 
 # ---- J. auto-restart with delay
 d=$(prep restartdelay); mkdir -p "$d/svc"
-printf 'type = process\ncommand = /bin/sh -c "sleep 0.2; exit 1"\nrestart = yes\nrestart-delay = 0.5\n' > "$d/svc/app"
-run2 restartdelay "$d" "start --no-wait app;sleep 1.5;status app;stop app"
+# restart-delay must be much longer than the sample time: with 0.5s the query at t=1.5s landed
+# on the edge of the 0.2s run window and roughly one run in eight compared two different reply
+# branches (restart-delay wait vs. live child), which is a race in the case, not in the product.
+printf 'type = process\ncommand = /bin/sh -c "sleep 0.2; exit 1"\nrestart = yes\nrestart-delay = 5\n' > "$d/svc/app"
+run2 restartdelay "$d" "start --no-wait app;!sleep 1.5;status app;stop app"
 
 # ---- K. shutdown of user daemon
 d=$(prep shutdown); mkdir -p "$d/svc"

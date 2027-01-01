@@ -4117,3 +4117,25 @@ $ new/dinit-check -d svc x        # No problems found
 "一次"是按父组去重的（`cgroup_checked_parents`，上限 16 个父组，满了就不再记也不再警告：
 重复警告比漏一条更糟）。这条检查不改变任何行为，只把既有行为显式化。
 
+
+## 解析器与 checker 的七处对齐（issue #175–#181）
+
+这一轮的问题全部来自同一类来源：上游用的是"先切词、再按 facet 分类"的通用实现，移植时为了少一次
+内存分配改成了逐字节判断，于是**字符类、引号语义、续行错误的处置**三处悄悄收紧或放宽了。下表是
+逐条结论与验证方式（每条都有差分用例，且用例在修复前是红的）。
+
+| issue | 差异 | 修复 |
+|------:|------|------|
+| #175 | `dinitctl enable/disable` 把绝对的 `waits-for.d` 当成相对服务目录，链接建到 `svc//abs/path` 而失败；上游用 `combine_paths()` 表达"绝对优先" | 依赖目录只解析一次（绝对优先），链接路径与符号链接目标都从该值派生。用例 `absolute-waits-for-d` 与 ref 逐字节比对 target |
+| #176 | `read_setting_value()` 有一条 `'` 分支，单引号被当作引号吃掉；上游只有 `"` 有引号语义 | 删掉该分支。`command = '/bin/echo' hi` 修前能启动、修后与 ref 一致报 `No such file or directory` |
+| #180 | `command +=` 用 `str_len != 0` 决定 append/replace，`command = ""` 后的追加丢掉空参数，把 `/bin/echo` 顶到 argv[0] 之外；`check_command_path()` 还额外跳过了空串 | 完全照上游：`+=` 永不 replace，分隔符只在值非空时加，part position 只追加不移除；删掉空串跳过（空 executable 上游也会报"不是绝对路径"）。argv 修后为 `{"", "", "hello"}`，与上游逐字节一致 |
+| #181 | 续行四类错误（EOF 反斜杠、续行缺缩进等）只跳出续行循环，被截断的前缀继续当完整设置解析——`command = /bin/echo hi \` 真的变成可运行命令 | 置 `abandon_description` 并跳出整份描述；新增 `report_description_exc_at()` 让同一异常在两个前端各自成型（daemon 带 `file, line`，checker 纯文本）；另修嵌套加载失败时 service 级消息顶替父服务真实原因，加 `clear_nested_service_exc()` |
+| #177 | `dinit-check` 的 chain-to 环检测对每个起点重走 + 每步线性扫路径 = O(N³) | 功能图着色（new/on-path/done + 路径位置），每节点一次、每边一次 = O(N)；`find_svc()` 是线性扫，另建一次性名称哈希表。20 000 节点 2.7 h → 4.8 s，输出与旧版逐字节一致 |
+| #179 | part position 追加每次都从 head 走到 tail，一条 N 个参数的命令 O(N²) | 追加改为收 tail 出参，`read_setting_value()` 跨循环维护、`+=` 路径一次求尾。20 000 参数 243 ms → 4 ms |
+| #178 | 名字字符用 `isalpha()/isalnum()`（C locale 纯 ASCII），上游取 classic locale 的 `ctype<char>` facet；字节 ≥ 0x80 在该 facet 不属于任何类，因此是合法名字字符 | `setting_name_char()` 复刻 facet 语义：排除控制/空白/标点，其余（含非 ASCII）接受。修前 `$café` 被读成变量 `caf` + 字面量 `é`，`caf=BAD` 时 executable 变成 `BADé`；修后与 ref 一致 |
+
+### 残余复杂度（已知，未在本轮处理）
+
+`add_service_to_check()` 的加载队列本身是二次复杂度（`find_svc()` 线性扫 + 每次扫 `pending`）：没有
+任何 chain-to 的目录，5 000/10 000/20 000 个服务光是加载就要 356/1026/3276 ms。它与 #177 的 walk 无
+关，把 walk 从立方降到线性之后它就是唯一的超线性项。

@@ -5458,6 +5458,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
          * harmless (it is never opened) and makes the exported variables visible to the real
          * pass whatever their line order. */
         if (!build_subst_environment(&settings, name)) {
+            /* The real pass never runs, so its duplicated description and directory are this
+             * frame's to close (issue #185). */
+            if (replay_fd >= 0) bp_close(replay_fd);
+            if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
             file_input_stack_destroy(&input_stack);
             daemon_settings_free(&settings);
             free(argval);
@@ -5495,8 +5499,8 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             report_service_error(name, "out of memory reading service description");
         }
         else {
-            /* The real pass parses this descriptor, so this is the description the record
-             * describes; the pre-pass read a separate open and does not count. */
+            /* The real pass parses a duplicate of the descriptor the pre-pass read, so this is
+             * the description the record describes and the timestamp describes it too. */
             desc_mod_time = file_fd_mod_time(fd2);
             file_input_stack_t input_stack2;
             file_input_stack_init(&input_stack2);
@@ -6699,6 +6703,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
             dio_istream_close(&stream);
             bp_close(svc_dir_fd);
             file_input_stack_destroy(&stack);
+            if (replay_fd >= 0) bp_close(replay_fd);
+            if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
             return CHECK_LOAD_OUT_OF_MEMORY;
         }
         svc_dir_fd = -1;   /* owned by the stack from here on */
@@ -6731,7 +6737,11 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         if (!build_subst_environment(&settings, fullname)) {
             /* build_subst_environment() already reported the exact cause (missing env-file
              * or an allocation failure); returning OUT_OF_MEMORY here made dinit-check print
-             * a second, misleading "out of memory loading service" line. */
+             * a second, misleading "out of memory loading service" line. The duplicated
+             * description and directory belong to this frame when the real pass never runs
+             * (issue #185). */
+            if (replay_fd >= 0) bp_close(replay_fd);
+            if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
             return CHECK_LOAD_REPORTED;
         }
 

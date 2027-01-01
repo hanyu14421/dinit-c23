@@ -1447,6 +1447,43 @@ static void case_nonexistent(void)
     CHECK(rec == NULL);
 }
 
+/* Number of descriptors this process holds open. */
+static int open_fd_count(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    if (d == nullptr) return -1;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+        if (e->d_name[0] != '.') n++;
+    }
+    closedir(d);
+    return n;
+}
+
+/* "extra": a load whose env pre-pass fails must not keep the descriptor it duplicated for the
+ * real pass (issue #185). The description selects an env-file that cannot be opened, so every
+ * load stops in build_subst_environment() and the real pass never runs to consume the duplicate. */
+static void case_env_prepass_failure_no_fd_leak(void)
+{
+    current_case = "env-prepass-failure-fds";
+    write_service("fdleak1",
+            "type = process\n"
+            "command = /bin/true\n"
+            "env-file = %s/no-such-env-file\n", svc_dir);
+
+    int before = open_fd_count();
+    bool failed_every_time = true;
+    for (int i = 0; i < 50; i++) {
+        if (load("fdleak1") != nullptr) failed_every_time = false;
+    }
+    int after = open_fd_count();
+
+    CHECK(failed_every_time);
+    CHECK_MSG(before > 0 && after == before, "descriptors %d -> %d over 50 failed loads",
+            before, after);
+}
+
 /* "extra": socket-listen stores the path and does not attempt to bind yet. */
 static void case_socket_listen(void)
 {
@@ -2690,6 +2727,7 @@ int main(void)
     case_migrate_short_reservation();
     case_dep_depth();
     case_nonexistent();
+    case_env_prepass_failure_no_fd_leak();
     case_socket_listen();
     case_env_file();
     case_continuation();

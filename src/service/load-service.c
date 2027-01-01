@@ -4698,6 +4698,47 @@ static struct timespec get_file_mod_time(const char *path)
 static const char *loading_names[LOAD_STACK_MAX];
 static size_t loading_depth;
 
+/* A service description can only change the substitution environment through 'load-options'
+ * (export-service-name / export-passwd-vars) or 'env-file', or by pulling such settings in via
+ * an '@include'. When none of those can occur, the env-only pre-pass reads and parses the very
+ * same file a second time for no effect: the environment during parsing is the daemon
+ * environment either way. Scan the raw bytes once (pread leaves the stream offset untouched)
+ * to decide; anything unusual, oversized or unreadable takes the conservative two-pass path. */
+static bool service_file_has_subst_env_settings(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return true;
+    if (st.st_size <= 0) return false;
+    if ((uintmax_t)st.st_size > 64 * 1024) return true;
+    size_t size = (size_t)st.st_size;
+    char *buf = malloc(size);
+    if (buf == nullptr) return true;
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = pread(fd, buf + got, size - got, (off_t)got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return true;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    static const char *const needles[] = { "load-options", "env-file", "@include" };
+    bool found = false;
+    for (size_t k = 0; k < sizeof(needles) / sizeof(needles[0]) && !found; k++) {
+        size_t nlen = strlen(needles[k]);
+        for (size_t i = 0; i + nlen <= got; i++) {
+            if (buf[i] == needles[k][0] && memcmp(buf + i, needles[k], nlen) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    free(buf);
+    return found;
+}
+
 static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         const char *fullname, service_record_t *reload_svc, const char *service_arg);
 
@@ -5028,67 +5069,81 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
     /* The substitution environment ('env-file' plus 'load-options') applies to the whole
      * service description, not just to the settings that follow it (upstream builds it
-     * before running the finalisation pass). Collect it first ... */
-    settings.env_only_pass = true;
-    process_service_file(name, &input_stack, process_service_line, &settings, argval,
-            resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
-    settings.env_only_pass = false;
+     * before running the finalisation pass). When the file can set neither (and pulls in no
+     * '@include' that could), that pre-pass would parse the identical file with an
+     * environment it cannot change, so run the real pass directly on the stream already
+     * prepared above. */
+    bool needs_env_prepass = service_file_has_subst_env_settings(fd);
 
-    /* 'export-passwd-vars' is applied here rather than only in
-     * build_service_environment(): the values it adds take part in substitution as well
-     * (upstream fills the service environment before finalise()), so they have to be present
-     * when the real pass substitutes. Doing it here, after the pre-pass, also lets 'run-as'
-     * - which may appear anywhere in the file - choose the account they describe. */
-    if (settings.export_passwd_vars
-            && !fill_environment_userinfo(settings.run_as_uid, name, &settings.settings_env)) {
-        report_service_error(name, "out of memory building the environment");
-    }
+    if (needs_env_prepass) {
+        settings.env_only_pass = true;
+        process_service_file(name, &input_stack, process_service_line, &settings, argval,
+                resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
+        settings.env_only_pass = false;
 
-    /* ... then rebuild the mapping and parse the file for real. */
-    env_map_free(&settings.settings_envmap);
-    settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
-    if (env_map_failed(&settings.settings_envmap)) {
-        report_service_error(name, "out of memory building the environment");
-    }
-
-    dio_istream_t stream2;
-    dio_istream_init(&stream2);
-    int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-    /* Skipping the real pass is not a harmless degradation: everything the pre-pass
-     * deliberately ignores (every setting except env-file and load-options) would never
-     * be applied, and the service would be loaded with no dependencies, no command and
-     * no error whatsoever. A second read that cannot be set up fails the load. */
-    if (fd2 < 0) {
-        report_service_error(name, "cannot read service description: %s", strerror(errno));
-    }
-    else if (!dio_istream_init_fd(&stream2, fd2)) {
-        bp_close(fd2);
-        report_service_error(name, "out of memory reading service description");
-    }
-    else {
-        file_input_stack_t input_stack2;
-        file_input_stack_init(&input_stack2);
-        int svc_dir_fd2 = open_parent_dir_fd(full_path);
-        if (dir_fd_failed(svc_dir_fd2)) {
-            /* The real pass resolves includes too; it must not fall back to the working
-             * directory either. */
-            dio_istream_close(&stream2);
-            report_service_error(name, "cannot open service directory: %s",
-                    strerror(-svc_dir_fd2));
+        /* 'export-passwd-vars' is applied here rather than only in
+         * build_service_environment(): the values it adds take part in substitution as well
+         * (upstream fills the service environment before finalise()), so they have to be present
+         * when the real pass substitutes. Doing it here, after the pre-pass, also lets 'run-as'
+         * - which may appear anywhere in the file - choose the account they describe. */
+        if (settings.export_passwd_vars
+                && !fill_environment_userinfo(settings.run_as_uid, name, &settings.settings_env)) {
+            report_service_error(name, "out of memory building the environment");
         }
-        else if (!file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2)) {
-            /* The real pass must read the whole file too; an empty second pass would
-             * silently undo the pre-pass and load a service with no settings. */
-            dio_istream_close(&stream2);
-            if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
+
+        /* ... then rebuild the mapping and parse the file for real. */
+        env_map_free(&settings.settings_envmap);
+        settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
+        if (env_map_failed(&settings.settings_envmap)) {
+            report_service_error(name, "out of memory building the environment");
+        }
+
+        dio_istream_t stream2;
+        dio_istream_init(&stream2);
+        int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
+        /* Skipping the real pass is not a harmless degradation: everything the pre-pass
+         * deliberately ignores (every setting except env-file and load-options) would never
+         * be applied, and the service would be loaded with no dependencies, no command and
+         * no error whatsoever. A second read that cannot be set up fails the load. */
+        if (fd2 < 0) {
+            report_service_error(name, "cannot read service description: %s", strerror(errno));
+        }
+        else if (!dio_istream_init_fd(&stream2, fd2)) {
+            bp_close(fd2);
             report_service_error(name, "out of memory reading service description");
         }
         else {
-            process_service_file(name, &input_stack2, process_service_line, &settings, argval,
-                    resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
-        }
+            file_input_stack_t input_stack2;
+            file_input_stack_init(&input_stack2);
+            int svc_dir_fd2 = open_parent_dir_fd(full_path);
+            if (dir_fd_failed(svc_dir_fd2)) {
+                /* The real pass resolves includes too; it must not fall back to the working
+                 * directory either. */
+                dio_istream_close(&stream2);
+                report_service_error(name, "cannot open service directory: %s",
+                        strerror(-svc_dir_fd2));
+            }
+            else if (!file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2)) {
+                /* The real pass must read the whole file too; an empty second pass would
+                 * silently undo the pre-pass and load a service with no settings. */
+                dio_istream_close(&stream2);
+                if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
+                report_service_error(name, "out of memory reading service description");
+            }
+            else {
+                process_service_file(name, &input_stack2, process_service_line, &settings, argval,
+                        resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
+            }
 
-        file_input_stack_destroy(&input_stack2);
+            file_input_stack_destroy(&input_stack2);
+        }
+    }
+    else {
+        /* Nothing in the description can alter the substitution environment, so one pass
+         * over the already-opened stream is the whole parse; the pre-pass' second
+         * open/read/parse would change nothing. */
+        process_service_file(name, &input_stack, process_service_line, &settings, argval,
+                resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
     }
 
     file_input_stack_destroy(&input_stack);
@@ -6180,86 +6235,112 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
 
     /* First pass: collect 'load-options' / 'env-file' so that variable substitution sees the
      * right environment. Problems are not reported in this pass - the second pass reports them
-     * once, so that the checker prints each problem a single time. */
+     * once, so that the checker prints each problem a single time. When the description can set
+     * neither (and pulls in no '@include' that could), the pre-pass would parse the identical
+     * file with an environment it cannot change; one pass over the opened stream is then the
+     * whole parse, with diagnostics active from the start. */
     load_report_fn saved_hook = report_hook;
     void *saved_ctx = report_hook_ctx;
-    report_hook = nullptr;
-    report_hook_ctx = nullptr;
 
     dio_istream_t stream;
     dio_istream_init(&stream);
     int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0 && dio_istream_init_fd(&stream, fd)) {
-        file_input_stack_t stack;
-        file_input_stack_init(&stack);
-        if (!file_input_stack_push(&stack, full_path, &stream, svc_dir_fd)) {
-            /* Nothing would be read, so the environment the second pass substitutes from would
-             * be the parent's instead of the one the description sets up. */
-            dio_istream_close(&stream);
+    bool needs_env_prepass = false;
+    bool parsed_single = false;
+    if (fd >= 0) {
+        needs_env_prepass = service_file_has_subst_env_settings(fd);
+        if (dio_istream_init_fd(&stream, fd)) {
+            file_input_stack_t stack;
+            file_input_stack_init(&stack);
+            if (!file_input_stack_push(&stack, full_path, &stream, svc_dir_fd)) {
+                /* Nothing would be read, so the environment the second pass substitutes from
+                 * would be the parent's instead of the one the description sets up. */
+                dio_istream_close(&stream);
+                file_input_stack_destroy(&stack);
+                return CHECK_LOAD_OUT_OF_MEMORY;
+            }
+            if (needs_env_prepass) {
+                report_hook = nullptr;
+                report_hook_ctx = nullptr;
+                settings.env_only_pass = true;
+                process_service_file(fullname, &stack, process_service_line, &settings, argval,
+                        res_fn ? res_fn : resolve_env_var,
+                        res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta,
+                        nullptr);
+                settings.env_only_pass = false;
+                report_hook = saved_hook;
+                report_hook_ctx = saved_ctx;
+            }
+            else {
+                /* No setting in the description can alter the substitution environment: this
+                 * single pass is the real parse, so diagnostics are reported here. */
+                process_service_file(fullname, &stack, process_service_line, &settings, argval,
+                        res_fn ? res_fn : resolve_env_var,
+                        res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta,
+                        nullptr);
+                parsed_single = true;
+            }
             file_input_stack_destroy(&stack);
-            report_hook = saved_hook;
-            report_hook_ctx = saved_ctx;
+        }
+        else {
+            bp_close(fd);
+        }
+    }
+
+    /* Without the pre-pass the only remaining reason no pass has run is that the description
+     * could not be opened or read at all, which is the same error the second pass reported. */
+    if (!needs_env_prepass && !parsed_single) {
+        return CHECK_LOAD_READ_ERROR;
+    }
+
+    if (needs_env_prepass) {
+        /* Same ordering as the loader: the exported passwd variables are part of the substitution
+         * environment, so the checker must see them too or it audits different values than the
+         * daemon would use. */
+        if (settings.export_passwd_vars
+                && !fill_environment_userinfo(settings.run_as_uid, fullname,
+                        &settings.settings_env)) {
             return CHECK_LOAD_OUT_OF_MEMORY;
         }
-        settings.env_only_pass = true;
-        process_service_file(fullname, &stack, process_service_line, &settings, argval,
+        env_map_free(&settings.settings_envmap);
+        settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
+        if (env_map_failed(&settings.settings_envmap)) {
+            report_service_error(fullname, "out of memory building the environment");
+            return CHECK_LOAD_READ_ERROR;
+        }
+
+        /* Second pass: the real parse, reporting every problem as it is found. */
+        dio_istream_t stream2;
+        dio_istream_init(&stream2);
+        int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
+        if (fd2 < 0 || !dio_istream_init_fd(&stream2, fd2)) {
+            if (fd2 >= 0) bp_close(fd2);
+            return CHECK_LOAD_READ_ERROR;
+        }
+
+        file_input_stack_t stack2;
+        file_input_stack_init(&stack2);
+        int svc_dir_fd2 = open_parent_dir_fd(full_path);
+        if (dir_fd_failed(svc_dir_fd2)) {
+            dio_istream_close(&stream2);
+            file_input_stack_destroy(&stack2);
+            return CHECK_LOAD_READ_ERROR;
+        }
+        if (!file_input_stack_push(&stack2, full_path, &stream2, svc_dir_fd2)) {
+            /* An unpushed file means the parse below sees an empty description, and the export then
+             * hands back the defaults as if they were the service's settings: a service with no
+             * command, no dependencies and no diagnostic. Report the failure instead. */
+            dio_istream_close(&stream2);
+            if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
+            file_input_stack_destroy(&stack2);
+            return CHECK_LOAD_OUT_OF_MEMORY;
+        }
+
+        process_service_file(fullname, &stack2, process_service_line, &settings, argval,
                 res_fn ? res_fn : resolve_env_var,
                 res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta, nullptr);
-        settings.env_only_pass = false;
-        file_input_stack_destroy(&stack);
-    }
-    else if (fd >= 0) {
-        bp_close(fd);
-    }
-
-    report_hook = saved_hook;
-    report_hook_ctx = saved_ctx;
-
-    /* Same ordering as the loader: the exported passwd variables are part of the substitution
-     * environment, so the checker must see them too or it audits different values than the
-     * daemon would use. */
-    if (settings.export_passwd_vars
-            && !fill_environment_userinfo(settings.run_as_uid, fullname, &settings.settings_env)) {
-        return CHECK_LOAD_OUT_OF_MEMORY;
-    }
-    env_map_free(&settings.settings_envmap);
-    settings.settings_envmap = environment_build_from_parent(&settings.settings_env, &main_env);
-    if (env_map_failed(&settings.settings_envmap)) {
-        report_service_error(fullname, "out of memory building the environment");
-        return CHECK_LOAD_READ_ERROR;
-    }
-
-    /* Second pass: the real parse, reporting every problem as it is found. */
-    dio_istream_t stream2;
-    dio_istream_init(&stream2);
-    int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-    if (fd2 < 0 || !dio_istream_init_fd(&stream2, fd2)) {
-        if (fd2 >= 0) bp_close(fd2);
-        return CHECK_LOAD_READ_ERROR;
-    }
-
-    file_input_stack_t stack2;
-    file_input_stack_init(&stack2);
-    int svc_dir_fd2 = open_parent_dir_fd(full_path);
-    if (dir_fd_failed(svc_dir_fd2)) {
-        dio_istream_close(&stream2);
         file_input_stack_destroy(&stack2);
-        return CHECK_LOAD_READ_ERROR;
     }
-    if (!file_input_stack_push(&stack2, full_path, &stream2, svc_dir_fd2)) {
-        /* An unpushed file means the parse below sees an empty description, and the export then
-         * hands back the defaults as if they were the service's settings: a service with no
-         * command, no dependencies and no diagnostic. Report the failure instead. */
-        dio_istream_close(&stream2);
-        if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
-        file_input_stack_destroy(&stack2);
-        return CHECK_LOAD_OUT_OF_MEMORY;
-    }
-
-    process_service_file(fullname, &stack2, process_service_line, &settings, argval,
-            res_fn ? res_fn : resolve_env_var,
-            res_fn ? res_ctx : (void *)&settings.settings_envmap, null_process_meta, nullptr);
-    file_input_stack_destroy(&stack2);
 
     if (load_service_exc_seen) {
         /* The description could not be read as a whole (an '@include' that failed to open).

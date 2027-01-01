@@ -85,7 +85,7 @@ int main(void)
 
     /* --- 1. plain output goes through unchanged --- */
     CHECK(make_pipe(fds) == 0, "pipe");
-    dc23_child_buf_t buf;
+    subproc_buffer_t buf;
     subproc_buffer_init(&buf, loop, fds[1]);
     subproc_buffer_append(&buf, "hello\n");
     subproc_buffer_append(&buf, "world\n");
@@ -107,7 +107,7 @@ int main(void)
         snprintf(line, sizeof line, "line-%03d-abcdefgh\n", i);
         subproc_buffer_append(&buf, line);
     }
-    CHECK(buf.dc23_overrun_marker == -1, "no marker before the buffer is full");
+    CHECK(buf.overflow_marker == -1, "no marker before the buffer is full");
     /* This one does not fit: it stages the overflow marker. */
     subproc_buffer_append(&buf, "overflow-trigger\n");
     subproc_buffer_flush_to_fd(fds[1], &buf);

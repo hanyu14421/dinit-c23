@@ -12,14 +12,14 @@
 
 #include <service/service-constants.h>
 
-struct dc23_unit_entry;
+struct service_record;
 
 /* Vtable for watching service state transitions. Dispatch can be nested
  * inside request handling, so the listener list must stay fixed while
  * a notification is in progress. */
-typedef struct dc23_unit_watcher {
-    void (*dc23_unit_note)(struct dc23_unit_watcher *dc23_observer, struct dc23_unit_entry *dc23_service,
-            dc23_unit_note_t event);
-} dc23_unit_watcher_t;
+typedef struct service_listener {
+    void (*service_event)(struct service_listener *listener, struct service_record *service,
+            service_event_t event);
+} service_listener_t;
 
 #endif

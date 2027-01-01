@@ -42,7 +42,7 @@ static int checks_failed = 0;
 static size_t entry_count(void)
 {
     size_t n = 0;
-    while (dc23_all_opts[n].dc23_opt_str != NULL) n++;
+    while (all_settings[n].setting_str != NULL) n++;
     return n;
 }
 
@@ -53,8 +53,8 @@ static void test_sentinel(void)
     /* The sentinel is the last element and is the only one with a null name. The
      * lookup loop and the _Static_assert both depend on that. */
     CHECK(n + 1 == (size_t)SETTING_LAST + 1);
-    CHECK(dc23_all_opts[n].dc23_opt_str == NULL);
-    CHECK(dc23_all_opts[n].dc23_opt_id == SETTING_LAST);
+    CHECK(all_settings[n].setting_str == NULL);
+    CHECK(all_settings[n].setting_id == SETTING_LAST);
 }
 
 static void test_ids_dense_and_unique(void)
@@ -64,9 +64,9 @@ static void test_ids_dense_and_unique(void)
     /* id == index for every entry. This is what makes SETTING_LAST usable as the
      * sentinel and as the array bound at the same time. */
     for (size_t i = 0; i < n; i++) {
-        CHECK_MSG((size_t)dc23_all_opts[i].dc23_opt_id == i,
+        CHECK_MSG((size_t)all_settings[i].setting_id == i,
                 "entry %zu ('%s') has id %d, expected %zu",
-                i, dc23_all_opts[i].dc23_opt_str, (int)dc23_all_opts[i].dc23_opt_id, i);
+                i, all_settings[i].setting_str, (int)all_settings[i].setting_id, i);
     }
 
     /* Belt and braces: even if the check above were loosened later, no id may be
@@ -74,11 +74,11 @@ static void test_ids_dense_and_unique(void)
     bool seen[(size_t)SETTING_LAST + 1];
     memset(seen, 0, sizeof(seen));
     for (size_t i = 0; i < n; i++) {
-        int id = (int)dc23_all_opts[i].dc23_opt_id;
+        int id = (int)all_settings[i].setting_id;
         CHECK_MSG(id >= 0 && id < (int)SETTING_LAST, "entry %zu id %d out of range", i, id);
         if (id >= 0 && id < (int)SETTING_LAST) {
             CHECK_MSG(!seen[id], "id %d used twice (second at entry %zu '%s')",
-                    id, i, dc23_all_opts[i].dc23_opt_str);
+                    id, i, all_settings[i].setting_str);
             seen[id] = true;
         }
     }
@@ -92,10 +92,10 @@ static void test_names(void)
     size_t n = entry_count();
 
     for (size_t i = 0; i < n; i++) {
-        CHECK_MSG(dc23_all_opts[i].dc23_opt_str[0] != '\0', "entry %zu has an empty name", i);
+        CHECK_MSG(all_settings[i].setting_str[0] != '\0', "entry %zu has an empty name", i);
         for (size_t j = i + 1; j < n; j++) {
-            CHECK_MSG(strcmp(dc23_all_opts[i].dc23_opt_str, dc23_all_opts[j].dc23_opt_str) != 0,
-                    "'%s' registered at %zu and %zu", dc23_all_opts[i].dc23_opt_str, i, j);
+            CHECK_MSG(strcmp(all_settings[i].setting_str, all_settings[j].setting_str) != 0,
+                    "'%s' registered at %zu and %zu", all_settings[i].setting_str, i, j);
         }
     }
 }
@@ -105,9 +105,9 @@ static void test_lookup(void)
     size_t n = entry_count();
 
     for (size_t i = 0; i < n; i++) {
-        const dc23_opt_spec_t *d = lookup_setting(dc23_all_opts[i].dc23_opt_str);
-        CHECK_MSG(d == &dc23_all_opts[i], "lookup('%s') returned %p, expected %p",
-                dc23_all_opts[i].dc23_opt_str, (const void *)d, (const void *)&dc23_all_opts[i]);
+        const setting_details_t *d = lookup_setting(all_settings[i].setting_str);
+        CHECK_MSG(d == &all_settings[i], "lookup('%s') returned %p, expected %p",
+                all_settings[i].setting_str, (const void *)d, (const void *)&all_settings[i]);
     }
 
     CHECK(lookup_setting(NULL) == NULL);
@@ -129,13 +129,13 @@ static void test_plus_assign_whitelist(void)
     int plus_assign_count = 0;
 
     for (size_t i = 0; i < n; i++) {
-        if (!dc23_all_opts[i].dc23_supp_plus_assign) continue;
+        if (!all_settings[i].supp_plus_assign) continue;
         plus_assign_count++;
 
         /* 'a += b' appends to the value a previous assignment produced, so a setting
          * that cannot be assigned at all cannot be appended to either. */
-        CHECK_MSG(dc23_all_opts[i].dc23_supp_assign,
-                "'%s' allows '+=' but not '='", dc23_all_opts[i].dc23_opt_str);
+        CHECK_MSG(all_settings[i].supp_assign,
+                "'%s' allows '+=' but not '='", all_settings[i].setting_str);
     }
 
     /* Upstream allows '+=' on exactly these four. If this number moves, the
@@ -150,16 +150,16 @@ static void test_plus_assign_whitelist(void)
     CHECK_MSG(plus_assign_count == expected_plus_assign,
             "expected %d settings to support '+=', found %d",
             expected_plus_assign, plus_assign_count);
-    CHECK(lookup_setting("command")->dc23_supp_plus_assign);
-    CHECK(lookup_setting("stop-command")->dc23_supp_plus_assign);
+    CHECK(lookup_setting("command")->supp_plus_assign);
+    CHECK(lookup_setting("stop-command")->supp_plus_assign);
 #if SUPPORT_CAPABILITIES
-    CHECK(lookup_setting("capabilities")->dc23_supp_plus_assign);
-    CHECK(lookup_setting("securebits")->dc23_supp_plus_assign);
+    CHECK(lookup_setting("capabilities")->supp_plus_assign);
+    CHECK(lookup_setting("securebits")->supp_plus_assign);
 #endif
-    CHECK(!lookup_setting("depends-on")->dc23_supp_plus_assign);
-    CHECK(!lookup_setting("waits-for")->dc23_supp_plus_assign);
-    CHECK(!lookup_setting("after")->dc23_supp_plus_assign);
-    CHECK(!lookup_setting("before")->dc23_supp_plus_assign);
+    CHECK(!lookup_setting("depends-on")->supp_plus_assign);
+    CHECK(!lookup_setting("waits-for")->supp_plus_assign);
+    CHECK(!lookup_setting("after")->supp_plus_assign);
+    CHECK(!lookup_setting("before")->supp_plus_assign);
 }
 
 /* supp_colon / supp_assign are recorded but not enforced, and that is deliberate:
@@ -170,13 +170,13 @@ static void test_plus_assign_whitelist(void)
  * and quietly change what service files are accepted. */
 static void test_colon_assign_are_descriptive_only(void)
 {
-    const dc23_opt_spec_t *dep = lookup_setting("depends-on");
-    CHECK(dep->dc23_supp_colon);
-    CHECK(!dep->dc23_supp_assign);
+    const setting_details_t *dep = lookup_setting("depends-on");
+    CHECK(dep->supp_colon);
+    CHECK(!dep->supp_assign);
 
-    const dc23_opt_spec_t *cmd = lookup_setting("command");
-    CHECK(!cmd->dc23_supp_colon);
-    CHECK(cmd->dc23_supp_assign);
+    const setting_details_t *cmd = lookup_setting("command");
+    CHECK(!cmd->supp_colon);
+    CHECK(cmd->supp_assign);
 
     /* Every dependency/ordering setting: ':' yes, '=' no. */
     static const char *const dep_like[] = {
@@ -184,12 +184,12 @@ static void test_colon_assign_are_descriptive_only(void)
         "depends-on.d", "depends-ms.d", "after", "before", "prepared-by", NULL
     };
     for (int i = 0; dep_like[i] != NULL; i++) {
-        const dc23_opt_spec_t *d = lookup_setting(dep_like[i]);
+        const setting_details_t *d = lookup_setting(dep_like[i]);
         CHECK_MSG(d != NULL, "%s missing from the table", dep_like[i]);
         if (d != NULL) {
-            CHECK_MSG(d->dc23_supp_colon && !d->dc23_supp_assign,
+            CHECK_MSG(d->supp_colon && !d->supp_assign,
                     "'%s' should be colon-only, is colon=%d assign=%d",
-                    dep_like[i], (int)d->dc23_supp_colon, (int)d->dc23_supp_assign);
+                    dep_like[i], (int)d->supp_colon, (int)d->supp_assign);
         }
     }
 }
@@ -204,11 +204,11 @@ static void test_port_only_settings(void)
         "ready-notification-fd", "ready-notification-var", NULL
     };
     for (int i = 0; port_only[i] != NULL; i++) {
-        const dc23_opt_spec_t *d = lookup_setting(port_only[i]);
+        const setting_details_t *d = lookup_setting(port_only[i]);
         CHECK_MSG(d != NULL, "port-only setting '%s' is not in all_settings[]", port_only[i]);
         if (d != NULL) {
-            CHECK(d->dc23_opt_id != SETTING_LAST);
-            CHECK(d->dc23_supp_assign);
+            CHECK(d->setting_id != SETTING_LAST);
+            CHECK(d->supp_assign);
         }
     }
 }
@@ -232,7 +232,7 @@ static void test_name_kinds(void)
     };
 
     for (int i = 0; expected[i].name != NULL; i++) {
-        const dc23_opt_spec_t *d = lookup_setting(expected[i].name);
+        const setting_details_t *d = lookup_setting(expected[i].name);
         CHECK_MSG(d != NULL, "'%s' missing from all_settings[]", expected[i].name);
         if (d != NULL) {
             CHECK_MSG(d->name_kind == (unsigned)expected[i].kind,
@@ -244,18 +244,18 @@ static void test_name_kinds(void)
     /* Everything else must be SV_NONE: a stray kind would validate a value that is not a
      * name ("command = /bin/true" reported as an invalid service name). */
     size_t n = 0;
-    while (dc23_all_opts[n].dc23_opt_str != NULL) {
-        const dc23_opt_spec_t *d = &dc23_all_opts[n];
+    while (all_settings[n].setting_str != NULL) {
+        const setting_details_t *d = &all_settings[n];
         int matched = 0;
         for (int i = 0; expected[i].name != NULL; i++) {
-            if (strcmp(d->dc23_opt_str, expected[i].name) == 0) {
+            if (strcmp(d->setting_str, expected[i].name) == 0) {
                 matched = 1;
                 break;
             }
         }
         if (!matched) {
             CHECK_MSG(d->name_kind == SV_NONE, "'%s' has unexpected name_kind %u",
-                    d->dc23_opt_str, d->name_kind);
+                    d->setting_str, d->name_kind);
         }
         n++;
     }
@@ -263,7 +263,7 @@ static void test_name_kinds(void)
     /* The directory settings describe a path, never a name. */
     static const char *const dirs[] = { "depends-on.d", "depends-ms.d", "waits-for.d", NULL };
     for (int i = 0; dirs[i] != NULL; i++) {
-        const dc23_opt_spec_t *d = lookup_setting(dirs[i]);
+        const setting_details_t *d = lookup_setting(dirs[i]);
         CHECK_MSG(d != NULL, "'%s' missing", dirs[i]);
         if (d != NULL) CHECK(d->name_kind == SV_NONE);
     }

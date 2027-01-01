@@ -19,15 +19,15 @@
 #endif
 
 /* Service states */
-typedef enum dc23_unit_state {
+typedef enum service_state {
     SS_STOPPED,    /* service is not running. */
     SS_STARTING,   /* startup in progress; whether it ends in started or failed is not decided yet */
     SS_STARTED,    /* service is running, */
     SS_STOPPING    /* stopping: teardown is under way and completion is pending */
-} dc23_unit_state_t;
+} service_state_t;
 
 /* Service types */
-typedef enum dc23_unit_type {
+typedef enum service_type {
     ST_PLACEHOLDER,  /* stand-in record kept for ordering or reference purposes */
     ST_PROCESS,      /* Service runs as a process, and can be stopped by
                         sending the process a signal (usually SIGTERM) */
@@ -36,19 +36,19 @@ typedef enum dc23_unit_type {
                         and a second command to stop */
     ST_INTERNAL,     /* managed entirely inside the daemon, no child process */
     ST_TRIGGERED     /* Externally triggered service */
-} dc23_unit_type_t;
+} service_type_t;
 
 /* Service events */
-typedef enum dc23_unit_note {
+typedef enum service_event {
     SEVT_STARTED,        /* transition into the running state completed */
     SEVT_STOPPED,        /* transition into the inactive state completed */
     SEVT_FAILEDSTART,    /* never reached running state; a dependency may be the cause */
     SEVT_STARTCANCELLED, /* start requested, then cancelled by a stop before it settled */
     SEVT_STOPCANCELLED   /* stop requested, then reversed by a start before it settled */
-} dc23_unit_note_t;
+} service_event_t;
 
 /* Shutdown types */
-typedef enum dc23_halt_type {
+typedef enum shutdown_type {
     SDT_NONE,       /* No explicit shutdown */
     SDT_REMAIN,     /* Continue running with no services */
     SDT_HALT,       /* Halt system without powering down */
@@ -56,10 +56,10 @@ typedef enum dc23_halt_type {
     SDT_REBOOT,     /* Reboot system */
     SDT_SOFTREBOOT, /* Reboot dinit */
     SDT_KEXEC       /* hand the reboot to kexec, skipping firmware init */
-} dc23_halt_type_t;
+} shutdown_type_t;
 
 /* Reasons for why service stopped */
-typedef enum dc23_halted_reason {
+typedef enum stopped_reason {
     SRD_NORMAL,
     SRD_DEPRESTART, /* A hard dependency was restarted */
 
@@ -72,15 +72,15 @@ typedef enum dc23_halted_reason {
     /* Non-failure unscheduled stop: */
     SRD_TERMINATED,       /* process terminated */
     SRD_TERMINATED_FAILED /* process terminated, considered failure */
-} dc23_halted_reason_t;
+} stopped_reason_t;
 
-static inline bool dc23_did_finish(dc23_halted_reason_t reason)
+static inline bool did_finish(stopped_reason_t reason)
 {
     return reason == SRD_TERMINATED;
 }
 
 /* Execution stage */
-typedef enum dc23_exec_stage {
+typedef enum exec_stage {
     ES_ARRANGE_FDS,
     ES_READ_ENV_FILE,
     ES_SET_NOTIFYFD_VAR,
@@ -99,11 +99,11 @@ typedef enum dc23_exec_stage {
     ES_SPARE4, ES_SPARE5, ES_SPARE6, ES_SPARE7, ES_SPARE8,
     /* must be last: */
     ES_DO_EXEC
-} dc23_exec_stage_t;
+} exec_stage_t;
 
 /* Strings describing the execution stages (failure points).
- * Index must match dc23_exec_stage_t value. */
-static const char * const dc23_exec_stage_descriptions[] = {
+ * Index must match exec_stage_t value. */
+static const char * const exec_stage_descriptions[] = {
     "arranging file descriptors",                    /* ARRANGE_FDS */
     "reading environment file",                      /* READ_ENV_FILE */
     "setting environment variable",                  /* SET_NOTIFYFD_VAR */
@@ -137,10 +137,10 @@ static const char * const dc23_exec_stage_descriptions[] = {
     "executing command"                              /* DO_EXEC */
 };
 
-_Static_assert(sizeof(dc23_exec_stage_descriptions) / sizeof(dc23_exec_stage_descriptions[0]) == ES_DO_EXEC + 1,
+_Static_assert(sizeof(exec_stage_descriptions) / sizeof(exec_stage_descriptions[0]) == ES_DO_EXEC + 1,
         "exec_stage_descriptions missing a stage description");
 
-typedef enum dc23_prereq_kind {
+typedef enum dependency_type {
     DT_REGULAR,
     DT_SOFT,        /* runs alongside the dependency; its failure or stop is not propagated */
     DT_WAITS_FOR,   /* like a soft dependency, but the dependent holds until the outcome is known */
@@ -148,14 +148,14 @@ typedef enum dc23_prereq_kind {
     DT_BEFORE,      /* ordering only: this service runs before the named one */
     DT_AFTER,       /* ordering only: this service runs after the named one */
     DT_PREPARED_BY  /* hard dependency, and it is restarted whenever the dependent restarts */
-} dc23_prereq_kind_t;
+} dependency_type_t;
 
-typedef enum dc23_log_type_id {
+typedef enum log_type_id {
     LT_NONE,    /* discard all output */
     LT_LOGFILE, /* log to a file */
     LT_BUFFER,  /* keep output in an in-memory buffer */
     LT_PIPE     /* pipe to another process (service) */
-} dc23_log_type_id_t;
+} log_type_id_t;
 
 /* Why a start is happening. This replaces the former in_auto_restart /
  * in_user_restart boolean pair: the three cases are mutually exclusive, and
@@ -168,14 +168,14 @@ typedef enum service_start_kind {
     SVC_START_USER_RESTART,   /* a restart was requested explicitly */
 } service_start_kind_t;
 
-typedef enum dc23_auto_reboot_mode {
+typedef enum auto_restart_mode {
     ARM_NEVER,      /* Never automatically restart */
     ARM_ALWAYS,     /* Always restart */
     ARM_ON_FAILURE  /* restart on failure only, as classified by failure-conditions */
-} dc23_auto_reboot_mode_t;
+} auto_restart_mode_t;
 
-typedef uint8_t dc23_fault_conditions_t;
-enum dc23_fault_conditions {
+typedef uint8_t failure_conditions_t;
+enum failure_conditions {
     FC_NONE = 0,               /* no failure condition enabled (dependencies still count) */
     FC_PROCESS_ERR = 1,        /* process exited badly, or the restart itself failed */
     FC_PROCESS_TERMINATES = 2  /* Process terminates (at all) */

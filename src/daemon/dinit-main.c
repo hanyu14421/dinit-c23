@@ -5,10 +5,10 @@
 
 #include <stdio.h>
 
-int dc23_dinit_main(int argc, char **argv);
+int dinit_main(int argc, char **argv);
 
 int main(int argc, char **argv)
 {
-    int r = dc23_dinit_main(argc, argv);
+    int r = dinit_main(argc, argv);
     return r;
 }

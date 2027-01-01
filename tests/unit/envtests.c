@@ -29,7 +29,7 @@ static int checks_failed = 0;
 /* Fetch a variable and report its value ("NAME=VAL"), or NULL. The returned string is owned by
  * this helper (freed on the next call): environment_get() now hands out a copy the caller owns,
  * so there is nothing to leak and nothing borrowed from the environment. */
-static const char *get_value(dc23_envctx_t *env, const char *name)
+static const char *get_value(environment_t *env, const char *name)
 {
     static char *held = NULL;
     free(held);
@@ -38,7 +38,7 @@ static const char *get_value(dc23_envctx_t *env, const char *name)
     return held;
 }
 
-static void check_value(dc23_envctx_t *env, const char *name, const char *expected)
+static void check_value(environment_t *env, const char *name, const char *expected)
 {
     const char *actual = get_value(env, name);
     checks_run++;
@@ -67,7 +67,7 @@ static void case_env_1(void)
 
     clearenv();
 
-    dc23_envctx_t env;
+    environment_t env;
     environment_init(&env);
 
     check_value(&env, "ABC", NULL);
@@ -104,8 +104,8 @@ static void case_env_2(void)
 
     clearenv();
 
-    dc23_envctx_t env1; /* parent */
-    dc23_envctx_t env2;
+    environment_t env1; /* parent */
+    environment_t env2;
     environment_init(&env1);
     environment_init(&env2);
 
@@ -130,12 +130,12 @@ static void case_env_2(void)
     environment_undefine_var(&env2, "VAR7", false);
     environment_undefine_var(&env2, "VAR8", false);
 
-    dc23_env_table_t mapping = environment_build_from_parent(&env2, &env1);
+    env_map_t mapping = environment_build_from_parent(&env2, &env1);
 
     /* size() == 6: five variables plus the null terminator. */
-    CHECK(mapping.dc23_env_list != NULL);
+    CHECK(mapping.env_list != NULL);
     size_t listed = 0;
-    while (mapping.dc23_env_list[listed] != NULL) listed++;
+    while (mapping.env_list[listed] != NULL) listed++;
     CHECK(listed == 5);
     CHECK(mapping.env_list_count == 5);
 
@@ -156,13 +156,13 @@ static void case_env_2(void)
 
     for (size_t i = 0; i < sizeof(expectations) / sizeof(expectations[0]); i++) {
         const char *want = expectations[i].value;
-        size_t dc23_name_len = strlen(expectations[i].name);
+        size_t name_len = strlen(expectations[i].name);
         const char *found = NULL;
         for (size_t j = 0; j < mapping.env_list_count; j++) {
-            const char *vv = mapping.dc23_env_list[j];
-            if (vv != NULL && strncmp(vv, expectations[i].name, dc23_name_len) == 0
-                    && vv[dc23_name_len] == '=') {
-                found = vv + dc23_name_len + 1;
+            const char *vv = mapping.env_list[j];
+            if (vv != NULL && strncmp(vv, expectations[i].name, name_len) == 0
+                    && vv[name_len] == '=') {
+                found = vv + name_len + 1;
                 break;
             }
         }
@@ -198,7 +198,7 @@ static void case_set_var_join(void)
 {
     printf("case_set_var_join...         ");
 
-    dc23_envctx_t env;
+    environment_t env;
     environment_init(&env);
 
     /* 4000 characters: far past any fixed buffer the old implementation could have used. */
@@ -255,8 +255,8 @@ static void case_repeated_build(void)
     clearenv();
     setenv("RB_INHERIT", "inherited", 1);
 
-    dc23_envctx_t parent;
-    dc23_envctx_t env;
+    environment_t parent;
+    environment_t env;
     environment_init(&parent);
     environment_init(&env);
     environment_undefine_var(&env, "RB_UNDEF", false);
@@ -264,7 +264,7 @@ static void case_repeated_build(void)
 
     int bad = 0;
     for (int i = 0; i < 200; i++) {
-        dc23_env_table_t map = environment_build_from_parent(&env, &parent);
+        env_map_t map = environment_build_from_parent(&env, &parent);
         if (map.env_list_count != 2) {
             bad++;
         }
@@ -296,17 +296,17 @@ static void case_repeated_build(void)
 static int bad_setting_lines = 0;
 static int bad_command_lines = 0;
 
-static void count_bad_setting(const void *ctx, int dc23_line_num)
+static void count_bad_setting(const void *ctx, int line_num)
 {
     (void)ctx;
-    (void)dc23_line_num;
+    (void)line_num;
     bad_setting_lines++;
 }
 
-static void count_bad_command(const void *ctx, int dc23_line_num)
+static void count_bad_command(const void *ctx, int line_num)
 {
     (void)ctx;
-    (void)dc23_line_num;
+    (void)line_num;
     bad_command_lines++;
 }
 
@@ -347,7 +347,7 @@ static void case_env_file(void)
     setenv("IMPORTED", "from-parent", 1);
     unsetenv("NOT_IN_PARENT");
 
-    dc23_envctx_t env;
+    environment_t env;
     environment_init(&env);
 
     bad_setting_lines = 0;
@@ -364,19 +364,19 @@ static void case_env_file(void)
     /* "!clear" threw away the inheritance and everything set before it, the "!import" lines
      * pulled IMPORTED back in (twice: a repeated import is a no-op, not an error), and the
      * last one contributed nothing. */
-    dc23_envctx_t parent;
+    environment_t parent;
     environment_init(&parent);
-    dc23_env_table_t map = environment_build_from_parent(&env, &parent);
+    env_map_t map = environment_build_from_parent(&env, &parent);
     CHECK(!env_map_failed(&map));
     CHECK(map.env_list_count == 1);
     if (map.env_list_count == 1) {
-        CHECK(strcmp(map.dc23_env_list[0], "IMPORTED=from-parent") == 0);
+        CHECK(strcmp(map.env_list[0], "IMPORTED=from-parent") == 0);
     }
     env_map_free(&map);
 
     /* The same file read into a *fresh* environment without any "!clear" would keep everything:
      * check the directives individually so the assertions above cannot pass by accident. */
-    dc23_envctx_t env2;
+    environment_t env2;
     environment_init(&env2);
     const char *path2 = "envtests-out2.env";
     if (!write_env_file(path2, "A=1\nB = 2\n!unset A\n")) {
@@ -384,7 +384,7 @@ static void case_env_file(void)
         checks_run++;
     }
     else {
-        CHECK(dc23_read_env_file(path2, -1, true, &env2, true));
+        CHECK(read_env_file(path2, -1, true, &env2, true));
         check_value(&env2, "A", NULL);
         /* "B = 2": the whitespace before the '=' is removed, the value is everything after the
          * '=' verbatim -- the blank after the '=' included, because that is what upstream builds
@@ -396,7 +396,7 @@ static void case_env_file(void)
     environment_free(&env2);
 
     /* A value keeps any leading blanks after the '=' (upstream copies from there verbatim). */
-    dc23_envctx_t env3;
+    environment_t env3;
     environment_init(&env3);
     const char *path3 = "envtests-out3.env";
     if (!write_env_file(path3, "LEAD=  two spaces\n")) {
@@ -404,7 +404,7 @@ static void case_env_file(void)
         checks_run++;
     }
     else {
-        CHECK(dc23_read_env_file(path3, -1, true, &env3, true));
+        CHECK(read_env_file(path3, -1, true, &env3, true));
         check_value(&env3, "LEAD", "LEAD=  two spaces");
         remove(path3);
     }
@@ -415,7 +415,7 @@ static void case_env_file(void)
      * takes the value to the end of the line, so "CRV=1\r" really does carry the CR into the
      * child's environment. Both are upstream's behaviour, and both are easy to get wrong when
      * the blank set is narrowed to "space and tab". */
-    dc23_envctx_t env4;
+    environment_t env4;
     environment_init(&env4);
     const char *path4 = "envtests-out4.env";
     setenv("KEEPME", "yes", 1);
@@ -424,10 +424,10 @@ static void case_env_file(void)
         checks_run++;
     }
     else {
-        CHECK(dc23_read_env_file(path4, -1, true, &env4, true));
-        dc23_envctx_t p4;
+        CHECK(read_env_file(path4, -1, true, &env4, true));
+        environment_t p4;
         environment_init(&p4);
-        dc23_env_table_t m4 = environment_build_from_parent(&env4, &p4);
+        env_map_t m4 = environment_build_from_parent(&env4, &p4);
         CHECK(!env_map_failed(&m4));
         CHECK(m4.env_list_count == 2);
         dinit_string_view_t nk = dsv_from_cstr("KEEPME");

@@ -47,7 +47,7 @@ enum dio_io_state {
 };
 
 /* The stream buffer is the control-protocol circular buffer. */
-typedef dc23_ringbuf_t dio_streambuf_t;
+typedef cpbuffer_t dio_streambuf_t;
 
 /* ========================================================================
  * Input stream
@@ -56,9 +56,9 @@ typedef dc23_ringbuf_t dio_streambuf_t;
 typedef struct dio_istream {
     int fd;
     dio_streambuf_t *buf;
-    int dc23_io_fault;
-    bool dc23_eof_state;
-    bool dc23_text_broken;
+    int io_error;
+    bool eof_state;
+    bool string_failed;
 } dio_istream_t;
 
 /* The stream is opened on a descriptor the caller already holds: the loader parses what it
@@ -78,7 +78,7 @@ bool dio_istream_eof(const dio_istream_t *is);
 bool dio_istream_buffer_failure(const dio_istream_t *is);
 bool dio_istream_input_failure(const dio_istream_t *is);
 
-bool dio_istream_get_line(dio_istream_t *is, dc23_dynstr_t *dest, char delim);
-bool dio_istream_get_line_until_eof(dio_istream_t *is, dc23_dynstr_t *dest, char delim);
+bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim);
+bool dio_istream_get_line_until_eof(dio_istream_t *is, ha_string_t *dest, char delim);
 
 #endif /* DINIT_IOSTREAM_H_INCLUDED */

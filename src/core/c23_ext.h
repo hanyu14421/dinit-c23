@@ -100,9 +100,9 @@ c23_always_inline void c23_fd_cleanup(void *p)
 /* Grow a malloc'd dynamic array to hold at least `needed` elements, doubling
  * from `initial` until it fits. On overflow or OOM *ptr and *cap are left
  * untouched and false is returned. */
-#define c23_ensure_array_capacity(ptr, cap, initial, dc23_needed) __extension__({ \
+#define c23_ensure_array_capacity(ptr, cap, initial, needed) __extension__({ \
     size_t c23_cap_ = (cap); \
-    size_t c23_need_ = (dc23_needed); \
+    size_t c23_need_ = (needed); \
     bool c23_ok_ = true; \
     if (c23_cap_ < c23_need_) { \
         c23_cap_ = c23_cap_ ? c23_cap_ : (initial); \

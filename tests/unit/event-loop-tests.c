@@ -647,8 +647,8 @@ static void case_growth_overflow(void)
 
 static void case_log_null_tail(void)
 {
-    dc23_log_msg_begin(DLOG_ERROR, "log_msg_end(NULL) probe");
-    dc23_log_msg_end(NULL);
+    log_msg_begin(DLOG_ERROR, "log_msg_end(NULL) probe");
+    log_msg_end(NULL);
     CHECK(1, "log_msg_end(NULL) must not crash");
 }
 
@@ -772,7 +772,7 @@ static void orphan_middle_cb(pid_t pid, const dinit_proc_status_t *ps, void *use
     struct orphan_state *st = (struct orphan_state *)user;
     (void)pid;
     st->middle_reaped++;
-    st->middle_exit = ps->dc23_did_exit ? ps->dc23_exit_phase : -1;
+    st->middle_exit = ps->did_exit ? ps->exit_status : -1;
     dinit_event_loop_exit(st->loop);
 }
 
@@ -1311,13 +1311,13 @@ static void case_log_file_deferred(void)
     lg_loop = dinit_event_loop_new();
     lg_drains = 0;
     log_set_main_write_hooks(lg_arm, lg_disarm);
-    dc23_setup_main_log(lg_fd);
+    setup_main_log(lg_fd);
 
-    dc23_loglevel_t saved_cons = dc23_log_level[DLOG_CONS];
-    dc23_log_level[DLOG_CONS] = DLOG_ZERO; /* keep this test's own output clean */
+    loglevel_t saved_cons = log_level[DLOG_CONS];
+    log_level[DLOG_CONS] = DLOG_ZERO; /* keep this test's own output clean */
 
-    dc23_log_msg_begin(DLOG_WARN, "deferred line");
-    dc23_log_msg_end(nullptr);
+    log_msg_begin(DLOG_WARN, "deferred line");
+    log_msg_end(nullptr);
 
     struct stat st;
     memset(&st, 0, sizeof(st));
@@ -1339,9 +1339,9 @@ static void case_log_file_deferred(void)
     CHECK(lg_drains == 1, "the log drain ran %d times, expected 1", lg_drains);
     CHECK(lg_w == DINIT_WATCHER_INVALID, "the log watcher must remove itself once drained");
 
-    dc23_log_level[DLOG_CONS] = saved_cons;
+    log_level[DLOG_CONS] = saved_cons;
     log_set_main_write_hooks(nullptr, nullptr);
-    dc23_close_log(); /* closes lg_fd (log_stream[DLOG_MAIN].fd) */
+    close_log(); /* closes lg_fd (log_stream[DLOG_MAIN].fd) */
     lg_fd = -1;
     unlink(path);
     dinit_event_loop_free(lg_loop);

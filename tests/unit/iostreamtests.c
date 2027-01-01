@@ -49,7 +49,7 @@ static bool istream_from_pipe(dio_istream_t *is, const char *data, size_t len, i
     return true;
 }
 
-static void check_line(dio_istream_t *is, dc23_dynstr_t *line, const char *expected)
+static void check_line(dio_istream_t *is, ha_string_t *line, const char *expected)
 {
     ha_string_init(line);
     CHECK(dio_istream_get_line_until_eof(is, line, '\n'));
@@ -85,7 +85,7 @@ static void case_istream_basic(void)
     CHECK(is.buf != NULL);
     CHECK(dio_istream_good(&is));
 
-    dc23_dynstr_t line;
+    ha_string_t line;
     check_line(&is, &line, "L1");
     check_line(&is, &line, "L2");
     check_line(&is, &line, "");   /* the empty line: delimiter is the first character */
@@ -117,7 +117,7 @@ static void case_istream_getline_at_eof(void)
     dio_istream_init(&is);
     if (!istream_from_pipe(&is, data, sizeof(data) - 1, fds)) return;
 
-    dc23_dynstr_t line;
+    ha_string_t line;
     check_line(&is, &line, "L1");
     check_line(&is, &line, "L2");
     check_line(&is, &line, "");
@@ -158,15 +158,15 @@ static void case_istream_buffer_boundary(void)
     cpbuffer_consume(is.buf, 100);
     cpbuffer_append(is.buf, msg, 100);
 
-    dc23_dynstr_t line;
+    ha_string_t line;
     ha_string_init(&line);
     CHECK(dio_istream_get_line_until_eof(&is, &line, '\n'));
-    CHECK(line.dc23_str_len == IOSTREAM_BUFSIZE);
+    CHECK(line.str_len == IOSTREAM_BUFSIZE);
 
     /* The remaining 100 bytes are 'b', the rest 'a'. */
     bool content_ok = true;
     const char *d = ha_string_cstr(&line);
-    for (size_t i = 0; d != NULL && i < line.dc23_str_len; i++) {
+    for (size_t i = 0; d != NULL && i < line.str_len; i++) {
         char want = (i >= IOSTREAM_BUFSIZE - 100) ? 'b' : 'a';
         if (d[i] != want) { content_ok = false; break; }
     }

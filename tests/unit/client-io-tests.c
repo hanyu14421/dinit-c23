@@ -30,12 +30,12 @@
 #include "control/dinit-client.h"
 
 static int checks;
-static int dc23_failed;
+static int failed;
 
 #define CHECK(cond) do { \
     checks++; \
     if (!(cond)) { \
-        dc23_failed++; \
+        failed++; \
         printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
     } \
 } while (0)
@@ -57,13 +57,13 @@ static void wbytes(const void *p, size_t n)
 
 /* Service event: type, total length, handle, event, status. The status size only has to be
  * self-consistent: what is under test is the arithmetic that skips the packet. */
-static void w_service_event(unsigned dc23_handle)
+static void w_service_event(unsigned handle)
 {
     static const unsigned char status[4] = { 0xA5, 0x5A, 0x01, 0x02 };
     unsigned total = 3 + sizeof(dinit_handle_t) + sizeof status;
     wbyte(CP_INFO_SERVICEEVENT);
     wbyte(total);
-    wbytes(&dc23_handle, sizeof(dinit_handle_t));
+    wbytes(&handle, sizeof(dinit_handle_t));
     wbyte(1);
     wbytes(status, sizeof status);
 }
@@ -71,19 +71,19 @@ static void w_service_event(unsigned dc23_handle)
 /* Environment event in the shape the daemon sends it: the length byte covers the fixed part
  * (type, length, overridden flag, length field), and the payload with its terminating NUL
  * follows, sized by that field. */
-static void w_env_event(const char *dc23_var_and_val)
+static void w_env_event(const char *var_and_val)
 {
-    unsigned len = (unsigned)strlen(dc23_var_and_val) + 1;
+    unsigned len = (unsigned)strlen(var_and_val) + 1;
     dinit_envvar_len_t wire_len = (dinit_envvar_len_t)len;
     wbyte(CP_INFO_ENVEVENT);
     wbyte(3 + sizeof(dinit_envvar_len_t));
     wbyte(0);
     wbytes(&wire_len, sizeof wire_len);
-    wbytes(dc23_var_and_val, len);
+    wbytes(var_and_val, len);
 }
 
 /* Send the accumulated wire to a fresh socketpair and wait for the reply. */
-static dinit_client_reply_t exchange(dc23_ringbuf_t *rbuf)
+static dinit_client_reply_t exchange(cpbuffer_t *rbuf)
 {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
@@ -102,7 +102,7 @@ static dinit_client_reply_t exchange(dc23_ringbuf_t *rbuf)
 }
 
 /* The reply is what the caller sees next, untouched by whatever preceded it. */
-static void check_reply_is_ack(dc23_ringbuf_t *rbuf)
+static void check_reply_is_ack(cpbuffer_t *rbuf)
 {
     CHECK(rbuf->length >= 1);
     if (rbuf->length >= 1) {
@@ -113,7 +113,7 @@ static void check_reply_is_ack(dc23_ringbuf_t *rbuf)
 
 int main(void)
 {
-    dc23_ringbuf_t rbuf;
+    cpbuffer_t rbuf;
     if (!cpbuffer_init(&rbuf, 4096)) {
         printf("out of memory\n");
         return 1;
@@ -192,6 +192,6 @@ int main(void)
     cpbuffer_reset(&rbuf);
 
     cpbuffer_free(&rbuf);
-    printf("%d checks, %d failures\n", checks, dc23_failed);
-    return dc23_failed == 0 ? 0 : 1;
+    printf("%d checks, %d failures\n", checks, failed);
+    return failed == 0 ? 0 : 1;
 }

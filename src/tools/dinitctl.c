@@ -44,58 +44,58 @@
 #include <daemon/options-processing.h>
 
 /* Entry point of this tool (defined far below; nothing includes a header for it). */
-int dc23_dinitctl_main(int argc, char **argv);
+int dinitctl_main(int argc, char **argv);
 
 
 #define DINIT_CHECK_APPNAME "dinit-check"
 #define DINITCTL_APPNAME "dinitctl"
 
-typedef dinit_handle_t dc23_handle_t;
-typedef dinit_envvar_len_t dc23_envvar_len_t;
-typedef dinit_sig_num_t dc23_sig_num_t;
+typedef dinit_handle_t handle_t;
+typedef dinit_envvar_len_t envvar_len_t;
+typedef dinit_sig_num_t sig_num_t;
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 
 typedef struct observed_states {
-    bool dc23_started, dc23_stopped, dc23_broken_start;
-    dc23_halted_reason_t dc23_stop_reason;
-    int dc23_exit_phase, dc23_exit_si_code, dc23_exit_si_phase;
-} dc23_observed_states_t;
-static inline void observed_states_init(dc23_observed_states_t *o)
+    bool started, stopped, failed_start;
+    stopped_reason_t stop_reason;
+    int exit_status, exit_si_code, exit_si_status;
+} observed_states_t;
+static inline void observed_states_init(observed_states_t *o)
 {
-    o->dc23_started = o->dc23_stopped = o->dc23_broken_start = false;
-    o->dc23_stop_reason = SRD_NORMAL;
-    o->dc23_exit_phase = o->dc23_exit_si_code = o->dc23_exit_si_phase = 0;
+    o->started = o->stopped = o->failed_start = false;
+    o->stop_reason = SRD_NORMAL;
+    o->exit_status = o->exit_si_code = o->exit_si_status = 0;
 }
 
 /* The requests built here are a command byte, sometimes a flags or type byte, and at most two
  * handles: six bytes. The buffer has room for more than twice that, so appending cannot fail,
  * and the assertion (compiled out under NDEBUG, like the other invariant checks in this file)
  * says so instead of handing every caller a bool nobody can use. */
-typedef struct dc23_bytebuf { char data[16]; size_t len; } dc23_bytebuf_t;
-static inline void mb_init(dc23_bytebuf_t *m) { m->len = 0; }
-static inline void mb_append_data(dc23_bytebuf_t *m, const void *src, size_t n)
+typedef struct membuf { char data[16]; size_t len; } membuf_t;
+static inline void mb_init(membuf_t *m) { m->len = 0; }
+static inline void mb_append_data(membuf_t *m, const void *src, size_t n)
 {
     assert(m->len + n <= sizeof(m->data));
     memcpy(m->data + m->len, src, n);
     m->len += n;
 }
-static inline void mb_append_char(dc23_bytebuf_t *m, char c) { mb_append_data(m, &c, 1); }
-static inline void mb_append_handle(dc23_bytebuf_t *m, dc23_handle_t v) { mb_append_data(m, &v, sizeof(v)); }
+static inline void mb_append_char(membuf_t *m, char c) { mb_append_data(m, &c, 1); }
+static inline void mb_append_handle(membuf_t *m, handle_t v) { mb_append_data(m, &v, sizeof(v)); }
 
 
 /* The status buffer sizes are protocol constants shared with the daemon; they are defined once
  * in control/control.h (which this file includes) so the two sides cannot drift apart. */
 
-static inline void stream_ha_string(FILE *s, dc23_dynstr_t *hs)
+static inline void stream_ha_string(FILE *s, ha_string_t *hs)
 {
-    if (hs->dc23_str_len != 0) fwrite(hs->dc23_str_data, 1, hs->dc23_str_len, s);
+    if (hs->str_len != 0) fwrite(hs->str_data, 1, hs->str_len, s);
 }
 
 
 
-typedef enum dc23_cmd_cmd {
+typedef enum ctl_cmd {
     CTL_CMD_NONE,
     CTL_CMD_START_SERVICE,
     CTL_CMD_WAKE_SERVICE,
@@ -121,73 +121,73 @@ typedef enum dc23_cmd_cmd {
     CTL_CMD_SIG_LIST,
     CTL_CMD_IS_STARTED,
     CTL_CMD_IS_FAILED,
-} dc23_cmd_cmd;
+} ctl_cmd;
 
-struct dc23_dinit_link { int fd; dc23_ringbuf_t dc23_buffer; uint16_t dc23_protocol_version; };
-typedef struct dc23_dinit_link dc23_supervisor_link_t;
+struct dinit_conn { int fd; cpbuffer_t buffer; uint16_t protocol_version; };
+typedef struct dinit_conn dinit_conn_t;
 
 /* The connection lives for the whole of dinitctl_main and every command path leaves through a
  * plain `return`, so the buffer is released by scope cleanup rather than by a free before each
  * of the ~30 returns. Without this, every invocation of the tool reports a 4 KiB leak, which
  * also poisons the output comparisons of the shell test suites that run it. */
-c23_always_inline void dc23_supervisor_link_cleanup(void *p)
+c23_always_inline void dinit_conn_cleanup(void *p)
 {
-    cpbuffer_free(&((dc23_supervisor_link_t *)p)->dc23_buffer);
+    cpbuffer_free(&((dinit_conn_t *)p)->buffer);
 }
-#define _cleanup_dc23_supervisor_link_ c23_cleanup(dc23_supervisor_link_cleanup) c23_unused
+#define _cleanup_dinit_conn_ c23_cleanup(dinit_conn_cleanup) c23_unused
 
-static bool dc23_write_all_x(int fd, const void *buf, size_t count);
+static bool write_all_x(int fd, const void *buf, size_t count);
 
 /* cpbuffer's offset/length parameters are 'unsigned' while most lengths computed here are
  * 'size_t'. Convert at these two choke points, with the bound made explicit, instead of
  * casting at every one of the ~20 call sites. Control-protocol packets are bounded by the
  * 16-bit length field, so the assertion cannot fire for well-formed traffic. */
-static inline void rbuf_consume(dc23_ringbuf_t *rbuf, size_t amount)
+static inline void rbuf_consume(cpbuffer_t *rbuf, size_t amount)
 {
     assert(amount <= UINT_MAX);
     cpbuffer_consume(rbuf, (unsigned)amount);
 }
 
-static inline char rbuf_char(const dc23_ringbuf_t *rbuf, size_t idx)
+static inline char rbuf_char(const cpbuffer_t *rbuf, size_t idx)
 {
     assert(idx <= (size_t)INT_MAX);
     return cpbuffer_get_char(rbuf, (int)idx);
 }
-static bool dc23_fill_buf_to(dc23_ringbuf_t *buf, int fd, size_t dc23_rlength);
-static bool dc23_fill_some(dc23_ringbuf_t *buf, int fd);
-static bool dc23_wait_for_rply(dc23_ringbuf_t *dc23_rbuffer, int fd);
-static bool wait_for_reply_with_states(dc23_ringbuf_t *dc23_rbuffer, int fd, dc23_handle_t dc23_handle, dc23_observed_states_t *seen);
-static bool dc23_wait_for_info(dc23_ringbuf_t *dc23_rbuffer, int fd);
-static uint16_t dc23_check_protocol_version(int dc23_minversion, int maxversion, dc23_ringbuf_t *dc23_rbuffer, int fd);
-static char *dc23_get_supervisor_cwd(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer);
-static char *dc23_get_unit_spec_dir(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, dc23_handle_t dc23_unit_handle);
-static bool dc23_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, dc23_envctx_t *menv);
+static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength);
+static bool fill_some(cpbuffer_t *buf, int fd);
+static bool wait_for_reply(cpbuffer_t *rbuffer, int fd);
+static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle, observed_states_t *seen);
+static bool wait_for_info(cpbuffer_t *rbuffer, int fd);
+static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd);
+static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer);
+static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle);
+static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
 
 /* Protocol versions this client accepts from the daemon. */
 #define MIN_CP_VERSION 1
 #define MAX_CP_VERSION 7
 
-static int dc23_start_stop_unit(dc23_supervisor_link_t *, const char *dc23_unit_name, dc23_cmd_cmd dc23_command,
-        bool dc23_do_pin, bool dc23_do_force, bool dc23_wait_for_unit, bool dc23_ignore_unstarted, bool dc23_verbose);
-static int dc23_unpin_unit(dc23_supervisor_link_t *, const char *dc23_unit_name, bool dc23_verbose);
-static int dc23_evict_unit(dc23_supervisor_link_t *, const char *dc23_unit_name, bool dc23_verbose);
-static int dc23_reparse_unit(dc23_supervisor_link_t *, const char *dc23_unit_name, bool dc23_verbose);
-static int dc23_list_units(dc23_supervisor_link_t *, uint16_t dc23_proto_version);
-static int dc23_unit_phase(dc23_supervisor_link_t *, const char *dc23_unit_name, dc23_cmd_cmd dc23_command,
-        uint16_t dc23_proto_version, bool dc23_verbose);
-static int dc23_halt_dinit(dc23_supervisor_link_t *, bool dc23_verbose);
-static int dc23_add_remove_prereq(dc23_supervisor_link_t *, bool add, const char *dc23_unit_from,
-        const char *dc23_unit_to, dc23_prereq_kind_t dc23_prereq_type, bool dc23_verbose);
-static int dc23_allow_forbid_unit(dc23_supervisor_link_t *, dc23_dir_opts_t *dc23_unit_dir_opts,
-        const char *from, const char *to, bool dc23_enable, const char *dc23_envctx_file, bool dc23_verbose);
-static int dc23_do_setenv(dc23_supervisor_link_t *, dinit_vector_t *dc23_env_names, bool unset);
-static int dc23_trigger_unit(dc23_supervisor_link_t *, const char *dc23_unit_name, bool dc23_trigger_value);
-static int dc23_cat_unit_log(dc23_supervisor_link_t *, const char *dc23_unit_name, bool dc23_do_clear);
-static int dc23_signal_send(dc23_supervisor_link_t *, const char *dc23_unit_name, dc23_sig_num_t dc23_sig_num);
-static int dc23_signal_list(void);
+static int start_stop_service(dinit_conn_t *, const char *service_name, ctl_cmd command,
+        bool do_pin, bool do_force, bool wait_for_service, bool ignore_unstarted, bool verbose);
+static int unpin_service(dinit_conn_t *, const char *service_name, bool verbose);
+static int unload_service(dinit_conn_t *, const char *service_name, bool verbose);
+static int reload_service(dinit_conn_t *, const char *service_name, bool verbose);
+static int list_services(dinit_conn_t *, uint16_t proto_version);
+static int service_status(dinit_conn_t *, const char *service_name, ctl_cmd command,
+        uint16_t proto_version, bool verbose);
+static int shutdown_dinit(dinit_conn_t *, bool verbose);
+static int add_remove_dependency(dinit_conn_t *, bool add, const char *service_from,
+        const char *service_to, dependency_type_t dep_type, bool verbose);
+static int enable_disable_service(dinit_conn_t *, service_dir_opt_t *service_dir_opts,
+        const char *from, const char *to, bool enable, const char *environment_file, bool verbose);
+static int do_setenv(dinit_conn_t *, dinit_vector_t *env_names, bool unset);
+static int trigger_service(dinit_conn_t *, const char *service_name, bool trigger_value);
+static int cat_service_log(dinit_conn_t *, const char *service_name, bool do_clear);
+static int signal_send(dinit_conn_t *, const char *service_name, sig_num_t sig_num);
+static int signal_list(void);
 
 /* helpers: */
-static const char *dc23_strip_unit_arg(const char *dc23_unit_name);
+static const char *strip_service_arg(const char *service_name);
 
 
 static void dvec_free_cleanup(dinit_vector_t *v)
@@ -196,51 +196,51 @@ static void dvec_free_cleanup(dinit_vector_t *v)
 }
 #define _cleanup_dvec_ c23_cleanup(dvec_free_cleanup) __attribute__((unused))
 
-int dc23_dinitctl_main(int argc, char **argv)
+int dinitctl_main(int argc, char **argv)
 {
     /* general options */
-    bool dc23_cmdline_fault = false;
-    bool dc23_show_help = argc < 2;   /* no arguments: show help */
+    bool cmdline_error = false;
+    bool show_help = argc < 2;   /* no arguments: show help */
     /* Points straight at the argv string: argv outlives every use, so a heap copy only
      * created exit paths that forgot to free it. */
     const char *control_socket_arg = nullptr;
-    const char *dc23_cmd_sock_path = nullptr;
+    const char *control_socket_path = nullptr;
     _cleanup_free_ char *owned_socket_path = nullptr;
-    bool dc23_verbose = true;
-    bool dc23_user_dinit = (getuid() != 0);   /* talk to the user daemon */
-    _cleanup_service_dir_opt_ dc23_dir_opts_t dc23_unit_dir_opts;
-    service_dir_opt_init(&dc23_unit_dir_opts);
-    bool dc23_offline = false;
-    const char *dc23_env_file = nullptr;
+    bool verbose = true;
+    bool user_dinit = (getuid() != 0);   /* talk to the user daemon */
+    _cleanup_service_dir_opt_ service_dir_opt_t service_dir_opts;
+    service_dir_opt_init(&service_dir_opts);
+    bool offline = false;
+    const char *env_file = nullptr;
 
     /* general command options */
-    dc23_cmd_cmd dc23_command = CTL_CMD_NONE;
-    _cleanup_dvec_ dinit_vector_t dc23_cmd_args;
+    ctl_cmd command = CTL_CMD_NONE;
+    _cleanup_dvec_ dinit_vector_t cmd_args;
     /* etype=const char * */
-    dvec_init(&dc23_cmd_args, sizeof(const char *));
+    dvec_init(&cmd_args, sizeof(const char *));
 
     /* specific command options */
-    const char *dc23_unit_name = nullptr;
-    const char *dc23_to_unit_name = nullptr;
-    dc23_prereq_kind_t dc23_prereq_type = DT_AFTER;   /* set on every path that uses it */
-    bool dc23_prereq_type_set = false;
-    bool dc23_catlog_clear = false;
-    bool dc23_wait_for_unit = true;
-    bool dc23_do_pin = false;
-    bool dc23_do_force = false;
-    bool dc23_ignore_unstarted = false;
-    bool dc23_use_passed_cfd = false;
-    bool dc23_show_siglist = false;
+    const char *service_name = nullptr;
+    const char *to_service_name = nullptr;
+    dependency_type_t dep_type = DT_AFTER;   /* set on every path that uses it */
+    bool dep_type_set = false;
+    bool catlog_clear = false;
+    bool wait_for_service = true;
+    bool do_pin = false;
+    bool do_force = false;
+    bool ignore_unstarted = false;
+    bool use_passed_cfd = false;
+    bool show_siglist = false;
     /* The signal name is only ever remembered from argv and never modified, and argv outlives
      * this function, so a borrowed pointer avoids owning (and leaking, across the early
      * returns) a copy. */
-    const char *dc23_sigstr = nullptr;
-    dc23_sig_num_t dc23_sig_num = -1;
+    const char *sigstr = nullptr;
+    sig_num_t sig_num = -1;
 
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '-') {
             if (strcmp(argv[i], "--help") == 0) {
-                dc23_show_help = true;
+                show_help = true;
                 break;
             }
             else if (strcmp(argv[i], "--version") == 0) {
@@ -251,22 +251,22 @@ int dc23_dinitctl_main(int argc, char **argv)
                 return 0;
             }
             else if (strcmp(argv[i], "--no-wait") == 0) {
-                dc23_wait_for_unit = false;
+                wait_for_service = false;
             }
             else if (strcmp(argv[i], "--ignore-unstarted") == 0) {
-                dc23_ignore_unstarted = true;
+                ignore_unstarted = true;
             }
             else if (strcmp(argv[i], "--quiet") == 0) {
-                dc23_verbose = false;
+                verbose = false;
             }
             else if (strcmp(argv[i], "--system") == 0 || strcmp(argv[i], "-s") == 0) {
-                dc23_user_dinit = false;
+                user_dinit = false;
             }
             else if (strcmp(argv[i], "--user") == 0 || strcmp(argv[i], "-u") == 0) {
-                dc23_user_dinit = true;
+                user_dinit = true;
             }
             else if (strcmp(argv[i], "--pin") == 0) {
-                dc23_do_pin = true;
+                do_pin = true;
             }
             else if (strcmp(argv[i], "--socket-path") == 0 || strcmp(argv[i], "-p") == 0) {
                 ++i;
@@ -278,53 +278,53 @@ int dc23_dinitctl_main(int argc, char **argv)
                 control_socket_arg = argv[i];
             }
             else if (strcmp(argv[i], "--use-passed-cfd") == 0) {
-                dc23_use_passed_cfd = true;
+                use_passed_cfd = true;
             }
             else if (strcmp(argv[i], "--from") == 0) {
-                if (dc23_command == CTL_CMD_ENABLE_SERVICE || dc23_command == CTL_CMD_DISABLE_SERVICE) {
+                if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
                     ++i;
                     if (i == argc || argv[i][0] == '\0') {
                         fputs(DINITCTL_APPNAME ": --from should be followed by a service name\n", stderr);
 
                         return 1;
                     }
-                    dc23_unit_name = argv[i];
+                    service_name = argv[i];
                 }
                 else {
-                    dc23_cmdline_fault = true;
+                    cmdline_error = true;
                     break;
                 }
             }
             else if (strcmp(argv[i], "--force") == 0 || strcmp(argv[i], "-f") == 0) {
-                if (dc23_command == CTL_CMD_STOP_SERVICE || dc23_command == CTL_CMD_RESTART_SERVICE) {
-                    dc23_do_force = true;
+                if (command == CTL_CMD_STOP_SERVICE || command == CTL_CMD_RESTART_SERVICE) {
+                    do_force = true;
                 }
                 else {
-                    dc23_cmdline_fault = true;
+                    cmdline_error = true;
                     break;
                 }
             }
             else if (strcmp(argv[i], "--clear") == 0) {
-                if (dc23_command == CTL_CMD_CAT_LOG) {
-                    dc23_catlog_clear = true;
+                if (command == CTL_CMD_CAT_LOG) {
+                    catlog_clear = true;
                 }
                 else {
-                    dc23_cmdline_fault = true;
+                    cmdline_error = true;
                     break;
                 }
             }
             else if (strcmp(argv[i], "--list") == 0 || strcmp(argv[i], "-l") == 0) {
-                if (dc23_command == CTL_CMD_SIG_SEND) {
-                    dc23_show_siglist = true;
+                if (command == CTL_CMD_SIG_SEND) {
+                    show_siglist = true;
                 }
                 else {
-                    dc23_cmdline_fault = true;
+                    cmdline_error = true;
                     break;
                 }
             }
             else if (strcmp(argv[i], "--services-dir") == 0 || strcmp(argv[i], "-d") == 0) {
                 if (++i < argc && argv[i][0] != '\0') {
-                    service_dir_opt_add_specified_service_dir(&dc23_unit_dir_opts, argv[i]);
+                    service_dir_opt_add_specified_service_dir(&service_dir_opts, argv[i]);
                 }
                 else {
                     fputs(DINITCTL_APPNAME ": '--services-dir' (-d) requires an argument\n", stderr);
@@ -333,7 +333,7 @@ int dc23_dinitctl_main(int argc, char **argv)
                 }
             }
             else if (strcmp(argv[i], "--offline") == 0 || strcmp(argv[i], "-o") == 0) {
-                dc23_offline = true;
+                offline = true;
             }
             else {
                 fputs(DINITCTL_APPNAME ": unrecognized/invalid option: ", stderr);
@@ -343,75 +343,75 @@ int dc23_dinitctl_main(int argc, char **argv)
                 return 1;
             }
         }
-        else if (dc23_command == CTL_CMD_NONE) {
+        else if (command == CTL_CMD_NONE) {
             if (strcmp(argv[i], "start") == 0) {
-                dc23_command = CTL_CMD_START_SERVICE; 
+                command = CTL_CMD_START_SERVICE; 
             }
             else if (strcmp(argv[i], "wake") == 0) {
-                dc23_command = CTL_CMD_WAKE_SERVICE;
+                command = CTL_CMD_WAKE_SERVICE;
             }
             else if (strcmp(argv[i], "stop") == 0) {
-                dc23_command = CTL_CMD_STOP_SERVICE;
+                command = CTL_CMD_STOP_SERVICE;
             }
             else if (strcmp(argv[i], "restart") == 0) {
-                dc23_command = CTL_CMD_RESTART_SERVICE;
+                command = CTL_CMD_RESTART_SERVICE;
             }
             else if (strcmp(argv[i], "release") == 0) {
-                dc23_command = CTL_CMD_RELEASE_SERVICE;
+                command = CTL_CMD_RELEASE_SERVICE;
             }
             else if (strcmp(argv[i], "unpin") == 0) {
-                dc23_command = CTL_CMD_UNPIN_SERVICE;
+                command = CTL_CMD_UNPIN_SERVICE;
             }
             else if (strcmp(argv[i], "unload") == 0) {
-                dc23_command = CTL_CMD_UNLOAD_SERVICE;
+                command = CTL_CMD_UNLOAD_SERVICE;
             }
             else if (strcmp(argv[i], "reload") == 0) {
-                dc23_command = CTL_CMD_RELOAD_SERVICE;
+                command = CTL_CMD_RELOAD_SERVICE;
             }
             else if (strcmp(argv[i], "list") == 0) {
-                dc23_command = CTL_CMD_LIST_SERVICES;
+                command = CTL_CMD_LIST_SERVICES;
             }
             else if (strcmp(argv[i], "status") == 0) {
-                dc23_command = CTL_CMD_SERVICE_STATUS;
+                command = CTL_CMD_SERVICE_STATUS;
             }
             else if (strcmp(argv[i], "is-started") == 0) {
-                dc23_command = CTL_CMD_IS_STARTED;
+                command = CTL_CMD_IS_STARTED;
             }
             else if (strcmp(argv[i], "is-failed") == 0) {
-                dc23_command = CTL_CMD_IS_FAILED;
+                command = CTL_CMD_IS_FAILED;
             }
             else if (strcmp(argv[i], "shutdown") == 0) {
-                dc23_command = CTL_CMD_SHUTDOWN;
+                command = CTL_CMD_SHUTDOWN;
             }
             else if (strcmp(argv[i], "add-dep") == 0) {
-                dc23_command = CTL_CMD_ADD_DEPENDENCY;
+                command = CTL_CMD_ADD_DEPENDENCY;
             }
             else if (strcmp(argv[i], "rm-dep") == 0) {
-                dc23_command = CTL_CMD_RM_DEPENDENCY;
+                command = CTL_CMD_RM_DEPENDENCY;
             }
             else if (strcmp(argv[i], "enable") == 0) {
-                dc23_command = CTL_CMD_ENABLE_SERVICE;
+                command = CTL_CMD_ENABLE_SERVICE;
             }
             else if (strcmp(argv[i], "disable") == 0) {
-                dc23_command = CTL_CMD_DISABLE_SERVICE;
+                command = CTL_CMD_DISABLE_SERVICE;
             }
             else if (strcmp(argv[i], "setenv") == 0) {
-                dc23_command = CTL_CMD_SETENV;
+                command = CTL_CMD_SETENV;
             }
             else if (strcmp(argv[i], "unsetenv") == 0) {
-                dc23_command = CTL_CMD_UNSETENV;
+                command = CTL_CMD_UNSETENV;
             }
             else if (strcmp(argv[i], "trigger") == 0) {
-                dc23_command = CTL_CMD_SET_TRIGGER;
+                command = CTL_CMD_SET_TRIGGER;
             }
             else if (strcmp(argv[i], "untrigger") == 0) {
-                dc23_command = CTL_CMD_UNSET_TRIGGER;
+                command = CTL_CMD_UNSET_TRIGGER;
             }
             else if (strcmp(argv[i], "catlog") == 0) {
-                dc23_command = CTL_CMD_CAT_LOG;
+                command = CTL_CMD_CAT_LOG;
             }
             else if (strcmp(argv[i], "signal") == 0) {
-                dc23_command = CTL_CMD_SIG_SEND;
+                command = CTL_CMD_SIG_SEND;
             }
             else {
                 fputs(DINITCTL_APPNAME ": unrecognized command: ", stderr);
@@ -428,59 +428,59 @@ int dc23_dinitctl_main(int argc, char **argv)
 
                 return 1;
             }
-            if (dc23_command == CTL_CMD_ADD_DEPENDENCY || dc23_command == CTL_CMD_RM_DEPENDENCY) {
-                if (!dc23_prereq_type_set) {
+            if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
+                if (!dep_type_set) {
                     if (strcmp(argv[i], "need") == 0 || strcmp(argv[i], "regular") == 0) {
-                        dc23_prereq_type = DT_REGULAR;
+                        dep_type = DT_REGULAR;
                     }
                     else if (strcmp(argv[i], "milestone") == 0) {
-                        dc23_prereq_type = DT_MILESTONE;
+                        dep_type = DT_MILESTONE;
                     }
                     else if (strcmp(argv[i], "waits-for") == 0) {
-                        dc23_prereq_type = DT_WAITS_FOR;
+                        dep_type = DT_WAITS_FOR;
                     }
                     else {
-                        dc23_cmdline_fault = true;
+                        cmdline_error = true;
                         break;
                     }
-                    dc23_prereq_type_set = true;
+                    dep_type_set = true;
                 }
-                else if (dc23_unit_name == nullptr) {
-                    dc23_unit_name = argv[i];
+                else if (service_name == nullptr) {
+                    service_name = argv[i];
                 }
-                else if (dc23_to_unit_name == nullptr) {
-                    dc23_to_unit_name = argv[i];
+                else if (to_service_name == nullptr) {
+                    to_service_name = argv[i];
                 }
                 else {
-                    dc23_cmdline_fault = true;
+                    cmdline_error = true;
                     break;
                 }
             }
-            else if (dc23_command == CTL_CMD_ENABLE_SERVICE || dc23_command == CTL_CMD_DISABLE_SERVICE) {
-                if (dc23_to_unit_name != nullptr) {
-                    dc23_cmdline_fault = true;
+            else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+                if (to_service_name != nullptr) {
+                    cmdline_error = true;
                     break;
                 }
-                dc23_to_unit_name = argv[i];
+                to_service_name = argv[i];
             }
-            else if (dc23_command == CTL_CMD_SIG_SEND) {
-                if (!dc23_show_siglist) {
-                    if (dc23_sigstr == nullptr) {
-                        dc23_sigstr = argv[i];
+            else if (command == CTL_CMD_SIG_SEND) {
+                if (!show_siglist) {
+                    if (sigstr == nullptr) {
+                        sigstr = argv[i];
                     }
-                    else if (dc23_unit_name == nullptr) {
-                        dc23_unit_name = argv[i];
+                    else if (service_name == nullptr) {
+                        service_name = argv[i];
                     }
                     else {
-                        dc23_cmdline_fault = true;
+                        cmdline_error = true;
                     }
                 }
                 else {
-                    dc23_cmdline_fault = true;
+                    cmdline_error = true;
                 }
             }
             else {
-                void **slot = (void **)dvec_push_back(&dc23_cmd_args);
+                void **slot = (void **)dvec_push_back(&cmd_args);
                 if (slot == nullptr) {
                     fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
                     return 1;
@@ -492,44 +492,44 @@ int dc23_dinitctl_main(int argc, char **argv)
     
     /* Command-specific validation follows. */
 
-    if (dc23_command == CTL_CMD_NONE && !dc23_show_help) {
-        dc23_cmdline_fault = true;
+    if (command == CTL_CMD_NONE && !show_help) {
+        cmdline_error = true;
     }
-    else if (dc23_command == CTL_CMD_ENABLE_SERVICE || dc23_command == CTL_CMD_DISABLE_SERVICE) {
-        dc23_cmdline_fault |= (dc23_to_unit_name == nullptr);
+    else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+        cmdline_error |= (to_service_name == nullptr);
     }
-    else if (dc23_command == CTL_CMD_SETENV || dc23_command == CTL_CMD_UNSETENV) {
-        if (dc23_cmd_args.count == 0) {
-            dc23_cmdline_fault = true;
+    else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
+        if (cmd_args.count == 0) {
+            cmdline_error = true;
         }
     }
-    else if (dc23_command == CTL_CMD_SIG_SEND) {
-        if (dc23_show_siglist) {
-            if (dc23_sigstr == nullptr) {
-                dc23_command = CTL_CMD_SIG_LIST;
+    else if (command == CTL_CMD_SIG_SEND) {
+        if (show_siglist) {
+            if (sigstr == nullptr) {
+                command = CTL_CMD_SIG_LIST;
             }
             else {
-                dc23_cmdline_fault = true;
+                cmdline_error = true;
             }
         }
         else {
-            if (dc23_sigstr == nullptr) {
+            if (sigstr == nullptr) {
                 fputs(DINITCTL_APPNAME ": signal number/name must be specified\n", stderr);
 
                 return 1;
             }
-            if (dc23_unit_name == nullptr) {
+            if (service_name == nullptr) {
                 fputs(DINITCTL_APPNAME ": service name must be specified\n", stderr);
 
                 return 1;
             }
-            dc23_sig_num = dc23_signal_name_to_num(dc23_sigstr);
-            if (dc23_sig_num <= 0) {
+            sig_num = signal_name_to_number(sigstr);
+            if (sig_num <= 0) {
                 char *pos;
-                dc23_sig_num = (int)strtol(dc23_sigstr, &pos, 10);
-                if (strlen(dc23_sigstr) != (size_t)(pos - dc23_sigstr)) {
+                sig_num = (int)strtol(sigstr, &pos, 10);
+                if (strlen(sigstr) != (size_t)(pos - sigstr)) {
                     fputs(DINITCTL_APPNAME ": '", stderr);
-                    fputs(dc23_sigstr, stderr);
+                    fputs(sigstr, stderr);
                     fputs("' is not a valid signal name/number", stderr);
                     fputc('\n', stderr); fflush(stderr);
                     return 1;
@@ -538,33 +538,33 @@ int dc23_dinitctl_main(int argc, char **argv)
         }
     }
     else {
-        bool dc23_no_unit_cmd = (dc23_command == CTL_CMD_LIST_SERVICES
-                              || dc23_command == CTL_CMD_SHUTDOWN
-                              || dc23_command == CTL_CMD_SIG_LIST);
-        if (dc23_no_unit_cmd) {
-            if (!(dc23_cmd_args.count == 0)) {
-                dc23_cmdline_fault = true;
+        bool no_service_cmd = (command == CTL_CMD_LIST_SERVICES
+                              || command == CTL_CMD_SHUTDOWN
+                              || command == CTL_CMD_SIG_LIST);
+        if (no_service_cmd) {
+            if (!(cmd_args.count == 0)) {
+                cmdline_error = true;
             }
         }
         else {
-            if (dc23_command == CTL_CMD_ADD_DEPENDENCY || dc23_command == CTL_CMD_RM_DEPENDENCY) {
-                if (!dc23_prereq_type_set || dc23_unit_name == nullptr || dc23_to_unit_name == nullptr) {
-                    dc23_cmdline_fault = true;
+            if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
+                if (!dep_type_set || service_name == nullptr || to_service_name == nullptr) {
+                    cmdline_error = true;
                 }
             }
-            else if (dc23_cmd_args.count == 0) {
-                dc23_cmdline_fault = true;
+            else if (cmd_args.count == 0) {
+                cmdline_error = true;
             }
             else {
-                if (dc23_cmd_args.count > 1) {
-                    dc23_cmdline_fault = true;
+                if (cmd_args.count > 1) {
+                    cmdline_error = true;
                 }
-                dc23_unit_name = (*(void * *)dvec_get(&dc23_cmd_args, 0));
+                service_name = (*(void * *)dvec_get(&cmd_args, 0));
             }
         }
     }
 
-    if (dc23_show_help) {
+    if (show_help) {
         fputs(DINITCTL_APPNAME ":   control Dinit services\n"
           "\n"
           "Usage:\n"
@@ -616,40 +616,40 @@ int dc23_dinitctl_main(int argc, char **argv)
         return 0;
     }
 
-    if (dc23_cmdline_fault) {
+    if (cmdline_error) {
         fputs(DINITCTL_APPNAME ": Invalid command line.\n"
                 "Try '" DINITCTL_APPNAME " --help' for more information.\n", stderr);
 
         return 1;
     }
     
-    if (dc23_command == CTL_CMD_SIG_LIST) {
-        return dc23_signal_list();
+    if (command == CTL_CMD_SIG_LIST) {
+        return signal_list();
     }
 
-    _cleanup_dc23_supervisor_link_ dc23_supervisor_link_t dinit_conn_storage = {0};
-    dc23_supervisor_link_t *dc23_dinit_link = &dinit_conn_storage;
+    _cleanup_dinit_conn_ dinit_conn_t dinit_conn_storage = {0};
+    dinit_conn_t *dinit_conn = &dinit_conn_storage;
 
     /* Service directories: the explicit '--services-dir' list when given, otherwise the
      * built-in user (or system) search path. enable/disable needs them in both modes: online
      * it reads the description file from disk even though it also talks to the daemon. */
-    service_dir_opt_build_paths(&dc23_unit_dir_opts, !dc23_user_dinit);
+    service_dir_opt_build_paths(&service_dir_opts, !user_dinit);
 
-    if (dc23_offline) {
-        if (dc23_command != CTL_CMD_ENABLE_SERVICE && dc23_command != CTL_CMD_DISABLE_SERVICE) {
+    if (offline) {
+        if (command != CTL_CMD_ENABLE_SERVICE && command != CTL_CMD_DISABLE_SERVICE) {
             fputs(DINITCTL_APPNAME ": offline mode (--offline/-o) not supported for this command\n", stderr);
 
             return 1;
         }
 
-        if (dc23_env_file == nullptr && !dc23_user_dinit) {
-            dc23_env_file = "/etc/dinit/environment";
+        if (env_file == nullptr && !user_dinit) {
+            env_file = "/etc/dinit/environment";
         }
 
-        if (dc23_command == CTL_CMD_ENABLE_SERVICE || dc23_command == CTL_CMD_DISABLE_SERVICE) {
+        if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
             /* No connection: --offline only edits the waits-for.d directory. */
-            return dc23_allow_forbid_unit(nullptr, &dc23_unit_dir_opts, dc23_unit_name, dc23_to_unit_name,
-                    dc23_command == CTL_CMD_ENABLE_SERVICE, dc23_env_file, dc23_verbose);
+            return enable_disable_service(nullptr, &service_dir_opts, service_name, to_service_name,
+                    command == CTL_CMD_ENABLE_SERVICE, env_file, verbose);
         }
     }
 
@@ -657,27 +657,27 @@ int dc23_dinitctl_main(int argc, char **argv)
 
     signal(SIGPIPE, SIG_IGN);
     
-    int dc23_socknum = -1;
+    int socknum = -1;
 
-    if (dc23_use_passed_cfd) {
-        dc23_socknum = dinit_client_passed_cfd();
-        if (dc23_socknum == -1) {
-            dc23_use_passed_cfd = false;
+    if (use_passed_cfd) {
+        socknum = dinit_client_passed_cfd();
+        if (socknum == -1) {
+            use_passed_cfd = false;
         }
     }
 
-    bool dc23_user_specified_cs_path = false;
+    bool user_specified_cs_path = false;
 
-    if (!dc23_use_passed_cfd) {
+    if (!use_passed_cfd) {
         /* Locate control socket */
         if (control_socket_arg != nullptr) {
-            dc23_cmd_sock_path = control_socket_arg;
-            dc23_user_specified_cs_path = true;
+            control_socket_path = control_socket_arg;
+            user_specified_cs_path = true;
         }
         else {
-            owned_socket_path = dc23_get_default_sock_path(dc23_user_dinit);
-            dc23_cmd_sock_path = owned_socket_path;
-            if (dc23_cmd_sock_path == nullptr) {
+            owned_socket_path = get_default_socket_path(user_dinit);
+            control_socket_path = owned_socket_path;
+            if (control_socket_path == nullptr) {
                 fputs(DINITCTL_APPNAME ": cannot determine control socket directory (set "
                         "XDG_RUNTIME_DIR or HOME, check /etc/passwd file, or specify socket path "
                         "via -p)\n", stderr);
@@ -687,16 +687,16 @@ int dc23_dinitctl_main(int argc, char **argv)
         }
     }
     
-    if (!dc23_use_passed_cfd) {
-        dc23_socknum = dinit_client_connect(dc23_cmd_sock_path);
-        if (dc23_socknum < 0) {
+    if (!use_passed_cfd) {
+        socknum = dinit_client_connect(control_socket_path);
+        if (socknum < 0) {
             int conn_errno = errno;
             fputs(DINITCTL_APPNAME ": connecting to socket: ", stderr);
-            fputs(dc23_cmd_sock_path, stderr);
+            fputs(control_socket_path, stderr);
             fputs(": ", stderr);
             fputs(strerror(conn_errno), stderr);
             fputs("\n", stderr);
-            if (dc23_user_dinit && conn_errno == ENOENT && !dc23_user_specified_cs_path) {
+            if (user_dinit && conn_errno == ENOENT && !user_specified_cs_path) {
                 /* Common enough that users don't realise they need a user instance
                  * running in order to control it, so elaborate a little. */
                 fputs(DINITCTL_APPNAME ": perhaps no user instance is running?\n", stderr);
@@ -705,98 +705,98 @@ int dc23_dinitctl_main(int argc, char **argv)
         }
         /* The path is no longer needed once connected; releasing it here keeps every later
          * exit out of the picture instead of adding a free to each one. */
-        if (!dc23_user_specified_cs_path) {
+        if (!user_specified_cs_path) {
             free(owned_socket_path);
             owned_socket_path = nullptr;
-            dc23_cmd_sock_path = nullptr;
+            control_socket_path = nullptr;
         }
     }
 
-    if (dc23_socknum < 0) {
+    if (socknum < 0) {
         fputs(DINITCTL_APPNAME ": no control socket descriptor (DINIT_CS_FD)\n", stderr);
         return 1;
     }
 
-    dc23_dinit_link->fd = dc23_socknum;
-        cpbuffer_init(&dc23_dinit_link->dc23_buffer, CPBUFFER_SIZE);
+    dinit_conn->fd = socknum;
+        cpbuffer_init(&dinit_conn->buffer, CPBUFFER_SIZE);
 
         /* Start by querying protocol version. DINITCTL_CP_VERSION_MAX lowers our ceiling so the
          * daemon negotiates an older protocol; it exists so the tests can exercise the pre-v7
          * code paths against a current daemon (they are otherwise unreachable). */
-        int dc23_max_cp_version = MAX_CP_VERSION;
+        int max_cp_version = MAX_CP_VERSION;
         const char *forced_max = getenv("DINITCTL_CP_VERSION_MAX");
         if (forced_max != nullptr) {
             char *endp = nullptr;
             long v = strtol(forced_max, &endp, 10);
             if (endp != forced_max && *endp == '\0' && v >= MIN_CP_VERSION && v <= MAX_CP_VERSION) {
-                dc23_max_cp_version = (int)v;
+                max_cp_version = (int)v;
             }
         }
-        uint16_t dc23_supervisor_protocol_ver = dc23_check_protocol_version(MIN_CP_VERSION, dc23_max_cp_version,
-                &dc23_dinit_link->dc23_buffer, dc23_dinit_link->fd);
-        if (dc23_supervisor_protocol_ver > dc23_max_cp_version) {
+        uint16_t daemon_protocol_ver = check_protocol_version(MIN_CP_VERSION, max_cp_version,
+                &dinit_conn->buffer, dinit_conn->fd);
+        if (daemon_protocol_ver > max_cp_version) {
             /* The client cannot negotiate *down* (the protocol only reports the daemon's
              * version), so this is a pretence: talk to the daemon with older commands. Our
              * daemon still accepts them; this is only how the pre-v7 branches get tested. */
-            dc23_supervisor_protocol_ver = (uint16_t)dc23_max_cp_version;
+            daemon_protocol_ver = (uint16_t)max_cp_version;
         }
-        dc23_dinit_link->dc23_protocol_version = dc23_supervisor_protocol_ver;
+        dinit_conn->protocol_version = daemon_protocol_ver;
 
-        if (dc23_command == CTL_CMD_UNPIN_SERVICE) {
-            return dc23_unpin_unit(dc23_dinit_link, dc23_unit_name, dc23_verbose);
+        if (command == CTL_CMD_UNPIN_SERVICE) {
+            return unpin_service(dinit_conn, service_name, verbose);
         }
-        else if (dc23_command == CTL_CMD_UNLOAD_SERVICE) {
-            return dc23_evict_unit(dc23_dinit_link, dc23_unit_name, dc23_verbose);
+        else if (command == CTL_CMD_UNLOAD_SERVICE) {
+            return unload_service(dinit_conn, service_name, verbose);
         }
-        else if (dc23_command == CTL_CMD_RELOAD_SERVICE) {
-            return dc23_reparse_unit(dc23_dinit_link, dc23_unit_name, dc23_verbose);
+        else if (command == CTL_CMD_RELOAD_SERVICE) {
+            return reload_service(dinit_conn, service_name, verbose);
         }
-        else if (dc23_command == CTL_CMD_LIST_SERVICES) {
-            return dc23_list_units(dc23_dinit_link, dc23_supervisor_protocol_ver);
+        else if (command == CTL_CMD_LIST_SERVICES) {
+            return list_services(dinit_conn, daemon_protocol_ver);
         }
-        else if (dc23_command == CTL_CMD_SERVICE_STATUS || dc23_command == CTL_CMD_IS_STARTED
-                || dc23_command == CTL_CMD_IS_FAILED) {
-            return dc23_unit_phase(dc23_dinit_link, dc23_unit_name, dc23_command, dc23_supervisor_protocol_ver, dc23_verbose);
+        else if (command == CTL_CMD_SERVICE_STATUS || command == CTL_CMD_IS_STARTED
+                || command == CTL_CMD_IS_FAILED) {
+            return service_status(dinit_conn, service_name, command, daemon_protocol_ver, verbose);
         }
-        else if (dc23_command == CTL_CMD_SHUTDOWN) {
-            return dc23_halt_dinit(dc23_dinit_link, dc23_verbose);
+        else if (command == CTL_CMD_SHUTDOWN) {
+            return shutdown_dinit(dinit_conn, verbose);
         }
-        else if (dc23_command == CTL_CMD_ADD_DEPENDENCY || dc23_command == CTL_CMD_RM_DEPENDENCY) {
-            return dc23_add_remove_prereq(dc23_dinit_link, dc23_command == CTL_CMD_ADD_DEPENDENCY,
-                    dc23_unit_name, dc23_to_unit_name, dc23_prereq_type, dc23_verbose);
+        else if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
+            return add_remove_dependency(dinit_conn, command == CTL_CMD_ADD_DEPENDENCY,
+                    service_name, to_service_name, dep_type, verbose);
         }
-        else if (dc23_command == CTL_CMD_ENABLE_SERVICE || dc23_command == CTL_CMD_DISABLE_SERVICE) {
-            if (dc23_supervisor_protocol_ver < 3) {
+        else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+            if (daemon_protocol_ver < 3) {
                 /* We need QUERYSERVICEDSCDIR */
                 return 1;
             }
-            return dc23_allow_forbid_unit(dc23_dinit_link, &dc23_unit_dir_opts, dc23_unit_name, dc23_to_unit_name,
-                    dc23_command == CTL_CMD_ENABLE_SERVICE, dc23_env_file, dc23_verbose);
+            return enable_disable_service(dinit_conn, &service_dir_opts, service_name, to_service_name,
+                    command == CTL_CMD_ENABLE_SERVICE, env_file, verbose);
         }
-        else if (dc23_command == CTL_CMD_SETENV || dc23_command == CTL_CMD_UNSETENV) {
-            return dc23_do_setenv(dc23_dinit_link, &dc23_cmd_args, dc23_command == CTL_CMD_UNSETENV);
+        else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
+            return do_setenv(dinit_conn, &cmd_args, command == CTL_CMD_UNSETENV);
         }
-        else if (dc23_command == CTL_CMD_SET_TRIGGER || dc23_command == CTL_CMD_UNSET_TRIGGER) {
-            if (dc23_supervisor_protocol_ver < 2) {
+        else if (command == CTL_CMD_SET_TRIGGER || command == CTL_CMD_UNSET_TRIGGER) {
+            if (daemon_protocol_ver < 2) {
                 return 1;
             }
-            return dc23_trigger_unit(dc23_dinit_link, dc23_unit_name, (dc23_command == CTL_CMD_SET_TRIGGER));
+            return trigger_service(dinit_conn, service_name, (command == CTL_CMD_SET_TRIGGER));
         }
-        else if (dc23_command == CTL_CMD_CAT_LOG) {
-            if (dc23_supervisor_protocol_ver < 2) {
+        else if (command == CTL_CMD_CAT_LOG) {
+            if (daemon_protocol_ver < 2) {
                 return 1;
             }
-            return dc23_cat_unit_log(dc23_dinit_link, dc23_unit_name, dc23_catlog_clear);
+            return cat_service_log(dinit_conn, service_name, catlog_clear);
         }
-        else if (dc23_command == CTL_CMD_SIG_SEND) {
-            if (dc23_supervisor_protocol_ver < 2) {
+        else if (command == CTL_CMD_SIG_SEND) {
+            if (daemon_protocol_ver < 2) {
                 return 1;
             }
-            return dc23_signal_send(dc23_dinit_link, dc23_unit_name, dc23_sig_num);
+            return signal_send(dinit_conn, service_name, sig_num);
         }
         else {
-            return dc23_start_stop_unit(dc23_dinit_link, dc23_unit_name, dc23_command, dc23_do_pin, dc23_do_force,
-                    dc23_wait_for_unit, dc23_ignore_unstarted, dc23_verbose);
+            return start_stop_service(dinit_conn, service_name, command, do_pin, do_force,
+                    wait_for_service, ignore_unstarted, verbose);
         }
     
     return 1;
@@ -804,27 +804,27 @@ int dc23_dinitctl_main(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
-    return dc23_dinitctl_main(argc, argv);
+    return dinitctl_main(argc, argv);
 }
 
-static const char *dc23_render_state(bool dc23_stopped)
+static const char *describe_state(bool stopped)
 {
-    return dc23_stopped ? "stopped" : "started";
+    return stopped ? "stopped" : "started";
 }
 
-static const char *dc23_render_verb(bool stop)
+static const char *describe_verb(bool stop)
 {
     return stop ? "stop" : "start";
 }
 
-static const char *dc23_get_exec_stage_descr(unsigned dc23_launch_stage)
+static const char *get_exec_stage_descr(unsigned launch_stage)
 {
-    if (dc23_launch_stage >= ARRAY_SIZE(dc23_exec_stage_descriptions)
-            || dc23_exec_stage_descriptions[dc23_launch_stage] == nullptr) {
+    if (launch_stage >= ARRAY_SIZE(exec_stage_descriptions)
+            || exec_stage_descriptions[launch_stage] == nullptr) {
         return "Unknown";
     }
     else {
-        return dc23_exec_stage_descriptions[dc23_launch_stage];
+        return exec_stage_descriptions[launch_stage];
     }
 
 }
@@ -833,7 +833,7 @@ static const char *dc23_get_exec_stage_descr(unsigned dc23_launch_stage)
  * the caller, because a missing description and an unloaded service are different complaints.
  * Returns 1 so callers can `return report_load_error(...)`. `write_error` stays quiet for the
  * errors that a probing caller expects to see. */
-static int report_load_error(dinit_client_result_t r, bool dc23_write_fault)
+static int report_load_error(dinit_client_result_t r, bool write_error)
 {
     switch (r) {
     case DINIT_CLIENT_OK:
@@ -843,14 +843,14 @@ static int report_load_error(dinit_client_result_t r, bool dc23_write_fault)
         fputs(DINITCTL_APPNAME ": service name too long.\n", stderr);
         return 1;
     case DINIT_CLIENT_ERR_SERVICE_DESC:
-        if (dc23_write_fault) {
+        if (write_error) {
             fputs(DINITCTL_APPNAME ": error in service description.\n", stderr);
             fputs(DINITCTL_APPNAME ": try '" DINIT_CHECK_APPNAME " <service-name>' or check log"
                     " for more information.\n", stderr);
         }
         return 1;
     case DINIT_CLIENT_ERR_SERVICE_LOAD:
-        if (dc23_write_fault) {
+        if (write_error) {
             fputs(DINITCTL_APPNAME ": error loading service (or dependency of service).\n", stderr);
             fputs(DINITCTL_APPNAME ": try '" DINIT_CHECK_APPNAME " <service-name>' or check log"
                     " for more information.\n", stderr);
@@ -875,14 +875,14 @@ static int report_load_error(dinit_client_result_t r, bool dc23_write_fault)
     }
 }
 
-static bool dc23_load_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *name, dc23_handle_t *dc23_handle,
-        dc23_unit_state_t *state, bool dc23_write_fault)
+static bool load_service(dinit_conn_t *dinit_conn, const char *name, handle_t *handle,
+        service_state_t *state, bool write_error)
 {
     /* Load 'to' service: */
-    dinit_client_result_t r = dinit_client_load_service(dc23_dinit_link->fd, &dc23_dinit_link->dc23_buffer,
-            name, false, dc23_handle, state);
+    dinit_client_result_t r = dinit_client_load_service(dinit_conn->fd, &dinit_conn->buffer,
+            name, false, handle, state);
     if (r == DINIT_CLIENT_ERR_NOSERVICE) {
-        if (dc23_write_fault) {
+        if (write_error) {
             fputs(DINITCTL_APPNAME ": failed to find service description.\n", stderr);
             fputs(DINITCTL_APPNAME ": check service description file exists / service name"
                     " spelling.\n", stderr);
@@ -890,52 +890,52 @@ static bool dc23_load_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *
         return false;
     }
 
-    return report_load_error(r, dc23_write_fault) == 0;
+    return report_load_error(r, write_error) == 0;
 }
 
-static char * dc23_get_unit_name(dc23_supervisor_link_t *dc23_dinit_link, dc23_handle_t dc23_handle)
+static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
 {
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_bytebuf_t m;
+    membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char) CP_CMD_QUERYSERVICENAME);
     mb_append_char(&m, (char) 0);
-    mb_append_handle(&m, dc23_handle);
+    mb_append_handle(&m, handle);
 
-    dc23_write_all_x(dc23_socknum, m.data, m.len);
+    write_all_x(socknum, m.data, m.len);
 
-    dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
+    wait_for_reply(rbuffer, socknum);
 
-    if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_SERVICENAME) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICENAME) {
         return nullptr;
     }
 
     /* Byte 0 unused; bytes 1-2 hold a 16-bit name length. */
-    dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, 2 + sizeof(uint16_t));
-    uint16_t dc23_namesize;
-    cpbuffer_extract(dc23_rbuffer, &dc23_namesize, 2, sizeof(uint16_t));
-    rbuf_consume(dc23_rbuffer, 2 + sizeof(uint16_t));
+    fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint16_t));
+    uint16_t namesize;
+    cpbuffer_extract(rbuffer, &namesize, 2, sizeof(uint16_t));
+    rbuf_consume(rbuffer, 2 + sizeof(uint16_t));
 
-    dc23_dynstr_t name;
+    ha_string_t name;
     ha_string_init(&name);
 
-    size_t remaining = dc23_namesize;
+    size_t remaining = namesize;
     while (remaining > 0) {
-        if (dc23_rbuffer->length == 0) {
-            if (!dc23_fill_some(dc23_rbuffer, dc23_socknum)) {
+        if (rbuffer->length == 0) {
+            if (!fill_some(rbuffer, socknum)) {
                 ha_string_free(&name);
                 return nullptr;
             }
         }
-        size_t dc23_to_use = dc23_rbuffer->length < remaining ? dc23_rbuffer->length : remaining;
-        if (!ha_string_append_parts(&name, cpbuffer_get_ptr(dc23_rbuffer, 0), dc23_to_use)) {
+        size_t to_use = rbuffer->length < remaining ? rbuffer->length : remaining;
+        if (!ha_string_append_parts(&name, cpbuffer_get_ptr(rbuffer, 0), to_use)) {
             ha_string_free(&name);
             return nullptr;
         }
-        rbuf_consume(dc23_rbuffer, dc23_to_use);
-        remaining -= dc23_to_use;
+        rbuf_consume(rbuffer, to_use);
+        remaining -= to_use;
     }
 
     /* ha_string_cstr() hands back the literal "" when the string is empty, and every caller
@@ -946,19 +946,19 @@ static char * dc23_get_unit_name(dc23_supervisor_link_t *dc23_dinit_link, dc23_h
     return result;
 }
 
-static void print_termination_details_status(int dc23_exit_phase)
+static void print_termination_details_status(int exit_status)
 {
     
-    if (WIFSIGNALED(dc23_exit_phase)) {
+    if (WIFSIGNALED(exit_status)) {
         fputs("signalled - signal ", stdout);
 
-        fprintf(stdout, "%ld", (long)(WTERMSIG(dc23_exit_phase)));
+        fprintf(stdout, "%ld", (long)(WTERMSIG(exit_status)));
 
     }
-    else if (WIFEXITED(dc23_exit_phase)) {
+    else if (WIFEXITED(exit_status)) {
         fputs("exited - status ", stdout);
 
-        fprintf(stdout, "%ld", (long)(WEXITSTATUS(dc23_exit_phase)));
+        fprintf(stdout, "%ld", (long)(WEXITSTATUS(exit_status)));
 
     }
     else {
@@ -967,19 +967,19 @@ static void print_termination_details_status(int dc23_exit_phase)
     }
 }
 
-static void print_termination_details_siginfo(int dc23_exit_si_code, int dc23_exit_si_phase)
+static void print_termination_details_siginfo(int exit_si_code, int exit_si_status)
 {
     
-    if (dc23_exit_si_code == CLD_KILLED) {
+    if (exit_si_code == CLD_KILLED) {
         fputs("signalled - signal ", stdout);
 
-        fprintf(stdout, "%ld", (long)(dc23_exit_si_phase));
+        fprintf(stdout, "%ld", (long)(exit_si_status));
 
     }
-    else if (dc23_exit_si_code == CLD_EXITED) {
+    else if (exit_si_code == CLD_EXITED) {
         fputs("exited - status ", stdout);
 
-        fprintf(stdout, "%ld", (long)(dc23_exit_si_phase));
+        fprintf(stdout, "%ld", (long)(exit_si_status));
 
     }
     else {
@@ -989,11 +989,11 @@ static void print_termination_details_siginfo(int dc23_exit_si_code, int dc23_ex
 }
 
 /* Print reason for start failure. */
-static void dc23_print_fault_details(dc23_halted_reason_t dc23_stop_reason, uint16_t dc23_launch_stage,
-        int dc23_exit_phase, int dc23_exit_si_code, int dc23_exit_si_phase)
+static void print_failure_details(stopped_reason_t stop_reason, uint16_t launch_stage,
+        int exit_status, int exit_si_code, int exit_si_status)
 {
     
-    switch (dc23_stop_reason) {
+    switch (stop_reason) {
         case SRD_DEPFAILED:
             fputs("Reason: a dependency of the service failed to start. "
                     "Check dinit log.\n", stdout);
@@ -1007,22 +1007,22 @@ static void dc23_print_fault_details(dc23_halted_reason_t dc23_stop_reason, uint
             fputs("Reason: execution of service process failed:\n", stdout);
 
             fputs("        Stage: ", stdout);
-            fputs(dc23_get_exec_stage_descr(dc23_launch_stage), stdout);
+            fputs(get_exec_stage_descr(launch_stage), stdout);
             fputs("\n", stdout);
 
             fputs("        Error: ", stdout);
-            fputs(strerror(dc23_exit_phase), stdout);
+            fputs(strerror(exit_status), stdout);
             fputs("\n", stdout);
 
             break;
         case SRD_FAILED:
             fputs("Reason: service process terminated before ready: ", stdout);
 
-            if (dc23_exit_si_code != 0 || dc23_exit_si_phase != 0) {
-                print_termination_details_siginfo(dc23_exit_si_code, dc23_exit_si_phase);
+            if (exit_si_code != 0 || exit_si_status != 0) {
+                print_termination_details_siginfo(exit_si_code, exit_si_status);
             }
             else {
-                print_termination_details_status(dc23_exit_phase);
+                print_termination_details_status(exit_status);
             }
             fputs("\n", stdout);
 
@@ -1034,117 +1034,117 @@ static void dc23_print_fault_details(dc23_halted_reason_t dc23_stop_reason, uint
 }
 
 /* The reply packet for the event is expected to be pktlen bytes long. */
-static int dc23_task_unit_note(dc23_ringbuf_t *dc23_rbuffer, unsigned dc23_pktlen, dc23_handle_t dc23_handle,
-        const char *dc23_unit_name, bool dc23_do_stop, bool dc23_verbose)
+static int process_service_event(cpbuffer_t *rbuffer, unsigned pktlen, handle_t handle,
+        const char *service_name, bool do_stop, bool verbose)
 {
     
     /* base_pkt_size: */
-    const unsigned dc23_base_pkt_size = 2 + sizeof(dc23_handle_t) + 1;
-    if (dc23_pktlen < dc23_base_pkt_size) {
+    const unsigned base_pkt_size = 2 + sizeof(handle_t) + 1;
+    if (pktlen < base_pkt_size) {
         return 1;
     }
 
     /* version 5 packets include extended status info: */
-    if (rbuf_char(dc23_rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5 && dc23_pktlen < (dc23_base_pkt_size + STATUS_BUFFER5_SIZE)) {
+    if (rbuf_char(rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5 && pktlen < (base_pkt_size + STATUS_BUFFER5_SIZE)) {
         return 1;
     }
 
-    dc23_unit_note_t dc23_completion_note;
-    dc23_unit_note_t dc23_cancelled_note;
-    if (dc23_do_stop) {
-        dc23_completion_note = SEVT_STOPPED;
-        dc23_cancelled_note = SEVT_STOPCANCELLED;
+    service_event_t completion_event;
+    service_event_t cancelled_event;
+    if (do_stop) {
+        completion_event = SEVT_STOPPED;
+        cancelled_event = SEVT_STOPCANCELLED;
     }
     else {
-        dc23_completion_note = SEVT_STARTED;
-        dc23_cancelled_note = SEVT_STARTCANCELLED;
+        completion_event = SEVT_STARTED;
+        cancelled_event = SEVT_STARTCANCELLED;
     }
 
-    dc23_handle_t dc23_ev_handle;
-    cpbuffer_extract(dc23_rbuffer, (char *)&dc23_ev_handle, 2, sizeof(dc23_ev_handle));
-    dc23_unit_note_t event = (dc23_unit_note_t)(rbuf_char(dc23_rbuffer, 2 + sizeof(dc23_ev_handle)));
-    if (dc23_ev_handle == dc23_handle) {
-        if (event == dc23_completion_note) {
-            if (dc23_verbose) {
+    handle_t ev_handle;
+    cpbuffer_extract(rbuffer, (char *)&ev_handle, 2, sizeof(ev_handle));
+    service_event_t event = (service_event_t)(rbuf_char(rbuffer, 2 + sizeof(ev_handle)));
+    if (ev_handle == handle) {
+        if (event == completion_event) {
+            if (verbose) {
                 fputs("Service '", stdout);
-                fputs(dc23_unit_name, stdout);
+                fputs(service_name, stdout);
                 fputs("' ", stdout);
-                fputs(dc23_render_state(dc23_do_stop), stdout);
+                fputs(describe_state(do_stop), stdout);
                 fputs(".\n", stdout);
 
             }
-            rbuf_consume(dc23_rbuffer, dc23_pktlen);
+            rbuf_consume(rbuffer, pktlen);
             return 0;
         }
-        else if (event == dc23_cancelled_note) {
-            if (dc23_verbose) {
+        else if (event == cancelled_event) {
+            if (verbose) {
                 fputs("Service '", stdout);
-                fputs(dc23_unit_name, stdout);
+                fputs(service_name, stdout);
                 fputs("' ", stdout);
-                fputs(dc23_render_verb(dc23_do_stop), stdout);
+                fputs(describe_verb(do_stop), stdout);
                 fputs(" cancelled.\n", stdout);
 
             }
-            rbuf_consume(dc23_rbuffer, dc23_pktlen);
+            rbuf_consume(rbuffer, pktlen);
             return 1;
         }
-        else if (!dc23_do_stop && event == SEVT_FAILEDSTART) {
-            if (dc23_verbose) {
+        else if (!do_stop && event == SEVT_FAILEDSTART) {
+            if (verbose) {
                 fputs("Service '", stdout);
-                fputs(dc23_unit_name, stdout);
+                fputs(service_name, stdout);
                 fputs("' failed to start.\n", stdout);
 
-                if (dc23_pktlen >= dc23_base_pkt_size + STATUS_BUFFER_SIZE) {
-                    uint16_t dc23_launch_stage;
-                    cpbuffer_extract(dc23_rbuffer, (char *)&dc23_launch_stage, dc23_base_pkt_size + 4,
+                if (pktlen >= base_pkt_size + STATUS_BUFFER_SIZE) {
+                    uint16_t launch_stage;
+                    cpbuffer_extract(rbuffer, (char *)&launch_stage, base_pkt_size + 4,
                                     sizeof(uint16_t));
 
-                    dc23_halted_reason_t dc23_stop_reason = (dc23_halted_reason_t)(rbuf_char(dc23_rbuffer, dc23_base_pkt_size + 3));
-                    int dc23_exit_phase;
-                    int dc23_exit_si_code = 0;
-                    int dc23_exit_si_phase = 0;
-                    cpbuffer_extract(dc23_rbuffer, (char *)&dc23_exit_phase, dc23_base_pkt_size + 6, sizeof(dc23_exit_phase));
-                    if (rbuf_char(dc23_rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5) {
-                        dc23_exit_si_code = dc23_exit_phase;
-                        cpbuffer_extract(dc23_rbuffer, (char *)&dc23_exit_si_phase,
-                                dc23_base_pkt_size + 6 + sizeof(dc23_exit_si_code), sizeof(dc23_exit_si_phase));
+                    stopped_reason_t stop_reason = (stopped_reason_t)(rbuf_char(rbuffer, base_pkt_size + 3));
+                    int exit_status;
+                    int exit_si_code = 0;
+                    int exit_si_status = 0;
+                    cpbuffer_extract(rbuffer, (char *)&exit_status, base_pkt_size + 6, sizeof(exit_status));
+                    if (rbuf_char(rbuffer, 0) == (char)CP_INFO_SERVICEEVENT5) {
+                        exit_si_code = exit_status;
+                        cpbuffer_extract(rbuffer, (char *)&exit_si_status,
+                                base_pkt_size + 6 + sizeof(exit_si_code), sizeof(exit_si_status));
                     }
 
-                    dc23_print_fault_details(dc23_stop_reason, dc23_launch_stage, dc23_exit_phase, dc23_exit_si_code, dc23_exit_si_phase);
+                    print_failure_details(stop_reason, launch_stage, exit_status, exit_si_code, exit_si_status);
                 }
             }
-            rbuf_consume(dc23_rbuffer, dc23_pktlen);
+            rbuf_consume(rbuffer, pktlen);
             return 1;
         }
     }
-    rbuf_consume(dc23_rbuffer, dc23_pktlen);
+    rbuf_consume(rbuffer, pktlen);
     return -1;
 }
 
-static int dc23_wait_unit_state(dc23_supervisor_link_t *dc23_dinit_link, dc23_handle_t dc23_handle,
-        const char *dc23_unit_name, bool dc23_do_stop, bool dc23_verbose)
+static int wait_service_state(dinit_conn_t *dinit_conn, handle_t handle,
+        const char *service_name, bool do_stop, bool verbose)
 {
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
     /* Wait until service started: */
-    int r = cpbuffer_fill_to(dc23_rbuffer, dc23_socknum, 2);
+    int r = cpbuffer_fill_to(rbuffer, socknum, 2);
     while (r > 0) {
-        if (rbuf_char(dc23_rbuffer, 0) >= 100) {
-            unsigned dc23_pktlen = (unsigned char) rbuf_char(dc23_rbuffer, 1);
-            dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, dc23_pktlen);
+        if (rbuf_char(rbuffer, 0) >= 100) {
+            unsigned pktlen = (unsigned char) rbuf_char(rbuffer, 1);
+            fill_buffer_to(rbuffer, socknum, pktlen);
 
-            if ((CP_INFO_SERVICEEVENT == (dc23_cp_info_t)rbuf_char(dc23_rbuffer, 0) || CP_INFO_SERVICEEVENT5 == (dc23_cp_info_t)rbuf_char(dc23_rbuffer, 0))) {
-                int ret = dc23_task_unit_note(dc23_rbuffer, dc23_pktlen, dc23_handle, dc23_unit_name, dc23_do_stop, dc23_verbose);
+            if ((CP_INFO_SERVICEEVENT == (cp_info_t)rbuf_char(rbuffer, 0) || CP_INFO_SERVICEEVENT5 == (cp_info_t)rbuf_char(rbuffer, 0))) {
+                int ret = process_service_event(rbuffer, pktlen, handle, service_name, do_stop, verbose);
                 if (ret >= 0) {
                     return ret;
                 }
             }
             else {
-                rbuf_consume(dc23_rbuffer, dc23_pktlen);
+                rbuf_consume(rbuffer, pktlen);
             }
 
-            r = cpbuffer_fill_to(dc23_rbuffer, dc23_socknum, 2);
+            r = cpbuffer_fill_to(rbuffer, socknum, 2);
         }
         else {
             /* Not an information packet? */
@@ -1163,109 +1163,109 @@ static int dc23_wait_unit_state(dc23_supervisor_link_t *dc23_dinit_link, dc23_ha
 }
 
 /* Start/stop/restart a service */
-static int dc23_start_stop_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *dc23_unit_name, dc23_cmd_cmd dc23_command,
-        bool dc23_do_pin, bool dc23_do_force, bool dc23_wait_for_unit, bool dc23_ignore_unstarted, bool dc23_verbose)
+static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name, ctl_cmd command,
+        bool do_pin, bool do_force, bool wait_for_service, bool ignore_unstarted, bool verbose)
 {
         
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    bool dc23_do_stop = (dc23_command == CTL_CMD_STOP_SERVICE || dc23_command == CTL_CMD_RELEASE_SERVICE);
+    bool do_stop = (command == CTL_CMD_STOP_SERVICE || command == CTL_CMD_RELEASE_SERVICE);
 
-    dc23_unit_state_t state;
-    dc23_handle_t dc23_handle;
+    service_state_t state;
+    handle_t handle;
     
-    if (dc23_command != CTL_CMD_RESTART_SERVICE && dc23_command != CTL_CMD_STOP_SERVICE
-            && dc23_command != CTL_CMD_RELEASE_SERVICE) {
-        dc23_ignore_unstarted = false;
+    if (command != CTL_CMD_RESTART_SERVICE && command != CTL_CMD_STOP_SERVICE
+            && command != CTL_CMD_RELEASE_SERVICE) {
+        ignore_unstarted = false;
     }
 
-    if (!dc23_load_unit(dc23_dinit_link, dc23_unit_name, &dc23_handle, &state, !dc23_ignore_unstarted)) {
-        return dc23_ignore_unstarted ? 0 : 1;
+    if (!load_service(dinit_conn, service_name, &handle, &state, !ignore_unstarted)) {
+        return ignore_unstarted ? 0 : 1;
     }
 
-    dc23_unit_state_t dc23_wanted_state = dc23_do_stop ? SS_STOPPED : SS_STARTED;
-    dc23_cp_cmd_t dc23_pcommand;
-    switch (dc23_command) {
+    service_state_t wanted_state = do_stop ? SS_STOPPED : SS_STARTED;
+    cp_cmd_t pcommand;
+    switch (command) {
         case CTL_CMD_STOP_SERVICE:
         case CTL_CMD_RESTART_SERVICE:   /* stop, and then start */
-            dc23_pcommand = CP_CMD_STOPSERVICE;
+            pcommand = CP_CMD_STOPSERVICE;
             break;
         case CTL_CMD_RELEASE_SERVICE:
-            dc23_pcommand = CP_CMD_RELEASESERVICE;
+            pcommand = CP_CMD_RELEASESERVICE;
             break;
         case CTL_CMD_START_SERVICE:
-            dc23_pcommand = CP_CMD_STARTSERVICE;
+            pcommand = CP_CMD_STARTSERVICE;
             break;
         case CTL_CMD_WAKE_SERVICE:
-            dc23_pcommand = CP_CMD_WAKESERVICE;
+            pcommand = CP_CMD_WAKESERVICE;
             break;
         default:
             /* can't get here (hopefully) */
-            dc23_pcommand = CP_CMD_STOPSERVICE;
+            pcommand = CP_CMD_STOPSERVICE;
     }
 
-    if (dc23_dinit_link->dc23_protocol_version >= 6 && !dc23_do_stop) {
+    if (dinit_conn->protocol_version >= 6 && !do_stop) {
         /* according to dinit. */
 
-        struct stat dc23_sdf_statbuf;
+        struct stat sdf_statbuf;
 
-        _cleanup_ha_string_ dc23_dynstr_t dc23_sd_dir;
-        ha_string_init(&dc23_sd_dir);
-        _cleanup_free_ char *desc_dir = dc23_get_unit_spec_dir(dc23_socknum, dc23_rbuffer, dc23_handle);
-        const char *dc23_end_name_ptr = dc23_strip_unit_arg(dc23_unit_name);
+        _cleanup_ha_string_ ha_string_t sd_dir;
+        ha_string_init(&sd_dir);
+        _cleanup_free_ char *desc_dir = get_service_description_dir(socknum, rbuffer, handle);
+        const char *end_name_ptr = strip_service_arg(service_name);
         /* The directory is optional information here (it only decides whether the description
          * file's mtime is queried), but a nullptr reply used to be handed to strlen(). */
         bool have_desc = desc_dir != nullptr
-                && ha_string_assign_cstr(&dc23_sd_dir, desc_dir)
-                && ha_string_append_char(&dc23_sd_dir, '/')
-                && ha_string_append_parts(&dc23_sd_dir, dc23_unit_name,
-                        (size_t)((dc23_end_name_ptr) - (dc23_unit_name)));
-        if (have_desc && stat(ha_string_cstr(&dc23_sd_dir), &dc23_sdf_statbuf) == 0) {
+                && ha_string_assign_cstr(&sd_dir, desc_dir)
+                && ha_string_append_char(&sd_dir, '/')
+                && ha_string_append_parts(&sd_dir, service_name,
+                        (size_t)((end_name_ptr) - (service_name)));
+        if (have_desc && stat(ha_string_cstr(&sd_dir), &sdf_statbuf) == 0) {
 
             /* Query the description's mtime with a SERVICESTATUS6 packet. */
-            char dc23_phase_req_id = (char)CP_CMD_SERVICESTATUS6;
-            unsigned dc23_phase_buf_size = STATUS_BUFFER6_SIZE;
+            char status_req_id = (char)CP_CMD_SERVICESTATUS6;
+            unsigned status_buf_size = STATUS_BUFFER6_SIZE;
 
-            dc23_bytebuf_t m;
+            membuf_t m;
     mb_init(&m);
-        mb_append_char(&m, dc23_phase_req_id);
-    mb_append_handle(&m, dc23_handle);
+        mb_append_char(&m, status_req_id);
+    mb_append_handle(&m, handle);
 
-            dc23_write_all_x(dc23_socknum, m.data, m.len);
+            write_all_x(socknum, m.data, m.len);
 
-            dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-            if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+            wait_for_reply(rbuffer, socknum);
+            if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
                 fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
                 return 1;
             }
-            rbuf_consume(dc23_rbuffer, 1);
+            rbuf_consume(rbuffer, 1);
 
-            dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, dc23_phase_buf_size + 1 /* reserved */);
-            rbuf_consume(dc23_rbuffer, 1);   /* reserved byte */
+            fill_buffer_to(rbuffer, socknum, status_buf_size + 1 /* reserved */);
+            rbuf_consume(rbuffer, 1);   /* reserved byte */
 
-            struct timespec dc23_dinit_sdf_time;
-            cpbuffer_extract(dc23_rbuffer, &dc23_dinit_sdf_time, STATUS_BUFFER5_SIZE, sizeof(dc23_dinit_sdf_time));
+            struct timespec dinit_sdf_time;
+            cpbuffer_extract(rbuffer, &dinit_sdf_time, STATUS_BUFFER5_SIZE, sizeof(dinit_sdf_time));
 
-            const struct timespec *dc23_file_time = dc23_get_timespec(&dc23_sdf_statbuf);
+            const struct timespec *file_time = get_timespec(&sdf_statbuf);
 
-            if (dc23_dinit_sdf_time.tv_sec != dc23_file_time->tv_sec
-                    || dc23_dinit_sdf_time.tv_nsec != dc23_file_time->tv_nsec) {
+            if (dinit_sdf_time.tv_sec != file_time->tv_sec
+                    || dinit_sdf_time.tv_nsec != file_time->tv_nsec) {
                 fputs(DINITCTL_APPNAME, stderr);
                 fputs(": warning: service description may have changed;"
                         " use '" DINITCTL_APPNAME " reload ", stderr);
-                fputs(dc23_unit_name, stderr);
+                fputs(service_name, stderr);
                 fputs("' to apply changes.\n", stderr);
 
             }
 
-            rbuf_consume(dc23_rbuffer, STATUS_BUFFER6_SIZE);
+            rbuf_consume(rbuffer, STATUS_BUFFER6_SIZE);
         }
     }
 
-    dc23_observed_states_t dc23_seen_states;
-    observed_states_init(&dc23_seen_states);
+    observed_states_t seen_states;
+    observed_states_init(&seen_states);
 
     /* Need to issue command (eg STOPSERVICE/STARTSERVICE)
      * that optimisation). */
@@ -1273,118 +1273,118 @@ static int dc23_start_stop_unit(dc23_supervisor_link_t *dc23_dinit_link, const c
         /* The wire byte is 8 bits; bit 7 is a flag bit, so the value can exceed CHAR_MAX.
          * The explicit cast says "this is a byte, the signedness of char does not matter",
          * which is exactly what the protocol means and what the byte-appending helpers do. */
-        char flags = (char)((dc23_do_pin ? 1 : 0) | ((dc23_pcommand == CP_CMD_STOPSERVICE && !dc23_do_force) ? 2 : 0));
-        if (dc23_command == CTL_CMD_RESTART_SERVICE) {
+        char flags = (char)((do_pin ? 1 : 0) | ((pcommand == CP_CMD_STOPSERVICE && !do_force) ? 2 : 0));
+        if (command == CTL_CMD_RESTART_SERVICE) {
             flags = (char)(flags | 4 | 128);   /* restart, pre-ack (bit 7 is a flag) */
         }
 
-        dc23_bytebuf_t m;
+        membuf_t m;
         mb_init(&m);
-        mb_append_char(&m, (char) dc23_pcommand);
+        mb_append_char(&m, (char) pcommand);
         mb_append_char(&m, flags);
-        mb_append_handle(&m, dc23_handle);
+        mb_append_handle(&m, handle);
 
-        dc23_write_all_x(dc23_socknum, m.data, m.len);
+        write_all_x(socknum, m.data, m.len);
 
-        wait_for_reply_with_states(dc23_rbuffer, dc23_socknum, dc23_handle, &dc23_seen_states);
-        dc23_cp_rply_t dc23_rply_pkt_h = (dc23_cp_rply_t)rbuf_char(dc23_rbuffer, 0);
-        rbuf_consume(dc23_rbuffer, 1);   /* consume the header */
+        wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
+        cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
+        rbuf_consume(rbuffer, 1);   /* consume the header */
 
-        if (dc23_rply_pkt_h == CP_RPLY_PREACK) {
+        if (reply_pkt_h == CP_RPLY_PREACK) {
             /* PREACK and the main reply): */
-            dc23_seen_states.dc23_started = false;
-            dc23_seen_states.dc23_stopped = false;
-            dc23_seen_states.dc23_broken_start = false;
+            seen_states.started = false;
+            seen_states.stopped = false;
+            seen_states.failed_start = false;
 
-            wait_for_reply_with_states(dc23_rbuffer, dc23_socknum, dc23_handle, &dc23_seen_states);
-            dc23_rply_pkt_h = (dc23_cp_rply_t)rbuf_char(dc23_rbuffer, 0);
-            rbuf_consume(dc23_rbuffer, 1);
+            wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
+            reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
+            rbuf_consume(rbuffer, 1);
         }
 
-        if (dc23_rply_pkt_h == CP_RPLY_ALREADYSS) {
-            bool already = (state == dc23_wanted_state);
-            if (dc23_verbose) {
-                if (dc23_command == CTL_CMD_RESTART_SERVICE) {
+        if (reply_pkt_h == CP_RPLY_ALREADYSS) {
+            bool already = (state == wanted_state);
+            if (verbose) {
+                if (command == CTL_CMD_RESTART_SERVICE) {
                     fputs("Service restarted.\n", stdout);
 
                 }
                 else {
                     fputs("Service ", stdout);
                     fputs((already ? "(already) " : ""), stdout);
-                    fputs(dc23_render_state(dc23_do_stop), stdout);
+                    fputs(describe_state(do_stop), stdout);
                     fputs(".\n", stdout);
 
                 }
             }
             return 0;   /* success */
         }
-        if (dc23_rply_pkt_h == CP_RPLY_PINNEDSTARTED) {
+        if (reply_pkt_h == CP_RPLY_PINNEDSTARTED) {
             fputs(DINITCTL_APPNAME ": cannot stop service '", stderr);
-            fputs(dc23_unit_name, stderr);
+            fputs(service_name, stderr);
             fputs("' as it is pinned started\n", stderr);
 
             return 1;
         }
-        if (dc23_rply_pkt_h == CP_RPLY_PINNEDSTOPPED) {
+        if (reply_pkt_h == CP_RPLY_PINNEDSTOPPED) {
             fputs(DINITCTL_APPNAME ": cannot start service '", stderr);
-            fputs(dc23_unit_name, stderr);
+            fputs(service_name, stderr);
             fputs("' as it is pinned stopped\n", stderr);
 
             return 1;
         }
-        if (dc23_rply_pkt_h == CP_RPLY_DEPENDENTS && dc23_pcommand == CP_CMD_STOPSERVICE) {
+        if (reply_pkt_h == CP_RPLY_DEPENDENTS && pcommand == CP_CMD_STOPSERVICE) {
             fputs(DINITCTL_APPNAME ": cannot stop service '", stderr);
-            fputs(dc23_unit_name, stderr);
+            fputs(service_name, stderr);
             fputs("' due to the following dependents:\n", stderr);
 
-            if (dc23_command != CTL_CMD_RESTART_SERVICE) {
+            if (command != CTL_CMD_RESTART_SERVICE) {
                 fputs("(only direct dependents are listed. Exercise caution before using '--force' !!)\n", stderr);
 
             }
             /* Wire format: a size_t count followed by count handle_t entries. */
             size_t number;
-            cpbuffer_fill_to(dc23_rbuffer, dc23_socknum, sizeof(number));
-            cpbuffer_extract(dc23_rbuffer, &number, 0, sizeof(number));
-            rbuf_consume(dc23_rbuffer, sizeof(number));
-            dinit_vector_t dc23_handles;
+            cpbuffer_fill_to(rbuffer, socknum, sizeof(number));
+            cpbuffer_extract(rbuffer, &number, 0, sizeof(number));
+            rbuf_consume(rbuffer, sizeof(number));
+            dinit_vector_t handles;
     /* etype=handle_t */
-    dvec_init(&dc23_handles, sizeof(dc23_handle_t));
-            if (!dvec_reserve(&dc23_handles, number)) {
-                dvec_free(&dc23_handles);
+    dvec_init(&handles, sizeof(handle_t));
+            if (!dvec_reserve(&handles, number)) {
+                dvec_free(&handles);
                 fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
                 return 1;
             }
             for (size_t i = 0; i < number; i++) {
-                dc23_handle_t hd;
-                cpbuffer_fill_to(dc23_rbuffer, dc23_socknum, sizeof(dc23_handle_t));
-                cpbuffer_extract(dc23_rbuffer, &hd, 0, sizeof(hd));
-                dc23_handle_t *slot = (dc23_handle_t *)dvec_push_back(&dc23_handles);
+                handle_t hd;
+                cpbuffer_fill_to(rbuffer, socknum, sizeof(handle_t));
+                cpbuffer_extract(rbuffer, &hd, 0, sizeof(hd));
+                handle_t *slot = (handle_t *)dvec_push_back(&handles);
                 if (slot == nullptr) {
-                    dvec_free(&dc23_handles);
+                    dvec_free(&handles);
                     fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
                     return 1;
                 }
                 *slot = hd;
-                rbuf_consume(dc23_rbuffer, sizeof(hd));
+                rbuf_consume(rbuffer, sizeof(hd));
             }
             /* Print the directly affected dependents: */
             fputs(" ", stderr);
 
-            for (size_t i = 0; i < dc23_handles.count; i++) {
-                dc23_handle_t hd = *(dc23_handle_t *)dvec_get(&dc23_handles, i);
+            for (size_t i = 0; i < handles.count; i++) {
+                handle_t hd = *(handle_t *)dvec_get(&handles, i);
                 fputs(" ", stderr);
-                { char *sn = dc23_get_unit_name(dc23_dinit_link, hd); if (sn) { fputs(sn, stderr); free(sn); } }
+                { char *sn = get_service_name(dinit_conn, hd); if (sn) { fputs(sn, stderr); free(sn); } }
             }
             fputs("\n", stderr);
 
-            dvec_free(&dc23_handles);
+            dvec_free(&handles);
             return 1;
         }
-        if (dc23_rply_pkt_h == CP_RPLY_NAK && dc23_command == CTL_CMD_RESTART_SERVICE) {
-            if (dc23_ignore_unstarted) {
-                if (dc23_verbose) {
+        if (reply_pkt_h == CP_RPLY_NAK && command == CTL_CMD_RESTART_SERVICE) {
+            if (ignore_unstarted) {
+                if (verbose) {
                     fputs("Service '", stdout);
-                    fputs(dc23_unit_name, stdout);
+                    fputs(service_name, stdout);
                     fputs("' is not currently started.\n", stdout);
 
                 }
@@ -1394,119 +1394,119 @@ static int dc23_start_stop_unit(dc23_supervisor_link_t *dc23_dinit_link, const c
 
             return 1;
         }
-        if (dc23_rply_pkt_h == CP_RPLY_NAK && dc23_command == CTL_CMD_WAKE_SERVICE) {
+        if (reply_pkt_h == CP_RPLY_NAK && command == CTL_CMD_WAKE_SERVICE) {
             fputs(DINITCTL_APPNAME ": service has no active dependents, cannot wake.\n", stderr);
 
             return 1;
         }
-        if (dc23_rply_pkt_h == CP_RPLY_SHUTTINGDOWN) {
+        if (reply_pkt_h == CP_RPLY_SHUTTINGDOWN) {
             fputs(DINITCTL_APPNAME ": cannot start/restart/wake service, shutdown is in progress.\n", stderr);
 
             return 1;
         }
-        if (dc23_rply_pkt_h != CP_RPLY_ACK) {
+        if (reply_pkt_h != CP_RPLY_ACK) {
             fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
             return 1;
         }
     }
 
-    if (!dc23_wait_for_unit) {
-        if (dc23_verbose) {
+    if (!wait_for_service) {
+        if (verbose) {
             fputs("Issued ", stdout);
-            fputs(dc23_render_verb(dc23_do_stop), stdout);
+            fputs(describe_verb(do_stop), stdout);
             fputs(" command successfully for service '", stdout);
-            fputs(dc23_unit_name, stdout);
+            fputs(service_name, stdout);
             fputs("'.\n", stdout);
 
         }
         return 0;
     }
 
-    if (dc23_command == CTL_CMD_RESTART_SERVICE) {
-        if (dc23_seen_states.dc23_stopped) {
-            if (dc23_verbose) {
+    if (command == CTL_CMD_RESTART_SERVICE) {
+        if (seen_states.stopped) {
+            if (verbose) {
                 fputs("Service '", stdout);
-                fputs(dc23_unit_name, stdout);
+                fputs(service_name, stdout);
                 fputs("' stopped.\n", stdout);
 
             }
         }
-        else if (dc23_wait_unit_state(dc23_dinit_link, dc23_handle, dc23_unit_name, true, dc23_verbose) != 0) {
+        else if (wait_service_state(dinit_conn, handle, service_name, true, verbose) != 0) {
             return EXIT_FAILURE;
         }
     }
 
-    if (dc23_seen_states.dc23_started) {
-        if (dc23_verbose) {
+    if (seen_states.started) {
+        if (verbose) {
             fputs("Service '", stdout);
-            fputs(dc23_unit_name, stdout);
+            fputs(service_name, stdout);
             fputs("' started.\n", stdout);
 
         }
     }
-    else if (dc23_seen_states.dc23_broken_start) {
-        if (dc23_verbose) {
+    else if (seen_states.failed_start) {
+        if (verbose) {
             fputs("Service '", stdout);
-            fputs(dc23_unit_name, stdout);
+            fputs(service_name, stdout);
             fputs("' failed to start.\n", stdout);
 
-            dc23_print_fault_details(dc23_seen_states.dc23_stop_reason, 0 /* not applicable */,
-                    dc23_seen_states.dc23_exit_phase, dc23_seen_states.dc23_exit_si_code, dc23_seen_states.dc23_exit_si_phase);
+            print_failure_details(seen_states.stop_reason, 0 /* not applicable */,
+                    seen_states.exit_status, seen_states.exit_si_code, seen_states.exit_si_status);
         }
     }
-    return dc23_wait_unit_state(dc23_dinit_link, dc23_handle, dc23_unit_name, dc23_do_stop, dc23_verbose);
+    return wait_service_state(dinit_conn, handle, service_name, do_stop, verbose);
 }
 
-static int dc23_unpin_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *dc23_unit_name, bool dc23_verbose)
+static int unpin_service(dinit_conn_t *dinit_conn, const char *service_name, bool verbose)
 {
         
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_handle_t dc23_handle;
+    handle_t handle;
     
-    if (!dc23_load_unit(dc23_dinit_link, dc23_unit_name, &dc23_handle, nullptr, true)) {
+    if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
         return 1;
     }
     
     /* Issue UNPIN command. */
     {
-        dc23_bytebuf_t m;
+        membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_UNPINSERVICE);
-    mb_append_handle(&m, dc23_handle);
+    mb_append_handle(&m, handle);
 
-        dc23_write_all_x(dc23_socknum, m.data, m.len);
+        write_all_x(socknum, m.data, m.len);
         
-        dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-        if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_ACK) {
+        wait_for_reply(rbuffer, socknum);
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
             return 1;
         }
-        rbuf_consume(dc23_rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
-    if (dc23_verbose) {
+    if (verbose) {
         fputs("Service '", stdout);
-        fputs(dc23_unit_name, stdout);
+        fputs(service_name, stdout);
         fputs("' unpinned.\n", stdout);
 
     }
     return 0;
 }
 
-static int dc23_evict_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *dc23_unit_name, bool dc23_verbose)
+static int unload_service(dinit_conn_t *dinit_conn, const char *service_name, bool verbose)
 {
         
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_handle_t dc23_handle;
+    handle_t handle;
 
-    dinit_client_result_t r = dinit_client_load_service(dc23_socknum, dc23_rbuffer, dc23_unit_name, true,
-            &dc23_handle, nullptr);
+    dinit_client_result_t r = dinit_client_load_service(socknum, rbuffer, service_name, true,
+            &handle, nullptr);
     if (r == DINIT_CLIENT_ERR_NOSERVICE) {
         fputs(DINITCTL_APPNAME ": service not loaded.\n", stderr);
 
@@ -1519,56 +1519,56 @@ static int dc23_evict_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *
 
     /* Issue UNLOAD command. */
     {
-        dc23_bytebuf_t m;
+        membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_UNLOADSERVICE);
-    mb_append_handle(&m, dc23_handle);
+    mb_append_handle(&m, handle);
 
-        dc23_write_all_x(dc23_socknum, m.data, m.len);
+        write_all_x(socknum, m.data, m.len);
 
-        dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-        if (rbuf_char(dc23_rbuffer, 0) == (char)CP_RPLY_NAK) {
+        wait_for_reply(rbuffer, socknum);
+        if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             fputs(DINITCTL_APPNAME ": could not unload service; service not stopped, or is a"
                     " dependency of another service.\n", stderr);
 
             return 1;
         }
-        if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_ACK) {
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
             return 1;
         }
-        rbuf_consume(dc23_rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
-    if (dc23_verbose) {
+    if (verbose) {
         fputs("Service '", stdout);
-        fputs(dc23_unit_name, stdout);
+        fputs(service_name, stdout);
         fputs("' unloaded.\n", stdout);
 
     }
     return 0;
 }
 
-static int dc23_reparse_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *dc23_unit_name, bool dc23_verbose)
+static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bool verbose)
 {
         
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_handle_t dc23_handle;
+    handle_t handle;
 
-    dinit_client_result_t r = dinit_client_load_service(dc23_socknum, dc23_rbuffer, dc23_unit_name, true,
-            &dc23_handle, nullptr);
+    dinit_client_result_t r = dinit_client_load_service(socknum, rbuffer, service_name, true,
+            &handle, nullptr);
     if (r == DINIT_CLIENT_ERR_NOSERVICE) {
         /* Not loaded: load the description instead of reloading a record. */
-        if (!dc23_load_unit(dc23_dinit_link, dc23_unit_name, &dc23_handle, nullptr, true)) {
+        if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
             return 1;
         }
 
-        if (dc23_verbose) {
+        if (verbose) {
             fputs("Service '", stdout);
-            fputs(dc23_unit_name, stdout);
+            fputs(service_name, stdout);
             fputs("' reloaded.\n", stdout);
 
         }
@@ -1581,100 +1581,100 @@ static int dc23_reparse_unit(dc23_supervisor_link_t *dc23_dinit_link, const char
 
     /* Issue RELOAD command. */
     {
-        dc23_bytebuf_t m;
+        membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_RELOADSERVICE);
-    mb_append_handle(&m, dc23_handle);
+    mb_append_handle(&m, handle);
 
-        dc23_write_all_x(dc23_socknum, m.data, m.len);
+        write_all_x(socknum, m.data, m.len);
 
-        dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-        if (rbuf_char(dc23_rbuffer, 0) == (char)CP_RPLY_NAK) {
+        wait_for_reply(rbuffer, socknum);
+        if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             fputs(DINITCTL_APPNAME ": could not reload service; service in wrong state,"
                     " incompatible change, or bad service description.\n", stderr);
 
             return 1;
         }
-        if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_ACK) {
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
             return 1;
         }
-        rbuf_consume(dc23_rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
-    if (dc23_verbose) {
+    if (verbose) {
         fputs("Service '", stdout);
-        fputs(dc23_unit_name, stdout);
+        fputs(service_name, stdout);
         fputs("' reloaded.\n", stdout);
 
     }
     return 0;
 }
 
-static int dc23_list_units(dc23_supervisor_link_t *dc23_dinit_link, uint16_t dc23_proto_version)
+static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
 {
             
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    char dc23_cmdbuf[] = { (char)CP_CMD_LISTSERVICES };
-    if (dc23_proto_version >= 5) {
-        dc23_cmdbuf[0] = (char)CP_CMD_LISTSERVICES5;
+    char cmdbuf[] = { (char)CP_CMD_LISTSERVICES };
+    if (proto_version >= 5) {
+        cmdbuf[0] = (char)CP_CMD_LISTSERVICES5;
     }
-    dc23_write_all_x(dc23_socknum, dc23_cmdbuf, 1);
+    write_all_x(socknum, cmdbuf, 1);
 
-    unsigned dc23_phase_buf_capacity = dc23_proto_version < 5 ? STATUS_BUFFER_SIZE : STATUS_BUFFER5_SIZE;
+    unsigned status_buffer_size = proto_version < 5 ? STATUS_BUFFER_SIZE : STATUS_BUFFER5_SIZE;
 
-    dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-    while (rbuf_char(dc23_rbuffer, 0) == (char)CP_RPLY_SVCINFO) {
-        unsigned dc23_hdrsize = 2 + dc23_phase_buf_capacity;
-        dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, dc23_hdrsize);
-        unsigned dc23_name_len = (unsigned char)rbuf_char(dc23_rbuffer, 1);
-        dc23_unit_state_t dc23_current = (dc23_unit_state_t)(rbuf_char(dc23_rbuffer, 2));
-        dc23_unit_state_t target = (dc23_unit_state_t)(rbuf_char(dc23_rbuffer, 3));
+    wait_for_reply(rbuffer, socknum);
+    while (rbuf_char(rbuffer, 0) == (char)CP_RPLY_SVCINFO) {
+        unsigned hdrsize = 2 + status_buffer_size;
+        fill_buffer_to(rbuffer, socknum, hdrsize);
+        unsigned name_len = (unsigned char)rbuf_char(rbuffer, 1);
+        service_state_t current = (service_state_t)(rbuf_char(rbuffer, 2));
+        service_state_t target = (service_state_t)(rbuf_char(rbuffer, 3));
 
         /* rbuf_char() hands back a char; if plain char is signed, a byte with the top bit
          * set would arrive negative and the masks below would be working on a negative value.
          * The field on the wire is an 8-bit flag byte, so widen it as unsigned. */
-        int dc23_term_flags = (unsigned char)rbuf_char(dc23_rbuffer, 4);
-        bool dc23_has_term = (dc23_term_flags & 2) != 0;
-        bool dc23_waiting_term = (dc23_term_flags & 1) != 0;
-        bool dc23_was_skipped = (dc23_term_flags & 4) != 0;
-        bool dc23_marked_live = (dc23_term_flags & 8) != 0;
-        bool dc23_has_pid = (dc23_term_flags & 16) != 0;
+        int console_flags = (unsigned char)rbuf_char(rbuffer, 4);
+        bool has_console = (console_flags & 2) != 0;
+        bool waiting_console = (console_flags & 1) != 0;
+        bool was_skipped = (console_flags & 4) != 0;
+        bool marked_active = (console_flags & 8) != 0;
+        bool has_pid = (console_flags & 16) != 0;
 
-        dc23_halted_reason_t dc23_stop_reason = (dc23_halted_reason_t)(rbuf_char(dc23_rbuffer, 5));
+        stopped_reason_t stop_reason = (stopped_reason_t)(rbuf_char(rbuffer, 5));
 
-        pid_t dc23_unit_pid;
-        int dc23_exit_phase;
-        int dc23_exit_si_code;
-        int dc23_exit_si_phase;
-        if (dc23_has_pid) {
+        pid_t service_pid;
+        int exit_status;
+        int exit_si_code;
+        int exit_si_status;
+        if (has_pid) {
             /* 8 bytes precede the pid: SVCINFO tag, name length, current/target state,
              * flags and stop reason (one each) plus a two-byte exec-stage code. */
-            cpbuffer_extract(dc23_rbuffer, (char *)&dc23_unit_pid, 8, sizeof(dc23_unit_pid));
+            cpbuffer_extract(rbuffer, (char *)&service_pid, 8, sizeof(service_pid));
         }
         else {
-            if (dc23_proto_version < 5) {
-                cpbuffer_extract(dc23_rbuffer, (char *)&dc23_exit_phase, 8, sizeof(dc23_exit_phase));
+            if (proto_version < 5) {
+                cpbuffer_extract(rbuffer, (char *)&exit_status, 8, sizeof(exit_status));
             }
             else {
-                cpbuffer_extract(dc23_rbuffer, (char *)&dc23_exit_si_code, 8, sizeof(dc23_exit_si_code));
-                cpbuffer_extract(dc23_rbuffer, (char *)&dc23_exit_si_phase, 8 + sizeof(dc23_exit_si_code), sizeof(dc23_exit_si_phase));
+                cpbuffer_extract(rbuffer, (char *)&exit_si_code, 8, sizeof(exit_si_code));
+                cpbuffer_extract(rbuffer, (char *)&exit_si_status, 8 + sizeof(exit_si_code), sizeof(exit_si_status));
             }
         }
 
-        dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, dc23_name_len + dc23_hdrsize);
+        fill_buffer_to(rbuffer, socknum, name_len + hdrsize);
 
-        char *dc23_name_ptr = cpbuffer_get_ptr(dc23_rbuffer, (int)dc23_hdrsize);
-        unsigned dc23_clength = ((cpbuffer_get_contiguous_length(dc23_rbuffer, dc23_name_ptr)) < (dc23_name_len) ? (cpbuffer_get_contiguous_length(dc23_rbuffer, dc23_name_ptr)) : (dc23_name_len));
+        char *name_ptr = cpbuffer_get_ptr(rbuffer, (int)hdrsize);
+        unsigned clength = ((cpbuffer_get_contiguous_length(rbuffer, name_ptr)) < (name_len) ? (cpbuffer_get_contiguous_length(rbuffer, name_ptr)) : (name_len));
 
-        dc23_dynstr_t name;
+        ha_string_t name;
         ha_string_init(&name);
-        if (!ha_string_assign_parts(&name, dc23_name_ptr, dc23_clength)
-                || !ha_string_append_parts(&name, dc23_rbuffer->buf,
-                        dc23_name_len - dc23_clength)) {
+        if (!ha_string_assign_parts(&name, name_ptr, clength)
+                || !ha_string_append_parts(&name, rbuffer->buf,
+                        name_len - clength)) {
             fprintf(stderr, "dinitctl: out of memory\n");
             ha_string_free(&name);
             return EXIT_FAILURE;
@@ -1684,26 +1684,26 @@ static int dc23_list_units(dc23_supervisor_link_t *dc23_dinit_link, uint16_t dc2
 
 
         /* '+' for active entries, 's' for skipped ones, blank otherwise */
-        char dc23_lbracket = target == SS_STARTED ? '{' : ' ';
-        char dc23_rbracket = target == SS_STARTED ? '}' : ' ';
-        fputc((char)((dc23_marked_live ? '[' : dc23_lbracket)), stdout);
+        char lbracket = target == SS_STARTED ? '{' : ' ';
+        char rbracket = target == SS_STARTED ? '}' : ' ';
+        fputc((char)((marked_active ? '[' : lbracket)), stdout);
 
-        if (dc23_current == SS_STARTED) {
-            fputc((char)((dc23_was_skipped ? 's' : '+')), stdout);
+        if (current == SS_STARTED) {
+            fputc((char)((was_skipped ? 's' : '+')), stdout);
 
         }
         else {
             fputc((char)(' '), stdout);
 
         }
-        fputc((char)((dc23_marked_live ? ']' : dc23_rbracket)), stdout);
+        fputc((char)((marked_active ? ']' : rbracket)), stdout);
 
         
-        if (dc23_current == SS_STARTING) {
+        if (current == SS_STARTING) {
             fputs("<<", stdout);
 
         }
-        else if (dc23_current == SS_STOPPING) {
+        else if (current == SS_STOPPING) {
             fputs(">>", stdout);
 
         }
@@ -1714,23 +1714,23 @@ static int dc23_list_units(dc23_supervisor_link_t *dc23_dinit_link, uint16_t dc2
         
         fputc((char)((target == SS_STOPPED ? '{' : ' ')), stdout);
 
-        if (dc23_current == SS_STOPPED) {
-            bool dc23_did_fail = false;
-            if (dc23_stop_reason == SRD_TERMINATED) {
-                if (dc23_proto_version < 5) {
-                    if (!WIFEXITED(dc23_exit_phase) || WEXITSTATUS(dc23_exit_phase) != 0) {
-                        dc23_did_fail = true;
+        if (current == SS_STOPPED) {
+            bool did_fail = false;
+            if (stop_reason == SRD_TERMINATED) {
+                if (proto_version < 5) {
+                    if (!WIFEXITED(exit_status) || WEXITSTATUS(exit_status) != 0) {
+                        did_fail = true;
                     }
                 }
                 else {
-                    dc23_did_fail = (dc23_exit_si_code != CLD_EXITED) || (dc23_exit_si_phase != 0);
+                    did_fail = (exit_si_code != CLD_EXITED) || (exit_si_status != 0);
                 }
             }
             else {
-                dc23_did_fail = (dc23_stop_reason != SRD_NORMAL);
+                did_fail = (stop_reason != SRD_NORMAL);
             }
 
-            fputc((char)((dc23_did_fail ? 'X' : '-')), stdout);
+            fputc((char)((did_fail ? 'X' : '-')), stdout);
 
         }
         else {
@@ -1745,49 +1745,49 @@ static int dc23_list_units(dc23_supervisor_link_t *dc23_dinit_link, uint16_t dc2
         ha_string_free(&name);
 
 
-        if (dc23_current != SS_STOPPED && dc23_has_pid) {
+        if (current != SS_STOPPED && has_pid) {
             fputs(" (pid: ", stdout);
-            fprintf(stdout, "%ld", (long)(dc23_unit_pid));
+            fprintf(stdout, "%ld", (long)(service_pid));
             fputs(")", stdout);
 
         }
         
-        if (dc23_current == SS_STOPPED && dc23_stop_reason == SRD_TERMINATED) {
-            if (dc23_proto_version < 5) {
-                if (WIFEXITED(dc23_exit_phase)) {
+        if (current == SS_STOPPED && stop_reason == SRD_TERMINATED) {
+            if (proto_version < 5) {
+                if (WIFEXITED(exit_status)) {
                     fputs(" (exit status: ", stdout);
-                    fprintf(stdout, "%ld", (long)(WEXITSTATUS(dc23_exit_phase)));
+                    fprintf(stdout, "%ld", (long)(WEXITSTATUS(exit_status)));
                     fputs(")", stdout);
 
                 }
-                else if (WIFSIGNALED(dc23_exit_phase)) {
+                else if (WIFSIGNALED(exit_status)) {
                     fputs(" (signal: ", stdout);
-                    fprintf(stdout, "%ld", (long)(WTERMSIG(dc23_exit_phase)));
+                    fprintf(stdout, "%ld", (long)(WTERMSIG(exit_status)));
                     fputs(")", stdout);
 
                 }
             }
             else {
-                if (dc23_exit_si_code == CLD_EXITED) {
+                if (exit_si_code == CLD_EXITED) {
                     fputs(" (exit status: ", stdout);
-                    fprintf(stdout, "%ld", (long)(dc23_exit_si_phase));
+                    fprintf(stdout, "%ld", (long)(exit_si_status));
                     fputs(")", stdout);
 
                 }
-                else if (dc23_exit_si_code == CLD_KILLED) {
+                else if (exit_si_code == CLD_KILLED) {
                     fputs(" (signal: ", stdout);
-                    fprintf(stdout, "%ld", (long)(dc23_exit_si_phase));
+                    fprintf(stdout, "%ld", (long)(exit_si_status));
                     fputs(")", stdout);
 
                 }
             }
         }
 
-        if (dc23_has_term) {
+        if (has_console) {
             fputs(" (has console)", stdout);
 
         }
-        else if (dc23_waiting_term) {
+        else if (waiting_console) {
             fputs(" (waiting for console)", stdout);
 
         }
@@ -1795,11 +1795,11 @@ static int dc23_list_units(dc23_supervisor_link_t *dc23_dinit_link, uint16_t dc2
         fputs("\n", stdout);
 
 
-        rbuf_consume(dc23_rbuffer, dc23_hdrsize + dc23_name_len);
-        dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
+        rbuf_consume(rbuffer, hdrsize + name_len);
+        wait_for_reply(rbuffer, socknum);
     }
 
-    if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_LISTDONE) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_LISTDONE) {
         fputs(DINITCTL_APPNAME ": control socket protocol error\n", stderr);
 
         return 1;
@@ -1808,41 +1808,41 @@ static int dc23_list_units(dc23_supervisor_link_t *dc23_dinit_link, uint16_t dc2
     return 0;
 }
 
-static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *dc23_unit_name, dc23_cmd_cmd dc23_command,
-        uint16_t dc23_proto_version, bool dc23_verbose)
+static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ctl_cmd command,
+        uint16_t proto_version, bool verbose)
 {
         
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    bool dc23_is_phase = dc23_command == CTL_CMD_SERVICE_STATUS;
+    bool is_status = command == CTL_CMD_SERVICE_STATUS;
 
-    dc23_handle_t dc23_handle;
+    handle_t handle;
 
-    dinit_client_result_t r = dinit_client_load_service(dc23_socknum, dc23_rbuffer, dc23_unit_name, true,
-            &dc23_handle, nullptr);
+    dinit_client_result_t r = dinit_client_load_service(socknum, rbuffer, service_name, true,
+            &handle, nullptr);
     if (r == DINIT_CLIENT_ERR_NOSERVICE) {
-        if (dc23_is_phase) {
+        if (is_status) {
             fputs(DINITCTL_APPNAME ": service not loaded.\n", stderr);
 
         }
         return 1;
     }
 
-    if (report_load_error(r, dc23_is_phase) != 0) {
+    if (report_load_error(r, is_status) != 0) {
         return 1;
     }
 
     {
         /* Determine the service description path */
-        _cleanup_ha_string_ dc23_dynstr_t dc23_sdf_path;
-        ha_string_init(&dc23_sdf_path);
-        _cleanup_free_ char *desc_dir2 = dc23_get_unit_spec_dir(dc23_socknum, dc23_rbuffer, dc23_handle);
+        _cleanup_ha_string_ ha_string_t sdf_path;
+        ha_string_init(&sdf_path);
+        _cleanup_free_ char *desc_dir2 = get_service_description_dir(socknum, rbuffer, handle);
         if (desc_dir2 == nullptr
-                || !ha_string_assign_cstr(&dc23_sdf_path, desc_dir2)
-                || !ha_string_append_char(&dc23_sdf_path, '/')
-                || !ha_string_append_parts(&dc23_sdf_path, dc23_unit_name,
-                        (size_t)((dc23_strip_unit_arg(dc23_unit_name) - (dc23_unit_name))))) {
+                || !ha_string_assign_cstr(&sdf_path, desc_dir2)
+                || !ha_string_append_char(&sdf_path, '/')
+                || !ha_string_append_parts(&sdf_path, service_name,
+                        (size_t)((strip_service_arg(service_name) - (service_name))))) {
             /* Without the description path the file-change check cannot run; say so instead of
              * stat()ing a truncated path. */
             fputs(DINITCTL_APPNAME ": cannot determine the service description path\n", stderr);
@@ -1850,83 +1850,83 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
         }
 
         /* Issue STATUS request */
-        char dc23_phase_req_id = (char)(dc23_proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
-                : (dc23_proto_version == 5 ? (char)CP_CMD_SERVICESTATUS5
+        char status_req_id = (char)(proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
+                : (proto_version == 5 ? (char)CP_CMD_SERVICESTATUS5
                 : (char)CP_CMD_SERVICESTATUS));
-        unsigned dc23_phase_buf_size = dc23_proto_version >= 6 ? STATUS_BUFFER6_SIZE
-                : (dc23_proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
+        unsigned status_buf_size = proto_version >= 6 ? STATUS_BUFFER6_SIZE
+                : (proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
 
-        dc23_bytebuf_t m;
+        membuf_t m;
     mb_init(&m);
-        mb_append_char(&m, dc23_phase_req_id);
-    mb_append_handle(&m, dc23_handle);
+        mb_append_char(&m, status_req_id);
+    mb_append_handle(&m, handle);
 
-        dc23_write_all_x(dc23_socknum, m.data, m.len);
+        write_all_x(socknum, m.data, m.len);
 
-        dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-        if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+        wait_for_reply(rbuffer, socknum);
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
             fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
             return 1;
         }
-        rbuf_consume(dc23_rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
 
-        dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, dc23_phase_buf_size + 1 /* reserved */);
-        rbuf_consume(dc23_rbuffer, 1);
+        fill_buffer_to(rbuffer, socknum, status_buf_size + 1 /* reserved */);
+        rbuf_consume(rbuffer, 1);
 
         /* to dinit. */
-        bool dc23_sdf_has_changed = false;
-        if (dc23_proto_version >= 6) {
-            struct stat dc23_sdf_statbuf;
-            if (stat(ha_string_cstr(&dc23_sdf_path), &dc23_sdf_statbuf) == 0) {
-                struct timespec dc23_dinit_sdf_time;
-                cpbuffer_extract(dc23_rbuffer, &dc23_dinit_sdf_time, STATUS_BUFFER5_SIZE, sizeof(dc23_dinit_sdf_time));
+        bool sdf_has_changed = false;
+        if (proto_version >= 6) {
+            struct stat sdf_statbuf;
+            if (stat(ha_string_cstr(&sdf_path), &sdf_statbuf) == 0) {
+                struct timespec dinit_sdf_time;
+                cpbuffer_extract(rbuffer, &dinit_sdf_time, STATUS_BUFFER5_SIZE, sizeof(dinit_sdf_time));
 
-                const struct timespec *dc23_file_time = dc23_get_timespec(&dc23_sdf_statbuf);
+                const struct timespec *file_time = get_timespec(&sdf_statbuf);
 
-                dc23_sdf_has_changed = (dc23_dinit_sdf_time.tv_sec != dc23_file_time->tv_sec
-                        || dc23_dinit_sdf_time.tv_nsec != dc23_file_time->tv_nsec);
+                sdf_has_changed = (dinit_sdf_time.tv_sec != file_time->tv_sec
+                        || dinit_sdf_time.tv_nsec != file_time->tv_nsec);
             }
         }
 
-        dc23_unit_state_t dc23_current = (dc23_unit_state_t)(rbuf_char(dc23_rbuffer, 0));
-        dc23_unit_state_t target = (dc23_unit_state_t)(rbuf_char(dc23_rbuffer, 1));
+        service_state_t current = (service_state_t)(rbuf_char(rbuffer, 0));
+        service_state_t target = (service_state_t)(rbuf_char(rbuffer, 1));
 
         /* Same reason as the console_flags read in the status loop: the byte on the wire is
          * an unsigned 8-bit flag field, not a signed char. */
-        int dc23_term_flags = (unsigned char)rbuf_char(dc23_rbuffer, 2);
-        bool dc23_has_term = (dc23_term_flags & 2) != 0;
-        bool dc23_waiting_term = (dc23_term_flags & 1) != 0;
-        bool dc23_was_skipped = (dc23_term_flags & 4) != 0;
-        bool dc23_marked_live = (dc23_term_flags & 8) != 0;
-        bool dc23_has_pid = (dc23_term_flags & 16) != 0;
+        int console_flags = (unsigned char)rbuf_char(rbuffer, 2);
+        bool has_console = (console_flags & 2) != 0;
+        bool waiting_console = (console_flags & 1) != 0;
+        bool was_skipped = (console_flags & 4) != 0;
+        bool marked_active = (console_flags & 8) != 0;
+        bool has_pid = (console_flags & 16) != 0;
 
-        dc23_halted_reason_t dc23_stop_reason = (dc23_halted_reason_t)(rbuf_char(dc23_rbuffer, 3));
+        stopped_reason_t stop_reason = (stopped_reason_t)(rbuf_char(rbuffer, 3));
 
-        pid_t dc23_unit_pid = -1;
-        int dc23_exit_phase = 0;
-        int dc23_exit_si_code = 0;
-        int dc23_exit_si_phase = 0;
-        if (dc23_has_pid) {
+        pid_t service_pid = -1;
+        int exit_status = 0;
+        int exit_si_code = 0;
+        int exit_si_status = 0;
+        if (has_pid) {
             /* 6 bytes precede the pid: current/target state, flags and stop reason
              * (one each), followed by a two-byte exec-stage code. */
-            cpbuffer_extract(dc23_rbuffer, (char *)&dc23_unit_pid, 6, sizeof(dc23_unit_pid));
+            cpbuffer_extract(rbuffer, (char *)&service_pid, 6, sizeof(service_pid));
         }
         else {
-            if (dc23_proto_version < 5) {
-                cpbuffer_extract(dc23_rbuffer, (char *)&dc23_exit_phase, 6, sizeof(dc23_exit_phase));
+            if (proto_version < 5) {
+                cpbuffer_extract(rbuffer, (char *)&exit_status, 6, sizeof(exit_status));
             }
             else {
-                cpbuffer_extract(dc23_rbuffer, (char *)&dc23_exit_si_code, 6, sizeof(dc23_exit_si_code));
-                cpbuffer_extract(dc23_rbuffer, (char *)&dc23_exit_si_phase, 6 + sizeof(int), sizeof(dc23_exit_si_phase));
+                cpbuffer_extract(rbuffer, (char *)&exit_si_code, 6, sizeof(exit_si_code));
+                cpbuffer_extract(rbuffer, (char *)&exit_si_status, 6 + sizeof(int), sizeof(exit_si_status));
             }
         }
 
-        switch (dc23_command) {
+        switch (command) {
         case CTL_CMD_IS_STARTED:
         case CTL_CMD_IS_FAILED:
-            if (dc23_verbose) {
-                switch (dc23_current) {
+            if (verbose) {
+                switch (current) {
                 case SS_STOPPED:
                     fputs("STOPPED\n", stdout);
 
@@ -1944,13 +1944,13 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
 
                 }
             }
-            if (dc23_command == CTL_CMD_IS_STARTED) {
+            if (command == CTL_CMD_IS_STARTED) {
                 /* return 0 (success) for started */
-                return dc23_current != SS_STARTED;
+                return current != SS_STARTED;
             }
             /* IS_FAILED: selected stop reasons count as a successful query result. */
-            if (dc23_current == SS_STOPPED) {
-                switch (dc23_stop_reason) {
+            if (current == SS_STOPPED) {
+                switch (stop_reason) {
                 case SRD_DEPFAILED:
                 case SRD_FAILED:
                 case SRD_EXECFAILED:
@@ -1967,20 +1967,20 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
         }
 
         fputs("Service: ", stdout);
-        fputs(dc23_unit_name, stdout);
+        fputs(service_name, stdout);
         fputs("\n"
                 "    File: ", stdout);
-        stream_ha_string(stdout, &dc23_sdf_path);
+        stream_ha_string(stdout, &sdf_path);
 
-        if (dc23_sdf_has_changed) fputs(" (modified since loaded)", stdout);
+        if (sdf_has_changed) fputs(" (modified since loaded)", stdout);
         fputs("\n    State: ", stdout);
 
 
-        switch (dc23_current) {
+        switch (current) {
         case SS_STOPPED:
             fputs("STOPPED", stdout);
 
-            switch (dc23_stop_reason) {
+            switch (stop_reason) {
             case SRD_DEPRESTART:
                 fputs(" (dependency restarted)", stdout);
 
@@ -1992,18 +1992,18 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
             case SRD_FAILED:
                 fputs(" (failed to start", stdout);
 
-                if (dc23_proto_version < 5) {
-                    if (dc23_exit_phase != 0) {
+                if (proto_version < 5) {
+                    if (exit_status != 0) {
                         fputs("; ", stdout);
 
-                        print_termination_details_status(dc23_exit_phase);
+                        print_termination_details_status(exit_status);
                     }
                 }
                 else {
-                    if (dc23_exit_si_phase != 0) {
+                    if (exit_si_status != 0) {
                         fputs("; ", stdout);
 
-                        print_termination_details_siginfo(dc23_exit_si_code, dc23_exit_si_phase);
+                        print_termination_details_siginfo(exit_si_code, exit_si_status);
                     }
                 }
                 fputs(")", stdout);
@@ -2012,37 +2012,37 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
             case SRD_EXECFAILED:
                 /* A label may only precede a statement in C18; the declaration below is not one. */
                 ;
-                uint16_t dc23_launch_stage;
-                cpbuffer_extract(dc23_rbuffer, (char *)&dc23_launch_stage, 4, 2);
-                if (dc23_exit_phase == 0) {
+                uint16_t launch_stage;
+                cpbuffer_extract(rbuffer, (char *)&launch_stage, 4, 2);
+                if (exit_status == 0) {
                     /* (Protocol version 5+) */
-                    dc23_exit_phase = dc23_exit_si_code;
+                    exit_status = exit_si_code;
                 }
                 fputs(" (could not be launched)\n", stdout);
 
                 fputs("        Stage: ", stdout);
-                fputs(dc23_get_exec_stage_descr(dc23_launch_stage), stdout);
+                fputs(get_exec_stage_descr(launch_stage), stdout);
                 fputs("\n", stdout);
 
                 fputs("        Error: ", stdout);
-                fputs(strerror(dc23_exit_phase), stdout);
+                fputs(strerror(exit_status), stdout);
 
                 break;
             case SRD_TERMINATED:
                 fputs(" (terminated", stdout);
 
-                if (dc23_proto_version < 5) {
-                    if (dc23_exit_phase != 0) {
+                if (proto_version < 5) {
+                    if (exit_status != 0) {
                         fputs("; ", stdout);
 
-                        print_termination_details_status(dc23_exit_phase);
+                        print_termination_details_status(exit_status);
                     }
                 }
                 else {
-                    if (dc23_exit_si_phase != 0) {
+                    if (exit_si_status != 0) {
                         fputs("; ", stdout);
 
-                        print_termination_details_siginfo(dc23_exit_si_code, dc23_exit_si_phase);
+                        print_termination_details_siginfo(exit_si_code, exit_si_status);
                     }
                 }
                 fputs(")", stdout);
@@ -2069,7 +2069,7 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
         case SS_STARTED:
             fputs("STARTED", stdout);
 
-            if (dc23_was_skipped) {
+            if (was_skipped) {
                 fputs(" (startup skipped)", stdout);
 
             }
@@ -2081,30 +2081,30 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
                 fputs(" (target state: STARTED)", stdout);
 
             }
-            if (dc23_proto_version < 5) {
-                if (dc23_exit_phase != 0) {
+            if (proto_version < 5) {
+                if (exit_status != 0) {
                     fputs("(terminated ;", stdout);
 
-                    print_termination_details_status(dc23_exit_phase);
+                    print_termination_details_status(exit_status);
                     fputs(")", stdout);
 
                 }
             }
             else {
-                if (dc23_exit_si_phase != 0) {
+                if (exit_si_status != 0) {
                     fputs("(terminated ;", stdout);
 
-                    print_termination_details_siginfo(dc23_exit_si_code, dc23_exit_si_phase);
+                    print_termination_details_siginfo(exit_si_code, exit_si_status);
                     fputs(")", stdout);
 
                 }
             }
         }
-        if (dc23_has_term) {
+        if (has_console) {
             fputs(" (holding console)", stdout);
 
         }
-        if (dc23_waiting_term) {
+        if (waiting_console) {
             fputs(" (waiting for console)", stdout);
 
         }
@@ -2114,7 +2114,7 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
         if (target == SS_STARTED) {
             fputs("    Activation: ", stdout);
 
-            if (dc23_marked_live) {
+            if (marked_active) {
                 fputs("explicitly started\n", stdout);
 
             }
@@ -2124,9 +2124,9 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
             }
         }
 
-        if (dc23_unit_pid != -1) {
+        if (service_pid != -1) {
             fputs("    Process ID: ", stdout);
-            fprintf(stdout, "%ld", (long)(dc23_unit_pid));
+            fprintf(stdout, "%ld", (long)(service_pid));
             fputs("\n", stdout);
 
         }
@@ -2135,40 +2135,40 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
     return 0;
 }
 
-static int dc23_add_remove_prereq(dc23_supervisor_link_t *dc23_dinit_link, bool add,
-        const char *dc23_unit_from, const char *dc23_unit_to, dc23_prereq_kind_t dc23_prereq_type, bool dc23_verbose)
+static int add_remove_dependency(dinit_conn_t *dinit_conn, bool add,
+        const char *service_from, const char *service_to, dependency_type_t dep_type, bool verbose)
 {
         
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_handle_t dc23_from_handle;
-    dc23_handle_t dc23_to_handle;
+    handle_t from_handle;
+    handle_t to_handle;
 
-    if (!dc23_load_unit(dc23_dinit_link, dc23_unit_from, &dc23_from_handle, nullptr, true)
-            || !dc23_load_unit(dc23_dinit_link, dc23_unit_to, &dc23_to_handle, nullptr, true)) {
+    if (!load_service(dinit_conn, service_from, &from_handle, nullptr, true)
+            || !load_service(dinit_conn, service_to, &to_handle, nullptr, true)) {
         return 1;
     }
 
-    if (dc23_from_handle == dc23_to_handle) {
+    if (from_handle == to_handle) {
         fputs(DINITCTL_APPNAME ": can not add/remove a dependency from a service to itself\n", stderr);
 
         return 1;
     }
 
-    dc23_bytebuf_t m;
+    membuf_t m;
     mb_init(&m);
     mb_append_char(&m, add ? (char)CP_CMD_ADD_DEP : (char)CP_CMD_REM_DEP);
-    mb_append_char(&m, (char)(dc23_prereq_type));
-    mb_append_handle(&m, dc23_from_handle);
-    mb_append_handle(&m, dc23_to_handle);
+    mb_append_char(&m, (char)(dep_type));
+    mb_append_handle(&m, from_handle);
+    mb_append_handle(&m, to_handle);
 
-    dc23_write_all_x(dc23_socknum, m.data, m.len);
+    write_all_x(socknum, m.data, m.len);
 
-    dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
+    wait_for_reply(rbuffer, socknum);
 
     /* check reply */
-    if (rbuf_char(dc23_rbuffer, 0) == (char)CP_RPLY_NAK) {
+    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
         if (add) {
             fputs(DINITCTL_APPNAME ": could not add dependency: circular dependency or wrong state\n", stderr);
 
@@ -2179,17 +2179,17 @@ static int dc23_add_remove_prereq(dc23_supervisor_link_t *dc23_dinit_link, bool 
         }
         return 1;
     }
-    if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_ACK) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
         fputs(DINITCTL_APPNAME ": control socket protocol error\n", stderr);
 
         return 1;
     }
 
-    if (dc23_verbose) {
+    if (verbose) {
         fputs("Service '", stdout);
-        fputs(dc23_unit_from, stdout);
+        fputs(service_from, stdout);
         fputs("': dependency '", stdout);
-        fputs(dc23_unit_to, stdout);
+        fputs(service_to, stdout);
         fputs("' ", stdout);
         fputs((add ? "added" : "removed"), stdout);
         fputs("\n", stdout);
@@ -2199,38 +2199,38 @@ static int dc23_add_remove_prereq(dc23_supervisor_link_t *dc23_dinit_link, bool 
     return 0;
 }
 
-static int dc23_halt_dinit(dc23_supervisor_link_t *dc23_dinit_link, bool dc23_verbose)
+static int shutdown_dinit(dinit_conn_t *dinit_conn, bool verbose)
 {
     /* TODO support no-wait option. */
         
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_bytebuf_t m;
+    membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SHUTDOWN);
     mb_append_char(&m, (char)(SDT_HALT));
 
-    dc23_write_all_x(dc23_socknum, m.data, m.len);
+    write_all_x(socknum, m.data, m.len);
 
-    dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
+    wait_for_reply(rbuffer, socknum);
 
-    if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_ACK) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
         fputs(DINITCTL_APPNAME ": control socket protocol error\n", stderr);
 
         return 1;
     }
 
-    if (dc23_verbose) {
+    if (verbose) {
         fputs("Shutting down dinit...\n", stdout);
 
     }
 
-    while (dc23_wait_for_info(dc23_rbuffer, dc23_socknum)) {
-        rbuf_consume(dc23_rbuffer, (size_t)(unsigned char)rbuf_char(dc23_rbuffer, 1));
+    while (wait_for_info(rbuffer, socknum)) {
+        rbuf_consume(rbuffer, (size_t)(unsigned char)rbuf_char(rbuffer, 1));
     }
 
-    if (dc23_verbose) {
+    if (verbose) {
         fputs("Connection closed.", stdout);
         fputc('\n', stdout); fflush(stdout);
 
@@ -2241,11 +2241,11 @@ static int dc23_halt_dinit(dc23_supervisor_link_t *dc23_dinit_link, bool dc23_ve
 
 /* Strip any service argument ('@xxx') from the end of a service name, and return a pointer to
  * the end of the name part: the '@', or the terminating NUL when there is no argument. */
-static const char *dc23_strip_unit_arg(const char *dc23_unit_name)
+static const char *strip_service_arg(const char *service_name)
 {
-    const char *dc23_at_ptr = dc23_unit_name;
-    while (*dc23_at_ptr != '\0' && *dc23_at_ptr != '@') ++dc23_at_ptr;
-    return dc23_at_ptr;
+    const char *at_ptr = service_name;
+    while (*at_ptr != '\0' && *at_ptr != '@') ++at_ptr;
+    return at_ptr;
 }
 
 /* Two functions that existed here as stubs have been removed rather than left disabled:
@@ -2274,28 +2274,28 @@ static const char *dc23_strip_unit_arg(const char *dc23_unit_name)
  */
 
 /* Diagnostics for a bad environment file: same wording as dinit-check, dinitctl prefix. */
-static void enable_env_invalid_setting(const void *ctx, int dc23_line_num)
+static void enable_env_invalid_setting(const void *ctx, int line_num)
 {
     fputs(DINITCTL_APPNAME ": warning: invalid environment variable setting in environment "
             "file ", stderr);
     fputs((const char *)ctx, stderr);
-    { char buf[32]; snprintf(buf, sizeof(buf), " (line %d)\n", dc23_line_num); fputs(buf, stderr); }
+    { char buf[32]; snprintf(buf, sizeof(buf), " (line %d)\n", line_num); fputs(buf, stderr); }
 }
 
-static void enable_env_bad_command(const void *ctx, int dc23_line_num)
+static void enable_env_bad_command(const void *ctx, int line_num)
 {
     fputs(DINITCTL_APPNAME ": warning: bad command in environment file ", stderr);
     fputs((const char *)ctx, stderr);
-    { char buf[32]; snprintf(buf, sizeof(buf), " (line %d)\n", dc23_line_num); fputs(buf, stderr); }
+    { char buf[32]; snprintf(buf, sizeof(buf), " (line %d)\n", line_num); fputs(buf, stderr); }
 }
 
 /* Problems found while parsing are printed here, in dinitctl's own voice. */
-static void enable_report(const char *dc23_unit_name, const char *file, unsigned line,
+static void enable_report(const char *service_name, const char *file, unsigned line,
         const char *msg, bool warning, [[maybe_unused]] void *ctx)
 {
     fputs(warning ? DINITCTL_APPNAME ": warning: " : DINITCTL_APPNAME ": ", stderr);
     fputs("error in service description for '", stderr);
-    fputs(dc23_unit_name, stderr);
+    fputs(service_name, stderr);
     fputs("'", stderr);
     if (file != nullptr && file[0] != '\0') {
         fputs(" (file ", stderr);
@@ -2321,11 +2321,11 @@ static void enable_report(const char *dc23_unit_name, const char *file, unsigned
  * `target` is the service being enabled (nullptr when scanning the target's own description);
  * dinitctl always passes an environment map because it always has one. */
 static bool enable_scan_file(const char *name, const char *path, const char *target,
-        resolve_var_fn dc23_find_var, void *resolve_ctx, enable_lookup_info_t *info)
+        resolve_var_fn resolve_var, void *resolve_ctx, enable_lookup_info_t *info)
 {
     load_reset_report_state();
     load_set_report_hook(enable_report, nullptr);
-    int r = load_service_for_enable(name, path, target, resolve_ctx, dc23_find_var, info);
+    int r = load_service_for_enable(name, path, target, resolve_ctx, resolve_var, info);
     load_set_report_hook(nullptr, nullptr);
 
     if (r == ENABLE_LOOKUP_READ_ERROR) {
@@ -2363,33 +2363,33 @@ static void join_path_trunc(char *out, size_t out_size, const char *dir, const c
  * negative errno. Only -ENOENT means "no directory has it": any other error refers to a
  * directory that does contain the name but could not be opened, and continuing with the next
  * directory would silently operate on a different service of the same name. */
-static int locate_service_desc(dc23_dir_opts_t *dc23_unit_dir_opts, const char *name,
+static int locate_service_desc(service_dir_opt_t *service_dir_opts, const char *name,
         char *out_path, size_t out_size)
 {
     /* A service argument ("name@arg") is not part of the description file name. */
-    char dc23_base_name[PATH_MAX];
+    char base_name[PATH_MAX];
     const char *at = strchr(name, '@');
     if (at != nullptr) {
         size_t n = (size_t)(at - name);
-        if (n >= sizeof(dc23_base_name)) return -ENAMETOOLONG;
-        memcpy(dc23_base_name, name, n);
-        dc23_base_name[n] = '\0';
-        name = dc23_base_name;
+        if (n >= sizeof(base_name)) return -ENAMETOOLONG;
+        memcpy(base_name, name, n);
+        base_name[n] = '\0';
+        name = base_name;
     }
 
-    dc23_unit_dir_pathlist_t *paths = service_dir_opt_get_paths(dc23_unit_dir_opts);
+    service_dir_pathlist_t *paths = service_dir_opt_get_paths(service_dir_opts);
     for (size_t i = 0; i < paths->count; i++) {
-        const char *dir = paths->dc23_alt_entries[i].dir;
-        open_with_dir_result_t fds = dc23_open_with_dir(dir, name, AT_FDCWD);
-        if (fds.dc23_file_fd >= 0) {
-            close(fds.dc23_file_fd);
+        const char *dir = paths->entries[i].dir;
+        open_with_dir_result_t fds = open_with_dir(dir, name, AT_FDCWD);
+        if (fds.file_fd >= 0) {
+            close(fds.file_fd);
             if (fds.parent_fd >= 0) close(fds.parent_fd);
             int n = snprintf(out_path, out_size, "%s/%s", dir, name);
             if (n < 0 || (size_t)n >= out_size) return -ENAMETOOLONG;
             return 0;
         }
         /* The failure is a negative errno in file_fd. */
-        int err = -fds.dc23_file_fd;
+        int err = -fds.file_fd;
         if (err != ENOENT) {
             /* Name the path in the caller's diagnostic; truncation only affects a message. */
             join_path_trunc(out_path, out_size, dir, name);
@@ -2404,10 +2404,10 @@ static int locate_service_desc(dc23_dir_opts_t *dc23_unit_dir_opts, const char *
  * relative to the daemon's working directory, not dinitctl's. QUERYSERVICEDSCDIR reports the
  * directory the record was actually loaded from, so the enable/disable edit lands in the tree
  * that the next reload will read. (Upstream dinitctl asks the daemon the same question.) */
-static bool locate_service_desc_online(dc23_supervisor_link_t *dc23_dinit_link, dc23_handle_t dc23_handle, const char *name,
+static bool locate_service_desc_online(dinit_conn_t *dinit_conn, handle_t handle, const char *name,
         char *out_path, size_t out_size)
 {
-    _cleanup_free_ char *dir = dc23_get_unit_spec_dir(dc23_dinit_link->fd, &dc23_dinit_link->dc23_buffer, dc23_handle);
+    _cleanup_free_ char *dir = get_service_description_dir(dinit_conn->fd, &dinit_conn->buffer, handle);
     if (dir == nullptr) return false;
 
     /* The argument part of "name@arg" is not part of the file name. */
@@ -2425,83 +2425,83 @@ static bool locate_service_desc_online(dc23_supervisor_link_t *dc23_dinit_link, 
  * the caller can decide whether to wait for the service without a separate status request -
  * which would be racy, because the service may already have moved between the two packets.
  * Older daemons answer with a bare ACK/NAK byte; *have_status stays false then. */
-static int send_dependency_cmd(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, uint16_t dc23_proto_version,
-        bool dc23_enable, dc23_handle_t dc23_from_handle, dc23_handle_t dc23_to_handle,
-        bool *have_status, dc23_unit_state_t *dc23_current, dc23_unit_state_t *target)
+static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, uint16_t proto_version,
+        bool enable, handle_t from_handle, handle_t to_handle,
+        bool *have_status, service_state_t *current, service_state_t *target)
 {
     *have_status = false;
 
-    dc23_bytebuf_t m;
+    membuf_t m;
     mb_init(&m);
-    if (dc23_proto_version >= 7) {
-        mb_append_char(&m, dc23_enable ? (char)CP_CMD_ENABLE_SERVICE_V7 : (char)CP_CMD_REM_DEP_V7);
+    if (proto_version >= 7) {
+        mb_append_char(&m, enable ? (char)CP_CMD_ENABLE_SERVICE_V7 : (char)CP_CMD_REM_DEP_V7);
     }
     else {
-        mb_append_char(&m, dc23_enable ? (char)CP_CMD_ENABLESERVICE : (char)CP_CMD_REM_DEP);
+        mb_append_char(&m, enable ? (char)CP_CMD_ENABLESERVICE : (char)CP_CMD_REM_DEP);
     }
     mb_append_char(&m, (char)DT_WAITS_FOR);
-    mb_append_handle(&m, dc23_from_handle);
-    mb_append_handle(&m, dc23_to_handle);
+    mb_append_handle(&m, from_handle);
+    mb_append_handle(&m, to_handle);
 
-    dc23_write_all_x(dc23_socknum, m.data, m.len);
-    dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
+    write_all_x(socknum, m.data, m.len);
+    wait_for_reply(rbuffer, socknum);
 
-    char reply = rbuf_char(dc23_rbuffer, 0);
+    char reply = rbuf_char(rbuffer, 0);
     if (reply == (char)CP_RPLY_NAK) {
         fputs(DINITCTL_APPNAME ": could not ", stderr);
-        fputs(dc23_enable ? "enable" : "disable", stderr);
+        fputs(enable ? "enable" : "disable", stderr);
         fputs(" service: circular dependency or wrong service state\n", stderr);
         return 1;
     }
-    if (reply == (char)CP_RPLY_SERVICESTATUS && dc23_proto_version >= 7) {
-        dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, 2 + STATUS_BUFFER6_SIZE);
-        *dc23_current = (dc23_unit_state_t)rbuf_char(dc23_rbuffer, 2);
-        *target = (dc23_unit_state_t)rbuf_char(dc23_rbuffer, 3);
+    if (reply == (char)CP_RPLY_SERVICESTATUS && proto_version >= 7) {
+        fill_buffer_to(rbuffer, socknum, 2 + STATUS_BUFFER6_SIZE);
+        *current = (service_state_t)rbuf_char(rbuffer, 2);
+        *target = (service_state_t)rbuf_char(rbuffer, 3);
         *have_status = true;
-        rbuf_consume(dc23_rbuffer, 2 + STATUS_BUFFER6_SIZE);
+        rbuf_consume(rbuffer, 2 + STATUS_BUFFER6_SIZE);
         return 0;
     }
     if (reply != (char)CP_RPLY_ACK) {
         fputs(DINITCTL_APPNAME ": control socket protocol error\n", stderr);
         return 1;
     }
-    rbuf_consume(dc23_rbuffer, 1);
+    rbuf_consume(rbuffer, 1);
     return 0;
 }
 
 /* Ask the daemon for a loaded service's current and target state (the pre-v7 fallback for
  * enable/disable, which need the status but cannot get it piggy-backed on the command). */
-static int query_service_state(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, uint16_t dc23_proto_version,
-        dc23_handle_t dc23_handle, dc23_unit_state_t *dc23_current, dc23_unit_state_t *target)
+static int query_service_state(int socknum, cpbuffer_t *rbuffer, uint16_t proto_version,
+        handle_t handle, service_state_t *current, service_state_t *target)
 {
-    char cmd = (char)(dc23_proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
-            : (dc23_proto_version == 5 ? (char)CP_CMD_SERVICESTATUS5
+    char cmd = (char)(proto_version >= 6 ? (char)CP_CMD_SERVICESTATUS6
+            : (proto_version == 5 ? (char)CP_CMD_SERVICESTATUS5
             : (char)CP_CMD_SERVICESTATUS));
-    unsigned dc23_phase_buf_size = dc23_proto_version >= 6 ? STATUS_BUFFER6_SIZE
-            : (dc23_proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
+    unsigned status_buf_size = proto_version >= 6 ? STATUS_BUFFER6_SIZE
+            : (proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
 
-    dc23_bytebuf_t m;
+    membuf_t m;
     mb_init(&m);
     mb_append_char(&m, cmd);
-    mb_append_handle(&m, dc23_handle);
-    dc23_write_all_x(dc23_socknum, m.data, m.len);
+    mb_append_handle(&m, handle);
+    write_all_x(socknum, m.data, m.len);
 
-    dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-    if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
+    wait_for_reply(rbuffer, socknum);
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
         fputs(DINITCTL_APPNAME ": control socket protocol error\n", stderr);
         return 1;
     }
     /* Reply layout is the same in every protocol version: reply type, one reserved byte, then
      * the status buffer (whose first two bytes are current and target state). */
-    dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, 2 + dc23_phase_buf_size);
-    *dc23_current = (dc23_unit_state_t)rbuf_char(dc23_rbuffer, 2);
-    *target = (dc23_unit_state_t)rbuf_char(dc23_rbuffer, 3);
-    rbuf_consume(dc23_rbuffer, 2 + dc23_phase_buf_size);
+    fill_buffer_to(rbuffer, socknum, 2 + status_buf_size);
+    *current = (service_state_t)rbuf_char(rbuffer, 2);
+    *target = (service_state_t)rbuf_char(rbuffer, 3);
+    rbuf_consume(rbuffer, 2 + status_buf_size);
     return 0;
 }
 
-static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_dir_opts_t *dc23_unit_dir_opts,
-        const char *from, const char *to, bool dc23_enable, const char *dc23_envctx_file, bool dc23_verbose)
+static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *service_dir_opts,
+        const char *from, const char *to, bool enable, const char *environment_file, bool verbose)
 {
     /* dinit_conn is nullptr in --offline mode: only the waits-for.d directory is touched and the
      * running daemon (if any) is not told about the change. */
@@ -2518,21 +2518,21 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
     /* Variable references in the descriptions are resolved against dinit's environment, not
      * against dinitctl's: online that is whatever the daemon reports, offline it is the
      * environment file (defaulted to /etc/dinit/environment in system mode by the caller). */
-    dc23_envctx_t ctl_env;
+    environment_t ctl_env;
     environment_init(&ctl_env);
-    if (dc23_dinit_link != nullptr) {
+    if (dinit_conn != nullptr) {
         environment_clear_no_inherit(&ctl_env);
-        if (!dc23_get_remote_env(dc23_dinit_link->fd, &dc23_dinit_link->dc23_buffer, &ctl_env)) {
+        if (!get_remote_env(dinit_conn->fd, &dinit_conn->buffer, &ctl_env)) {
             fputs(DINITCTL_APPNAME ": cannot read the daemon environment\n", stderr);
             environment_free(&ctl_env);
             return EXIT_FAILURE;
         }
     }
-    else if (dc23_envctx_file != nullptr && dc23_envctx_file[0] != '\0') {
-        if (!read_env_file_with_loggers(dc23_envctx_file, AT_FDCWD, true, &ctl_env, false,
-                dc23_envctx_file, enable_env_invalid_setting, enable_env_bad_command)) {
+    else if (environment_file != nullptr && environment_file[0] != '\0') {
+        if (!read_env_file_with_loggers(environment_file, AT_FDCWD, true, &ctl_env, false,
+                environment_file, enable_env_invalid_setting, enable_env_bad_command)) {
             fputs(DINITCTL_APPNAME ": cannot read environment file '", stderr);
-            fputs(dc23_envctx_file, stderr);
+            fputs(environment_file, stderr);
             fputs("': ", stderr);
             fputs(strerror(errno), stderr);
             fputs("\n", stderr);
@@ -2540,7 +2540,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
             return EXIT_FAILURE;
         }
     }
-    dc23_env_table_t ctl_envmap = environment_build(&ctl_env);
+    env_map_t ctl_envmap = environment_build(&ctl_env);
     if (env_map_failed(&ctl_envmap)) {
         fputs("dinitctl: out of memory building the environment\n", stderr);
         return EXIT_FAILURE;
@@ -2550,22 +2550,22 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
      * from; offline the local service directories are all there is. Loading first also means a
      * service that the daemon cannot resolve is reported by the daemon (with its own error)
      * instead of being "found" in a directory the daemon never reads. */
-    int dc23_socknum = (dc23_dinit_link != nullptr) ? dc23_dinit_link->fd : -1;
-    dc23_handle_t dc23_from_handle = 0;
-    dc23_handle_t dc23_to_handle = 0;
-    dc23_unit_state_t dc23_from_state = SS_STARTED;
+    int socknum = (dinit_conn != nullptr) ? dinit_conn->fd : -1;
+    handle_t from_handle = 0;
+    handle_t to_handle = 0;
+    service_state_t from_state = SS_STARTED;
 
-    if (dc23_socknum >= 0 && !dc23_load_unit(dc23_dinit_link, to, &dc23_to_handle, nullptr, true)) {
+    if (socknum >= 0 && !load_service(dinit_conn, to, &to_handle, nullptr, true)) {
         env_map_free(&ctl_envmap);
         environment_free(&ctl_env);
         return EXIT_FAILURE;
     }
 
     char to_path[PATH_MAX];
-    int to_err = (dc23_socknum >= 0)
-            ? (locate_service_desc_online(dc23_dinit_link, dc23_to_handle, to, to_path, sizeof(to_path))
+    int to_err = (socknum >= 0)
+            ? (locate_service_desc_online(dinit_conn, to_handle, to, to_path, sizeof(to_path))
                     ? 0 : -ENOENT)
-            : locate_service_desc(dc23_unit_dir_opts, to, to_path, sizeof(to_path));
+            : locate_service_desc(service_dir_opts, to, to_path, sizeof(to_path));
     if (to_err != 0) {
         if (to_err == -ENOENT) {
             fputs(DINITCTL_APPNAME ": could not locate service file for target service '",
@@ -2591,7 +2591,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
     if (from == nullptr) {
         enable_lookup_info_t to_scan;
         memset(&to_scan, 0, sizeof(to_scan));
-        bool ok = enable_scan_file(to, to_path, nullptr, dc23_find_env_var, &ctl_envmap, &to_scan);
+        bool ok = enable_scan_file(to, to_path, nullptr, resolve_env_var, &ctl_envmap, &to_scan);
         if (!ok || to_scan.meta_error != nullptr) {
             if (to_scan.meta_error != nullptr) {
                 fputs(DINITCTL_APPNAME ": error loading ", stderr);
@@ -2621,20 +2621,20 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
         from = from_alloc;
     }
 
-    if (dc23_socknum >= 0 && !dc23_load_unit(dc23_dinit_link, from, &dc23_from_handle, &dc23_from_state, true)) {
+    if (socknum >= 0 && !load_service(dinit_conn, from, &from_handle, &from_state, true)) {
         env_map_free(&ctl_envmap);
         environment_free(&ctl_env);
         return EXIT_FAILURE;
     }
-    if (dc23_socknum >= 0 && dc23_enable && dc23_from_state != SS_STARTED) {
+    if (socknum >= 0 && enable && from_state != SS_STARTED) {
         fputs(DINITCTL_APPNAME ": warning: enabling dependency for non-started service\n", stderr);
     }
 
     char from_path[PATH_MAX];
-    int from_err = (dc23_socknum >= 0)
-            ? (locate_service_desc_online(dc23_dinit_link, dc23_from_handle, from, from_path,
+    int from_err = (socknum >= 0)
+            ? (locate_service_desc_online(dinit_conn, from_handle, from, from_path,
                     sizeof(from_path)) ? 0 : -ENOENT)
-            : locate_service_desc(dc23_unit_dir_opts, from, from_path, sizeof(from_path));
+            : locate_service_desc(service_dir_opts, from, from_path, sizeof(from_path));
     if (from_err != 0) {
         if (from_err == -ENOENT) {
             fputs(DINITCTL_APPNAME ": could not locate service file for service '", stderr);
@@ -2655,7 +2655,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
 
     enable_lookup_info_t from_scan;
     memset(&from_scan, 0, sizeof(from_scan));
-    bool from_ok = enable_scan_file(from, from_path, to, dc23_find_env_var, &ctl_envmap,
+    bool from_ok = enable_scan_file(from, from_path, to, resolve_env_var, &ctl_envmap,
             &from_scan);
     env_map_free(&ctl_envmap);
     environment_free(&ctl_env);
@@ -2698,10 +2698,10 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
         return EXIT_FAILURE;
     }
 
-    _cleanup_free_ char *dc23_waits_for_d = from_scan.dc23_waits_for_d;
-    from_scan.dc23_waits_for_d = nullptr;   /* ownership moves to waits_for_d */
+    _cleanup_free_ char *waits_for_d = from_scan.waits_for_d;
+    from_scan.waits_for_d = nullptr;   /* ownership moves to waits_for_d */
     enable_lookup_info_free(&from_scan);
-    if (dc23_waits_for_d == nullptr || dc23_waits_for_d[0] == '\0') {
+    if (waits_for_d == nullptr || waits_for_d[0] == '\0') {
         fputs(DINITCTL_APPNAME ": service '", stderr);
         fputs(from, stderr);
         fputs("' has no waits-for.d directory specified\n", stderr);
@@ -2719,7 +2719,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
     }
 
     char link_path[PATH_MAX];
-    int lp_n = snprintf(link_path, sizeof(link_path), "%s/%s/%s", from_dir, dc23_waits_for_d, to);
+    int lp_n = snprintf(link_path, sizeof(link_path), "%s/%s/%s", from_dir, waits_for_d, to);
     if (lp_n < 0 || (size_t)lp_n >= sizeof(link_path)) {
         fprintf(stderr, "dinitctl: path too long\n");
         return 1;
@@ -2737,8 +2737,8 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
      * running daemon's dependency graph (upstream sends ENABLESERVICE / REM_DEP here). Both
      * services were loaded above, before their description files were located. */
     bool have_status = false;
-    dc23_unit_state_t to_current = SS_STOPPED;
-    dc23_unit_state_t to_target = SS_STOPPED;
+    service_state_t to_current = SS_STOPPED;
+    service_state_t to_target = SS_STOPPED;
 
     /* The link target is not important to dinit (the directory entry name is the dependency
      * name), but it should be correct: 'waits-for.d' is a configured path and need not be a
@@ -2752,15 +2752,15 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
     char target[PATH_MAX];
     target[0] = '\0';
     {
-        char dc23_waits_for_d_full[PATH_MAX];
-        int wf_n = snprintf(dc23_waits_for_d_full, sizeof(dc23_waits_for_d_full), "%s/%s", from_dir,
-                dc23_waits_for_d);
-        if (wf_n > 0 && (size_t)wf_n < sizeof(dc23_waits_for_d_full)) {
-            const char *wf_slash = strrchr(dc23_waits_for_d_full, '/');
-            size_t spos = (wf_slash != nullptr) ? (size_t)(wf_slash - dc23_waits_for_d_full) : 0;
+        char waits_for_d_full[PATH_MAX];
+        int wf_n = snprintf(waits_for_d_full, sizeof(waits_for_d_full), "%s/%s", from_dir,
+                waits_for_d);
+        if (wf_n > 0 && (size_t)wf_n < sizeof(waits_for_d_full)) {
+            const char *wf_slash = strrchr(waits_for_d_full, '/');
+            size_t spos = (wf_slash != nullptr) ? (size_t)(wf_slash - waits_for_d_full) : 0;
             size_t to_len = strlen(to_path);
             if (wf_slash != nullptr && to_len > spos + 1
-                    && strncmp(dc23_waits_for_d_full, to_path, spos) == 0
+                    && strncmp(waits_for_d_full, to_path, spos) == 0
                     && to_path[spos] == '/') {
                 int n = snprintf(target, sizeof(target), "../%s", to_path + spos + 1);
                 if (n < 0 || (size_t)n >= sizeof(target)) target[0] = '\0';
@@ -2773,8 +2773,8 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
             }
             else {
                 const char *atpos = strchr(to, '@');
-                size_t dc23_name_len = (atpos != nullptr) ? (size_t)(atpos - to) : strlen(to);
-                int n = snprintf(target, sizeof(target), "../%.*s", (int)dc23_name_len, to);
+                size_t name_len = (atpos != nullptr) ? (size_t)(atpos - to) : strlen(to);
+                int n = snprintf(target, sizeof(target), "../%.*s", (int)name_len, to);
                 if (n < 0 || (size_t)n >= sizeof(target)) target[0] = '\0';
             }
         }
@@ -2796,7 +2796,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
         result = EXIT_FAILURE;
     }
 
-    if (result == EXIT_SUCCESS && dc23_enable) {
+    if (result == EXIT_SUCCESS && enable) {
         if (exists) {
             fputs(DINITCTL_APPNAME ": service already enabled.\n", stderr);
             result = EXIT_FAILURE;
@@ -2811,9 +2811,9 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
             fputs("\n", stderr);
             result = EXIT_FAILURE;
         }
-        else if (dc23_socknum >= 0
-                && send_dependency_cmd(dc23_socknum, &dc23_dinit_link->dc23_buffer,
-                        dc23_dinit_link->dc23_protocol_version, true, dc23_from_handle, dc23_to_handle,
+        else if (socknum >= 0
+                && send_dependency_cmd(socknum, &dinit_conn->buffer,
+                        dinit_conn->protocol_version, true, from_handle, to_handle,
                         &have_status, &to_current, &to_target) != 0) {
             /* The daemon refused (circular dependency / wrong state). Take the entry back:
              * leaving it would describe a dependency the daemon rejected, and it would be picked
@@ -2824,7 +2824,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
             }
             result = EXIT_FAILURE;
         }
-        else if (dc23_verbose) {
+        else if (verbose) {
             fputs("Service '", stdout);
             fputs(to, stdout);
             fputs("' enabled (dependency of '", stdout);
@@ -2847,9 +2847,9 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
             fputs("\n", stderr);
             result = EXIT_FAILURE;
         }
-        else if (dc23_socknum >= 0
-                && send_dependency_cmd(dc23_socknum, &dc23_dinit_link->dc23_buffer,
-                        dc23_dinit_link->dc23_protocol_version, false, dc23_from_handle, dc23_to_handle,
+        else if (socknum >= 0
+                && send_dependency_cmd(socknum, &dinit_conn->buffer,
+                        dinit_conn->protocol_version, false, from_handle, to_handle,
                         &have_status, &to_current, &to_target) != 0) {
             /* Put the entry back, otherwise the daemon has forgotten a dependency that the next
              * start will still create. */
@@ -2860,7 +2860,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
             }
             result = EXIT_FAILURE;
         }
-        else if (dc23_verbose) {
+        else if (verbose) {
             fputs("Service '", stdout);
             fputs(to, stdout);
             fputs("' disabled.\n", stdout);
@@ -2874,17 +2874,17 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
      * The status we act on must be the one from the moment the dependency changed: asking for
      * it separately could interleave with a service event and mis-read the state. v7 returns it
      * with the command reply; older daemons need the extra (racy) query. */
-    if (result == EXIT_SUCCESS && dc23_socknum >= 0) {
+    if (result == EXIT_SUCCESS && socknum >= 0) {
         if (!have_status) {
-            if (query_service_state(dc23_socknum, &dc23_dinit_link->dc23_buffer,
-                    dc23_dinit_link->dc23_protocol_version, dc23_to_handle, &to_current, &to_target) != 0) {
+            if (query_service_state(socknum, &dinit_conn->buffer,
+                    dinit_conn->protocol_version, to_handle, &to_current, &to_target) != 0) {
                 result = EXIT_FAILURE;
             }
         }
         if (result == EXIT_SUCCESS) {
-            if (dc23_enable) {
+            if (enable) {
                 if (to_target == SS_STARTED && to_current != SS_STARTED
-                        && dc23_wait_unit_state(dc23_dinit_link, dc23_to_handle, to, false, dc23_verbose) != 0) {
+                        && wait_service_state(dinit_conn, to_handle, to, false, verbose) != 0) {
                     result = EXIT_FAILURE;
                 }
             }
@@ -2894,7 +2894,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
                             "have other dependents.\n", stderr);
                 }
                 else if (to_current != SS_STOPPED
-                        && dc23_wait_unit_state(dc23_dinit_link, dc23_to_handle, to, true, dc23_verbose) != 0) {
+                        && wait_service_state(dinit_conn, to_handle, to, true, verbose) != 0) {
                     result = EXIT_FAILURE;
                 }
             }
@@ -2904,17 +2904,17 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_
     return result;
 }
 
-static int dc23_do_setenv(dc23_supervisor_link_t *dc23_dinit_link, dinit_vector_t *dc23_env_names, bool unset)
+static int do_setenv(dinit_conn_t *dinit_conn, dinit_vector_t *env_names, bool unset)
 {
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
-    const unsigned dc23_hdr_len = 1 + sizeof(dc23_envvar_len_t);
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
+    const unsigned hdr_len = 1 + sizeof(envvar_len_t);
 
-    for (size_t idx = 0; idx < dc23_env_names->count; idx++) {
-        const char *envp = *(const char **)dvec_get(dc23_env_names, idx);
+    for (size_t idx = 0; idx < env_names->count; idx++) {
+        const char *envp = *(const char **)dvec_get(env_names, idx);
         char buf[CPBUFFER_SIZE];
         size_t elen = strlen(envp);
-        size_t pos = dc23_hdr_len;
+        size_t pos = hdr_len;
 
         if (pos + elen + 1 >= CPBUFFER_SIZE) {
             fputs(DINITCTL_APPNAME ": environment variable '", stderr);
@@ -2924,7 +2924,7 @@ static int dc23_do_setenv(dc23_supervisor_link_t *dc23_dinit_link, dinit_vector_
         }
 
         buf[0] = (char)CP_CMD_SETENV;
-        memset(buf + 1, 0, sizeof(dc23_envvar_len_t));
+        memset(buf + 1, 0, sizeof(envvar_len_t));
         memcpy(buf + pos, envp, elen);
         pos += elen;
 
@@ -2951,130 +2951,130 @@ static int dc23_do_setenv(dc23_supervisor_link_t *dc23_dinit_link, dinit_vector_
             return 1;
         }
 
-        dc23_envvar_len_t dc23_envvar_len = (dc23_envvar_len_t)(pos - dc23_hdr_len);
-        memcpy(&buf[1], &dc23_envvar_len, sizeof(dc23_envvar_len));
+        envvar_len_t envvar_len = (envvar_len_t)(pos - hdr_len);
+        memcpy(&buf[1], &envvar_len, sizeof(envvar_len));
 
-        dc23_write_all_x(dc23_socknum, buf, pos);
-        dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-        if (rbuf_char(dc23_rbuffer, 0) == (char)CP_RPLY_BADREQ) {
+        write_all_x(socknum, buf, pos);
+        wait_for_reply(rbuffer, socknum);
+        if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_BADREQ) {
             fputs(DINITCTL_APPNAME ": failed to export environment.\n", stderr);
             return 1;
         }
-        else if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_ACK) {
+        else if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             return 1;
         }
-        rbuf_consume(dc23_rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
     return 0;
 }
 
-static int dc23_trigger_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *dc23_unit_name, bool dc23_trigger_value)
+static int trigger_service(dinit_conn_t *dinit_conn, const char *service_name, bool trigger_value)
 {
     
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_handle_t dc23_handle;
-    if (!dc23_load_unit(dc23_dinit_link, dc23_unit_name, &dc23_handle, nullptr, true)) {
+    handle_t handle;
+    if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
         return 1;
     }
 
     /* Issue SET_TRIGGER command. */
     {
-        dc23_bytebuf_t m;
+        membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SETTRIGGER);
-    mb_append_handle(&m, dc23_handle);
-    mb_append_char(&m, (char)dc23_trigger_value);
+    mb_append_handle(&m, handle);
+    mb_append_char(&m, (char)trigger_value);
 
-        dc23_write_all_x(dc23_socknum, m.data, m.len);
+        write_all_x(socknum, m.data, m.len);
 
-        dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-        if (rbuf_char(dc23_rbuffer, 0) == (char)CP_RPLY_NAK) {
+        wait_for_reply(rbuffer, socknum);
+        if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             fputs(DINITCTL_APPNAME ": cannot trigger a service that is not of 'triggered' type.\n", stderr);
 
             return 1;
         }
-        if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_ACK) {
+        if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
             return 1;
         }
-        rbuf_consume(dc23_rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
     }
 
     return 0;
 }
 
-static int dc23_signal_send(dc23_supervisor_link_t *dc23_dinit_link, const char *dc23_unit_name, dc23_sig_num_t dc23_sig_num)
+static int signal_send(dinit_conn_t *dinit_conn, const char *service_name, sig_num_t sig_num)
 {
     
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_handle_t dc23_handle;
+    handle_t handle;
 
-    if (!dc23_load_unit(dc23_dinit_link, dc23_unit_name, &dc23_handle, nullptr, true)) {
+    if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
         return 1;
     }
 
     /* Issue SIGNAL command. */
-    dc23_bytebuf_t m;
+    membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SIGNAL);
     /* The protocol carries the signal as dinit_sig_num_t / sig_num_t, an int: the daemon
      * extracts sizeof(int) bytes here. A 16-bit field shifted the handle two bytes early, so
      * every 'dinitctl signal' request was malformed. Upstream appends the same int. */
-    mb_append_data(&m, &dc23_sig_num, sizeof(dc23_sig_num));
-    mb_append_handle(&m, dc23_handle);
+    mb_append_data(&m, &sig_num, sizeof(sig_num));
+    mb_append_handle(&m, handle);
 
-    dc23_write_all_x(dc23_socknum, m.data, m.len);
+    write_all_x(socknum, m.data, m.len);
 
-    dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-    dc23_cp_rply_t dc23_rply_pkt_h = (dc23_cp_rply_t)rbuf_char(dc23_rbuffer, 0);
-    if (dc23_rply_pkt_h == CP_RPLY_SIGNAL_NOPID) {
+    wait_for_reply(rbuffer, socknum);
+    cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
+    if (reply_pkt_h == CP_RPLY_SIGNAL_NOPID) {
         fputs(DINITCTL_APPNAME ": could not get valid PID of service; service is not "
                 "process-based or is in wrong state.\n", stderr);
 
         return 1;
     }
-    if (dc23_rply_pkt_h == CP_RPLY_SIGNAL_BADSIG) {
+    if (reply_pkt_h == CP_RPLY_SIGNAL_BADSIG) {
         fputs(DINITCTL_APPNAME ": provided signal was invalid.\n", stderr);
 
         return 1;
     }
-    if (dc23_rply_pkt_h == CP_RPLY_SIGNAL_KILLERR) {
+    if (reply_pkt_h == CP_RPLY_SIGNAL_KILLERR) {
         fputs(DINITCTL_APPNAME ": failed sending signal to service.\n", stderr);
 
         return 1;
     }
-    if (dc23_rply_pkt_h != CP_RPLY_ACK) {
+    if (reply_pkt_h != CP_RPLY_ACK) {
         fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
         return 1;
     }
-    rbuf_consume(dc23_rbuffer, 1);
+    rbuf_consume(rbuffer, 1);
     return 0;
 }
 
-static int dc23_signal_list(void)
+static int signal_list(void)
 {
     fputs(DINITCTL_APPNAME ": The following signal names are supported:", stdout);
 
-    int dc23_skip_none = 0;
+    int skip_none = 0;
     for (size_t i = 0; i < signal_to_int_map_count; i++) {
-        if (dc23_skip_none < 2) {
-            dc23_skip_none += 1;
+        if (skip_none < 2) {
+            skip_none += 1;
         }
         else {
             fputs("\n" DINITCTL_APPNAME ": ", stdout);
 
-            char dc23_sigpad[16];
-            snprintf(dc23_sigpad, sizeof(dc23_sigpad), "%-5s", dc23_signal_to_int_map[i].name);
-            fputs(dc23_sigpad, stdout);
+            char sigpad[16];
+            snprintf(sigpad, sizeof(sigpad), "%-5s", signal_to_int_map[i].name);
+            fputs(sigpad, stdout);
             fputs("-> ", stdout);
-            fprintf(stdout, "%ld", (long)(dc23_signal_to_int_map[i].number));
+            fprintf(stdout, "%ld", (long)(signal_to_int_map[i].number));
         }
     }
     fputs("\n", stdout);
@@ -3082,68 +3082,68 @@ static int dc23_signal_list(void)
     return 0;
 }
 
-static int dc23_cat_unit_log(dc23_supervisor_link_t *dc23_dinit_link, const char *dc23_unit_name, bool dc23_do_clear)
+static int cat_service_log(dinit_conn_t *dinit_conn, const char *service_name, bool do_clear)
 {
         
-    int dc23_socknum = dc23_dinit_link->fd;
-    dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
+    int socknum = dinit_conn->fd;
+    cpbuffer_t *rbuffer = &dinit_conn->buffer;
 
-    dc23_handle_t dc23_handle;
-    if (!dc23_load_unit(dc23_dinit_link, dc23_unit_name, &dc23_handle, nullptr, true)) {
+    handle_t handle;
+    if (!load_service(dinit_conn, service_name, &handle, nullptr, true)) {
         return 1;
     }
 
-    char flags = dc23_do_clear ? 1 : 0;
+    char flags = do_clear ? 1 : 0;
 
     /* Issue CATLOG */
-    dc23_bytebuf_t m;
+    membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_CATLOG);
     mb_append_char(&m, flags);
-    mb_append_handle(&m, dc23_handle);
+    mb_append_handle(&m, handle);
 
-    dc23_write_all_x(dc23_socknum, m.data, m.len);
+    write_all_x(socknum, m.data, m.len);
 
-    dc23_wait_for_rply(dc23_rbuffer, dc23_socknum);
-    if (rbuf_char(dc23_rbuffer, 0) == (char)CP_RPLY_NAK) {
+    wait_for_reply(rbuffer, socknum);
+    if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
         fputs(DINITCTL_APPNAME ": cannot cat log for service not configured to buffer output.\n", stderr);
 
         return 1;
     }
-    if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_SERVICE_LOG) {
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICE_LOG) {
         fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
         return 1;
     }
 
-    dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, 2 + sizeof(unsigned));
-    unsigned dc23_bufsize;
-    cpbuffer_extract(dc23_rbuffer, &dc23_bufsize, 2, sizeof(unsigned));
-    rbuf_consume(dc23_rbuffer, 2 + sizeof(unsigned));
+    fill_buffer_to(rbuffer, socknum, 2 + sizeof(unsigned));
+    unsigned bufsize;
+    cpbuffer_extract(rbuffer, &bufsize, 2, sizeof(unsigned));
+    rbuf_consume(rbuffer, 2 + sizeof(unsigned));
 
     /* output the log */
-    if (dc23_bufsize > 0) {
+    if (bufsize > 0) {
         fflush(stdout);
 
 
-        bool dc23_trailing_nl = false;
-        char dc23_output_buf[CPBUFFER_SIZE];
-        while (dc23_bufsize > 0) {
-            unsigned l = dc23_rbuffer->length;
+        bool trailing_nl = false;
+        char output_buf[CPBUFFER_SIZE];
+        while (bufsize > 0) {
+            unsigned l = rbuffer->length;
             if (l == 0) {
-                dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, 1);
+                fill_buffer_to(rbuffer, socknum, 1);
             }
-            l = ((dc23_rbuffer->length) < (dc23_bufsize) ? (dc23_rbuffer->length) : (dc23_bufsize));
-            cpbuffer_extract(dc23_rbuffer, dc23_output_buf, 0, l);
-            if (write(STDOUT_FILENO, dc23_output_buf, l) < 0) {
+            l = ((rbuffer->length) < (bufsize) ? (rbuffer->length) : (bufsize));
+            cpbuffer_extract(rbuffer, output_buf, 0, l);
+            if (write(STDOUT_FILENO, output_buf, l) < 0) {
                 /* Output is going nowhere (closed stdout); nothing to report. */
             }
-            rbuf_consume(dc23_rbuffer, l);
-            dc23_bufsize -= l;
-            dc23_trailing_nl = (dc23_output_buf[l - 1] == '\n');
+            rbuf_consume(rbuffer, l);
+            bufsize -= l;
+            trailing_nl = (output_buf[l - 1] == '\n');
         }
 
-        if (!dc23_trailing_nl) {
+        if (!trailing_nl) {
             fputs("\n(last line is truncated or incomplete)\n", stdout);
 
         }
@@ -3156,7 +3156,7 @@ static int dc23_cat_unit_log(dc23_supervisor_link_t *dc23_dinit_link, const char
 /* -------------------------------------------------------------------------
  * Protocol / socket helper implementations
  * ------------------------------------------------------------------------- */
-static bool dc23_write_all_x(int fd, const void *buf, size_t count)
+static bool write_all_x(int fd, const void *buf, size_t count)
 {
     const char *cbuf = (const char *)buf;
     while (count > 0) {
@@ -3167,10 +3167,10 @@ static bool dc23_write_all_x(int fd, const void *buf, size_t count)
     return true;
 }
 
-static bool dc23_fill_buf_to(dc23_ringbuf_t *buf, int fd, size_t dc23_rlength)
+static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength)
 {
     for (;;) {
-        int r = cpbuffer_fill_to(buf, fd, (unsigned)dc23_rlength);
+        int r = cpbuffer_fill_to(buf, fd, (unsigned)rlength);
         if (r > 0) return true;
         if (r < 0 && errno == EINTR) continue;   /* a signal is not a read failure */
         if (r == 0) errno = 0;
@@ -3178,7 +3178,7 @@ static bool dc23_fill_buf_to(dc23_ringbuf_t *buf, int fd, size_t dc23_rlength)
     }
 }
 
-static bool dc23_fill_some(dc23_ringbuf_t *buf, int fd)
+static bool fill_some(cpbuffer_t *buf, int fd)
 {
     for (;;) {
         int r = cpbuffer_fill(buf, fd);
@@ -3189,9 +3189,9 @@ static bool dc23_fill_some(dc23_ringbuf_t *buf, int fd)
     }
 }
 
-static bool dc23_wait_for_rply(dc23_ringbuf_t *dc23_rbuffer, int fd)
+static bool wait_for_reply(cpbuffer_t *rbuffer, int fd)
 {
-    switch (dinit_client_wait_reply(fd, dc23_rbuffer)) {
+    switch (dinit_client_wait_reply(fd, rbuffer)) {
     case DINIT_CLIENT_REPLY_OK:
         return true;
     case DINIT_CLIENT_REPLY_FAILED:
@@ -3209,92 +3209,92 @@ static bool dc23_wait_for_rply(dc23_ringbuf_t *dc23_rbuffer, int fd)
     return false;
 }
 
-static bool wait_for_reply_with_states(dc23_ringbuf_t *dc23_rbuffer, int fd, dc23_handle_t dc23_handle,
-        dc23_observed_states_t *dc23_seen_states)
+static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle,
+        observed_states_t *seen_states)
 {
-    const unsigned dc23_base_pkt_size = 2 + sizeof(dc23_handle_t);
-    if (!dc23_fill_buf_to(dc23_rbuffer, fd, 1)) return false;
-    while ((unsigned char)rbuf_char(dc23_rbuffer, 0) >= 100) {
-        dc23_cp_info_t dc23_pkt_type = (dc23_cp_info_t)rbuf_char(dc23_rbuffer, 0);
-        if (!dc23_fill_buf_to(dc23_rbuffer, fd, 2)) return false;
-        unsigned dc23_pktlen = (unsigned char)rbuf_char(dc23_rbuffer, 1);
-        rbuf_consume(dc23_rbuffer, 1);
-        if (!dc23_fill_buf_to(dc23_rbuffer, fd, dc23_pktlen)) return false;
-        if ((dc23_pkt_type == CP_INFO_SERVICEEVENT || dc23_pkt_type == CP_INFO_SERVICEEVENT5) && dc23_seen_states != nullptr) {
+    const unsigned base_pkt_size = 2 + sizeof(handle_t);
+    if (!fill_buffer_to(rbuffer, fd, 1)) return false;
+    while ((unsigned char)rbuf_char(rbuffer, 0) >= 100) {
+        cp_info_t pkt_type = (cp_info_t)rbuf_char(rbuffer, 0);
+        if (!fill_buffer_to(rbuffer, fd, 2)) return false;
+        unsigned pktlen = (unsigned char)rbuf_char(rbuffer, 1);
+        rbuf_consume(rbuffer, 1);
+        if (!fill_buffer_to(rbuffer, fd, pktlen)) return false;
+        if ((pkt_type == CP_INFO_SERVICEEVENT || pkt_type == CP_INFO_SERVICEEVENT5) && seen_states != nullptr) {
 
-            if (dc23_pktlen < dc23_base_pkt_size) return false;
-            dc23_handle_t dc23_ev_handle;
-            cpbuffer_extract(dc23_rbuffer, &dc23_ev_handle, 1, sizeof(dc23_ev_handle));
-            dc23_unit_note_t event = (dc23_unit_note_t)rbuf_char(dc23_rbuffer, 1 + sizeof(dc23_ev_handle));
-            if (dc23_ev_handle == dc23_handle) {
-                if (event == SEVT_STOPPED) dc23_seen_states->dc23_stopped = true;
-                if (event == SEVT_STARTED) dc23_seen_states->dc23_started = true;
+            if (pktlen < base_pkt_size) return false;
+            handle_t ev_handle;
+            cpbuffer_extract(rbuffer, &ev_handle, 1, sizeof(ev_handle));
+            service_event_t event = (service_event_t)rbuf_char(rbuffer, 1 + sizeof(ev_handle));
+            if (ev_handle == handle) {
+                if (event == SEVT_STOPPED) seen_states->stopped = true;
+                if (event == SEVT_STARTED) seen_states->started = true;
                 if (event == SEVT_FAILEDSTART) {
-                    dc23_halted_reason_t dc23_stop_reason = (dc23_halted_reason_t)rbuf_char(dc23_rbuffer, dc23_base_pkt_size + 2);
-                    dc23_seen_states->dc23_broken_start = true;
-                    dc23_seen_states->dc23_stop_reason = dc23_stop_reason;
-                    int dc23_exit_phase;
-                    cpbuffer_extract(dc23_rbuffer, &dc23_exit_phase, dc23_base_pkt_size + 5, sizeof(dc23_exit_phase));
-                    if (dc23_pkt_type == CP_INFO_SERVICEEVENT5) {
-                        if (dc23_pktlen < dc23_base_pkt_size + STATUS_BUFFER5_SIZE) return false;
-                        int dc23_exit_si_code = dc23_exit_phase;
-                        int dc23_exit_si_phase;
-                        cpbuffer_extract(dc23_rbuffer, &dc23_exit_si_phase,
-                                dc23_base_pkt_size + 5 + sizeof(dc23_exit_si_code), sizeof(dc23_exit_si_phase));
-                        dc23_seen_states->dc23_exit_si_code = dc23_exit_si_code;
-                        dc23_seen_states->dc23_exit_si_phase = dc23_exit_si_phase;
+                    stopped_reason_t stop_reason = (stopped_reason_t)rbuf_char(rbuffer, base_pkt_size + 2);
+                    seen_states->failed_start = true;
+                    seen_states->stop_reason = stop_reason;
+                    int exit_status;
+                    cpbuffer_extract(rbuffer, &exit_status, base_pkt_size + 5, sizeof(exit_status));
+                    if (pkt_type == CP_INFO_SERVICEEVENT5) {
+                        if (pktlen < base_pkt_size + STATUS_BUFFER5_SIZE) return false;
+                        int exit_si_code = exit_status;
+                        int exit_si_status;
+                        cpbuffer_extract(rbuffer, &exit_si_status,
+                                base_pkt_size + 5 + sizeof(exit_si_code), sizeof(exit_si_status));
+                        seen_states->exit_si_code = exit_si_code;
+                        seen_states->exit_si_status = exit_si_status;
                     }
-                    dc23_seen_states->dc23_exit_phase = dc23_exit_phase;
+                    seen_states->exit_status = exit_status;
                 }
             }
         }
-        rbuf_consume(dc23_rbuffer, dc23_pktlen - 1);
+        rbuf_consume(rbuffer, pktlen - 1);
     }
     return true;
 }
 
-static bool dc23_wait_for_info(dc23_ringbuf_t *dc23_rbuffer, int fd)
+static bool wait_for_info(cpbuffer_t *rbuffer, int fd)
 {
-    if (!dc23_fill_buf_to(dc23_rbuffer, fd, 2)) return false;
-    if ((unsigned char)rbuf_char(dc23_rbuffer, 0) < 100) return false;
-    unsigned dc23_pktlen = (unsigned char)rbuf_char(dc23_rbuffer, 1);
-    return dc23_fill_buf_to(dc23_rbuffer, fd, dc23_pktlen);
+    if (!fill_buffer_to(rbuffer, fd, 2)) return false;
+    if ((unsigned char)rbuf_char(rbuffer, 0) < 100) return false;
+    unsigned pktlen = (unsigned char)rbuf_char(rbuffer, 1);
+    return fill_buffer_to(rbuffer, fd, pktlen);
 }
 
-static uint16_t dc23_check_protocol_version(int dc23_minversion, int maxversion, dc23_ringbuf_t *dc23_rbuffer, int fd)
+static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd)
 {
     /* dinit_client_check_version() reports the specific cause (write failure, read failure,
      * protocol error, client too old, server too old) and exits; flattening every failure to
      * version 0 and returning normally meant the caller dispatched the requested command
      * anyway, so a daemon that never answered the version query was still sent packets.
      * Upstream treats a failed negotiation as fatal. */
-    return dinit_client_check_version(DINITCTL_APPNAME, dc23_minversion, maxversion, dc23_rbuffer, fd);
+    return dinit_client_check_version(DINITCTL_APPNAME, minversion, maxversion, rbuffer, fd);
 }
 
-static char *read_string_from_buffer(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, uint32_t length)
+static char *read_string_from_buffer(int socknum, cpbuffer_t *rbuffer, uint32_t length)
 {
-    dc23_dynstr_t r;
+    ha_string_t r;
     ha_string_init(&r);
-    size_t dc23_rb_len = dc23_rbuffer->length;
-    if (dc23_rb_len >= length) {
-        if (!ha_string_append_parts(&r, cpbuffer_get_ptr(dc23_rbuffer, 0), length)) {
+    size_t rb_len = rbuffer->length;
+    if (rb_len >= length) {
+        if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), length)) {
             ha_string_free(&r);
             return nullptr;
         }
-        rbuf_consume(dc23_rbuffer, length);
+        rbuf_consume(rbuffer, length);
         return ha_string_release(&r);
     }
-    if (!ha_string_append_parts(&r, cpbuffer_get_ptr(dc23_rbuffer, 0), dc23_rb_len)) {
+    if (!ha_string_append_parts(&r, cpbuffer_get_ptr(rbuffer, 0), rb_len)) {
         ha_string_free(&r);
         return nullptr;
     }
-    uint32_t rlen = length - (uint32_t)dc23_rb_len;
+    uint32_t rlen = length - (uint32_t)rb_len;
     uint32_t clen = 0;
     while (rlen > 0) {
-        rbuf_consume(dc23_rbuffer, dc23_rbuffer->length);
-        if (!dc23_fill_some(dc23_rbuffer, dc23_socknum)) { ha_string_free(&r); return nullptr; }
-        char *bptr = cpbuffer_get_ptr(dc23_rbuffer, 0);
-        clen = (uint32_t)dc23_rbuffer->length;
+        rbuf_consume(rbuffer, rbuffer->length);
+        if (!fill_some(rbuffer, socknum)) { ha_string_free(&r); return nullptr; }
+        char *bptr = cpbuffer_get_ptr(rbuffer, 0);
+        clen = (uint32_t)rbuffer->length;
         if (clen > rlen) clen = rlen;
         if (!ha_string_append_parts(&r, bptr, clen)) {
             ha_string_free(&r);
@@ -3302,78 +3302,78 @@ static char *read_string_from_buffer(int dc23_socknum, dc23_ringbuf_t *dc23_rbuf
         }
         rlen -= clen;
     }
-    rbuf_consume(dc23_rbuffer, clen);
+    rbuf_consume(rbuffer, clen);
     return ha_string_release(&r);
 }
 
-static char *dc23_get_supervisor_cwd(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer)
+static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer)
 {
     char buf[1] = { (char)CP_CMD_QUERY_LOAD_MECH };
-    if (!dc23_write_all_x(dc23_socknum, buf, 1)) return nullptr;
-    if (!dc23_wait_for_rply(dc23_rbuffer, dc23_socknum)) return nullptr;
-    if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_LOADER_MECH) return nullptr;
-    if (!dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, 2 + sizeof(uint32_t))) return nullptr;
-    if (rbuf_char(dc23_rbuffer, 1) != SSET_TYPE_DIRLOAD) return nullptr;
-    uint32_t dc23_pktsize;
-    cpbuffer_extract(dc23_rbuffer, &dc23_pktsize, 2, sizeof(uint32_t));
-    if (!dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, 2 + sizeof(uint32_t) * 3)) return nullptr;
-    uint32_t dc23_cwd_len;
-    cpbuffer_extract(dc23_rbuffer, &dc23_cwd_len, 2 + sizeof(uint32_t) * 2, sizeof(uint32_t));
-    rbuf_consume(dc23_rbuffer, 2 + sizeof(uint32_t) * 3);
-    dc23_pktsize -= 2 + (uint32_t)(sizeof(uint32_t) * 3);
-    if (dc23_cwd_len == 0) return nullptr;
-    _cleanup_free_ char *dc23_dinit_cwd = read_string_from_buffer(dc23_socknum, dc23_rbuffer, dc23_cwd_len);
-    dc23_pktsize -= dc23_cwd_len;
-    while (dc23_pktsize > 0) {
-        size_t avail = dc23_rbuffer->length;
-        if (avail >= dc23_pktsize) { rbuf_consume(dc23_rbuffer, dc23_pktsize); dc23_pktsize = 0; }
+    if (!write_all_x(socknum, buf, 1)) return nullptr;
+    if (!wait_for_reply(rbuffer, socknum)) return nullptr;
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_LOADER_MECH) return nullptr;
+    if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t))) return nullptr;
+    if (rbuf_char(rbuffer, 1) != SSET_TYPE_DIRLOAD) return nullptr;
+    uint32_t pktsize;
+    cpbuffer_extract(rbuffer, &pktsize, 2, sizeof(uint32_t));
+    if (!fill_buffer_to(rbuffer, socknum, 2 + sizeof(uint32_t) * 3)) return nullptr;
+    uint32_t cwd_len;
+    cpbuffer_extract(rbuffer, &cwd_len, 2 + sizeof(uint32_t) * 2, sizeof(uint32_t));
+    rbuf_consume(rbuffer, 2 + sizeof(uint32_t) * 3);
+    pktsize -= 2 + (uint32_t)(sizeof(uint32_t) * 3);
+    if (cwd_len == 0) return nullptr;
+    _cleanup_free_ char *dinit_cwd = read_string_from_buffer(socknum, rbuffer, cwd_len);
+    pktsize -= cwd_len;
+    while (pktsize > 0) {
+        size_t avail = rbuffer->length;
+        if (avail >= pktsize) { rbuf_consume(rbuffer, pktsize); pktsize = 0; }
         else {
-            dc23_pktsize -= (uint32_t)avail;
-            rbuf_consume(dc23_rbuffer, avail);
-            if (!dc23_fill_some(dc23_rbuffer, dc23_socknum)) return nullptr;
+            pktsize -= (uint32_t)avail;
+            rbuf_consume(rbuffer, avail);
+            if (!fill_some(rbuffer, socknum)) return nullptr;
         }
     }
-    char *result = dc23_dinit_cwd;
-    dc23_dinit_cwd = nullptr;
+    char *result = dinit_cwd;
+    dinit_cwd = nullptr;
     return result;
 }
 
-static char *dc23_get_unit_spec_dir(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, dc23_handle_t dc23_unit_handle)
+static char *get_service_description_dir(int socknum, cpbuffer_t *rbuffer, handle_t service_handle)
 {
-    dc23_bytebuf_t m;
+    membuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_QUERYSERVICEDSCDIR);
     mb_append_char(&m, 0);
-    mb_append_handle(&m, dc23_unit_handle);
-    if (!dc23_write_all_x(dc23_socknum, m.data, m.len)) return nullptr;
-    if (!dc23_wait_for_rply(dc23_rbuffer, dc23_socknum)) return nullptr;
-    if (rbuf_char(dc23_rbuffer, 0) != (char)CP_RPLY_SVCDSCDIR) return nullptr;
-    rbuf_consume(dc23_rbuffer, 1);
-    if (!dc23_fill_buf_to(dc23_rbuffer, dc23_socknum, sizeof(uint32_t))) return nullptr;
-    uint32_t dc23_sdir_len;
-    cpbuffer_extract(dc23_rbuffer, &dc23_sdir_len, 0, sizeof(uint32_t));
-    rbuf_consume(dc23_rbuffer, sizeof(uint32_t));
-    _cleanup_ha_string_ dc23_dynstr_t result;
+    mb_append_handle(&m, service_handle);
+    if (!write_all_x(socknum, m.data, m.len)) return nullptr;
+    if (!wait_for_reply(rbuffer, socknum)) return nullptr;
+    if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SVCDSCDIR) return nullptr;
+    rbuf_consume(rbuffer, 1);
+    if (!fill_buffer_to(rbuffer, socknum, sizeof(uint32_t))) return nullptr;
+    uint32_t sdir_len;
+    cpbuffer_extract(rbuffer, &sdir_len, 0, sizeof(uint32_t));
+    rbuf_consume(rbuffer, sizeof(uint32_t));
+    _cleanup_ha_string_ ha_string_t result;
     ha_string_init(&result);
-    size_t dc23_needed = dc23_sdir_len;
-    while (dc23_needed > 0) {
-        size_t available = dc23_rbuffer->length;
+    size_t needed = sdir_len;
+    while (needed > 0) {
+        size_t available = rbuffer->length;
         if (available == 0) {
-            if (!dc23_fill_some(dc23_rbuffer, dc23_socknum)) return nullptr;
-            available = dc23_rbuffer->length;
+            if (!fill_some(rbuffer, socknum)) return nullptr;
+            available = rbuffer->length;
         }
-        size_t dc23_to_use = available < dc23_needed ? available : dc23_needed;
-        if (!ha_string_append_parts(&result, cpbuffer_get_ptr(dc23_rbuffer, 0), dc23_to_use)) {
+        size_t to_use = available < needed ? available : needed;
+        if (!ha_string_append_parts(&result, cpbuffer_get_ptr(rbuffer, 0), to_use)) {
             return nullptr;
         }
-        rbuf_consume(dc23_rbuffer, dc23_to_use);
-        dc23_needed -= dc23_to_use;
+        rbuf_consume(rbuffer, to_use);
+        needed -= to_use;
     }
-    if (result.dc23_str_len == 0) return nullptr;
-    if (result.dc23_str_data[0] != '/') {
-        _cleanup_free_ char *dc23_dinit_cwd = dc23_get_supervisor_cwd(dc23_socknum, dc23_rbuffer);
-        if (dc23_dinit_cwd == nullptr) return nullptr;
-        return combine_paths_cstr(dc23_dinit_cwd, result.dc23_str_data);
+    if (result.str_len == 0) return nullptr;
+    if (result.str_data[0] != '/') {
+        _cleanup_free_ char *dinit_cwd = get_daemon_cwd(socknum, rbuffer);
+        if (dinit_cwd == nullptr) return nullptr;
+        return combine_paths_cstr(dinit_cwd, result.str_data);
     }
     /* Return an owned copy: the previous version handed out the string's internal pointer and
      * leaked the string itself, and the callers never freed it (they cannot tell which of the
@@ -3385,9 +3385,9 @@ static char *dc23_get_unit_spec_dir(int dc23_socknum, dc23_ringbuf_t *dc23_rbuff
  * resolves description variables against it exactly as the daemon would, so a partial or
  * malformed reply must fail rather than substitute wrongly -- which is what the shared
  * routine enforces. */
-static bool dc23_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, dc23_envctx_t *menv)
+static bool get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv)
 {
-    dinit_client_result_t r = dinit_client_get_remote_env(csfd, dc23_rbuffer, menv);
+    dinit_client_result_t r = dinit_client_get_remote_env(csfd, rbuffer, menv);
     if (r == DINIT_CLIENT_OK) {
         return true;
     }

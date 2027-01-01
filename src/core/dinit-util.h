@@ -143,16 +143,16 @@ static inline bool dinit_checked_add(size_t a, size_t b, size_t *out)
  * allocation: once cap * 2 has wrapped to 0, "0 < needed" stays true forever. Each step goes
  * through dinit_grow_capacity(), so the loop can only end in success or in a clean false. */
 static inline bool dinit_grow_capacity_to(size_t cap, size_t initial_cap, size_t elem_size,
-        size_t dc23_needed, size_t *new_cap)
+        size_t needed, size_t *new_cap)
 {
     size_t next;
     /* Already large enough: growth is idempotent, so callers may use this unconditionally. */
-    if (cap >= dc23_needed) {
+    if (cap >= needed) {
         *new_cap = cap;
         return true;
     }
     if (!dinit_grow_capacity(cap, initial_cap, elem_size, &next)) return false;
-    while (next < dc23_needed) {
+    while (next < needed) {
         if (!dinit_grow_capacity(next, initial_cap, elem_size, &next)) return false;
     }
     *new_cap = next;
@@ -249,17 +249,17 @@ static inline void dvec_free(dinit_vector_t *vec)
 
 static inline size_t dinit_hash_sv(const dinit_string_view_t *str)
 {
-    size_t dc23_end_pos = str->len;
-    size_t dc23_hash_val = 0;
-    for (size_t i = 0; i < dc23_end_pos; i += sizeof(size_t)) {
-        size_t dc23_hash_unit = 0;
-        size_t chunk = dc23_end_pos - i;
+    size_t end_pos = str->len;
+    size_t hash_val = 0;
+    for (size_t i = 0; i < end_pos; i += sizeof(size_t)) {
+        size_t hash_unit = 0;
+        size_t chunk = end_pos - i;
         if (chunk > sizeof(size_t)) chunk = sizeof(size_t);
-        memcpy(&dc23_hash_unit, str->s + i, chunk);
-        dc23_hash_val *= 31;
-        dc23_hash_val += dc23_hash_unit;
+        memcpy(&hash_unit, str->s + i, chunk);
+        hash_val *= 31;
+        hash_val += hash_unit;
     }
-    return dc23_hash_val;
+    return hash_val;
 }
 
 static inline size_t dinit_hash_env_name(const char *s)
@@ -293,29 +293,29 @@ typedef struct dinit_hashset_entry {
 } dinit_hashset_entry_t;
 
 typedef struct dinit_hashset {
-    dinit_hashset_entry_t *dc23_buckets;
+    dinit_hashset_entry_t *buckets;
     size_t bucket_count;
     size_t size;
 } dinit_hashset_t;
 
 static inline void dinit_hashset_init(dinit_hashset_t *set)
 {
-    set->dc23_buckets = nullptr;
+    set->buckets = nullptr;
     set->bucket_count = 0;
     set->size = 0;
 }
 
 static inline void dinit_hashset_free(dinit_hashset_t *set)
 {
-    if (set->dc23_buckets != nullptr) {
+    if (set->buckets != nullptr) {
         for (size_t i = 0; i < set->bucket_count; i++) {
-            if (set->dc23_buckets[i].occupied) {
-                free(set->dc23_buckets[i].key);
+            if (set->buckets[i].occupied) {
+                free(set->buckets[i].key);
             }
         }
-        free(set->dc23_buckets);
+        free(set->buckets);
     }
-    set->dc23_buckets = nullptr;
+    set->buckets = nullptr;
     set->bucket_count = 0;
     set->size = 0;
 }
@@ -324,8 +324,8 @@ static inline size_t dinit_hashset_find_slot(dinit_hashset_t *set, const char *k
 {
     if (set->bucket_count == 0) return (size_t)-1;
     size_t idx = hash % set->bucket_count;
-    while (set->dc23_buckets[idx].occupied) {
-        if (dinit_env_name_equal(set->dc23_buckets[idx].key, key)) return idx;
+    while (set->buckets[idx].occupied) {
+        if (dinit_env_name_equal(set->buckets[idx].key, key)) return idx;
         idx = (idx + 1) % set->bucket_count;
     }
     return idx;
@@ -344,11 +344,11 @@ static inline bool dinit_hashset_insert(dinit_hashset_t *set, char *key)
     }
     size_t hash = dinit_hash_env_name(key);
     size_t idx = dinit_hashset_find_slot(set, key, hash);
-    if (set->dc23_buckets[idx].occupied) {
+    if (set->buckets[idx].occupied) {
         return false;
     }
-    set->dc23_buckets[idx].key = key;
-    set->dc23_buckets[idx].occupied = true;
+    set->buckets[idx].key = key;
+    set->buckets[idx].occupied = true;
     set->size++;
     return true;
 }
@@ -356,22 +356,22 @@ static inline bool dinit_hashset_insert(dinit_hashset_t *set, char *key)
 static inline bool dinit_hashset_rehash(dinit_hashset_t *set)
 {
     size_t old_count = set->bucket_count;
-    dinit_hashset_entry_t *dc23_old_buckets = set->dc23_buckets;
+    dinit_hashset_entry_t *old_buckets = set->buckets;
     size_t new_count;
     if (!dinit_grow_capacity(old_count, 16, sizeof(dinit_hashset_entry_t), &new_count)) {
         return false;
     }
-    dinit_hashset_entry_t *dc23_new_buckets = calloc(new_count, sizeof(dinit_hashset_entry_t));
-    if (dc23_new_buckets == nullptr) return false;
-    set->dc23_buckets = dc23_new_buckets;
+    dinit_hashset_entry_t *new_buckets = calloc(new_count, sizeof(dinit_hashset_entry_t));
+    if (new_buckets == nullptr) return false;
+    set->buckets = new_buckets;
     set->bucket_count = new_count;
     set->size = 0;
     for (size_t i = 0; i < old_count; i++) {
-        if (dc23_old_buckets[i].occupied) {
-            dinit_hashset_insert(set, dc23_old_buckets[i].key);
+        if (old_buckets[i].occupied) {
+            dinit_hashset_insert(set, old_buckets[i].key);
         }
     }
-    free(dc23_old_buckets);
+    free(old_buckets);
     return true;
 }
 
@@ -395,8 +395,8 @@ static inline bool dinit_hashset_contains(const dinit_hashset_t *set, const char
     if (set->bucket_count == 0) return false;
     size_t hash = dinit_hash_env_name(key);
     size_t idx = hash % set->bucket_count;
-    while (set->dc23_buckets[idx].occupied) {
-        if (dinit_env_name_equal(set->dc23_buckets[idx].key, key)) return true;
+    while (set->buckets[idx].occupied) {
+        if (dinit_env_name_equal(set->buckets[idx].key, key)) return true;
         idx = (idx + 1) % set->bucket_count;
     }
     return false;
@@ -407,11 +407,11 @@ static inline bool dinit_hashset_contains_sv(const dinit_hashset_t *set, const d
     if (set->bucket_count == 0) return false;
     size_t hash = dinit_hash_sv(key);
     size_t idx = hash % set->bucket_count;
-    while (set->dc23_buckets[idx].occupied) {
-        const char *ap = set->dc23_buckets[idx].key;
+    while (set->buckets[idx].occupied) {
+        const char *ap = set->buckets[idx].key;
         while (*ap != '\0' && *ap != '=') ap++;
-        size_t alen = (size_t)(ap - set->dc23_buckets[idx].key);
-        if (alen == key->len && memcmp(set->dc23_buckets[idx].key, key->s, alen) == 0) return true;
+        size_t alen = (size_t)(ap - set->buckets[idx].key);
+        if (alen == key->len && memcmp(set->buckets[idx].key, key->s, alen) == 0) return true;
         idx = (idx + 1) % set->bucket_count;
     }
     return false;
@@ -422,11 +422,11 @@ static inline bool dinit_hashset_erase(dinit_hashset_t *set, const char *key)
     if (set->bucket_count == 0) return false;
     size_t hash = dinit_hash_env_name(key);
     size_t idx = hash % set->bucket_count;
-    while (set->dc23_buckets[idx].occupied) {
-        if (dinit_env_name_equal(set->dc23_buckets[idx].key, key)) {
-            free(set->dc23_buckets[idx].key);
-            set->dc23_buckets[idx].occupied = false;
-            set->dc23_buckets[idx].key = nullptr;
+    while (set->buckets[idx].occupied) {
+        if (dinit_env_name_equal(set->buckets[idx].key, key)) {
+            free(set->buckets[idx].key);
+            set->buckets[idx].occupied = false;
+            set->buckets[idx].key = nullptr;
             set->size--;
 
             /* Open addressing with linear probing: emptying a slot in the middle of a probe
@@ -435,8 +435,8 @@ static inline bool dinit_hashset_erase(dinit_hashset_t *set, const char *key)
             size_t n = set->bucket_count;
             size_t i = idx;
             size_t j = (i + 1) % n;
-            while (set->dc23_buckets[j].occupied) {
-                size_t k = dinit_hash_env_name(set->dc23_buckets[j].key) % n;
+            while (set->buckets[j].occupied) {
+                size_t k = dinit_hash_env_name(set->buckets[j].key) % n;
                 bool move;
                 if (i <= j) {
                     move = (k <= i || k > j);
@@ -445,9 +445,9 @@ static inline bool dinit_hashset_erase(dinit_hashset_t *set, const char *key)
                     move = (k <= i && k > j);
                 }
                 if (move) {
-                    set->dc23_buckets[i] = set->dc23_buckets[j];
-                    set->dc23_buckets[j].occupied = false;
-                    set->dc23_buckets[j].key = nullptr;
+                    set->buckets[i] = set->buckets[j];
+                    set->buckets[j].occupied = false;
+                    set->buckets[j].key = nullptr;
                     i = j;
                 }
                 j = (j + 1) % n;
@@ -462,10 +462,10 @@ static inline bool dinit_hashset_erase(dinit_hashset_t *set, const char *key)
 static inline void dinit_hashset_clear(dinit_hashset_t *set)
 {
     for (size_t i = 0; i < set->bucket_count; i++) {
-        if (set->dc23_buckets[i].occupied) {
-            free(set->dc23_buckets[i].key);
-            set->dc23_buckets[i].occupied = false;
-            set->dc23_buckets[i].key = nullptr;
+        if (set->buckets[i].occupied) {
+            free(set->buckets[i].key);
+            set->buckets[i].occupied = false;
+            set->buckets[i].key = nullptr;
         }
     }
     set->size = 0;
@@ -476,18 +476,18 @@ static inline void dinit_hashset_clear(dinit_hashset_t *set)
  * ========================================================================== */
 
 #if SUPPORT_CAPABILITIES
-typedef struct dc23_cap_iab_wrap {
+typedef struct cap_iab_wrapper {
     cap_iab_t iab;
-} dc23_cap_iab_wrap_t;
+} cap_iab_wrapper_t;
 
-static inline void cap_iab_wrapper_init(dc23_cap_iab_wrap_t *w)
+static inline void cap_iab_wrapper_init(cap_iab_wrapper_t *w)
 {
     w->iab = nullptr;
 }
 
-static inline bool cap_iab_wrapper_parse(dc23_cap_iab_wrap_t *w, const char *text)
+static inline bool cap_iab_wrapper_parse(cap_iab_wrapper_t *w, const char *text)
 {
-    /* Upstream's dc23_cap_iab_wrap constructor returns early on an empty string and leaves
+    /* Upstream's cap_iab_wrapper constructor returns early on an empty string and leaves
      * the wrapped handle null, so an empty value is rejected as "invalid capabilities"
      * even though libcap itself accepts "". A whitespace-only value is not empty, goes to
      * libcap, and is rejected there. Both therefore fail. (This used to return true for
@@ -506,13 +506,13 @@ static inline bool cap_iab_wrapper_parse(dc23_cap_iab_wrap_t *w, const char *tex
     return w->iab != nullptr;
 }
 
-static inline void cap_iab_wrapper_move(dc23_cap_iab_wrap_t *dest, dc23_cap_iab_wrap_t *src)
+static inline void cap_iab_wrapper_move(cap_iab_wrapper_t *dest, cap_iab_wrapper_t *src)
 {
     dest->iab = src->iab;
     src->iab = nullptr;
 }
 
-static inline void cap_iab_wrapper_free(dc23_cap_iab_wrap_t *w)
+static inline void cap_iab_wrapper_free(cap_iab_wrapper_t *w)
 {
     if (w->iab != nullptr) {
         cap_free(w->iab);
@@ -526,7 +526,7 @@ static inline void cap_iab_wrapper_free(dc23_cap_iab_wrap_t *w)
  * Complete read
  * ========================================================================== */
 
-static inline ssize_t dc23_complete_read(int fd, void *buf, size_t n)
+static inline ssize_t complete_read(int fd, void *buf, size_t n)
 {
     char *cbuf = (char *)buf;
     ssize_t r = 0;
@@ -556,7 +556,7 @@ static inline ssize_t dc23_complete_read(int fd, void *buf, size_t n)
  * timespec helper (Linux uses st_mtim)
  * ========================================================================== */
 
-static inline const struct timespec *dc23_get_timespec(const struct stat *t)
+static inline const struct timespec *get_timespec(const struct stat *t)
 {
     return &t->st_mtim;
 }
@@ -570,9 +570,9 @@ char *combine_paths_cstr(const char *p1, const char *p2);
 
 /* Return the parent path as a string view. If there is no directory component, returns an empty
  * view. For a root path, returns a view of length 1 pointing to '/'. */
-dinit_string_view_t dc23_parent_path(dinit_string_view_t p);
+dinit_string_view_t parent_path(dinit_string_view_t p);
 
-static inline const char *dc23_base_name(const char *path)
+static inline const char *base_name(const char *path)
 {
     const char *basen = path;
     const char *s = path;
@@ -585,16 +585,16 @@ static inline const char *dc23_base_name(const char *path)
 
 /* Read a symbolic link into a heap-allocated, nul-terminated string.
  * Returns true on success, false on failure (errno set). */
-bool dc23_readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_len);
+bool readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_len);
 
 /* Open a file and its real parent directory.
  * Returns {parent_dir_fd, file_fd} or {-1, errno} on failure. */
 typedef struct open_with_dir_result {
     int parent_fd;
-    int dc23_file_fd;
+    int file_fd;
 } open_with_dir_result_t;
 
-open_with_dir_result_t dc23_open_with_dir(const char *dirname, const char *basename, int dc23_find_fd);
+open_with_dir_result_t open_with_dir(const char *dirname, const char *basename, int resolve_fd);
 
 /* ==========================================================================
  * Numeric conversion
@@ -609,7 +609,7 @@ static inline unsigned type_max_num_digits_unsigned(unsigned long long num, unsi
 }
 
 /* Convert a signed or unsigned integer to decimal digits. Returns pointer to nul terminator. */
-static inline char *dc23_to_dec_digits(char *begin, long long val)
+static inline char *to_dec_digits(char *begin, long long val)
 {
     unsigned long long uval;
     char *cp = begin;
@@ -624,20 +624,20 @@ static inline char *dc23_to_dec_digits(char *begin, long long val)
         *cp++ = '0';
     }
     else {
-        char *dc23_first_digit = cp;
+        char *first_digit = cp;
         do {
-            unsigned dc23_digit_val = (unsigned)(uval % 10ULL);
-            *cp++ = (char)('0' + dc23_digit_val);
+            unsigned digit_val = (unsigned)(uval % 10ULL);
+            *cp++ = (char)('0' + digit_val);
             uval /= 10ULL;
         }
         while (uval > 0);
-        char *dc23_last_pos = cp - 1;
-        while (dc23_first_digit < dc23_last_pos) {
-            char tmp = *dc23_first_digit;
-            *dc23_first_digit = *dc23_last_pos;
-            *dc23_last_pos = tmp;
-            dc23_first_digit++;
-            dc23_last_pos--;
+        char *last_pos = cp - 1;
+        while (first_digit < last_pos) {
+            char tmp = *first_digit;
+            *first_digit = *last_pos;
+            *last_pos = tmp;
+            first_digit++;
+            last_pos--;
         }
     }
     *cp = '\0';
@@ -650,7 +650,7 @@ static inline char *dc23_to_dec_digits(char *begin, long long val)
 
 static inline char *buf_print_int(char *buf, long long value)
 {
-    return dc23_to_dec_digits(buf, value);
+    return to_dec_digits(buf, value);
 }
 
 static inline char *buf_print_str(char *buf, const char *str)
@@ -669,46 +669,46 @@ static inline char *buf_print_char(char *buf, char c)
  * Heap-allocated string (ha_string equivalent)
  * ========================================================================== */
 
-typedef struct dc23_dynstr {
-    char *dc23_str_data;
-    size_t dc23_str_len;
-} dc23_dynstr_t;
+typedef struct ha_string {
+    char *str_data;
+    size_t str_len;
+} ha_string_t;
 
-static inline void ha_string_init(dc23_dynstr_t *str)
+static inline void ha_string_init(ha_string_t *str)
 {
-    str->dc23_str_data = nullptr;
-    str->dc23_str_len = 0;
+    str->str_data = nullptr;
+    str->str_len = 0;
 }
 
-static inline bool ha_string_assign_parts(dc23_dynstr_t *str, const char *cstr, size_t clen)
+static inline bool ha_string_assign_parts(ha_string_t *str, const char *cstr, size_t clen)
 {
     char *new_data = (char *)malloc(clen + 1);
     if (new_data == nullptr) return false;
-    free(str->dc23_str_data);
+    free(str->str_data);
     memcpy(new_data, cstr, clen);
     new_data[clen] = '\0';
-    str->dc23_str_data = new_data;
-    str->dc23_str_len = clen;
+    str->str_data = new_data;
+    str->str_len = clen;
     return true;
 }
 
-static inline bool ha_string_assign_cstr(dc23_dynstr_t *str, const char *cstr)
+static inline bool ha_string_assign_cstr(ha_string_t *str, const char *cstr)
 {
     return ha_string_assign_parts(str, cstr, strlen(cstr));
 }
 
-static inline void ha_string_free(dc23_dynstr_t *str)
+static inline void ha_string_free(ha_string_t *str)
 {
-    free(str->dc23_str_data);
-    str->dc23_str_data = nullptr;
-    str->dc23_str_len = 0;
+    free(str->str_data);
+    str->str_data = nullptr;
+    str->str_len = 0;
 }
 
 /* RAII: release an owning string at scope exit. Defined once here; the loader,
- * dinitctl and the control client all own dc23_dynstr_t locals. */
+ * dinitctl and the control client all own ha_string_t locals. */
 c23_always_inline void c23_ha_string_cleanup(void *p)
 {
-    ha_string_free((dc23_dynstr_t *)p);
+    ha_string_free((ha_string_t *)p);
 }
 #define _cleanup_ha_string_ c23_cleanup(c23_ha_string_cleanup) c23_unused
 
@@ -728,80 +728,80 @@ c23_always_inline void c23_ha_string_cleanup(void *p)
  * only kept dishonest with a `(char *)(uintptr_t)` cast so that -Wcast-qual stayed meaningful
  * for the casts that might really be wrong. Callers that write into the buffer must say so by
  * taking str_data directly. */
-static inline const char *ha_string_cstr(const dc23_dynstr_t *str)
+static inline const char *ha_string_cstr(const ha_string_t *str)
 {
-    return str->dc23_str_data != nullptr ? str->dc23_str_data : "";
+    return str->str_data != nullptr ? str->str_data : "";
 }
 
 /* Give up ownership of the buffer: the string is left empty and the caller owns the result
  * (free() it). This is the honest form of "build a string, hand the bytes out"; returning
  * ha_string_cstr() instead left the caller's ownership implicit, which is what the const return
  * type above now refuses to allow. */
-static inline char *ha_string_release(dc23_dynstr_t *str)
+static inline char *ha_string_release(ha_string_t *str)
 {
-    char *p = str->dc23_str_data;
-    str->dc23_str_data = nullptr;
-    str->dc23_str_len = 0;
+    char *p = str->str_data;
+    str->str_data = nullptr;
+    str->str_len = 0;
     return p;
 }
 
-static inline bool ha_string_reserve(dc23_dynstr_t *str, size_t cap)
+static inline bool ha_string_reserve(ha_string_t *str, size_t cap)
 {
-    if (cap <= str->dc23_str_len) return true;
+    if (cap <= str->str_len) return true;
     /* cap + 1 is the terminator slot; at SIZE_MAX it wraps to a zero-byte allocation and the
      * first byte written is already out of bounds. */
     size_t alloc_size;
     if (!dinit_checked_add(cap, 1, &alloc_size)) return false;
-    char *new_data = realloc(str->dc23_str_data, alloc_size);
+    char *new_data = realloc(str->str_data, alloc_size);
     if (new_data == nullptr) return false;
-    str->dc23_str_data = new_data;
+    str->str_data = new_data;
     return true;
 }
 
-static inline bool ha_string_append_parts(dc23_dynstr_t *str, const char *s, size_t n)
+static inline bool ha_string_append_parts(ha_string_t *str, const char *s, size_t n)
 {
     if (n == 0) {
         /* Appending nothing must still leave the string in a valid (possibly
          * empty) state; do not touch the buffer, but make sure it is allocated
          * so that cstr accessors never hand out NULL. */
-        if (str->dc23_str_data == nullptr) return ha_string_assign_parts(str, "", 0);
+        if (str->str_data == nullptr) return ha_string_assign_parts(str, "", 0);
         return true;
     }
     size_t new_len;
-    if (!dinit_checked_add(str->dc23_str_len, n, &new_len)) return false;
+    if (!dinit_checked_add(str->str_len, n, &new_len)) return false;
     /* n >= 1 here, so new_len > str_len and ha_string_reserve() must have gone through the
      * realloc branch: a successful reserve means the buffer exists. Asserting it keeps that
      * link explicit instead of relying on the caller to reason about it. */
-    if (!ha_string_reserve(str, new_len) || str->dc23_str_data == nullptr) return false;
-    memcpy(str->dc23_str_data + str->dc23_str_len, s, n);
-    str->dc23_str_data[new_len] = '\0';
-    str->dc23_str_len = new_len;
+    if (!ha_string_reserve(str, new_len) || str->str_data == nullptr) return false;
+    memcpy(str->str_data + str->str_len, s, n);
+    str->str_data[new_len] = '\0';
+    str->str_len = new_len;
     return true;
 }
 
-static inline bool ha_string_append_cstr(dc23_dynstr_t *str, const char *s)
+static inline bool ha_string_append_cstr(ha_string_t *str, const char *s)
 {
     return ha_string_append_parts(str, s, strlen(s));
 }
 
-static inline bool ha_string_append_char(dc23_dynstr_t *str, char c)
+static inline bool ha_string_append_char(ha_string_t *str, char c)
 {
     return ha_string_append_parts(str, &c, 1);
 }
 
-static inline void ha_string_erase(dc23_dynstr_t *str, size_t pos, size_t n)
+static inline void ha_string_erase(ha_string_t *str, size_t pos, size_t n)
 {
-    if (pos >= str->dc23_str_len) return;
-    if (pos + n > str->dc23_str_len) n = str->dc23_str_len - pos;
-    memmove(str->dc23_str_data + pos, str->dc23_str_data + pos + n, str->dc23_str_len - pos - n);
-    str->dc23_str_len -= n;
-    str->dc23_str_data[str->dc23_str_len] = '\0';
+    if (pos >= str->str_len) return;
+    if (pos + n > str->str_len) n = str->str_len - pos;
+    memmove(str->str_data + pos, str->str_data + pos + n, str->str_len - pos - n);
+    str->str_len -= n;
+    str->str_data[str->str_len] = '\0';
 }
 
-static inline void ha_string_clear(dc23_dynstr_t *str)
+static inline void ha_string_clear(ha_string_t *str)
 {
-    if (str->dc23_str_data != nullptr) str->dc23_str_data[0] = '\0';
-    str->dc23_str_len = 0;
+    if (str->str_data != nullptr) str->str_data[0] = '\0';
+    str->str_len = 0;
 }
 
 #endif

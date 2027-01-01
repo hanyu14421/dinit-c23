@@ -78,7 +78,7 @@
  *
  * Upstream's configure defaults DEFAULT_AUTO_RESTART to ALWAYS, so a service
  * description without `restart =` is restarted forever. The numeric value must
- * match dc23_auto_reboot_mode_t (never 0, always 1, on-failure 2). */
+ * match auto_restart_mode_t (never 0, always 1, on-failure 2). */
 #ifndef DEFAULT_AUTO_RESTART
 #define DEFAULT_AUTO_RESTART 1
 #endif

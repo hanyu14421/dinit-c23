@@ -45,7 +45,7 @@ struct timer_entry {
 };
 
 typedef struct timer_queue {
-    struct timer_entry *dc23_alt_entries;
+    struct timer_entry *entries;
     size_t count;
     size_t capacity;
     int fd;
@@ -108,14 +108,14 @@ struct dinit_event_loop {
         int signo;
         dinit_signal_cb_t cb;
         void *user;
-    } *dc23_signals;
+    } *signals;
     size_t signal_count;
     size_t signal_capacity;
     unsigned signal_next_id;
     unsigned long long signal_next_seq;
     int signalfd_fd;
     dinit_fd_watcher_t signalfd_watcher;
-    sigset_t dc23_signal_mask;
+    sigset_t signal_mask;
 };
 
 /* ---------- epoll event tagging ---------- */
@@ -249,9 +249,9 @@ bool dinit_event_loop_fd_tag_roundtrips(int fd, int id)
     return fd_event_tag_fd(tag) == fd && fd_event_tag_id(tag) == id;
 }
 
-bool dinit_event_loop_fd_is_emulated(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher)
+bool dinit_event_loop_fd_is_emulated(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher)
 {
-    struct fd_entry *e = fd_entry_by_id(loop, dc23_watcher);
+    struct fd_entry *e = fd_entry_by_id(loop, watcher);
     return e != nullptr && e->emulated;
 }
 
@@ -263,8 +263,8 @@ bool dinit_event_loop_timer_heap_is_valid(const dinit_event_loop_t *loop)
 {
     for (size_t i = 1; i < loop->timers_mono.count; i++) {
         size_t parent = (i - 1) / 2;
-        if (dinit_timeval_compare(&loop->timers_mono.dc23_alt_entries[i].deadline,
-                                  &loop->timers_mono.dc23_alt_entries[parent].deadline) < 0) {
+        if (dinit_timeval_compare(&loop->timers_mono.entries[i].deadline,
+                                  &loop->timers_mono.entries[parent].deadline) < 0) {
             return false;
         }
     }
@@ -277,7 +277,7 @@ static bool timer_id_taken(void *ctx, int id)
     timer_queue_t *queues[2] = { &loop->timers_mono, &loop->timers_sys };
     for (int q = 0; q < 2; ++q) {
         for (size_t i = 0; i < queues[q]->count; ++i) {
-            if (queues[q]->dc23_alt_entries[i].id == id) return true;
+            if (queues[q]->entries[i].id == id) return true;
         }
     }
     return false;
@@ -292,7 +292,7 @@ static int timer_entry_next_id(dinit_event_loop_t *loop)
 static bool timer_queue_reserve(timer_queue_t *q)
 {
     if (q->count < q->capacity) return true;
-    return c23_array_grow(q->dc23_alt_entries, q->capacity, EVENT_LOOP_INITIAL_TIMER_CAPACITY);
+    return c23_array_grow(q->entries, q->capacity, EVENT_LOOP_INITIAL_TIMER_CAPACITY);
 }
 
 /* Arm q's timerfd for the earliest deadline on its clock. */
@@ -301,7 +301,7 @@ static void timer_queue_arm(timer_queue_t *q)
     struct itimerspec its = {0};
     int flags = 0;
     if (q->count > 0) {
-        const dinit_timeval_t *deadline = &q->dc23_alt_entries[0].deadline;
+        const dinit_timeval_t *deadline = &q->entries[0].deadline;
         if (q->clock == CLOCK_REALTIME) {
             /* Absolute on the wall-clock queue: the kernel then follows the clock itself, so a
              * step forward makes the timerfd readable at once instead of leaving the loop to
@@ -341,18 +341,18 @@ static void timer_queue_arm(timer_queue_t *q)
          * so a permanently failing fd would otherwise write one log line per timer per round. */
         if (!q->degraded) {
             q->degraded = true;
-            dc23_log_msg_begin(DLOG_ERROR, "timerfd_settime failed (falling back to deadline-based "
+            log_msg_begin(DLOG_ERROR, "timerfd_settime failed (falling back to deadline-based "
                     "wakeups): ");
-            dc23_log_msg_part(strerror(errno));
-            dc23_log_msg_end(nullptr);
+            log_msg_part(strerror(errno));
+            log_msg_end(nullptr);
         }
         return;
     }
     if (q->degraded) {
         /* The fd works again; say so once and go back to the cheap 1-second cap. */
         q->degraded = false;
-        dc23_log_msg_begin(DLOG_NOTICE, "timerfd_settime works again (restoring timerfd wakeups)");
-        dc23_log_msg_end(nullptr);
+        log_msg_begin(DLOG_NOTICE, "timerfd_settime works again (restoring timerfd wakeups)");
+        log_msg_end(nullptr);
     }
 }
 
@@ -367,10 +367,10 @@ static void timer_queue_dispatch(timer_queue_t *q)
          * turned every deadline into "whenever something else wakes the loop". */
         if (!q->degraded) {
             q->degraded = true;
-            dc23_log_msg_begin(DLOG_ERROR, "timerfd read failed (falling back to deadline-based "
+            log_msg_begin(DLOG_ERROR, "timerfd read failed (falling back to deadline-based "
                     "wakeups): ");
-            dc23_log_msg_part(strerror(errno));
-            dc23_log_msg_end(nullptr);
+            log_msg_part(strerror(errno));
+            log_msg_end(nullptr);
         }
     }
 
@@ -379,11 +379,11 @@ static void timer_queue_dispatch(timer_queue_t *q)
     dinit_timeval_t now;
     dinit_timeval_from_timespec(&now, &now_ts);
 
-    while (q->count > 0 && dinit_timeval_compare(&q->dc23_alt_entries[0].deadline, &now) <= 0) {
-        struct timer_entry e = q->dc23_alt_entries[0];
+    while (q->count > 0 && dinit_timeval_compare(&q->entries[0].deadline, &now) <= 0) {
+        struct timer_entry e = q->entries[0];
         /* remove from heap */
-        q->dc23_alt_entries[0] = q->dc23_alt_entries[--q->count];
-        if (q->count > 0) timer_sift_down(q->dc23_alt_entries, q->count, 0);
+        q->entries[0] = q->entries[--q->count];
+        if (q->count > 0) timer_sift_down(q->entries, q->count, 0);
         timer_queue_arm(q);
         if (e.cb) e.cb(e.user);
     }
@@ -426,7 +426,7 @@ static void signal_dispatch(dinit_event_loop_t *loop, int signo)
     for (;;) {
         struct signal_entry *next = nullptr;
         for (size_t i = 0; i < loop->signal_count; ++i) {
-            struct signal_entry *c = &loop->dc23_signals[i];
+            struct signal_entry *c = &loop->signals[i];
             if (c->signo != signo || !c->cb) continue;
             if (c->seq <= last_seq || c->seq >= seq_limit) continue;
             if (!next || c->seq < next->seq) next = c;
@@ -469,13 +469,13 @@ static void reap_exited_children(dinit_event_loop_t *loop)
 
         dinit_proc_status_t ps = {0};
         if (info.si_code == CLD_EXITED) {
-            ps.dc23_did_exit = true;
-            ps.dc23_exit_phase = info.si_status;
+            ps.did_exit = true;
+            ps.exit_status = info.si_status;
         }
         else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
             ps.did_term = true;
-            ps.dc23_term_signal = info.si_status;
-            if (info.si_code == CLD_DUMPED) ps.dc23_did_fail = true;
+            ps.term_signal = info.si_status;
+            if (info.si_code == CLD_DUMPED) ps.did_fail = true;
         }
 
         size_t i = 0;
@@ -505,9 +505,9 @@ static dinit_rearm_t signalfd_callback([[maybe_unused]] int fd,
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             if (errno == EINTR) continue;
-            dc23_log_msg_begin(DLOG_ERROR, "signalfd read: ");
-            dc23_log_msg_part(strerror(errno));
-            dc23_log_msg_end(nullptr);
+            log_msg_begin(DLOG_ERROR, "signalfd read: ");
+            log_msg_part(strerror(errno));
+            log_msg_end(nullptr);
             break;
         }
         if ((size_t)n != sizeof(fdsi)) break;
@@ -573,9 +573,9 @@ dinit_event_loop_t *dinit_event_loop_new(void)
     loop->timers_sys.fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
     if (loop->timers_sys.fd < 0) return nullptr;
 
-    sigemptyset(&loop->dc23_signal_mask);
+    sigemptyset(&loop->signal_mask);
 
-    loop->signalfd_fd = signalfd(-1, &loop->dc23_signal_mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    loop->signalfd_fd = signalfd(-1, &loop->signal_mask, SFD_CLOEXEC | SFD_NONBLOCK);
     if (loop->signalfd_fd < 0) return nullptr;
 
     /* Internal watchers for the two timerfds and signalfd. */
@@ -604,10 +604,10 @@ void dinit_event_loop_free(dinit_event_loop_t *loop)
     if (loop->timers_sys.fd >= 0) close(loop->timers_sys.fd);
     if (loop->signalfd_fd >= 0) close(loop->signalfd_fd);
     free(loop->fds);
-    free(loop->timers_mono.dc23_alt_entries);
-    free(loop->timers_sys.dc23_alt_entries);
+    free(loop->timers_mono.entries);
+    free(loop->timers_sys.entries);
     free(loop->children);
-    free(loop->dc23_signals);
+    free(loop->signals);
     free(loop);
 }
 
@@ -649,7 +649,7 @@ static int timer_queue_timeout_ms(const timer_queue_t *q, int cap_ms)
     dinit_timeval_t now;
     dinit_timeval_from_timespec(&now, &now_ts);
 
-    const dinit_timeval_t *deadline = &q->dc23_alt_entries[0].deadline;
+    const dinit_timeval_t *deadline = &q->entries[0].deadline;
     if (dinit_timeval_compare(deadline, &now) <= 0) return 0;
 
     /* Clamp in seconds first: a deadline far enough away overflows the nanoseconds
@@ -676,41 +676,41 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
     loop->exit_requested = false;
 
     struct epoll_event events[EVENT_LOOP_MAX_EVENTS];
-    int dc23_timeout = -1;
+    int timeout = -1;
 
     /* Timers are the reason to wake up early: normally the timerfd does that precisely and the
      * 1-second timeout only bounds how long a child-exit or a lost wakeup can go unnoticed. If a
      * timerfd is degraded, nothing else will wake us on the deadline, so the timeout itself has
      * to be the deadline (still capped at a second so pending children keep being polled). */
     if (loop->timers_mono.count > 0 || loop->timers_sys.count > 0 || loop->child_count > 0) {
-        dc23_timeout = 1000;
+        timeout = 1000;
     }
     /* A queue whose fd is gone is treated the same as a degraded one, so that a descriptor
      * closed behind the loop's back cannot silently cost a second of accuracy. */
     if (loop->timers_mono.degraded || loop->timers_mono.fd < 0) {
         int t = timer_queue_timeout_ms(&loop->timers_mono, 1000);
-        if (t >= 0 && (dc23_timeout < 0 || t < dc23_timeout)) dc23_timeout = t;
+        if (t >= 0 && (timeout < 0 || t < timeout)) timeout = t;
     }
     if (loop->timers_sys.degraded || loop->timers_sys.fd < 0) {
         int t = timer_queue_timeout_ms(&loop->timers_sys, 1000);
-        if (t >= 0 && (dc23_timeout < 0 || t < dc23_timeout)) dc23_timeout = t;
+        if (t >= 0 && (timeout < 0 || t < timeout)) timeout = t;
     }
 
     /* An emulated watcher can never make the descriptor pollable, so the loop must not block
      * while one is active: use a zero timeout and dispatch it below. */
     for (size_t i = 0; i < loop->fd_count; ++i) {
-        if (loop->fds[i].emulated && loop->fds[i].active) { dc23_timeout = 0; break; }
+        if (loop->fds[i].emulated && loop->fds[i].active) { timeout = 0; break; }
     }
 
     int n;
     do {
-        n = epoll_wait(loop->epoll_fd, events, EVENT_LOOP_MAX_EVENTS, dc23_timeout);
+        n = epoll_wait(loop->epoll_fd, events, EVENT_LOOP_MAX_EVENTS, timeout);
     } while (n < 0 && errno == EINTR);
 
     if (n < 0) {
-        dc23_log_msg_begin(DLOG_ERROR, "epoll_wait: ");
-        dc23_log_msg_part(strerror(errno));
-        dc23_log_msg_end(nullptr);
+        log_msg_begin(DLOG_ERROR, "epoll_wait: ");
+        log_msg_part(strerror(errno));
+        log_msg_end(nullptr);
         return -1;
     }
 
@@ -855,11 +855,11 @@ dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, uns
     return id;
 }
 
-void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher)
+void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher)
 {
     for (size_t i = 0; i < loop->fd_count; ++i) {
         struct fd_entry *e = &loop->fds[i];
-        if (e->id != dc23_watcher) continue;
+        if (e->id != watcher) continue;
         /* Not gated on e->active: disabling parks the entry with EPOLL_CTL_MOD(events=0),
          * which keeps it in the set. Skipping the DEL there left the registration behind,
          * so a later add for the same descriptor failed with EEXIST. */
@@ -873,9 +873,9 @@ void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc2
     }
 }
 
-void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher)
+void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher)
 {
-    struct fd_entry *e = fd_entry_by_id(loop, dc23_watcher);
+    struct fd_entry *e = fd_entry_by_id(loop, watcher);
     if (!e || !e->active) return;
     /* An emulated watcher was never added to the epoll set, so EPOLL_CTL_MOD fails with ENOENT
      * and the entry would stay active (and keep being dispatched). Disabling it is purely a
@@ -892,10 +892,10 @@ void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc
     }
 }
 
-void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher,
+void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher,
         unsigned events)
 {
-    struct fd_entry *e = fd_entry_by_id(loop, dc23_watcher);
+    struct fd_entry *e = fd_entry_by_id(loop, watcher);
     if (!e) return;
 
     /* Same reason as in disable: there is no epoll registration to add or modify. Re-enabling
@@ -936,13 +936,13 @@ static dinit_timer_watcher_t timer_queue_add(dinit_event_loop_t *loop, timer_que
     int id = timer_entry_next_id(loop);
     if (id < 0) return DINIT_WATCHER_INVALID;
 
-    struct timer_entry *e = &q->dc23_alt_entries[q->count++];
+    struct timer_entry *e = &q->entries[q->count++];
     e->id = id;
     e->deadline = *deadline;
     e->cb = cb;
     e->user = user;
 
-    timer_sift_up(q->dc23_alt_entries, q->count - 1);
+    timer_sift_up(q->entries, q->count - 1);
     timer_queue_arm(q);
     return id;
 }
@@ -961,21 +961,21 @@ dinit_timer_watcher_t dinit_event_loop_add_timer_system(dinit_event_loop_t *loop
     return timer_queue_add(loop, &loop->timers_sys, deadline, cb, user);
 }
 
-static bool timer_queue_remove(timer_queue_t *q, dinit_timer_watcher_t dc23_watcher)
+static bool timer_queue_remove(timer_queue_t *q, dinit_timer_watcher_t watcher)
 {
     for (size_t i = 0; i < q->count; ++i) {
-        if (q->dc23_alt_entries[i].id == dc23_watcher) {
-            q->dc23_alt_entries[i] = q->dc23_alt_entries[--q->count];
+        if (q->entries[i].id == watcher) {
+            q->entries[i] = q->entries[--q->count];
             if (i < q->count) {
                 /* The element moved into the hole can be earlier or later than its new parent.
                  * Sifting only downwards leaves it in place when it is earlier, which breaks
                  * the heap order for every later deadline comparison. */
-                if (i > 0 && dinit_timeval_compare(&q->dc23_alt_entries[i].deadline,
-                            &q->dc23_alt_entries[(i - 1) / 2].deadline) < 0) {
-                    timer_sift_up(q->dc23_alt_entries, i);
+                if (i > 0 && dinit_timeval_compare(&q->entries[i].deadline,
+                            &q->entries[(i - 1) / 2].deadline) < 0) {
+                    timer_sift_up(q->entries, i);
                 }
                 else {
-                    timer_sift_down(q->dc23_alt_entries, q->count, i);
+                    timer_sift_down(q->entries, q->count, i);
                 }
             }
             timer_queue_arm(q);
@@ -985,10 +985,10 @@ static bool timer_queue_remove(timer_queue_t *q, dinit_timer_watcher_t dc23_watc
     return false;
 }
 
-void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t dc23_watcher)
+void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t watcher)
 {
-    if (timer_queue_remove(&loop->timers_mono, dc23_watcher)) return;
-    timer_queue_remove(&loop->timers_sys, dc23_watcher);
+    if (timer_queue_remove(&loop->timers_mono, watcher)) return;
+    timer_queue_remove(&loop->timers_sys, watcher);
 }
 
 static bool child_id_taken(void *ctx, int id)
@@ -1023,19 +1023,19 @@ dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t
 
     /* Ensure SIGCHLD is in the signalfd mask. Without it this watcher would never be
      * notified, so report the failure instead of handing back a watcher that never fires. */
-    if (!sigismember(&loop->dc23_signal_mask, SIGCHLD)) {
+    if (!sigismember(&loop->signal_mask, SIGCHLD)) {
         /* previous is the thread's real mask, which is what a rollback must restore:
          * loop->signal_mask only lists the signals the loop manages, so setting the mask
          * back to it would also unblock anything blocked before the loop was created. */
         sigset_t previous;
-        sigaddset(&loop->dc23_signal_mask, SIGCHLD);
-        if (sigprocmask(SIG_BLOCK, &loop->dc23_signal_mask, &previous) < 0) {
-            sigdelset(&loop->dc23_signal_mask, SIGCHLD);
+        sigaddset(&loop->signal_mask, SIGCHLD);
+        if (sigprocmask(SIG_BLOCK, &loop->signal_mask, &previous) < 0) {
+            sigdelset(&loop->signal_mask, SIGCHLD);
             loop->child_count--;
             return DINIT_WATCHER_INVALID;
         }
-        if (signalfd(loop->signalfd_fd, &loop->dc23_signal_mask, 0) < 0) {
-            sigdelset(&loop->dc23_signal_mask, SIGCHLD);
+        if (signalfd(loop->signalfd_fd, &loop->signal_mask, 0) < 0) {
+            sigdelset(&loop->signal_mask, SIGCHLD);
             sigprocmask(SIG_SETMASK, &previous, nullptr);
             loop->child_count--;
             return DINIT_WATCHER_INVALID;
@@ -1045,10 +1045,10 @@ dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t
     return id;
 }
 
-void dinit_event_loop_remove_child(dinit_event_loop_t *loop, dinit_child_watcher_t dc23_watcher)
+void dinit_event_loop_remove_child(dinit_event_loop_t *loop, dinit_child_watcher_t watcher)
 {
     for (size_t i = 0; i < loop->child_count; ++i) {
-        if (loop->children[i].id == dc23_watcher) {
+        if (loop->children[i].id == watcher) {
             loop->children[i] = loop->children[--loop->child_count];
             return;
         }
@@ -1059,7 +1059,7 @@ static bool signal_id_taken(void *ctx, int id)
 {
     dinit_event_loop_t *loop = (dinit_event_loop_t *)ctx;
     for (size_t i = 0; i < loop->signal_count; ++i) {
-        if (loop->dc23_signals[i].id == id) return true;
+        if (loop->signals[i].id == id) return true;
     }
     return false;
 }
@@ -1070,7 +1070,7 @@ dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int
     if (signo <= 0 || !cb) return DINIT_WATCHER_INVALID;
 
     if (loop->signal_count == loop->signal_capacity &&
-            c23_unlikely(!c23_array_grow(loop->dc23_signals, loop->signal_capacity,
+            c23_unlikely(!c23_array_grow(loop->signals, loop->signal_capacity,
                     EVENT_LOOP_INITIAL_SIGNAL_CAPACITY))) {
         return DINIT_WATCHER_INVALID;
     }
@@ -1079,23 +1079,23 @@ dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int
             signal_id_taken, loop);
     if (id == DINIT_WATCHER_INVALID) return DINIT_WATCHER_INVALID;
 
-    struct signal_entry *e = &loop->dc23_signals[loop->signal_count++];
+    struct signal_entry *e = &loop->signals[loop->signal_count++];
     e->id = id;
     e->seq = loop->signal_next_seq++;
     e->signo = signo;
     e->cb = cb;
     e->user = user;
 
-    if (!sigismember(&loop->dc23_signal_mask, signo)) {
+    if (!sigismember(&loop->signal_mask, signo)) {
         sigset_t previous;
-        sigaddset(&loop->dc23_signal_mask, signo);
-        if (sigprocmask(SIG_BLOCK, &loop->dc23_signal_mask, &previous) < 0) {
-            sigdelset(&loop->dc23_signal_mask, signo);
+        sigaddset(&loop->signal_mask, signo);
+        if (sigprocmask(SIG_BLOCK, &loop->signal_mask, &previous) < 0) {
+            sigdelset(&loop->signal_mask, signo);
             loop->signal_count--;
             return DINIT_WATCHER_INVALID;
         }
-        if (signalfd(loop->signalfd_fd, &loop->dc23_signal_mask, 0) < 0) {
-            sigdelset(&loop->dc23_signal_mask, signo);
+        if (signalfd(loop->signalfd_fd, &loop->signal_mask, 0) < 0) {
+            sigdelset(&loop->signal_mask, signo);
             sigprocmask(SIG_SETMASK, &previous, nullptr);
             loop->signal_count--;
             return DINIT_WATCHER_INVALID;
@@ -1105,11 +1105,11 @@ dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int
     return id;
 }
 
-void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watcher_t dc23_watcher)
+void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watcher_t watcher)
 {
     for (size_t i = 0; i < loop->signal_count; ++i) {
-        if (loop->dc23_signals[i].id == dc23_watcher) {
-            loop->dc23_signals[i] = loop->dc23_signals[--loop->signal_count];
+        if (loop->signals[i].id == watcher) {
+            loop->signals[i] = loop->signals[--loop->signal_count];
             return;
         }
     }

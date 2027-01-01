@@ -85,7 +85,7 @@
 #define DINIT_SETTING_OOM_SCORE_ADJ          "oom-score-adj"
 #endif
 
-typedef enum dc23_opt_id {
+typedef enum setting_id {
     SETTING_TYPE, SETTING_COMMAND, SETTING_WORKING_DIR, SETTING_ENV_FILE, SETTING_SOCKET_LISTEN,
     SETTING_SOCKET_PERMISSIONS, SETTING_SOCKET_UID, SETTING_SOCKET_GID, SETTING_STOP_COMMAND,
     SETTING_PID_FILE, SETTING_DEPENDS_ON, SETTING_DEPENDS_MS, SETTING_WAITS_FOR, SETTING_WAITS_FOR_D,
@@ -117,7 +117,7 @@ typedef enum dc23_opt_id {
     SETTING_READY_NOTIFICATION_FD,
     SETTING_READY_NOTIFICATION_VAR,
     SETTING_LAST
-} dc23_opt_id_t;
+} setting_id_t;
 
 /* What kind of service name a setting carries, if any. The parser validates the
  * value against this before the setting is applied, so that "this is a name that
@@ -136,20 +136,20 @@ typedef enum setting_name_kind {
     SV_DEP_NAME         /* depends-on / depends-ms / waits-for / prepared-by */
 } setting_name_kind_t;
 
-typedef struct dc23_opt_spec {
-    const char *dc23_opt_str; /* NULL marks a blank/unused table slot */
-    dc23_opt_id_t dc23_opt_id;
-    bool dc23_supp_colon : 1;
-    bool dc23_supp_assign : 1;
-    bool dc23_supp_plus_assign : 1;
+typedef struct setting_details {
+    const char *setting_str; /* NULL marks a blank/unused table slot */
+    setting_id_t setting_id;
+    bool supp_colon : 1;
+    bool supp_assign : 1;
+    bool supp_plus_assign : 1;
     unsigned name_kind : 2; /* setting_name_kind_t */
-} dc23_opt_spec_t;
+} setting_details_t;
 
-extern dc23_opt_spec_t dc23_all_opts[];
+extern setting_details_t all_settings[];
 
 /* Resolve a setting name to its entry, or NULL when the name is not a setting at
  * all. Every consumer (the parser, the '+=' check, dinit-check) goes through this,
  * so "known name" and "handled name" cannot drift apart. */
-const dc23_opt_spec_t *lookup_setting(const char *name);
+const setting_details_t *lookup_setting(const char *name);
 
 #endif

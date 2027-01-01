@@ -18,7 +18,7 @@
 #define DINIT_CP_VERSION 7
 
 /* Requests */
-typedef enum dc23_cp_cmd {
+typedef enum cp_cmd {
     CP_CMD_QUERYVERSION = 0,
     CP_CMD_FINDSERVICE = 1,
     CP_CMD_LOADSERVICE = 2,
@@ -50,10 +50,10 @@ typedef enum dc23_cp_cmd {
     CP_CMD_SERVICESTATUS6 = 28,
     CP_CMD_ENABLE_SERVICE_V7 = 29,
     CP_CMD_REM_DEP_V7 = 30
-} dc23_cp_cmd_t;
+} cp_cmd_t;
 
 /* Replies */
-typedef enum dc23_cp_rply {
+typedef enum cp_rply {
     CP_RPLY_ACK = 50,
     CP_RPLY_NAK = 51,
     CP_RPLY_BADREQ = 52,
@@ -82,14 +82,14 @@ typedef enum dc23_cp_rply {
     CP_RPLY_SVCDSCDIR = 77,
     CP_RPLY_ALLENV = 78,
     CP_RPLY_PREACK = 79
-} dc23_cp_rply_t;
+} cp_rply_t;
 
 /* Information (out-of-band) */
-typedef enum dc23_cp_info {
+typedef enum cp_info {
     CP_INFO_SERVICEEVENT = 100,
     CP_INFO_SERVICEEVENT5 = 101,
     CP_INFO_ENVEVENT = 102
-} dc23_cp_info_t;
+} cp_info_t;
 
 static inline bool cp_cmd_is_info(unsigned char cmd)
 {

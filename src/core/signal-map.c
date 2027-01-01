@@ -7,7 +7,7 @@
 #include "core/signal-map.h"
 #include <string.h>
 
-const dc23_sig_pair_t dc23_signal_to_int_map[] = {
+const signal_name_number_pair_t signal_to_int_map[] = {
     { "none", 0 },
     { "NONE", 0 },
     { "HUP",  SIGHUP },
@@ -25,13 +25,13 @@ const dc23_sig_pair_t dc23_signal_to_int_map[] = {
 };
 
 const size_t signal_to_int_map_count =
-    sizeof(dc23_signal_to_int_map) / sizeof(dc23_signal_to_int_map[0]);
+    sizeof(signal_to_int_map) / sizeof(signal_to_int_map[0]);
 
-int dc23_signal_name_to_num(const char *dc23_signame)
+int signal_name_to_number(const char *signame)
 {
     for (size_t i = 0; i < signal_to_int_map_count; i++) {
-        if (strcmp(dc23_signal_to_int_map[i].name, dc23_signame) == 0) {
-            return dc23_signal_to_int_map[i].number;
+        if (strcmp(signal_to_int_map[i].name, signame) == 0) {
+            return signal_to_int_map[i].number;
         }
     }
     return -1;

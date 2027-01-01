@@ -18,92 +18,92 @@
 #include <service/baseproc-sys.h>
 #include <core/dinit-util.h>
 
-struct dc23_envctx;
+struct environment;
 
 /* Environment change listener vtable. */
-typedef struct dc23_env_watcher {
-    void (*dc23_environ_note)(struct dc23_env_watcher *dc23_observer, struct dc23_envctx *env,
-            const char *dc23_name_and_val, bool dc23_overridden);
-} dc23_env_watcher_t;
+typedef struct env_listener {
+    void (*environ_event)(struct env_listener *listener, struct environment *env,
+            const char *name_and_val, bool overridden);
+} env_listener_t;
 
 /* Forward declaration for env_map. */
-typedef struct dc23_envctx dc23_envctx_t;
+typedef struct environment environment_t;
 
 /* Non-owning list of environment variables suitable for exec, terminated by nullptr.
  * The actual strings are owned by the environment object. */
-typedef struct dc23_env_table {
-    const char **dc23_env_list;        /* nullptr-terminated */
+typedef struct env_map {
+    const char **env_list;        /* nullptr-terminated */
     size_t env_list_count;        /* excluding final nullptr */
     size_t env_list_capacity;
     /* Set when the map could not be built completely. A failed map is empty, and callers must
      * treat it as an error: handing a service a partial environment silently changes what it
      * runs with, and an excluded variable could reappear. */
-    bool dc23_failed;
+    bool failed;
     /* name -> index mapping is intentionally omitted from the header; the implementation keeps an
      * internal hash table. */
     void *var_map_opaque;
-} dc23_env_table_t;
+} env_map_t;
 
-void env_map_init(dc23_env_table_t *map);
-void env_map_free(dc23_env_table_t *map);
-const char *env_map_lookup(const dc23_env_table_t *map, const dinit_string_view_t *name);
+void env_map_init(env_map_t *map);
+void env_map_free(env_map_t *map);
+const char *env_map_lookup(const env_map_t *map, const dinit_string_view_t *name);
 
-struct dc23_envctx {
-    bool dc23_keep_parent_env;
+struct environment {
+    bool keep_parent_env;
 
     /* Variables to keep from parent (if keep_parent_env is false). */
-    dinit_hashset_t dc23_import_from_parent;
+    dinit_hashset_t import_from_parent;
 
     /* Names unset when inheriting the parent environment. */
-    dinit_hashset_t dc23_undefine;
+    dinit_hashset_t undefine;
 
     /* Variables set/modified by this environment object. */
-    dinit_hashset_t dc23_set_vars;
+    dinit_hashset_t set_vars;
 
     /* Registered listeners. */
-    dc23_env_watcher_t **dc23_listeners;
+    env_listener_t **listeners;
     size_t listener_count;
     size_t listener_capacity;
 };
 
-extern dc23_envctx_t dc23_main_env;
+extern environment_t main_env;
 
-static inline void environment_init(dc23_envctx_t *env)
+static inline void environment_init(environment_t *env)
 {
-    env->dc23_keep_parent_env = true;
-    dinit_hashset_init(&env->dc23_import_from_parent);
-    dinit_hashset_init(&env->dc23_undefine);
-    dinit_hashset_init(&env->dc23_set_vars);
-    env->dc23_listeners = nullptr;
+    env->keep_parent_env = true;
+    dinit_hashset_init(&env->import_from_parent);
+    dinit_hashset_init(&env->undefine);
+    dinit_hashset_init(&env->set_vars);
+    env->listeners = nullptr;
     env->listener_count = 0;
     env->listener_capacity = 0;
 }
 
-static inline void environment_free(dc23_envctx_t *env)
+static inline void environment_free(environment_t *env)
 {
-    dinit_hashset_free(&env->dc23_import_from_parent);
-    dinit_hashset_free(&env->dc23_undefine);
-    dinit_hashset_free(&env->dc23_set_vars);
-    free(env->dc23_listeners);
-    env->dc23_listeners = nullptr;
+    dinit_hashset_free(&env->import_from_parent);
+    dinit_hashset_free(&env->undefine);
+    dinit_hashset_free(&env->set_vars);
+    free(env->listeners);
+    env->listeners = nullptr;
     env->listener_count = 0;
     env->listener_capacity = 0;
 }
 
 static inline dinit_string_view_t env_find_var_name(const char *var)
 {
-    const char *dc23_var_ch;
-    for (dc23_var_ch = var; *dc23_var_ch != '='; ++dc23_var_ch) {
-        if (*dc23_var_ch == '\0') break;
+    const char *var_ch;
+    for (var_ch = var; *var_ch != '='; ++var_ch) {
+        if (*var_ch == '\0') break;
     }
-    return dsv_from_parts(var, (size_t)(dc23_var_ch - var));
+    return dsv_from_parts(var, (size_t)(var_ch - var));
 }
 
-static inline void environment_notify_listeners(dc23_envctx_t *env, const char *dc23_var_and_val,
-        bool dc23_overridden)
+static inline void environment_notify_listeners(environment_t *env, const char *var_and_val,
+        bool overridden)
 {
     for (size_t i = 0; i < env->listener_count; i++) {
-        env->dc23_listeners[i]->dc23_environ_note(env->dc23_listeners[i], env, dc23_var_and_val, dc23_overridden);
+        env->listeners[i]->environ_event(env->listeners[i], env, var_and_val, overridden);
     }
 }
 
@@ -122,21 +122,21 @@ static inline void environment_notify_listeners(dc23_envctx_t *env, const char *
  * read the real environment directly here, which is both cheaper and allocation-free. It stays
  * because it is part of the environment object's public contract (tests/unit/envtests.c pins the
  * ownership rule above) and because it is the obvious way to ask "what does this service see". */
-bool environment_get(const dc23_envctx_t *env, const char *name, char **out);
+bool environment_get(const environment_t *env, const char *name, char **out);
 
 /* Did the build fail (as opposed to producing a legitimately empty environment)? */
-bool env_map_failed(const dc23_env_table_t *map);
+bool env_map_failed(const env_map_t *map);
 
-dc23_env_table_t environment_build_excluding(const dc23_envctx_t *env, const dinit_hashset_t *dc23_exclude);
+env_map_t environment_build_excluding(const environment_t *env, const dinit_hashset_t *exclude);
 
 /* Build a mapping using a parent environment object. */
-dc23_env_table_t environment_build_from_parent(const dc23_envctx_t *env, const dc23_envctx_t *dc23_parent_env);
+env_map_t environment_build_from_parent(const environment_t *env, const environment_t *parent_env);
 
-static inline dc23_env_table_t environment_build(const dc23_envctx_t *env)
+static inline env_map_t environment_build(const environment_t *env)
 {
     dinit_hashset_t empty;
     dinit_hashset_init(&empty);
-    dc23_env_table_t r = environment_build_excluding(env, &empty);
+    env_map_t r = environment_build_excluding(env, &empty);
     dinit_hashset_free(&empty);
     return r;
 }
@@ -145,55 +145,55 @@ static inline dc23_env_table_t environment_build(const dc23_envctx_t *env)
 /* Set `NAME=VALUE` (or clear it if the entry has no value part). Returns false if the
  * variable could not be recorded (out of memory); the caller must treat the environment as
  * not updated rather than assume the value is in effect. */
-bool environment_set_var(dc23_envctx_t *env, const char *dc23_var_and_val, bool dc23_notify);
+bool environment_set_var(environment_t *env, const char *var_and_val, bool notify);
 
 /* Set 'name=value' where the value is of arbitrary length: the "name=value" string is
  * allocated to fit instead of being formatted into a fixed buffer. Used for values that come
  * from the user database (HOME, SHELL, ...), which have no length limit worth hard-coding. */
 /* `environment_set_var()` with the value built from name and value, so that a value of any
  * length is stored whole instead of being cut at a fixed buffer size. */
-bool environment_set_var_join(dc23_envctx_t *env, const char *name, const char *value);
+bool environment_set_var_join(environment_t *env, const char *name, const char *value);
 
 /* Copy every variable set in 'src' into 'dst' (used to apply a service's env-file to its
  * process environment, as upstream does with its per-service environment object). */
-bool environment_merge_from(dc23_envctx_t *dst, const dc23_envctx_t *src);
+bool environment_merge_from(environment_t *dst, const environment_t *src);
 
 /* Import a parent variable. */
-bool environment_import_parent_var(dc23_envctx_t *env, const char *dc23_var_name);
+bool environment_import_parent_var(environment_t *env, const char *var_name);
 
 /* Undefine a variable. */
-bool environment_undefine_var(dc23_envctx_t *env, const char *dc23_var_name, bool dc23_notify);
+bool environment_undefine_var(environment_t *env, const char *var_name, bool notify);
 
 /* Clear all inheritance settings and set variables. */
-static inline void environment_clear_no_inherit(dc23_envctx_t *env)
+static inline void environment_clear_no_inherit(environment_t *env)
 {
-    env->dc23_keep_parent_env = false;
-    dinit_hashset_clear(&env->dc23_import_from_parent);
-    dinit_hashset_clear(&env->dc23_undefine);
-    dinit_hashset_clear(&env->dc23_set_vars);
+    env->keep_parent_env = false;
+    dinit_hashset_clear(&env->import_from_parent);
+    dinit_hashset_clear(&env->undefine);
+    dinit_hashset_clear(&env->set_vars);
 }
 
-static inline bool environment_add_listener(dc23_envctx_t *env, dc23_env_watcher_t *dc23_observer)
+static inline bool environment_add_listener(environment_t *env, env_listener_t *listener)
 {
     if (env->listener_count == env->listener_capacity) {
         size_t new_cap;
-        if (!dinit_grow_capacity(env->listener_capacity, 4, sizeof(dc23_env_watcher_t *), &new_cap)) {
+        if (!dinit_grow_capacity(env->listener_capacity, 4, sizeof(env_listener_t *), &new_cap)) {
             return false;
         }
-        dc23_env_watcher_t **new_list = realloc(env->dc23_listeners, new_cap * sizeof(dc23_env_watcher_t *));
+        env_listener_t **new_list = realloc(env->listeners, new_cap * sizeof(env_listener_t *));
         if (new_list == nullptr) return false;
-        env->dc23_listeners = new_list;
+        env->listeners = new_list;
         env->listener_capacity = new_cap;
     }
-    env->dc23_listeners[env->listener_count++] = dc23_observer;
+    env->listeners[env->listener_count++] = listener;
     return true;
 }
 
-static inline void environment_remove_listener(dc23_envctx_t *env, dc23_env_watcher_t *dc23_observer)
+static inline void environment_remove_listener(environment_t *env, env_listener_t *listener)
 {
     for (size_t i = 0; i < env->listener_count; i++) {
-        if (env->dc23_listeners[i] == dc23_observer) {
-            env->dc23_listeners[i] = env->dc23_listeners[--env->listener_count];
+        if (env->listeners[i] == listener) {
+            env->listeners[i] = env->listeners[--env->listener_count];
             return;
         }
     }
@@ -202,17 +202,17 @@ static inline void environment_remove_listener(dc23_envctx_t *env, dc23_env_watc
 /* Read environment variables from a file.
  * One non-generic function handles every value type; logging callbacks are supplied via
  * function pointers. Implemented in dinit-env.c. */
-bool dc23_read_env_file(const char *file, int dc23_find_fd, bool dc23_log_warnings, dc23_envctx_t *env,
-        bool dc23_throw_on_open_fault);
+bool read_env_file(const char *file, int resolve_fd, bool log_warnings, environment_t *env,
+        bool throw_on_open_failure);
 
-typedef void (*log_invalid_setting_fn)(const void *ctx, int dc23_line_num);
-typedef void (*log_bad_command_fn)(const void *ctx, int dc23_line_num);
+typedef void (*log_invalid_setting_fn)(const void *ctx, int line_num);
+typedef void (*log_bad_command_fn)(const void *ctx, int line_num);
 
-void dc23_log_bad_env(const void *ctx, int dc23_line_num);
-void dc23_log_bad_env_cmd(const void *ctx, int dc23_line_num);
+void log_bad_env(const void *ctx, int line_num);
+void log_bad_env_cmd(const void *ctx, int line_num);
 
-bool read_env_file_with_loggers(const char *dc23_env_file_path, int dc23_find_fd, bool dc23_log_warnings,
-        dc23_envctx_t *env, bool dc23_throw_on_no_file, const void *log_ctx,
-        log_invalid_setting_fn dc23_log_inv_opt, log_bad_command_fn dc23_log_bad_cmd);
+bool read_env_file_with_loggers(const char *env_file_path, int resolve_fd, bool log_warnings,
+        environment_t *env, bool throw_on_no_file, const void *log_ctx,
+        log_invalid_setting_fn log_inv_setting, log_bad_command_fn log_bad_cmd);
 
 #endif /* DINIT_ENV_H_INCLUDED */

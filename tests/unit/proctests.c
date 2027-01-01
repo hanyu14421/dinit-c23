@@ -65,7 +65,7 @@ static const char *current_case = "";
     } \
 } while (0)
 
-static const char *state_name(dc23_unit_state_t st)
+static const char *state_name(service_state_t st)
 {
     switch (st) {
     case SS_STOPPED: return "STOPPED";
@@ -76,18 +76,18 @@ static const char *state_name(dc23_unit_state_t st)
     }
 }
 
-static void check_state_at(dc23_unit_entry_t *svc, dc23_unit_state_t expected, int line)
+static void check_state_at(service_record_t *svc, service_state_t expected, int line)
 {
     checks_run++;
-    if (svc->dc23_unit_state != expected) {
+    if (svc->service_state != expected) {
         checks_failed++;
         printf("FAIL [%s] line %d: %s state is %s, expected %s\n", current_case, line,
-                svc->dc23_unit_name ? svc->dc23_unit_name : "?", state_name(svc->dc23_unit_state),
+                svc->service_name ? svc->service_name : "?", state_name(svc->service_state),
                 state_name(expected));
     }
 }
 
-static const char *reason_name(dc23_halted_reason_t r)
+static const char *reason_name(stopped_reason_t r)
 {
     switch (r) {
     case SRD_NORMAL: return "NORMAL";
@@ -102,13 +102,13 @@ static const char *reason_name(dc23_halted_reason_t r)
     }
 }
 
-__attribute__((unused)) static void check_reason_at(dc23_unit_entry_t *svc, dc23_halted_reason_t expected, int line)
+__attribute__((unused)) static void check_reason_at(service_record_t *svc, stopped_reason_t expected, int line)
 {
     checks_run++;
-    if (svc->dc23_stop_reason != expected) {
+    if (svc->stop_reason != expected) {
         checks_failed++;
         printf("FAIL [%s] line %d: %s stop reason is %s, expected %s\n", current_case, line,
-                svc->dc23_unit_name ? svc->dc23_unit_name : "?", reason_name(svc->dc23_stop_reason),
+                svc->service_name ? svc->service_name : "?", reason_name(svc->stop_reason),
                 reason_name(expected));
     }
 }
@@ -167,7 +167,7 @@ static unsigned char supply_pool[MAX_SUPPLY][SUPPLY_MAX_LEN];
 
 static ssize_t (*real_read_fn)(int, void *, size_t);
 static int (*real_close_fn)(int);
-static int (*real_open_fn)(const char *dc23_pathname, int flags, ...);
+static int (*real_open_fn)(const char *pathname, int flags, ...);
 
 /* Fake pid file contents (as bp_sys::supply_file_content() provides). */
 static void supply_read_data(int fd, const void *data, size_t len);
@@ -198,7 +198,7 @@ static int test_fcntl_fail_setfd(int fd, int cmd, ...)
     return fcntl(fd, cmd);
 }
 
-static int test_open(const char *dc23_pathname, int flags, ...)
+static int test_open(const char *pathname, int flags, ...)
 {
     /* Forward the mode argument: a test double that drops it is exactly the bug the
      * wrapper split in baseproc-sys.h was meant to remove. */
@@ -209,14 +209,14 @@ static int test_open(const char *dc23_pathname, int flags, ...)
         mode = (mode_t) va_arg(ap, int);
         va_end(ap);
     }
-    if (supply_file_path[0] != '\0' && strcmp(dc23_pathname, supply_file_path) == 0) {
+    if (supply_file_path[0] != '\0' && strcmp(pathname, supply_file_path) == 0) {
         int fd = real_open_fn("/dev/null", O_RDONLY);
         if (fd != -1) {
             supply_read_data(fd, supply_file_data, supply_file_data_len);
         }
         return fd;
     }
-    return real_open_fn(dc23_pathname, flags, mode);
+    return real_open_fn(pathname, flags, mode);
 }
 
 static void supply_read_data(int fd, const void *data, size_t len)
@@ -267,9 +267,9 @@ static int test_close(int fd)
 }
 
 /* Fake: report "still running" for any pid (waitid success with si_pid == 0). */
-static int test_waitid(idtype_t dc23_idtype, id_t id, siginfo_t *info_p, int dc23_options)
+static int test_waitid(idtype_t idtype, id_t id, siginfo_t *info_p, int options)
 {
-    (void)dc23_idtype; (void)id; (void)dc23_options;
+    (void)idtype; (void)id; (void)options;
     if (info_p != nullptr) info_p->si_pid = 0;
     return 0;
 }
@@ -289,9 +289,9 @@ static int test_kill(pid_t pid, int sig)
  * Service construction helpers
  * -------------------------------------------------------------------------- */
 
-static dc23_dynstr_t make_command(const char *cmd)
+static ha_string_t make_command(const char *cmd)
 {
-    dc23_dynstr_t s;
+    ha_string_t s;
     ha_string_init(&s);
     ha_string_append_cstr(&s, cmd);
     return s;
@@ -313,7 +313,7 @@ static setting_part_position_t *make_offsets(size_t len)
 }
 
 /* Defaults applied to every test service. */
-static void init_service_defaults_bp(dc23_task_base_t *base)
+static void init_service_defaults_bp(base_process_service_t *base)
 {
     struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
@@ -325,7 +325,7 @@ static void init_service_defaults_bp(dc23_task_base_t *base)
     service_record_set_failure_conditions(&base->base, FC_PROCESS_ERR);
 }
 
-static void init_service_defaults(dc23_task_unit_t *ps)
+static void init_service_defaults(process_service_t *ps)
 {
     init_service_defaults_bp(&ps->base);
 }
@@ -338,89 +338,89 @@ static void setup_loop(void)
     last_sig_sent = 0;
     last_sig_pid = 0;
     supply_count = 0;
-    real_read_fn = dc23_bp_sys.read;
-    real_close_fn = dc23_bp_sys.close;
-    real_open_fn = dc23_bp_sys.open;
+    real_read_fn = bp_sys.read;
+    real_close_fn = bp_sys.close;
+    real_open_fn = bp_sys.open;
     supply_file_path[0] = '\0';
-    dc23_bp_sys.fork = test_fork;
-    dc23_bp_sys.kill = test_kill;
-    dc23_bp_sys.read = test_read;
-    dc23_bp_sys.close = test_close;
-    dc23_bp_sys.open = test_open;
-    dc23_bp_sys.waitid = test_waitid;
+    bp_sys.fork = test_fork;
+    bp_sys.kill = test_kill;
+    bp_sys.read = test_read;
+    bp_sys.close = test_close;
+    bp_sys.open = test_open;
+    bp_sys.waitid = test_waitid;
 }
 
 static void teardown_loop(void)
 {
     dinit_event_loop_free(dinit_event_loop);
-    dc23_bp_sys.fork = fork;
-    dc23_bp_sys.kill = kill;
-    dc23_bp_sys.read = real_read_fn;
-    dc23_bp_sys.close = real_close_fn;
-    dc23_bp_sys.open = real_open_fn;
+    bp_sys.fork = fork;
+    bp_sys.kill = kill;
+    bp_sys.read = real_read_fn;
+    bp_sys.close = real_close_fn;
+    bp_sys.open = real_open_fn;
     supply_file_path[0] = '\0';
     for (size_t i = 0; i < supply_count; i++) free(supplies[i].data);
     supply_count = 0;
 }
 
 /* Create a process service with the given command and register it with the set. */
-static void make_process_service(dc23_task_unit_t *ps, dc23_unit_set_t *sset, const char *name,
+static void make_process_service(process_service_t *ps, service_set_t *sset, const char *name,
         const char *cmd)
 {
-    dc23_dynstr_t dc23_command = make_command(cmd);
-    setting_part_position_t *dc23_offsets = make_offsets(strlen(cmd));
-    CHECK(process_service_init_default(ps, sset, name, &dc23_command, dc23_offsets, nullptr, 0));
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    CHECK(process_service_init_default(ps, sset, name, &command, offsets, nullptr, 0));
     init_service_defaults(ps);
-    free(dc23_offsets);
+    free(offsets);
 }
 
 
-static void make_bgproc_service(dc23_bgproc_unit_t *bs, dc23_unit_set_t *sset, const char *name,
-        const char *cmd, const char *dc23_pid_file)
+static void make_bgproc_service(bgproc_service_t *bs, service_set_t *sset, const char *name,
+        const char *cmd, const char *pid_file)
 {
-    dc23_dynstr_t dc23_command = make_command(cmd);
-    setting_part_position_t *dc23_offsets = make_offsets(strlen(cmd));
-    CHECK(bgproc_service_init(bs, sset, name, &dc23_command, dc23_offsets, nullptr, 0));
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    CHECK(bgproc_service_init(bs, sset, name, &command, offsets, nullptr, 0));
     init_service_defaults(&bs->base);
-    bgproc_service_set_pid_file(bs, strdup(dc23_pid_file));
-    free(dc23_offsets);
+    bgproc_service_set_pid_file(bs, strdup(pid_file));
+    free(offsets);
 }
 
 /* supply_pid_contents(): the launcher forks a daemon, whose pid goes into the pid file. */
-static pid_t supply_pid_contents(const char *dc23_pid_file)
+static pid_t supply_pid_contents(const char *pid_file)
 {
     pid_t daemon_instance = ++next_fake_pid;
     last_forked_pid = daemon_instance;
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%d", (int)daemon_instance);
-    supply_file_content(dc23_pid_file, buf, (size_t)n);
+    supply_file_content(pid_file, buf, (size_t)n);
     return daemon_instance;
 }
 
-static void make_scripted_service(dc23_script_unit_t *ss, dc23_unit_set_t *sset, const char *name,
+static void make_scripted_service(scripted_service_t *ss, service_set_t *sset, const char *name,
         const char *cmd)
 {
-    dc23_dynstr_t dc23_command = make_command(cmd);
-    setting_part_position_t *dc23_offsets = make_offsets(strlen(cmd));
-    CHECK(scripted_service_init(ss, sset, name, &dc23_command, dc23_offsets, nullptr, 0));
-    free(dc23_offsets);
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    CHECK(scripted_service_init(ss, sset, name, &command, offsets, nullptr, 0));
+    free(offsets);
 }
 
 /* Report exec success (the child status pipe reaching EOF after a successful exec). */
-static void exec_succeeded_bp(dc23_task_base_t *base)
+static void exec_succeeded_bp(base_process_service_t *base)
 {
-    int fd = test_loop_watcher_fd(base->dc23_child_phase_watcher.id);
+    int fd = test_loop_watcher_fd(base->child_status_listener.id);
     CHECK(fd >= 0);
     if (fd >= 0) {
         test_loop_fire_fd(fd, DINIT_EV_READ);
     }
 }
 
-static void exec_succeeded(dc23_task_unit_t *ps)
+static void exec_succeeded(process_service_t *ps)
 {
     /* Exec succeeded: the child's status pipe write end was closed on exec, so the read end
      * sees end-of-file. Deliver that to the watcher exactly as the loop would. */
-    int fd = test_loop_watcher_fd(ps->base.dc23_child_phase_watcher.id);
+    int fd = test_loop_watcher_fd(ps->base.child_status_listener.id);
     CHECK(fd >= 0);
     if (fd >= 0) {
         test_loop_fire_fd(fd, DINIT_EV_READ);
@@ -428,113 +428,113 @@ static void exec_succeeded(dc23_task_unit_t *ps)
 }
 
 /* Report the main process exiting with the given status. */
-/* Report exec failure: the child wrote a dc23_spawn_fault_t to the status pipe before exiting. */
-static void exec_failed(dc23_task_unit_t *ps, int dc23_errcode)
+/* Report exec failure: the child wrote a run_proc_err_t to the status pipe before exiting. */
+static void exec_failed(process_service_t *ps, int errcode)
 {
-    int fd = test_loop_watcher_fd(ps->base.dc23_child_phase_watcher.id);
+    int fd = test_loop_watcher_fd(ps->base.child_status_listener.id);
     CHECK(fd >= 0);
     if (fd < 0) return;
 
-    dc23_spawn_fault_t err;
+    run_proc_err_t err;
     err.stage = ES_DO_EXEC;
-    err.dc23_st_errno = dc23_errcode;
+    err.st_errno = errcode;
     supply_read_data(fd, &err, sizeof(err));
     test_loop_fire_fd(fd, DINIT_EV_READ);
 }
 
 /* The stop command's exec succeeded (its status pipe reached EOF). */
-static void stop_exec_succeeded(dc23_task_unit_t *ps)
+static void stop_exec_succeeded(process_service_t *ps)
 {
-    int fd = test_loop_watcher_fd(ps->dc23_stop_pipe_watcher.id);
+    int fd = test_loop_watcher_fd(ps->stop_pipe_watcher.id);
     CHECK(fd >= 0);
     if (fd >= 0) {
         test_loop_fire_fd(fd, DINIT_EV_READ);
     }
 }
 
-static void handle_stop_exit(dc23_task_unit_t *ps, int dc23_exit_phase)
+static void handle_stop_exit(process_service_t *ps, int exit_status)
 {
     dinit_proc_status_t st;
     memset(&st, 0, sizeof(st));
-    st.dc23_did_exit = true;
-    st.dc23_exit_phase = dc23_exit_phase;
-    test_loop_fire_child(ps->dc23_stop_pid, &st);
+    st.did_exit = true;
+    st.exit_status = exit_status;
+    test_loop_fire_child(ps->stop_pid, &st);
 }
 
-static void set_stop_command(dc23_task_unit_t *ps, const char *cmd)
+static void set_stop_command(process_service_t *ps, const char *cmd)
 {
-    dc23_dynstr_t dc23_command = make_command(cmd);
-    setting_part_position_t *dc23_offsets = make_offsets(strlen(cmd));
-    const char **parts = dc23_disjoin_args(&dc23_command, dc23_offsets);
+    ha_string_t command = make_command(cmd);
+    setting_part_position_t *offsets = make_offsets(strlen(cmd));
+    const char **parts = separate_args(&command, offsets);
     if (parts != nullptr) {
         /* The setter takes ownership of both the array and the string. */
-        base_process_service_set_stop_command(&ps->base, &dc23_command, parts);
+        base_process_service_set_stop_command(&ps->base, &command, parts);
     }
     else {
         /* The vector could not be built, so the setter is not called and the string is still
          * ours to release. */
-        ha_string_free(&dc23_command);
+        ha_string_free(&command);
     }
-    free(dc23_offsets);
+    free(offsets);
 }
 
-static void handle_exit_bp(dc23_task_base_t *base, int dc23_exit_phase)
+static void handle_exit_bp(base_process_service_t *base, int exit_status)
 {
     dinit_proc_status_t st;
     memset(&st, 0, sizeof(st));
-    st.dc23_did_exit = true;
-    st.dc23_exit_phase = dc23_exit_phase;
+    st.did_exit = true;
+    st.exit_status = exit_status;
     test_loop_fire_child(base->pid, &st);
 }
 
-static void handle_exit(dc23_task_unit_t *ps, int dc23_exit_phase)
+static void handle_exit(process_service_t *ps, int exit_status)
 {
-    handle_exit_bp(&ps->base, dc23_exit_phase);
+    handle_exit_bp(&ps->base, exit_status);
 }
 
 /* Report the main process dying from a signal. */
-__attribute__((unused)) static void handle_signal_exit_bp(dc23_task_base_t *base, int signo)
+__attribute__((unused)) static void handle_signal_exit_bp(base_process_service_t *base, int signo)
 {
     dinit_proc_status_t st;
     memset(&st, 0, sizeof(st));
     st.did_term = true;
-    st.dc23_term_signal = signo;
+    st.term_signal = signo;
     test_loop_fire_child(base->pid, &st);
 }
 
-static void handle_signal_exit(dc23_task_unit_t *ps, int signo)
+static void handle_signal_exit(process_service_t *ps, int signo)
 {
     handle_signal_exit_bp(&ps->base, signo);
 }
 
-static void pq(dc23_unit_set_t *sset)
+static void pq(service_set_t *sset)
 {
     service_set_process_queues(sset);
 }
 
-static void start(dc23_unit_set_t *sset, dc23_task_unit_t *ps)
+static void start(service_set_t *sset, process_service_t *ps)
 {
     service_set_start_service(sset, &ps->base.base);
     pq(sset);
 }
 
-static void stop(dc23_unit_set_t *sset, dc23_task_unit_t *ps)
+static void stop(service_set_t *sset, process_service_t *ps)
 {
     service_set_stop_service(sset, &ps->base.base);
     pq(sset);
 }
 
 /* Plain service with a dependency on the process service. */
-static dc23_unit_entry_t *add_internal(dc23_unit_set_t *sset, const char *name,
-        dc23_task_unit_t *dc23_prereq_unit)
+static service_record_t *add_internal(service_set_t *sset, const char *name,
+        process_service_t *dep_svc)
 {
-    dc23_unit_entry_t *svc = calloc(1, sizeof(dc23_unit_entry_t));
+    service_record_t *svc = calloc(1, sizeof(service_record_t));
     if (svc == nullptr) abort();
     service_record_init(svc, sset, name);
-    svc->dc23_entry_type = ST_INTERNAL;
+    svc->record_type = ST_INTERNAL;
     service_set_add_service(sset, svc);
-    if (dc23_prereq_unit != nullptr) {
-        service_record_add_dep(svc, &dc23_prereq_unit->base.base, DT_REGULAR);
+    if (dep_svc != nullptr) {
+        service_record_add_dep(svc, &dep_svc->base.base, DT_REGULAR);
     }
     return svc;
 }
@@ -542,16 +542,16 @@ static dc23_unit_entry_t *add_internal(dc23_unit_set_t *sset, const char *name,
 
 /* test_listener: records whether the service stopped. */
 typedef struct {
-    dc23_unit_watcher_t l;
+    service_listener_t l;
     bool got_started;
     bool got_stopped;
 } test_listener_t;
 
-static void test_listener_event(dc23_unit_watcher_t *dc23_observer, dc23_unit_entry_t *svc,
-        dc23_unit_note_t event)
+static void test_listener_event(service_listener_t *listener, service_record_t *svc,
+        service_event_t event)
 {
     (void)svc;
-    test_listener_t *tl = (test_listener_t *)dc23_observer;
+    test_listener_t *tl = (test_listener_t *)listener;
     if (event == SEVT_STARTED) tl->got_started = true;
     if (event == SEVT_STOPPED) tl->got_stopped = true;
 }
@@ -567,7 +567,7 @@ static void test_listener_event(dc23_unit_watcher_t *dc23_observer, dc23_unit_en
  * Reaching the wrap takes four billion searches, so the counter is driven there directly. */
 /* dirload_cycle_check() also reports a search that ran out of memory before it could finish.
  * None of the cases below injects an allocation failure, so the flag is only something to pass. */
-static bool cycle_check_test(dc23_unit_entry_t *svc)
+static bool cycle_check_test(service_record_t *svc)
 {
     bool unchecked = false;
     bool found = dirload_cycle_check(svc, &unchecked);
@@ -579,11 +579,11 @@ static void case_cycle_search_gen_wrap(void)
 {
     current_case = "cycle_search_gen_wrap";
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t a;
-    dc23_task_unit_t b;
+    process_service_t a;
+    process_service_t b;
     make_process_service(&a, &sset, "gena", "test-command");
     make_process_service(&b, &sset, "genb", "test-command");
     /* The reset at the wrap walks the set's records, so both have to be in it. */
@@ -611,13 +611,13 @@ static void case_cycle_search_gen_wrap_two_sets(void)
 {
     current_case = "cycle_search_gen_wrap_two_sets";
 
-    dc23_unit_set_t aset;
+    service_set_t aset;
     service_set_init(&aset);
-    dc23_unit_set_t bset;
+    service_set_t bset;
     service_set_init(&bset);
 
-    dc23_task_unit_t a1;
-    dc23_task_unit_t a2;
+    process_service_t a1;
+    process_service_t a2;
     make_process_service(&a1, &aset, "seta1", "test-command");
     make_process_service(&a2, &aset, "seta2", "test-command");
     service_set_add_service(&aset, &a1.base.base);
@@ -625,8 +625,8 @@ static void case_cycle_search_gen_wrap_two_sets(void)
     CHECK(service_record_add_dep(&a1.base.base, &a2.base.base, DT_REGULAR) != nullptr);
     CHECK(service_record_add_dep(&a2.base.base, &a1.base.base, DT_REGULAR) != nullptr);
 
-    dc23_task_unit_t b1;
-    dc23_task_unit_t b2;
+    process_service_t b1;
+    process_service_t b2;
     make_process_service(&b1, &bset, "setb1", "test-command");
     make_process_service(&b2, &bset, "setb2", "test-command");
     service_set_add_service(&bset, &b1.base.base);
@@ -661,13 +661,13 @@ static void case_bgproc_pid_file_destroy(void)
 {
     current_case = "bgproc_pid_file_destroy";
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t *bs = malloc(sizeof(*bs));
+    bgproc_service_t *bs = malloc(sizeof(*bs));
     CHECK(bs != nullptr);
     make_bgproc_service(bs, &sset, "bgpid", "test-command", "/run/bgpid.pid");
-    CHECK(bs->dc23_pid_file != nullptr);
+    CHECK(bs->pid_file != nullptr);
     CHECK(service_set_add_service(&sset, &bs->base.base.base));
     CHECK(bs->base.base.base.vtable == &bgproc_service_vtable);
 
@@ -682,22 +682,22 @@ static void case_bgproc_stop_pidfile_unreadable(void)
 {
     current_case = "bgproc_stop_pidfile_unreadable";
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t bs;
+    bgproc_service_t bs;
     make_bgproc_service(&bs, &sset, "bgstoppid", "test-command", "/nonexistent/dinit-bg.pid");
     service_set_add_service(&sset, &bs.base.base.base);
 
-    dc23_task_base_t *bps = &bs.base.base;
-    bps->dc23_exit_phase.dc23_did_exit = true;
-    bps->dc23_exit_phase.dc23_was_signalled = false;
-    bps->dc23_exit_phase.dc23_exit_phase = 0;
-    bps->base.dc23_waiting_for_execstat = false;
-    bps->base.dc23_want_state = SS_STOPPED;
+    base_process_service_t *bps = &bs.base.base;
+    bps->exit_status.did_exit = true;
+    bps->exit_status.was_signalled = false;
+    bps->exit_status.exit_status = 0;
+    bps->base.waiting_for_execstat = false;
+    bps->base.desired_state = SS_STOPPED;
     bs.monitoring_daemon = false;
-    bs.base.dc23_stop_pid = -1;
-    bps->base.dc23_unit_state = SS_STOPPING;
+    bs.base.stop_pid = -1;
+    bps->base.service_state = SS_STOPPING;
 
     bgproc_service_handle_exit_status(&bs);
 
@@ -709,10 +709,10 @@ static void case_proc_service_start(void)
     current_case = "proc_service_start";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
     start(&sset, &p);
@@ -736,10 +736,10 @@ static void case_proc_notify_start(void)
     current_case = "proc_notify_start";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     base_process_service_set_notification_fd(&p.base, 3);
 
@@ -749,9 +749,9 @@ static void case_proc_notify_start(void)
     exec_succeeded(&p);
     /* Still starting: waiting for the readiness notification. */
     STATE(&p.base.base, SS_STARTING);
-    CHECK(p.base.dc23_alert_fd > 0);
+    CHECK(p.base.notification_fd > 0);
 
-    int nfd = p.base.dc23_alert_fd;
+    int nfd = p.base.notification_fd;
     /* Readiness needs the newline: whatever the service writes before it (even something that
      * looks like a complete token) must not complete the start. */
     supply_read_data(nfd, "ok", 2);
@@ -780,13 +780,13 @@ static void case_proc_unexpected_term(void)
     current_case = "proc_unexpected_term";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
-    dc23_unit_entry_t *d1 = add_internal(&sset, "test-service-2", &p);
+    service_record_t *d1 = add_internal(&sset, "test-service-2", &p);
 
     service_set_start_service(&sset, d1);
     pq(&sset);
@@ -810,10 +810,10 @@ static void case_proc_term_start(void)
     current_case = "proc_term_start";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
     struct timespec interval = { .tv_sec = 1000, .tv_nsec = 0 };
@@ -866,10 +866,10 @@ static void case_proc_term_restart(void)
     current_case = "proc_term_restart";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
 
@@ -905,15 +905,15 @@ static void case_proc_term_restart2(void)
     current_case = "proc_term_restart2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_unit_entry_t *b = calloc(1, sizeof(dc23_unit_entry_t));
+    service_record_t *b = calloc(1, sizeof(service_record_t));
     service_record_init(b, &sset, "boot");
-    b->dc23_entry_type = ST_INTERNAL;
+    b->record_type = ST_INTERNAL;
     service_set_add_service(&sset, b);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
     service_record_add_dep(b, &p.base.base, DT_WAITS_FOR);
@@ -966,13 +966,13 @@ static void case_proc_term_restart3(void)
     current_case = "proc_term_restart3";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
-    dc23_unit_entry_t *d1 = add_internal(&sset, "test-service-2", &p);
+    service_record_t *d1 = add_internal(&sset, "test-service-2", &p);
     service_record_set_auto_restart(d1, ARM_ALWAYS);
 
     service_set_start_service(&sset, d1);
@@ -1007,14 +1007,14 @@ static void case_proc_term_restart4(void)
     current_case = "proc_term_restart4";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
-    struct timespec dc23_start_deadline = { .tv_sec = 5, .tv_nsec = 0 };
-    base_process_service_set_start_timeout(&p.base, &dc23_start_deadline);
+    struct timespec start_timeout = { .tv_sec = 5, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
 
     start(&sset, &p);
     pid_t first_pid = last_forked_pid;
@@ -1033,7 +1033,7 @@ static void case_proc_term_restart4(void)
     CHECK(test_loop_active_timers() == 1);
     CHECK(last_forked_pid == first_pid + 1);
 
-    test_loop_advance(dc23_start_deadline.tv_sec, dc23_start_deadline.tv_nsec);
+    test_loop_advance(start_timeout.tv_sec, start_timeout.tv_nsec);
     STATE(&p.base.base, SS_STOPPING);
     CHECK(test_loop_active_timers() == 1);   /* stop timeout armed */
 
@@ -1050,10 +1050,10 @@ static void case_proc_term_restart5(void)
     current_case = "proc_term_restart5";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_auto_restart(&p.base.base, ARM_ON_FAILURE);
 
@@ -1079,10 +1079,10 @@ static void case_proc_term_restart6(void)
     current_case = "proc_term_restart6";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_auto_restart(&p.base.base, ARM_ON_FAILURE);
 
@@ -1098,9 +1098,9 @@ static void case_proc_term_restart6(void)
     exec_succeeded(&p);
     STATE(&p.base.base, SS_STARTED);
 
-    int dc23_signals[] = { SIGHUP, SIGINT, SIGUSR1, SIGUSR2, SIGTERM };
-    for (size_t i = 0; i < sizeof(dc23_signals) / sizeof(dc23_signals[0]); i++) {
-        handle_signal_exit(&p, dc23_signals[i]);
+    int signals[] = { SIGHUP, SIGINT, SIGUSR1, SIGUSR2, SIGTERM };
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+        handle_signal_exit(&p, signals[i]);
         STATE(&p.base.base, SS_STOPPED);
 
         start(&sset, &p);
@@ -1119,21 +1119,21 @@ static void case_proc_term_restart7(void)
     current_case = "proc_term_restart7";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
-    dc23_task_unit_t p1;
+    process_service_t p1;
     make_process_service(&p1, &sset, "test-service-2", "test-command");
     service_record_add_dep(&p1.base.base, &p.base.base, DT_REGULAR);
     service_record_set_auto_restart(&p1.base.base, ARM_ALWAYS);
 
     pid_t orig_pid = last_forked_pid;
 
-    test_listener_t p1_tl = { .l = { .dc23_unit_note = test_listener_event } };
-    test_listener_t p_tl = { .l = { .dc23_unit_note = test_listener_event } };
+    test_listener_t p1_tl = { .l = { .service_event = test_listener_event } };
+    test_listener_t p_tl = { .l = { .service_event = test_listener_event } };
     service_record_add_listener(&p1.base.base, &p1_tl.l);
     service_record_add_listener(&p.base.base, &p_tl.l);
 
@@ -1195,19 +1195,19 @@ static void case_proc_term_restart_fail(void)
     setup_loop();
 
     for (int j = 0; j < 2; j++) {
-        dc23_unit_set_t sset;
+        service_set_t sset;
         service_set_init(&sset);
 
-        dc23_task_unit_t p;
+        process_service_t p;
         make_process_service(&p, &sset, "testproc", "test-command");
         service_record_set_auto_restart(&p.base.base, j == 0 ? ARM_ALWAYS : ARM_NEVER);
 
-        dc23_unit_entry_t *p_dpt1 = add_internal(&sset, "dpt1", &p);
+        service_record_t *p_dpt1 = add_internal(&sset, "dpt1", &p);
         service_record_set_auto_restart(p_dpt1, ARM_ALWAYS);
 
-        dc23_unit_entry_t *p_dpt2 = calloc(1, sizeof(dc23_unit_entry_t));
+        service_record_t *p_dpt2 = calloc(1, sizeof(service_record_t));
         service_record_init(p_dpt2, &sset, "dpt2");
-        p_dpt2->dc23_entry_type = ST_INTERNAL;
+        p_dpt2->record_type = ST_INTERNAL;
         service_set_add_service(&sset, p_dpt2);
         service_record_add_dep(p_dpt2, p_dpt1, DT_WAITS_FOR);
 
@@ -1249,10 +1249,10 @@ static void case_proc_restart_limit(void)
     current_case = "proc_restart_limit";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
 
@@ -1297,10 +1297,10 @@ static void case_proc_restart_limit_while_stopping(void)
     for (int limited = 0; limited < 2; limited++) {
         setup_loop();
 
-        dc23_unit_set_t sset;
+        service_set_t sset;
         service_set_init(&sset);
 
-        dc23_task_unit_t a;
+        process_service_t a;
         make_process_service(&a, &sset, "testproc", "test-command");
         service_record_set_auto_restart(&a.base.base, ARM_ALWAYS);
         struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
@@ -1308,7 +1308,7 @@ static void case_proc_restart_limit_while_stopping(void)
         struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
         base_process_service_set_restart_interval(&a.base, &interval, 1);
 
-        dc23_task_unit_t d;
+        process_service_t d;
         make_process_service(&d, &sset, "testproc2", "test-command-2");
         service_record_add_dep(&d.base.base, &a.base.base, DT_REGULAR);
 
@@ -1326,8 +1326,8 @@ static void case_proc_restart_limit_while_stopping(void)
 
         if (limited) {
             /* Pretend one restart already happened in this interval (limit is 1). */
-            dinit_event_loop_get_time(dinit_event_loop, &a.base.dc23_reboot_period_time);
-            a.base.dc23_reboot_period_cnt = 1;
+            dinit_event_loop_get_time(dinit_event_loop, &a.base.restart_interval_time);
+            a.base.restart_interval_count = 1;
         }
 
         /* a's process dies while we are still waiting for d. */
@@ -1361,13 +1361,13 @@ static void case_proc_restart_fail_2(void)
     current_case = "proc_restart_fail_2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
-    dc23_unit_entry_t *p_dpt1 = add_internal(&sset, "dpt1", &p);
+    service_record_t *p_dpt1 = add_internal(&sset, "dpt1", &p);
     service_record_set_auto_restart(p_dpt1, ARM_ALWAYS);
 
     service_set_start_service(&sset, p_dpt1);
@@ -1405,16 +1405,16 @@ static void case_secondary_proc_fail(void)
     current_case = "secondary_proc_fail";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p1;
+    process_service_t p1;
     make_process_service(&p1, &sset, "testproc", "test-command");
     struct timespec one_sec = { .tv_sec = 1, .tv_nsec = 0 };
     base_process_service_set_restart_interval(&p1.base, &one_sec, 2);
     service_record_set_auto_restart(&p1.base.base, ARM_ALWAYS);
 
-    dc23_task_unit_t p2;
+    process_service_t p2;
     make_process_service(&p2, &sset, "testproc2", "test-command-2");
     service_record_add_dep(&p2.base.base, &p1.base.base, DT_REGULAR);
     base_process_service_set_restart_interval(&p2.base, &one_sec, 2);
@@ -1458,10 +1458,10 @@ static void case_proc_term_via_stop1(void)
     current_case = "proc_term_via_stop1";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
     start(&sset, &p);
@@ -1486,10 +1486,10 @@ static void case_proc_term_via_stop2(void)
     current_case = "proc_term_via_stop2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
     start(&sset, &p);
@@ -1517,10 +1517,10 @@ static void case_proc_term_via_stop3(void)
     current_case = "proc_term_via_stop3";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
     start(&sset, &p);
@@ -1562,16 +1562,16 @@ static void case_proc_start_timeout(void)
     current_case = "proc_start_timeout";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testproc", "test-command");
     init_service_defaults_bp(&p.base);
-    struct timespec dc23_start_deadline = { .tv_sec = 10, .tv_nsec = 0 };
-    base_process_service_set_start_timeout(&p.base, &dc23_start_deadline);
+    struct timespec start_timeout = { .tv_sec = 10, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
 
-    start(&sset, (dc23_task_unit_t *)&p);
+    start(&sset, (process_service_t *)&p);
     STATE(&p.base.base, SS_STARTING);
 
     exec_succeeded_bp(&p.base);
@@ -1595,18 +1595,18 @@ static void case_proc_start_timeout2(void)
     current_case = "proc_start_timeout2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testproc", "test-command");
-    struct timespec dc23_start_deadline = { .tv_sec = 1, .tv_nsec = 0 };
-    base_process_service_set_start_timeout(&p.base, &dc23_start_deadline);
+    struct timespec start_timeout = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
     init_service_defaults_bp(&p.base);
 
-    dc23_unit_entry_t *ts = calloc(1, sizeof(dc23_unit_entry_t));
+    service_record_t *ts = calloc(1, sizeof(service_record_t));
     service_record_init(ts, &sset, "test-service-1");
-    ts->dc23_entry_type = ST_INTERNAL;
+    ts->record_type = ST_INTERNAL;
     service_set_add_service(&sset, ts);
     service_record_add_dep(ts, &p.base.base, DT_WAITS_FOR);
 
@@ -1636,10 +1636,10 @@ static void case_proc_start_execfail(void)
     current_case = "proc_start_execfail";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
     start(&sset, &p);
@@ -1658,10 +1658,10 @@ static void case_proc_notify_fail(void)
     current_case = "proc_notify_fail";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     base_process_service_set_notification_fd(&p.base, 3);
 
@@ -1671,7 +1671,7 @@ static void case_proc_notify_fail(void)
     exec_succeeded(&p);
     STATE(&p.base.base, SS_STARTING);
 
-    int nfd = p.base.dc23_alert_fd;
+    int nfd = p.base.notification_fd;
     CHECK(nfd > 0);
 
     /* Signal EOF on the notify fd. */
@@ -1692,10 +1692,10 @@ static void case_proc_stop_timeout(void)
     current_case = "proc_stop_timeout";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
     base_process_service_set_stop_timeout(&p.base, &stop_to);
@@ -1727,10 +1727,10 @@ static void case_proc_stop_timeout_2(void)
     current_case = "proc_stop_timeout_2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     set_stop_command(&p, "stop-command");
     struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
@@ -1774,10 +1774,10 @@ static void case_proc_stop_timeout_3(void)
     current_case = "proc_stop_timeout_3";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     set_stop_command(&p, "stop-command");
     struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
@@ -1821,10 +1821,10 @@ static void case_proc_stop_timeout_4(void)
     current_case = "proc_stop_timeout_4";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     set_stop_command(&p, "stop-command");
     struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
@@ -1868,10 +1868,10 @@ static void case_proc_stop_timeout_5(void)
     current_case = "proc_stop_timeout_5";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     set_stop_command(&p, "stop-command");
     struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
@@ -1916,10 +1916,10 @@ static void case_proc_smooth_recovery1(void)
     current_case = "proc_smooth_recovery1";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_smooth_recovery(&p.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -1953,10 +1953,10 @@ static void case_proc_smooth_recovery2(void)
     current_case = "proc_smooth_recovery2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_smooth_recovery(&p.base.base, true);
     struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
@@ -1986,16 +1986,16 @@ static void case_proc_smooth_recovery3(void)
     current_case = "proc_smooth_recovery3";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_smooth_recovery(&p.base.base, true);
     struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
     base_process_service_set_restart_delay(&p.base, &zero);
 
-    dc23_unit_entry_t *d1 = add_internal(&sset, "test-service-2", &p);
+    service_record_t *d1 = add_internal(&sset, "test-service-2", &p);
     service_record_set_auto_restart(d1, ARM_ALWAYS);
 
     service_set_start_service(&sset, d1);
@@ -2024,10 +2024,10 @@ static void case_proc_smooth_recovery4(void)
     current_case = "proc_smooth_recovery4";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_smooth_recovery(&p.base.base, true);
     struct timespec delay = { .tv_sec = 2, .tv_nsec = 0 };
@@ -2060,10 +2060,10 @@ static void case_proc_smooth_recovery5(void)
     current_case = "proc_smooth_recovery5";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_smooth_recovery(&p.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2103,22 +2103,22 @@ static void case_proc_smooth_recovery6(void)
     current_case = "proc_smooth_recovery6";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_smooth_recovery(&p.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
     base_process_service_set_restart_delay(&p.base, &delay);
-    struct timespec dc23_start_deadline = { .tv_sec = 1, .tv_nsec = 0 };
-    base_process_service_set_start_timeout(&p.base, &dc23_start_deadline);
+    struct timespec start_timeout = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
     base_process_service_set_notification_fd(&p.base, 3);
 
     start(&sset, &p);
     exec_succeeded(&p);
 
-    int nfd = p.base.dc23_alert_fd;
+    int nfd = p.base.notification_fd;
     CHECK(nfd > 0);
     char notifystr[] = "ok started\n";
     supply_read_data(nfd, notifystr, sizeof(notifystr));
@@ -2155,22 +2155,22 @@ static void case_proc_smooth_recovery6a(void)
     current_case = "proc_smooth_recovery6a";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_smooth_recovery(&p.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
     base_process_service_set_restart_delay(&p.base, &delay);
-    struct timespec dc23_start_deadline = { .tv_sec = 1, .tv_nsec = 0 };
-    base_process_service_set_start_timeout(&p.base, &dc23_start_deadline);
+    struct timespec start_timeout = { .tv_sec = 1, .tv_nsec = 0 };
+    base_process_service_set_start_timeout(&p.base, &start_timeout);
     base_process_service_set_notification_fd(&p.base, 3);
 
     start(&sset, &p);
     exec_succeeded(&p);
 
-    int nfd = p.base.dc23_alert_fd;
+    int nfd = p.base.notification_fd;
     char notifystr[] = "ok started\n";
     supply_read_data(nfd, notifystr, sizeof(notifystr));
     test_loop_fire_fd(nfd, DINIT_EV_READ);
@@ -2201,10 +2201,10 @@ static void case_bgproc_start(void)
     current_case = "bgproc_start";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
 
     start(&sset, &p.base);
@@ -2230,10 +2230,10 @@ static void case_bgproc_start_fail(void)
     current_case = "bgproc_start_fail";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
 
     start(&sset, &p.base);
@@ -2255,10 +2255,10 @@ static void case_bgproc_start_fail_pid(void)
     current_case = "bgproc_start_fail_pid";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/no-exist-daemon.pid");
 
     start(&sset, &p.base);
@@ -2280,10 +2280,10 @@ static void case_bgproc_restart_x2(void)
     current_case = "bgproc_restart_x2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
 
     start(&sset, &p.base);
@@ -2330,13 +2330,13 @@ static void case_bgproc_unexpected_term(void)
     current_case = "bgproc_unexpected_term";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
 
-    dc23_unit_entry_t *d1 = add_internal(&sset, "test-service-2", &p.base);
+    service_record_t *d1 = add_internal(&sset, "test-service-2", &p.base);
 
     service_set_start_service(&sset, d1);
     pq(&sset);
@@ -2367,10 +2367,10 @@ static void case_bgproc_smooth_recover(void)
     current_case = "bgproc_smooth_recover";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_smooth_recovery(&p.base.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2433,16 +2433,16 @@ static void case_bgproc_smooth_recove2(void)
     current_case = "bgproc_smooth_recove2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_smooth_recovery(&p.base.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
     base_process_service_set_restart_delay(&p.base.base, &delay);
 
-    dc23_task_unit_t d1;
+    process_service_t d1;
     make_process_service(&d1, &sset, "testproc-d1", "test-command");
     service_record_add_dep(&d1.base.base, &p.base.base.base, DT_REGULAR);
 
@@ -2493,10 +2493,10 @@ static void case_bgproc_smooth_recove3(void)
     current_case = "bgproc_smooth_recove3";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_smooth_recovery(&p.base.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2530,10 +2530,10 @@ static void case_bgproc_smooth_recove4(void)
     current_case = "bgproc_smooth_recove4";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_smooth_recovery(&p.base.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2577,10 +2577,10 @@ static void case_bgproc_term_restart(void)
     current_case = "bgproc_term_restart";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_auto_restart(&p.base.base.base, ARM_ALWAYS);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2622,10 +2622,10 @@ static void case_bgproc_stop(void)
     current_case = "bgproc_stop";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_auto_restart(&p.base.base.base, ARM_ALWAYS);
 
@@ -2653,10 +2653,10 @@ static void case_bgproc_stop2(void)
     current_case = "bgproc_stop2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_auto_restart(&p.base.base.base, ARM_ALWAYS);
 
@@ -2667,8 +2667,8 @@ static void case_bgproc_stop2(void)
     pid_t daemon_instance = supply_pid_contents("/run/daemon.pid");
 
     stop(&sset, &p.base);
-    CHECK(p.base.base.base.dc23_unit_state == SS_STARTING
-            || p.base.base.base.dc23_unit_state == SS_STOPPING);
+    CHECK(p.base.base.base.service_state == SS_STARTING
+            || p.base.base.base.service_state == SS_STOPPING);
 
     last_sig_sent = -1;
     handle_exit(&p.base, 0);
@@ -2692,10 +2692,10 @@ static void case_bgproc_pid_file_decimal(void)
     current_case = "bgproc_pid_file_decimal";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
 
     start(&sset, &p.base);
@@ -2717,10 +2717,10 @@ static void case_bgproc_pid_file_trailing(void)
     current_case = "bgproc_pid_file_trailing";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
 
     start(&sset, &p.base);
@@ -2742,10 +2742,10 @@ static void case_bgproc_stop3(void)
     current_case = "bgproc_stop3";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_smooth_recovery(&p.base.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2795,10 +2795,10 @@ static void case_bgproc_stop4(void)
     current_case = "bgproc_stop4";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_smooth_recovery(&p.base.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2831,10 +2831,10 @@ static void case_bgproc_stop5(void)
     current_case = "bgproc_stop5";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_smooth_recovery(&p.base.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2869,10 +2869,10 @@ static void case_bgproc_stop_timeout(void)
     current_case = "bgproc_stop_timeout";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_auto_restart(&p.base.base.base, ARM_ALWAYS);
     struct timespec stop_to = { .tv_sec = 1, .tv_nsec = 0 };
@@ -2908,10 +2908,10 @@ static void case_bgproc_stop_timeout_2(void)
     setup_loop();
 
     for (int i = 0; i < 2; i++) {
-        dc23_unit_set_t sset;
+        service_set_t sset;
         service_set_init(&sset);
 
-        dc23_bgproc_unit_t p;
+        bgproc_service_t p;
         make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
         service_record_set_smooth_recovery(&p.base.base.base, true);
         struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -2966,10 +2966,10 @@ static void case_bgproc_stop_timeout_3(void)
     current_case = "bgproc_stop_timeout_3";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_bgproc_unit_t p;
+    bgproc_service_t p;
     make_bgproc_service(&p, &sset, "testproc", "test-command", "/run/daemon.pid");
     service_record_set_smooth_recovery(&p.base.base.base, true);
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 1000 };
@@ -3013,24 +3013,24 @@ static void case_scripted_stop_timeout(void)
     current_case = "scripted_stop_timeout";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testscripted", "test-command");
     init_service_defaults_bp(&p.base);
-    set_stop_command((dc23_task_unit_t *)&p, "stop-command");
+    set_stop_command((process_service_t *)&p, "stop-command");
     struct timespec stop_to = { .tv_sec = 10, .tv_nsec = 0 };
     base_process_service_set_stop_timeout(&p.base, &stop_to);
 
-    start(&sset, (dc23_task_unit_t *)&p);
+    start(&sset, (process_service_t *)&p);
     STATE(&p.base.base, SS_STARTING);
 
     exec_succeeded_bp(&p.base);
     handle_exit_bp(&p.base, 0);
     STATE(&p.base.base, SS_STARTED);
 
-    stop(&sset, (dc23_task_unit_t *)&p);
+    stop(&sset, (process_service_t *)&p);
     STATE(&p.base.base, SS_STOPPING);
 
     exec_succeeded_bp(&p.base);
@@ -3053,18 +3053,18 @@ static void case_scripted_start_fail(void)
     current_case = "scripted_start_fail";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testscripted", "test-command");
     init_service_defaults_bp(&p.base);
-    set_stop_command((dc23_task_unit_t *)&p, "stop-command");
+    set_stop_command((process_service_t *)&p, "stop-command");
 
-    dc23_unit_entry_t *s2 = add_internal(&sset, "test-service-2", (dc23_task_unit_t *)&p);
-    dc23_unit_entry_t *s3 = calloc(1, sizeof(dc23_unit_entry_t));
+    service_record_t *s2 = add_internal(&sset, "test-service-2", (process_service_t *)&p);
+    service_record_t *s3 = calloc(1, sizeof(service_record_t));
     service_record_init(s3, &sset, "test-service-3");
-    s3->dc23_entry_type = ST_INTERNAL;
+    s3->record_type = ST_INTERNAL;
     service_set_add_service(&sset, s3);
     service_record_add_dep(s3, &p.base.base, DT_REGULAR);
     service_record_add_dep(s3, s2, DT_REGULAR);
@@ -3093,14 +3093,14 @@ static void case_scripted_start_race(void)
     current_case = "scripted_start_race";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testscripted", "test-command");
     init_service_defaults_bp(&p.base);
 
-    start(&sset, (dc23_task_unit_t *)&p);
+    start(&sset, (process_service_t *)&p);
     STATE(&p.base.base, SS_STARTING);
 
     handle_exit_bp(&p.base, 0);
@@ -3111,7 +3111,7 @@ static void case_scripted_start_race(void)
     test_loop_advance(DEFAULT_START_TIMEOUT, 0);
     CHECK(ss_pid == last_forked_pid);
 
-    stop(&sset, (dc23_task_unit_t *)&p);
+    stop(&sset, (process_service_t *)&p);
     STATE(&p.base.base, SS_STOPPED);
     CHECK(test_loop_active_timers() == 0);
     CHECK(service_set_count_active_services(&sset) == 0);
@@ -3127,21 +3127,21 @@ static void case_scripted_start_timer_window(void)
     current_case = "scripted_start_timer_window";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testscripted", "test-command");
     init_service_defaults_bp(&p.base);
 
-    start(&sset, (dc23_task_unit_t *)&p);
+    start(&sset, (process_service_t *)&p);
     STATE(&p.base.base, SS_STARTING);
 
     pid_t first_pid = last_forked_pid;
 
     /* Termination seen before the exec-status pipe event. */
     handle_exit_bp(&p.base, 0);
-    CHECK(p.base.base.dc23_waiting_for_execstat);
+    CHECK(p.base.base.waiting_for_execstat);
     STATE(&p.base.base, SS_STARTING);
 
     /* Start timer expires in that window. */
@@ -3158,7 +3158,7 @@ static void case_scripted_start_timer_window(void)
     test_loop_advance(DEFAULT_START_TIMEOUT, 0);
     CHECK(last_forked_pid == first_pid);
 
-    stop(&sset, (dc23_task_unit_t *)&p);
+    stop(&sset, (process_service_t *)&p);
     STATE(&p.base.base, SS_STOPPED);
     CHECK(test_loop_active_timers() == 0);
     CHECK(service_set_count_active_services(&sset) == 0);
@@ -3171,19 +3171,19 @@ static void case_scripted_stop_fail(void)
     current_case = "scripted_stop_fail";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testscripted", "test-command");
     init_service_defaults_bp(&p.base);
-    set_stop_command((dc23_task_unit_t *)&p, "stop-command");
+    set_stop_command((process_service_t *)&p, "stop-command");
 
-    dc23_unit_entry_t *s2 = add_internal(&sset, "test-service-2", nullptr);
-    dc23_unit_entry_t *s3 = add_internal(&sset, "test-service-3", nullptr);
+    service_record_t *s2 = add_internal(&sset, "test-service-2", nullptr);
+    service_record_t *s3 = add_internal(&sset, "test-service-3", nullptr);
     service_record_add_dep(s3, s2, DT_REGULAR);
     service_record_add_dep(s3, &p.base.base, DT_REGULAR);
-    dc23_unit_entry_t *s4 = add_internal(&sset, "test-service-4", nullptr);
+    service_record_t *s4 = add_internal(&sset, "test-service-4", nullptr);
     service_record_add_dep(s4, &p.base.base, DT_REGULAR);
     service_record_add_dep(s4, s3, DT_REGULAR);
 
@@ -3221,18 +3221,18 @@ static void case_scripted_start_skip(void)
     current_case = "scripted_start_skip";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testscripted", "test-command");
     init_service_defaults_bp(&p.base);
-    dc23_unit_flags_t sflags;
+    service_flags_t sflags;
     memset(&sflags, 0, sizeof(sflags));
-    sflags.dc23_skippable = true;
+    sflags.skippable = true;
     service_record_set_flags(&p.base.base, &sflags);
 
-    dc23_unit_entry_t *s2 = add_internal(&sset, "test-service-2", (dc23_task_unit_t *)&p);
+    service_record_t *s2 = add_internal(&sset, "test-service-2", (process_service_t *)&p);
 
     service_set_start_service(&sset, s2);
     pq(&sset);
@@ -3266,19 +3266,19 @@ static void case_scripted_start_skip2(void)
     current_case = "scripted_start_skip2";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t p;
+    scripted_service_t p;
     make_scripted_service(&p, &sset, "testscripted", "test-command");
     init_service_defaults_bp(&p.base);
-    dc23_unit_flags_t sflags;
+    service_flags_t sflags;
     memset(&sflags, 0, sizeof(sflags));
-    sflags.dc23_skippable = true;
-    sflags.dc23_start_interruptible = true;
+    sflags.skippable = true;
+    sflags.start_interruptible = true;
     service_record_set_flags(&p.base.base, &sflags);
 
-    dc23_unit_entry_t *s2 = add_internal(&sset, "test-service-2", (dc23_task_unit_t *)&p);
+    service_record_t *s2 = add_internal(&sset, "test-service-2", (process_service_t *)&p);
 
     service_set_start_service(&sset, s2);
     pq(&sset);
@@ -3307,15 +3307,15 @@ static void case_waitsfor_restart(void)
     current_case = "waitsfor_restart";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
-    dc23_unit_entry_t *tp = calloc(1, sizeof(dc23_unit_entry_t));
+    service_record_t *tp = calloc(1, sizeof(service_record_t));
     service_record_init(tp, &sset, "test-service");
-    tp->dc23_entry_type = ST_INTERNAL;
+    tp->record_type = ST_INTERNAL;
     service_set_add_service(&sset, tp);
     service_record_add_dep(tp, &p.base.base, DT_WAITS_FOR);
 
@@ -3358,14 +3358,14 @@ static void case_prepared_by_restart(void)
     current_case = "prepared_by_restart";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t prep_svc;
+    scripted_service_t prep_svc;
     make_scripted_service(&prep_svc, &sset, "prepsvc", "prepare");
-    set_stop_command((dc23_task_unit_t *)&prep_svc, "cleanup");
+    set_stop_command((process_service_t *)&prep_svc, "cleanup");
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_add_dep(&p.base.base, &prep_svc.base.base, DT_PREPARED_BY);
     service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
@@ -3443,14 +3443,14 @@ static void case_prepared_by_restart_limit(void)
     current_case = "prepared_by_restart_limit";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t prep;
+    scripted_service_t prep;
     make_scripted_service(&prep, &sset, "prepsvc", "prepare");
-    set_stop_command((dc23_task_unit_t *)&prep, "cleanup");
+    set_stop_command((process_service_t *)&prep, "cleanup");
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_add_dep(&p.base.base, &prep.base.base, DT_PREPARED_BY);
     service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
@@ -3469,8 +3469,8 @@ static void case_prepared_by_restart_limit(void)
     STATE(&p.base.base, SS_STARTED);
 
     /* Pretend the limit has already been used up in this interval. */
-    dinit_event_loop_get_time(dinit_event_loop, &p.base.dc23_reboot_period_time);
-    p.base.dc23_reboot_period_cnt = 1;
+    dinit_event_loop_get_time(dinit_event_loop, &p.base.restart_interval_time);
+    p.base.restart_interval_count = 1;
 
     handle_exit(&p, 0);
 
@@ -3497,13 +3497,13 @@ static void case_prepared_by_start_fail(void)
     current_case = "prepared_by_start_fail";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t prep;
+    scripted_service_t prep;
     make_scripted_service(&prep, &sset, "prepsvc", "prepare");
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_add_dep(&p.base.base, &prep.base.base, DT_PREPARED_BY);
 
@@ -3533,17 +3533,17 @@ static void case_prepared_by_two(void)
     current_case = "prepared_by_two";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t prep1;
+    scripted_service_t prep1;
     make_scripted_service(&prep1, &sset, "prep1", "prepare1");
-    set_stop_command((dc23_task_unit_t *)&prep1, "cleanup1");
-    dc23_script_unit_t prep2;
+    set_stop_command((process_service_t *)&prep1, "cleanup1");
+    scripted_service_t prep2;
     make_scripted_service(&prep2, &sset, "prep2", "prepare2");
-    set_stop_command((dc23_task_unit_t *)&prep2, "cleanup2");
+    set_stop_command((process_service_t *)&prep2, "cleanup2");
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_add_dep(&p.base.base, &prep1.base.base, DT_PREPARED_BY);
     service_record_add_dep(&p.base.base, &prep2.base.base, DT_PREPARED_BY);
@@ -3613,14 +3613,14 @@ static void case_prepared_by_cancel_restart(void)
     current_case = "prepared_by_cancel_restart";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_script_unit_t prep;
+    scripted_service_t prep;
     make_scripted_service(&prep, &sset, "prepsvc", "prepare");
-    set_stop_command((dc23_task_unit_t *)&prep, "cleanup");
+    set_stop_command((process_service_t *)&prep, "cleanup");
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_add_dep(&p.base.base, &prep.base.base, DT_PREPARED_BY);
     service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
@@ -3673,7 +3673,7 @@ static void case_failure_cond_matrix(void)
 {
     current_case = "failure_cond_matrix";
 
-    static const struct { dc23_fault_conditions_t fc; int signo; int code; bool fails; } cases[] = {
+    static const struct { failure_conditions_t fc; int signo; int code; bool fails; } cases[] = {
         { FC_NONE,               0,     0, false },
         { FC_NONE,               SIGTERM, 0, false },
         { FC_NONE,               SIGKILL, 0, false },
@@ -3691,15 +3691,15 @@ static void case_failure_cond_matrix(void)
 
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
         setup_loop();
-        dc23_unit_set_t sset;
+        service_set_t sset;
         service_set_init(&sset);
 
-        dc23_task_unit_t p;
+        process_service_t p;
         make_process_service(&p, &sset, "testproc", "test-command");
         service_record_set_failure_conditions(&p.base.base, cases[i].fc);
         service_record_set_auto_restart(&p.base.base, ARM_NEVER);
 
-        dc23_unit_entry_t *tp = add_internal(&sset, "test-service", &p);
+        service_record_t *tp = add_internal(&sset, "test-service", &p);
         service_record_set_auto_restart(tp, ARM_ON_FAILURE);
 
         service_set_start_service(&sset, tp);
@@ -3736,15 +3736,15 @@ static void case_failure_cond(void)
     current_case = "failure_cond";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
     service_record_set_failure_conditions(&p.base.base, FC_PROCESS_ERR);
     service_record_set_auto_restart(&p.base.base, ARM_NEVER);
 
-    dc23_unit_entry_t *tp = add_internal(&sset, "test-service", &p);
+    service_record_t *tp = add_internal(&sset, "test-service", &p);
     service_record_set_auto_restart(tp, ARM_ON_FAILURE);
 
     service_set_start_service(&sset, tp);
@@ -3794,22 +3794,22 @@ static void case_scripted_auto_restart(void)
     setup_loop();
 
     for (int i = 0; i < 2; i++) {
-        dc23_unit_set_t sset;
+        service_set_t sset;
         service_set_init(&sset);
 
-        dc23_task_unit_t p1;
+        process_service_t p1;
         make_process_service(&p1, &sset, "testproc", "test-command");
         service_record_set_auto_restart(&p1.base.base, ARM_NEVER);
 
-        dc23_script_unit_t s1;
+        scripted_service_t s1;
         make_scripted_service(&s1, &sset, "testscripted", "test-command");
         service_record_add_dep(&s1.base.base, &p1.base.base, DT_REGULAR);
         init_service_defaults_bp(&s1.base);
         service_record_set_auto_restart(&s1.base.base, ARM_ALWAYS);
-        set_stop_command((dc23_task_unit_t *)&s1, "stop-command");
+        set_stop_command((process_service_t *)&s1, "stop-command");
 
         /* Start the scripted service, which starts its dependency. */
-        start(&sset, (dc23_task_unit_t *)&s1);
+        start(&sset, (process_service_t *)&s1);
         STATE(&s1.base.base, SS_STARTING);
         STATE(&p1.base.base, SS_STARTING);
 
@@ -3858,7 +3858,7 @@ static void case_scripted_auto_restart(void)
         STATE(&s1.base.base, SS_STARTED);
 
         /* Stop services and clean up. */
-        stop(&sset, (dc23_task_unit_t *)&s1);
+        stop(&sset, (process_service_t *)&s1);
         exec_succeeded_bp(&s1.base);   /* stop command */
         handle_exit_bp(&s1.base, 0);
         STATE(&s1.base.base, SS_STOPPED);
@@ -3881,10 +3881,10 @@ static void case_null_exec_args(void)
     current_case = "null_exec_args";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command --an-option");
 
     /* Simulate separate_args() having failed. The contract is that the caller must not call the
@@ -3892,7 +3892,7 @@ static void case_null_exec_args(void)
      * has, because storing NULL there destroyed a live command. The setter reports a null array
      * through an assert (a caller bug) and returns without committing, so the record is checked
      * rather than a return value. */
-    dc23_dynstr_t cmd = make_command("test-command --an-option");
+    ha_string_t cmd = make_command("test-command --an-option");
     base_process_service_set_command(&p.base, &cmd, nullptr);
     CHECK(base_process_service_get_exec_arg_parts(&p.base) != nullptr);
     ha_string_free(&cmd);
@@ -3904,7 +3904,7 @@ static void case_null_exec_args(void)
     start(&sset, &p);
     CHECK(last_forked_pid == pre_start_pid);       /* refused before forking */
     STATE(&p.base.base, SS_STOPPED);
-    CHECK(p.base.base.dc23_stop_reason == SRD_FAILED);
+    CHECK(p.base.base.stop_reason == SRD_FAILED);
 
     teardown_loop();
 }
@@ -3941,10 +3941,10 @@ static int oom_sequence(void)
     int steps = 0;
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command");
 
     /* Arm only now: the point of the run is the start/stop machinery, not the scaffolding
@@ -3962,11 +3962,11 @@ static int oom_sequence(void)
     /* The service may have gone straight back to STOPPED if a failed allocation made the
      * start collapse; what must never happen is a state outside the enum or a record with
      * no name. */
-    CHECK(p.base.base.dc23_unit_state >= SS_STOPPED
-            && p.base.base.dc23_unit_state <= SS_STOPPING);
+    CHECK(p.base.base.service_state >= SS_STOPPED
+            && p.base.base.service_state <= SS_STOPPING);
     CHECK(service_record_get_name(&p.base.base) != NULL);
 
-    if (p.base.base.dc23_unit_state == SS_STARTED) {
+    if (p.base.base.service_state == SS_STARTED) {
         stop(&sset, &p);
         steps++;
         handle_exit(&p, 0);
@@ -3978,7 +3978,7 @@ static int oom_sequence(void)
         service_record_start(&p.base.base);
         pq(&sset);
         steps++;
-        if (p.base.base.dc23_unit_state == SS_STARTING) {
+        if (p.base.base.service_state == SS_STARTING) {
             exec_failed(&p, 0);
             pq(&sset);
             steps++;
@@ -3999,19 +3999,19 @@ static int oom_argv_sequence(void)
     int steps = 0;
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
     /* Built before arming: the shim should hit the daemon, not the scaffolding. */
-    dc23_dynstr_t dc23_command = make_command("test-command --an-option --other");
-    setting_part_position_t *dc23_offsets = make_offsets(strlen("test-command --an-option --other"));
+    ha_string_t command = make_command("test-command --an-option --other");
+    setting_part_position_t *offsets = make_offsets(strlen("test-command --an-option --other"));
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "testproc", "test-command --an-option --other");
 
     if (oom_arm != NULL) oom_arm(oom_arm_at);
 
-    const char **parts = dc23_disjoin_args(&dc23_command, dc23_offsets);
+    const char **parts = separate_args(&command, offsets);
     steps++;
 
     if (parts == NULL) {
@@ -4019,24 +4019,24 @@ static int oom_argv_sequence(void)
          * the argument vector it already had (make_process_service built one) and the service
          * is still startable instead of being left with a null argv. */
         CHECK(base_process_service_get_exec_arg_parts(&p.base) != NULL);
-        ha_string_free(&dc23_command);
+        ha_string_free(&command);
     }
     else {
-        base_process_service_set_command(&p.base, &dc23_command, parts);
+        base_process_service_set_command(&p.base, &command, parts);
     }
 
     start(&sset, &p);
     steps++;
 
-    CHECK(p.base.base.dc23_unit_state >= SS_STOPPED
-            && p.base.base.dc23_unit_state <= SS_STOPPING);
+    CHECK(p.base.base.service_state >= SS_STOPPED
+            && p.base.base.service_state <= SS_STOPPING);
     CHECK(service_record_get_name(&p.base.base) != NULL);
 
-    if (p.base.base.dc23_unit_state == SS_STARTING) {
+    if (p.base.base.service_state == SS_STARTING) {
         exec_succeeded(&p);
         steps++;
     }
-    if (p.base.base.dc23_unit_state == SS_STARTED) {
+    if (p.base.base.service_state == SS_STARTED) {
         stop(&sset, &p);
         steps++;
         handle_exit(&p, 0);
@@ -4272,17 +4272,17 @@ static void case_cloexec_fail_start(void)
     /* notification pipe */
     {
         setup_loop();
-        dc23_unit_set_t sset;
+        service_set_t sset;
         service_set_init(&sset);
-        dc23_task_unit_t p;
+        process_service_t p;
         make_process_service(&p, &sset, "testproc", "test-command");
         base_process_service_set_notification_fd(&p.base, 3);
 
-        real_fcntl_fn = dc23_bp_sys.fcntl;
-        dc23_bp_sys.fcntl = test_fcntl_fail_setfd;
+        real_fcntl_fn = bp_sys.fcntl;
+        bp_sys.fcntl = test_fcntl_fail_setfd;
         pid_t pre_pid = next_fake_pid;
         start(&sset, &p);
-        dc23_bp_sys.fcntl = real_fcntl_fn;
+        bp_sys.fcntl = real_fcntl_fn;
 
         STATE(&p.base.base, SS_STOPPED);
         CHECK(next_fake_pid == pre_pid);   /* no child was forked */
@@ -4292,17 +4292,17 @@ static void case_cloexec_fail_start(void)
     /* control socket (options = pass-cs-fd) */
     {
         setup_loop();
-        dc23_unit_set_t sset;
+        service_set_t sset;
         service_set_init(&sset);
-        dc23_task_unit_t p;
+        process_service_t p;
         make_process_service(&p, &sset, "testproc", "test-command");
-        p.base.base.dc23_onstart_flags.dc23_pass_cs_fd = true;
+        p.base.base.onstart_flags.pass_cs_fd = true;
 
-        real_fcntl_fn = dc23_bp_sys.fcntl;
-        dc23_bp_sys.fcntl = test_fcntl_fail_setfd;
+        real_fcntl_fn = bp_sys.fcntl;
+        bp_sys.fcntl = test_fcntl_fail_setfd;
         pid_t pre_pid = next_fake_pid;
         start(&sset, &p);
-        dc23_bp_sys.fcntl = real_fcntl_fn;
+        bp_sys.fcntl = real_fcntl_fn;
 
         STATE(&p.base.base, SS_STOPPED);
         CHECK(next_fake_pid == pre_pid);
@@ -4319,39 +4319,39 @@ static void case_restart_interval_boundary(void)
     current_case = "restart_interval_boundary";
     setup_loop();
 
-    dc23_unit_set_t sset;
+    service_set_t sset;
     service_set_init(&sset);
 
-    dc23_task_unit_t p;
+    process_service_t p;
     make_process_service(&p, &sset, "bounded", "bounded-command");
     struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
     base_process_service_set_restart_interval(&p.base, &interval, 1);
     service_record_set_auto_restart(&p.base.base, ARM_ALWAYS);
 
     /* The limit has already been used once in this interval. */
-    dinit_event_loop_get_time(dinit_event_loop, &p.base.dc23_reboot_period_time);
-    p.base.dc23_reboot_period_cnt = 1;
+    dinit_event_loop_get_time(dinit_event_loop, &p.base.restart_interval_time);
+    p.base.restart_interval_count = 1;
 
     /* One nanosecond inside the interval: still rate-limited. */
     test_loop_advance(9, 999999999);
     CHECK(!process_service_check_restart(&p));
-    CHECK(p.base.dc23_reboot_period_cnt == 1);
+    CHECK(p.base.restart_interval_count == 1);
 
     /* Exactly at the interval: not rate-limited, and a fresh interval starts now. */
     test_loop_advance(0, 1);
-    p.base.base.dc23_want_state = SS_STARTED;   /* the refused check above asked it to stop */
+    p.base.base.desired_state = SS_STARTED;   /* the refused check above asked it to stop */
     dinit_timeval_t before;
     dinit_event_loop_get_time(dinit_event_loop, &before);
     CHECK(process_service_check_restart(&p));
-    CHECK(p.base.dc23_reboot_period_cnt == 0);
-    CHECK(p.base.dc23_reboot_period_time.sec == before.sec
-            && p.base.dc23_reboot_period_time.nsec == before.nsec);
+    CHECK(p.base.restart_interval_count == 0);
+    CHECK(p.base.restart_interval_time.sec == before.sec
+            && p.base.restart_interval_time.nsec == before.nsec);
 
     /* Past the interval: same answer, and the interval restarts from now. */
-    p.base.dc23_reboot_period_cnt = 1;
+    p.base.restart_interval_count = 1;
     test_loop_advance(11, 0);
     CHECK(process_service_check_restart(&p));
-    CHECK(p.base.dc23_reboot_period_cnt == 0);
+    CHECK(p.base.restart_interval_count == 0);
 
     teardown_loop();
 }

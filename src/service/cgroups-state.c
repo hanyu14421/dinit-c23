@@ -236,7 +236,10 @@ bool cgroup_service_group_enter(const char *root, const char *rel, const char *s
  * modify - are simply left in place; the caller's rmdir then fails with ENOTEMPTY, which is the
  * answer "this group is still in use".
  *
- * This mirrors systemd's cg_trim(): recurse, tolerate ENOENT/ENOTEMPTY/EBUSY, never report them.
+ * This mirrors systemd's cg_trim(): recurse, and let ENOENT/ENOTEMPTY/EBUSY decide whether the
+ * group survives. As in cg_trim() the walk logs nothing about those three - but cg_trim() does not
+ * end there either: it gathers the rmdir errno into its return value, and that is how the survival
+ * reaches the caller. cgroup_service_group_leave() does the same one level up.
  */
 static bool trim_dir_at(int dir_fd)
 {

@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -1328,6 +1329,145 @@ static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *e
     return result;
 }
 
+/* --------------------------------------------------------------------------
+ * Input snapshot for the two-pass parse
+ *
+ * When a description can change the substitution environment, the loader parses it twice: an
+ * env-only pre-pass builds the environment, then the real pass parses for real. Both passes walk
+ * the same '@include' graph, and reopening a fragment by path for the real pass could read
+ * different bytes than the pre-pass did (the fragment replaced, a symlink retargeted, a file
+ * rewritten in place), which would leave the record's settings coming from one version of the
+ * graph and its substitutions from another (issue #171). The top-level description is handled by
+ * duplicating its descriptor; fragments are handled here: the pre-pass records the content it
+ * reads, and the real pass parses that recorded content instead of reopening anything.
+ *
+ * Upstream has no such split - it parses a description once - so this restores its observable
+ * behaviour rather than building a new one.
+ * -------------------------------------------------------------------------- */
+
+typedef struct input_cache_entry {
+    char *key;
+    char *data;
+    size_t len;
+    int parent_dir_fd;              /* the fragment's real parent directory, or -1 */
+    bool taken;
+    struct input_cache_entry *next;
+} input_cache_entry_t;
+
+typedef struct input_cache {
+    input_cache_entry_t *head;
+    bool replay;                    /* the real pass: serve from the snapshot */
+} input_cache_t;
+
+static input_cache_t *current_input_cache = nullptr;
+
+/* Identity of a fragment as the parser reaches it: the directory it was resolved against plus its
+ * name. Keying on the directory's device/inode rather than its path keeps a fragment that is
+ * reached through a different spelling the same entry. */
+static char *input_cache_key(int dir_fd, const char *name)
+{
+    char buf[PATH_MAX + 64];
+    struct stat st;
+    if (dir_fd >= 0 && fstat(dir_fd, &st) == 0) {
+        snprintf(buf, sizeof(buf), "%ju:%ju:%s", (uintmax_t)st.st_dev, (uintmax_t)st.st_ino, name);
+    }
+    else {
+        snprintf(buf, sizeof(buf), "-:%s", name);
+    }
+    return strdup(buf);
+}
+
+/* Record the fragment's content while the pre-pass reads it. Anything that cannot be snapshotted
+ * (not a regular file, huge, out of memory) is simply not recorded: the real pass then reopens it
+ * by path, which is the behaviour this snapshot replaces. */
+static void input_cache_record(input_cache_t *c, int fd, int parent_dir_fd, const char *key)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)8 * 1024 * 1024) return;
+    size_t size = (size_t)st.st_size;
+    char *data = malloc(size != 0 ? size : 1);
+    if (data == nullptr) return;
+    size_t got = 0;
+    while (got < size) {
+        /* pread, so the parser's own position in the fragment is untouched. */
+        ssize_t n = pread(fd, data + got, size - got, (off_t)got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(data);
+            return;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    input_cache_entry_t *e = calloc(1, sizeof(*e));
+    if (e == nullptr) {
+        free(data);
+        return;
+    }
+    e->key = strdup(key);
+    if (e->key == nullptr) {
+        free(e);
+        free(data);
+        return;
+    }
+    e->data = data;
+    e->len = got;
+    e->parent_dir_fd = parent_dir_fd >= 0 ? bp_dup(parent_dir_fd) : -1;
+    e->next = c->head;
+    c->head = e;
+}
+
+static input_cache_entry_t *input_cache_take(input_cache_t *c, const char *key)
+{
+    for (input_cache_entry_t *e = c->head; e != nullptr; e = e->next) {
+        if (!e->taken && strcmp(e->key, key) == 0) {
+            e->taken = true;
+            return e;
+        }
+    }
+    return nullptr;
+}
+
+/* A read-only stream over the recorded bytes. A memfd keeps the snapshot off the filesystem and
+ * gives the parser an ordinary descriptor; where one cannot be created the caller reopens by
+ * path instead. */
+static int input_cache_stream_fd(const input_cache_entry_t *e)
+{
+    int fd = memfd_create("dinit-input", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < e->len) {
+        ssize_t n = write(fd, e->data + off, e->len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            bp_close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (lseek(fd, 0, SEEK_SET) != (off_t)0) {
+        bp_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void input_cache_destroy(input_cache_t *c)
+{
+    if (c == nullptr) return;
+    input_cache_entry_t *e = c->head;
+    while (e != nullptr) {
+        input_cache_entry_t *next = e->next;
+        free(e->key);
+        free(e->data);
+        if (e->parent_dir_fd >= 0) bp_close(e->parent_dir_fd);
+        free(e);
+        e = next;
+    }
+    free(c);
+}
+
 void process_service_file(const char *name, file_input_stack_t *service_input,
         process_line_fn process_line_func, void *process_line_ctx, const char *argval,
         resolve_var_fn resolve_var, void *resolve_var_ctx,
@@ -1477,8 +1617,34 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                         include_name[nul_pos] = '\0';
                     }
 
-                    open_with_dir_result_t fds = open_with_dir(include_name_dir, include_name_base,
-                            file_input_stack_current_resolve_dir(service_input));
+                    int include_resolve_fd = file_input_stack_current_resolve_dir(service_input);
+                    char *cache_key = current_input_cache != nullptr
+                            ? input_cache_key(include_resolve_fd, include_name_base) : nullptr;
+                    open_with_dir_result_t fds;
+                    fds.parent_fd = -1;
+                    fds.file_fd = -1;
+                    bool from_cache = false;
+                    if (cache_key != nullptr && current_input_cache->replay) {
+                        input_cache_entry_t *hit = input_cache_take(current_input_cache, cache_key);
+                        if (hit != nullptr) {
+                            int mfd = input_cache_stream_fd(hit);
+                            if (mfd >= 0) {
+                                fds.file_fd = mfd;
+                                fds.parent_fd = hit->parent_dir_fd >= 0
+                                        ? bp_dup(hit->parent_dir_fd) : -1;
+                                from_cache = true;
+                            }
+                        }
+                    }
+                    if (!from_cache) {
+                        fds = open_with_dir(include_name_dir, include_name_base, include_resolve_fd);
+                        if (cache_key != nullptr && !current_input_cache->replay
+                                && fds.file_fd >= 0) {
+                            input_cache_record(current_input_cache, fds.file_fd, fds.parent_fd,
+                                    cache_key);
+                        }
+                    }
+                    free(cache_key);
 
                     if (nul_pos != (size_t)-1) {
                         include_name[nul_pos] = '/';
@@ -5447,6 +5613,24 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             }
         }
 
+        /* The pre-pass records the content of every '@include' fragment it reads and the real pass
+         * parses those bytes instead of reopening the files (issue #171). */
+        input_cache_t *input_cache = calloc(1, sizeof(*input_cache));
+        if (input_cache == nullptr) {
+            if (replay_fd >= 0) bp_close(replay_fd);
+            if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
+            file_input_stack_destroy(&input_stack);
+            daemon_settings_free(&settings);
+            free(argval);
+            load_log(DLOG_ERROR, "Service '%s': out of memory reading description", name);
+            load_description_errors++;
+            load_error_was_dep = false;
+            if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+            return nullptr;
+        }
+        input_cache->replay = false;
+        current_input_cache = input_cache;
+
         settings.env_only_pass = true;
         process_service_file(name, &input_stack, process_service_line, &settings, argval,
                 resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
@@ -5462,11 +5646,15 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * frame's to close (issue #185). */
             if (replay_fd >= 0) bp_close(replay_fd);
             if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
+            current_input_cache = nullptr;
+            input_cache_destroy(input_cache);
             file_input_stack_destroy(&input_stack);
             daemon_settings_free(&settings);
             free(argval);
             return nullptr;
         }
+
+        input_cache->replay = true;
 
         dio_istream_t stream2;
         dio_istream_init(&stream2);
@@ -5518,6 +5706,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
             file_input_stack_destroy(&input_stack2);
         }
+
+        current_input_cache = nullptr;
+        input_cache_destroy(input_cache);
     }
     else {
         /* Nothing in the description can alter the substitution environment, so one pass
@@ -6684,6 +6875,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
      * reasoning as the loader; see replay_description_fd()). */
     int replay_fd = -1;
     int replay_dir_fd = -1;
+    input_cache_t *input_cache = nullptr;
     if (needs_env_prepass) {
         replay_fd = replay_description_fd(file_fd);
         if (replay_fd >= 0 && svc_dir_fd >= 0) {
@@ -6693,6 +6885,16 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
                 replay_fd = -1;
             }
         }
+        /* Same snapshot of the '@include' graph as the loader takes (issue #171). */
+        input_cache = calloc(1, sizeof(*input_cache));
+        if (input_cache == nullptr) {
+            if (replay_fd >= 0) bp_close(replay_fd);
+            if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
+            dio_istream_close(&stream);
+            bp_close(svc_dir_fd);
+            return CHECK_LOAD_OUT_OF_MEMORY;
+        }
+        current_input_cache = input_cache;
     }
     {
         file_input_stack_t stack;
@@ -6705,6 +6907,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
             file_input_stack_destroy(&stack);
             if (replay_fd >= 0) bp_close(replay_fd);
             if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
+            current_input_cache = nullptr;
+            input_cache_destroy(input_cache);
             return CHECK_LOAD_OUT_OF_MEMORY;
         }
         svc_dir_fd = -1;   /* owned by the stack from here on */
@@ -6742,8 +6946,11 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
              * (issue #185). */
             if (replay_fd >= 0) bp_close(replay_fd);
             if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
+            current_input_cache = nullptr;
+            input_cache_destroy(input_cache);
             return CHECK_LOAD_REPORTED;
         }
+        input_cache->replay = true;
 
         /* Second pass: the real parse, reporting every problem as it is found. */
         int fd2 = replay_fd;
@@ -6760,6 +6967,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
             found2 = find_service_file(dirs, base, full_path, sizeof(full_path),
                     &fd2, &svc_dir_fd2);
             if (found2 != 0) {
+                current_input_cache = nullptr;
+                input_cache_destroy(input_cache);
                 return CHECK_LOAD_READ_ERROR;
             }
         }
@@ -6770,6 +6979,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         if (!dio_istream_init_fd(&stream2, fd2)) {
             bp_close(fd2);
             bp_close(svc_dir_fd2);
+            current_input_cache = nullptr;
+            input_cache_destroy(input_cache);
             return CHECK_LOAD_READ_ERROR;
         }
 
@@ -6782,6 +6993,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
             dio_istream_close(&stream2);
             bp_close(svc_dir_fd2);
             file_input_stack_destroy(&stack2);
+            current_input_cache = nullptr;
+            input_cache_destroy(input_cache);
             return CHECK_LOAD_OUT_OF_MEMORY;
         }
 
@@ -6795,6 +7008,9 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         process_service_file(fullname, &stack2, process_service_line, &settings, argval,
                 resolve_var_service, (void *)&settings, null_process_meta, nullptr);
         file_input_stack_destroy(&stack2);
+
+        current_input_cache = nullptr;
+        input_cache_destroy(input_cache);
     }
 
     if (load_service_exc_seen) {

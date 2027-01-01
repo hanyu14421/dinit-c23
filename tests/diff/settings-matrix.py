@@ -121,6 +121,13 @@ SCENARIOS = [
             "restart-limit-count = $(nproc)\nrlimit-nofile = $HOME/x\nnice = ${X:-y}\n"
             "options = $x\nstart-timeout = 5$\n"}, {}),
 
+    # A command that expands to nothing. Upstream's finalise checks command.empty() on a value it
+    # never substituted in this case -- `${X+}` with X unset leaves an empty token that survives the
+    # emptiness test -- so it accepts a command that cannot be executed; the service then fails at
+    # start with exec("") and ENOENT. Rejecting it at load time is the deliberate difference.
+    ("command-subst-empty", "p1",
+     {"p1": "type = scripted\ncommand = ${X+}\n"}, {}),
+
     # A dependency directory that exists, one that is empty, one that is missing.
     ("depdir-real", "p1",
      {"p1": "type = process\ncommand = /bin/true\ndepends-on.d = deps.d\n",

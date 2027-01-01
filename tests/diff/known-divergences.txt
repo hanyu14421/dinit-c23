@@ -37,6 +37,11 @@ text  scenario.depdir-missing   <empty>  upstream's comma after the service name
 # "No problems found". The port loads the target and reports it missing.
 both  scenario.chain-missing    <empty>  chain-to target is really checked here
 
+# A command whose value expands to nothing. Upstream accepts it (`${X+}` with X unset) and the
+# service dies at start with exec("") / ENOENT; the port reports "'command' setting not specified."
+# at load time, which is the same message it gives for `command = ""`.
+both  scenario.command-subst-empty  <empty>  empty-expanding command refused at load time
+
 # ---- deliberate refusals -------------------------------------------------------------
 # Empty values for the time and restart settings are read exactly as upstream reads them
 # (0 = no timer / no limit / no delay): the port no longer refuses them.

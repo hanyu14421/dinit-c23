@@ -4154,3 +4154,38 @@ $ new/dinit-check -d svc x        # No problems found
 
 数据翻四倍现在约四倍时间（剩下的就是每份描述读一次），修前是 9.8 倍；每个规模上输出都与修前逐字节相同。
 回归用例 `wide-queue`（3 000 个服务从同一个 boot 排队）只钉结果，复杂度回退会表现为这一条变慢若干秒。
+
+## 变量替换的作用范围（差分模糊测试的第一批结论）
+
+把 `dinit-check` 与上游放进随机描述差分（每个文件 1–3 行设置、取值来自引号/反斜杠/`$`/数字边界/非
+ASCII 的字符集）之后，第一个成规模的真差异是：**移植对所有设置做 `$VAR` 替换，上游只对六个设置做**
+——它要打开或 `chdir` 的四个路径（`socket-listen`、`logfile`、`working-dir`、`pid-file`）和
+`command`/`stop-command`（argv 需要 part offset），外加读取期就要用的那批（env-file、依赖目录、
+`@include` 路径）。
+
+后果不是措辞，而是加载失败。同一份文件：
+
+| 行 | 上游 | 移植（修前） |
+|---|---|---|
+| `term-signal = $` | unknown/unsupported termination signal: `$` | term-signal: invalid/missing variable name after '$' |
+| `restart-limit-count = $(nproc)` | specified value contains invalid numeric characters ... | restart-limit-count: invalid/missing variable name after '$' |
+| `options = $x` | unknown option: `$x` | options: invalid/missing variable name after '$' |
+| `rlimit-nofile = $HOME/x` | rlimit-nofile: bad value. | rlimit-nofile: invalid/missing variable name after '$' |
+
+也就是说，任何在这些设置里带 shell 片段、带以 `$` 结尾的正则、或只是一个字面 `$` 的描述，上游能加载、
+我们加载不了；同时 `dinit-check` 会对一个根本不含路径的文件打"可能和守护进程环境不同"的替换警告。
+
+现在"是否替换"是 `all_settings[]` 的一列（`value_subst`），与 `env_pre_pass`/`pre_load_subst` 并列，
+新增设置不会因为"看起来像路径"而被顺手替换。矩阵新增 `dollar-in-non-subst` 场景（六个设置各带 `$`
+取值）与 `command-subst-empty` 场景（登记为有意差异）；前者在修前是红的。
+
+### 模糊测试里剩下的差异（都是已登记决策，不是缺陷）
+
+- `command`/`stop-command` 的替换失败：上游抛服务级异常、整份描述中止（`Unable to load service 'x':
+  ...`，没有位置），移植按设置报错、带 `file:line` 并继续——于是会多出几条来自已生效值的告警。
+- 展开成空 `command`（如 `${X+}` 且 X 未设定）：上游接受，启动时 `exec("")` 报 ENOENT；移植在加载期
+  就报 `'command' setting not specified.`（与 `command = ""` 同一句话），已登记为 `both` 差异。
+- 续行/未闭合引号的错误恢复路径：同一个语法错误之后 `+=` 累积出的 argv 尾部不同（上游丢掉尾部反斜杠，
+  移植保留）。两边都报错、退出码一致，只在错误恢复后的那条绑定告警上分叉。
+- 路径型设置在替换失败后的续跑：上游保留字面值继续 finalise，于是多一条 `could not access logfile
+  directory '$'`；移植丢弃该行。

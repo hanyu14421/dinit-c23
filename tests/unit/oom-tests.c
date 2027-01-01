@@ -1131,6 +1131,107 @@ static void case_dirload_paths_oom(void)
     service_dir_opt_free(&opts);
 }
 
+/* service_dir_opt_build_paths() used to assign the result of add_suffix_dir() directly to
+ * home_service_dir_set, so an allocation failure while recording the XDG or HOME service
+ * directory was indistinguishable from "no user directory configured" and made the function
+ * fall through to the system-wide search paths while returning success (issue #168). With
+ * XDG_CONFIG_HOME=$HOME/.config the HOME fallback is deliberately skipped, so that case
+ * silently dropped the user directory entirely.
+ *
+ * Exercise both XDG configurations (HOME skipped vs. HOME also added) and fail every
+ * allocation the call makes: none of them may be reported as success. */
+static void case_build_paths_oom(void)
+{
+    if (shim_arm == NULL || shim_disarm == NULL || shim_count == NULL) {
+        problem("the injection shim is not usable for the service-directory path test");
+        return;
+    }
+
+    const char *user_home = service_dir_opt_get_user_home();
+    if (user_home == NULL || *user_home == '\0') {
+        problem("cannot determine HOME for the service-directory path test");
+        return;
+    }
+
+    char xdg_same[1024];
+    char xdg_other[1024];
+    char expected_first[1100];
+    int n1 = snprintf(xdg_same, sizeof(xdg_same), "%s/.config", user_home);
+    int n2 = snprintf(xdg_other, sizeof(xdg_other), "%s/xdg-alt", user_home);
+    if (n1 < 0 || (size_t)n1 >= sizeof(xdg_same)
+            || n2 < 0 || (size_t)n2 >= sizeof(xdg_other)) {
+        problem("HOME is too long for the service-directory path test");
+        return;
+    }
+
+    const char *saved_xdg = getenv("XDG_CONFIG_HOME");
+    char *saved_xdg_copy = saved_xdg != NULL ? strdup(saved_xdg) : NULL;
+    const char *const variants[] = { xdg_same, xdg_other };
+
+    for (size_t v = 0; v < sizeof(variants) / sizeof(variants[0]); v++) {
+        if (setenv("XDG_CONFIG_HOME", variants[v], 1) != 0) {
+            problem("setenv XDG_CONFIG_HOME failed");
+            break;
+        }
+
+        /* Baseline: no injection, count the allocations one call makes and confirm that
+         * the user path leads the search list rather than the system defaults. */
+        service_dir_opt_t opts;
+        service_dir_opt_init(&opts);
+        shim_arm(0x7fffffffL);
+        bool baseline_ok = service_dir_opt_build_paths(&opts, false);
+        long allocs = shim_count();
+        shim_disarm();
+        if (!baseline_ok) {
+            problem("uninjected build_paths failed (XDG=%s)", variants[v]);
+            service_dir_opt_free(&opts);
+            continue;
+        }
+        const service_dir_pathlist_t *paths = service_dir_opt_get_paths(&opts);
+        snprintf(expected_first, sizeof(expected_first), "%s/dinit.d", variants[v]);
+        if (paths->count < 4 || strcmp(paths->entries[0].dir, expected_first) != 0) {
+            problem("uninjected build_paths (XDG=%s) recorded %zu paths, first=%s",
+                    variants[v], paths->count,
+                    paths->count > 0 ? paths->entries[0].dir : "(none)");
+        }
+        for (size_t i = 0; i < paths->count; i++) {
+            if (strcmp(paths->entries[i].dir, "/etc/dinit.d") == 0) {
+                problem("uninjected build_paths (XDG=%s) selected system default paths",
+                        variants[v]);
+                break;
+            }
+        }
+        service_dir_opt_free(&opts);
+
+        if (allocs <= 0) {
+            problem("build_paths (XDG=%s) made no measured allocation", variants[v]);
+            continue;
+        }
+
+        /* Every one of those allocations, failed in turn, must be reported. */
+        for (long k = 1; k <= allocs; k++) {
+            service_dir_opt_t victim;
+            service_dir_opt_init(&victim);
+            shim_arm(k);
+            bool ok = service_dir_opt_build_paths(&victim, false);
+            shim_disarm();
+            if (ok) {
+                problem("XDG=%s arm=%ld: build_paths reported success after an allocation failed",
+                        variants[v], k);
+            }
+            service_dir_opt_free(&victim);
+        }
+    }
+
+    if (saved_xdg_copy != NULL) {
+        setenv("XDG_CONFIG_HOME", saved_xdg_copy, 1);
+        free(saved_xdg_copy);
+    }
+    else {
+        unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
 int main(int argc, char **argv)
 {
     long single_arm = -1;
@@ -1168,6 +1269,7 @@ int main(int argc, char **argv)
     case_add_service_oom();
     case_record_config_oom();
     case_dirload_paths_oom();
+    case_build_paths_oom();
 
     if (single_arm >= 0) {
         int rc = run_one(single_arm);

@@ -78,6 +78,10 @@ static bool add_suffix_dir(service_dir_pathlist_t *list, const char *base,
 bool service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
 {
     if (opt->service_dirs_count == 0) {
+        /* Whether the user (or XDG) search path is configured, independent of whether its
+         * directories could actually be recorded. A false result from add_suffix_dir() means
+         * overflow or allocation failure, not "no path configured": falling through to the
+         * system defaults here would silently change the service search path (issue #168). */
         bool home_service_dir_set = false;
 
         if (!am_system_init) {
@@ -88,8 +92,11 @@ bool service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
                 if (xdg_config_home[xdg_config_home_len - 1] == '/') {
                     xdg_config_home_len--;
                 }
-                home_service_dir_set = add_suffix_dir(&opt->service_dir_paths,
-                        xdg_config_home, xdg_config_home_len, "/dinit.d");
+                home_service_dir_set = true;
+                if (!add_suffix_dir(&opt->service_dir_paths,
+                        xdg_config_home, xdg_config_home_len, "/dinit.d")) {
+                    return false;
+                }
             }
 
             const char *user_home = service_dir_opt_get_user_home();
@@ -101,8 +108,11 @@ bool service_dir_opt_build_paths(service_dir_opt_t *opt, bool am_system_init)
                         && strncmp(xdg_config_home, user_home, user_home_len) == 0
                         && strcmp(xdg_config_home + user_home_len, "/.config") == 0;
                 if (!xdg_is_user_config) {
-                    home_service_dir_set |= add_suffix_dir(&opt->service_dir_paths,
-                            user_home, user_home_len, "/.config/dinit.d");
+                    home_service_dir_set = true;
+                    if (!add_suffix_dir(&opt->service_dir_paths,
+                            user_home, user_home_len, "/.config/dinit.d")) {
+                        return false;
+                    }
                 }
             }
         }

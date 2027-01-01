@@ -635,7 +635,10 @@ int dinitctl_main(int argc, char **argv)
     /* Service directories: the explicit '--services-dir' list when given, otherwise the
      * built-in user (or system) search path. enable/disable needs them in both modes: online
      * it reads the description file from disk even though it also talks to the daemon. */
-    service_dir_opt_build_paths(&service_dir_opts, !user_dinit);
+    if (!service_dir_opt_build_paths(&service_dir_opts, !user_dinit)) {
+        fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
+        return 1;
+    }
 
     if (offline) {
         if (command != CTL_CMD_ENABLE_SERVICE && command != CTL_CMD_DISABLE_SERVICE) {

@@ -39,7 +39,7 @@
 
 /* The environment a daemon reply is merged into. Repeated here (C11 allows a typedef to be
  * repeated) so that including this header does not pull in the whole environment layer. */
-typedef struct environment environment_t;
+typedef struct dc23_envctx environment_t;
 
 /* ---- Result codes ------------------------------------------------------ */
 
@@ -87,7 +87,7 @@ typedef enum dinit_client_reply {
 
 /* Wait for a reply packet, skipping the information packets (types >= 100) that arrive first
  * when the client is listening for service events. The reply may be only partially read. */
-dinit_client_reply_t dinit_client_wait_reply(int fd, cpbuffer_t *rbuffer);
+dinit_client_reply_t dinit_client_wait_reply(int fd, dc23_ringbuf_t *dc23_rbuffer);
 
 /* Outcome of a read: the tools word "the daemon closed the socket" differently from "the read
  * failed", so the two are not merged here. */
@@ -97,48 +97,48 @@ typedef enum dinit_client_read {
     DINIT_CLIENT_READ_ERROR  /* read() failed; errno says why */
 } dinit_client_read_t;
 
-dinit_client_result_t dinit_client_check_protocol_version(int minversion, int maxversion,
-        cpbuffer_t *rbuffer, int fd, uint16_t *out_version);
-dinit_client_result_t dinit_client_get_remote_env(int csfd, cpbuffer_t *rbuffer, environment_t *menv);
-dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpbuffer_t *rbuffer,
+dinit_client_result_t dinit_client_check_protocol_version(int dc23_minversion, int maxversion,
+        dc23_ringbuf_t *dc23_rbuffer, int fd, uint16_t *out_version);
+dinit_client_result_t dinit_client_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, environment_t *menv);
+dinit_client_result_t dinit_client_get_service_description_dirs(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer,
         char ***out_paths, size_t *out_count);
 
 /* Ask the daemon for a service's handle (LOADSERVICE, or FINDSERVICE when `find_only` is set,
  * which finds an already-loaded record without loading a description). On success stores the
  * handle, and the service state when `out_state` is non-null. Every reply packet is consumed,
  * so the caller's buffer is left at a packet boundary whatever the outcome. */
-dinit_client_result_t dinit_client_load_service(int socknum, cpbuffer_t *rbuffer, const char *name,
-        bool find_only, dinit_handle_t *out_handle, service_state_t *out_state);
+dinit_client_result_t dinit_client_load_service(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, const char *name,
+        bool dc23_find_only, dinit_handle_t *out_handle, dc23_unit_state_t *out_state);
 
 /* ---- Socket path ------------------------------------------------------- */
 
 /* Locate the control socket when no path was given: $DINIT_SOCKET_PATH, then
  * $XDG_RUNTIME_DIR/dinitctl (or $HOME/.dinitctl) for a user daemon, then the system socket.
  * Returns a malloc'd string owned by the caller, or nullptr if no path can be built. */
-static inline char *get_default_socket_path(bool user_dinit)
+static inline char *dc23_get_default_sock_path(bool dc23_user_dinit)
 {
-    const char *sockpath = getenv("DINIT_SOCKET_PATH");
-    if (sockpath != nullptr) return strdup(sockpath);
+    const char *dc23_sockpath = getenv("DINIT_SOCKET_PATH");
+    if (dc23_sockpath != nullptr) return strdup(dc23_sockpath);
 
-    if (user_dinit) {
-        const char *rundir = getenv("XDG_RUNTIME_DIR");
-        const char *sockname = "dinitctl";
-        if (rundir == nullptr) {
-            sockname = ".dinitctl";
-            rundir = getenv("HOME");
-            if (rundir == nullptr) {
-                struct passwd *pwuid_p = getpwuid(getuid());
-                if (pwuid_p != nullptr) rundir = pwuid_p->pw_dir;
+    if (dc23_user_dinit) {
+        const char *dc23_rundir = getenv("XDG_RUNTIME_DIR");
+        const char *dc23_sockname = "dinitctl";
+        if (dc23_rundir == nullptr) {
+            dc23_sockname = ".dinitctl";
+            dc23_rundir = getenv("HOME");
+            if (dc23_rundir == nullptr) {
+                struct passwd *dc23_pwuid_p = getpwuid(getuid());
+                if (dc23_pwuid_p != nullptr) dc23_rundir = dc23_pwuid_p->pw_dir;
             }
         }
-        if (rundir == nullptr) return nullptr;
+        if (dc23_rundir == nullptr) return nullptr;
         size_t len;
-        if (ckd_add(&len, strlen(rundir), 1)
-                || ckd_add(&len, len, strlen(sockname))
+        if (ckd_add(&len, strlen(dc23_rundir), 1)
+                || ckd_add(&len, len, strlen(dc23_sockname))
                 || ckd_add(&len, len, 1)) return nullptr;
         char *r = (char *)malloc(len);
         if (r == nullptr) return nullptr;
-        snprintf(r, len, "%s/%s", rundir, sockname);
+        snprintf(r, len, "%s/%s", dc23_rundir, dc23_sockname);
         return r;
     }
 
@@ -149,25 +149,25 @@ static inline char *get_default_socket_path(bool user_dinit)
  * does not fit struct sockaddr_un is rejected here rather than left to connect(). */
 static inline int dinit_client_connect(const char *path)
 {
-    int socknum = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (socknum == -1) return -1;
+    int dc23_socknum = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (dc23_socknum == -1) return -1;
 
     struct sockaddr_un name;
     memset(&name, 0, sizeof name);
     name.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof name.sun_path) {
-        close(socknum);
+        close(dc23_socknum);
         errno = ENAMETOOLONG;
         return -1;
     }
     strcpy(name.sun_path, path);
 
     size_t size = offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1;
-    if (connect(socknum, (struct sockaddr *)&name, (socklen_t)size) == -1) {
-        close(socknum);
+    if (connect(dc23_socknum, (struct sockaddr *)&name, (socklen_t)size) == -1) {
+        close(dc23_socknum);
         return -1;
     }
-    return socknum;
+    return dc23_socknum;
 }
 
 /* The descriptor passed in $DINIT_CS_FD, or -1. An unusable value yields -1: taking it at
@@ -175,28 +175,28 @@ static inline int dinit_client_connect(const char *path)
  * must not wrap into a live descriptor either. */
 static inline int dinit_client_passed_cfd(void)
 {
-    int socknum = -1;
+    int dc23_socknum = -1;
     const char *env = getenv("DINIT_CS_FD");
     if (env != nullptr) {
-        char *endptr = nullptr;
+        char *dc23_endptr = nullptr;
         errno = 0;
-        long cfdnum = strtol(env, &endptr, 10);
+        long dc23_cfdnum = strtol(env, &dc23_endptr, 10);
         /* endptr != env only says "some digits were consumed": "7junk" was accepted and the
          * trailing text silently ignored. Require the whole value to be the number, and treat
          * ERANGE (a value that overflowed long) as invalid rather than as an fd number. */
-        if (errno == 0 && endptr != env && *endptr == '\0'
-                && cfdnum >= 0 && cfdnum <= INT_MAX) {
-            int fd = (int)cfdnum;
+        if (errno == 0 && dc23_endptr != env && *dc23_endptr == '\0'
+                && dc23_cfdnum >= 0 && dc23_cfdnum <= INT_MAX) {
+            int fd = (int)dc23_cfdnum;
             int flags = fcntl(fd, F_GETFL, 0);
             if (flags == -1) {
-                socknum = -1;
+                dc23_socknum = -1;
             } else {
                 fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-                socknum = fd;
+                dc23_socknum = fd;
             }
         }
     }
-    return socknum;
+    return dc23_socknum;
 }
 
 /* ---- Reads and writes -------------------------------------------------- */
@@ -207,10 +207,10 @@ static inline int dinit_client_passed_cfd(void)
 /* Read at least one more byte into the buffer. EINTR is retried: a signal is not a read
  * failure. EOF is reported apart from a failed read because the callers word them
  * differently. */
-dinit_client_read_t dinit_client_read_some(cpbuffer_t *buf, int fd);
+dinit_client_read_t dinit_client_read_some(dc23_ringbuf_t *buf, int fd);
 
 /* Read until the buffer holds at least `rlength` bytes. */
-dinit_client_read_t dinit_client_read_to(cpbuffer_t *buf, int fd, unsigned rlength);
+dinit_client_read_t dinit_client_read_to(dc23_ringbuf_t *buf, int fd, unsigned dc23_rlength);
 
 /* Write the whole buffer, retrying short writes and EINTR. Returns the byte count, or -1 when
  * any write failed. A partial count is not returned: a caller that only sees "some bytes went
@@ -221,16 +221,16 @@ int dinit_client_write_all(int fd, const void *buf, int count);
 void dinit_client_write_all_x(const char *appname, int fd, const void *buf, int count);
 
 /* Fill the buffer to at least `rlength` bytes, or to one more byte than it holds. */
-void dinit_client_fill_to(const char *appname, cpbuffer_t *buf, int fd, unsigned rlength);
-void dinit_client_fill_some(const char *appname, cpbuffer_t *buf, int fd);
+void dinit_client_fill_to(const char *appname, dc23_ringbuf_t *buf, int fd, unsigned dc23_rlength);
+void dinit_client_fill_some(const char *appname, dc23_ringbuf_t *buf, int fd);
 
 /* Wait for the reply packet, discarding any information packets (types >= 100) that arrive
  * first. The reply may be only partially read; the caller reads the rest. */
-void dinit_client_wait_for_reply(const char *appname, cpbuffer_t *rbuffer, int fd);
+void dinit_client_wait_for_reply(const char *appname, dc23_ringbuf_t *dc23_rbuffer, int fd);
 
 /* Negotiate the protocol version. Returns the version the daemon will speak; exits when the
  * two ends cannot agree. */
-uint16_t dinit_client_check_version(const char *appname, int minversion, int maxversion,
-        cpbuffer_t *rbuffer, int fd);
+uint16_t dinit_client_check_version(const char *appname, int dc23_minversion, int maxversion,
+        dc23_ringbuf_t *dc23_rbuffer, int fd);
 
 #endif  /* DINIT_CLIENT_H_INCLUDED */

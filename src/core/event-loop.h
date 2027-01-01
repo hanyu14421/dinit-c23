@@ -62,11 +62,11 @@ typedef enum dinit_rearm {
 
 /* Process exit status information. */
 typedef struct dinit_proc_status {
-    int exit_status;   /* valid if did_exit is true */
-    int term_signal;   /* valid if did_term is true */
-    bool did_exit : 1;
+    int dc23_exit_phase;   /* valid if did_exit is true */
+    int dc23_term_signal;   /* valid if did_term is true */
+    bool dc23_did_exit : 1;
     bool did_term : 1;
-    bool did_fail : 1; /* core dump or other abnormal */
+    bool dc23_did_fail : 1; /* core dump or other abnormal */
 } dinit_proc_status_t;
 
 /* Callback signatures. */
@@ -94,9 +94,9 @@ void dinit_event_loop_exit(dinit_event_loop_t *loop);
 /* FD watcher. */
 dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, unsigned events,
         dinit_fd_cb_t cb, void *user);
-void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher);
-void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher);
-void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher,
+void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher);
+void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher);
+void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher,
         unsigned events);
 
 /* Timer watcher (one-shot). */
@@ -107,7 +107,7 @@ bool dinit_event_loop_fd_tag_roundtrips(int fd, int id);
 /* Test hook: whether a watcher's descriptor had to be emulated because epoll refused it
  * (EPERM on regular files). An emulated watcher is dispatched once per loop iteration instead
  * of on readiness, which is what keeps a log file on the event loop. */
-bool dinit_event_loop_fd_is_emulated(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher);
+bool dinit_event_loop_fd_is_emulated(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher);
 
 /* Test hook (also the allocator used for every watcher kind): hand out the next watcher id from
  * `*next`, skipping id 0 and any id for which `taken()` returns true. Returns
@@ -134,17 +134,17 @@ dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
 dinit_timer_watcher_t dinit_event_loop_add_timer_system(dinit_event_loop_t *loop,
         const dinit_timeval_t *deadline, dinit_timer_cb_t cb, void *user);
 
-void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t watcher);
+void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t dc23_watcher);
 
 /* Child process watcher. */
 dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t pid,
         dinit_child_cb_t cb, void *user);
-void dinit_event_loop_remove_child(dinit_event_loop_t *loop, dinit_child_watcher_t watcher);
+void dinit_event_loop_remove_child(dinit_event_loop_t *loop, dinit_child_watcher_t dc23_watcher);
 
 /* Signal watcher. */
 dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int signo,
         dinit_signal_cb_t cb, void *user);
-void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watcher_t watcher);
+void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watcher_t dc23_watcher);
 
 /* Current time from the loop's monotonic clock. */
 void dinit_event_loop_get_time(dinit_event_loop_t *loop, dinit_timeval_t *tv);

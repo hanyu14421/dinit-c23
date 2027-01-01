@@ -57,14 +57,14 @@
  * cast at the two places where the ABI demands it instead of scattering casts through the
  * settings code. */
 #if defined(__GLIBC__)
-static inline __rlimit_resource_t rlimit_arg(int resource_id)
+static inline __rlimit_resource_t rlimit_arg(int dc23_resource_id)
 {
-    return (__rlimit_resource_t)resource_id;
+    return (__rlimit_resource_t)dc23_resource_id;
 }
 #else
-static inline int rlimit_arg(int resource_id)
+static inline int rlimit_arg(int dc23_resource_id)
 {
-    return resource_id;
+    return dc23_resource_id;
 }
 #endif
 
@@ -90,33 +90,33 @@ static inline int rlimit_arg(int resource_id)
 #include "service/cgroups-state.h"
 #endif
 
-extern sigset_t orig_signal_mask;
+extern sigset_t dc23_orig_signal_mask;
 
 extern void service_record_started(service_record_t *svc);
 extern void service_record_stopped(service_record_t *svc);
-extern void service_record_failed_to_start(service_record_t *svc, bool dep_failed,
-        bool immediate_stop);
+extern void service_record_failed_to_start(service_record_t *svc, bool dc23_prereq_broken,
+        bool dc23_immediate_stop);
 static void process_service_kill_stop_and_main(process_service_t *ps);
 static void base_process_service_fail_start(base_process_service_t *bps);
 extern void service_record_unrecoverable_stop(service_record_t *svc);
-extern void service_record_do_stop(service_record_t *svc, bool with_restart);
+extern void service_record_do_stop(service_record_t *svc, bool dc23_with_reboot);
 extern bool service_record_stop_check_dependents(service_record_t *svc);
-extern service_state_t service_record_get_state(const service_record_t *svc);
-extern service_state_t service_record_get_target_state(const service_record_t *svc);
+extern dc23_unit_state_t service_record_get_state(const service_record_t *svc);
+extern dc23_unit_state_t service_record_get_target_state(const service_record_t *svc);
 extern const char *service_record_get_name(const service_record_t *svc);
 
-extern control_conn_t *control_conn_create(dinit_event_loop_t *loop, service_set_t *services, int fd);
-extern void control_conn_free(control_conn_t *conn);
+extern dc23_cmd_link_t *control_conn_create(dinit_event_loop_t *loop, dc23_unit_set_t *dc23_services, int fd);
+extern void control_conn_free(dc23_cmd_link_t *conn);
 
 /* Event-loop integration callbacks.  The watcher structs carry both the event
  * loop handle and the owning service pointer, so no extra parameters are needed. */
 
 static void exec_status_pipe_event(base_process_service_t *sr, int fd);
 static void stop_status_pipe_event(process_service_t *sr, int fd);
-static dinit_rearm_t ready_notify_event(process_service_t *service, int fd);
-static void log_output_event(base_process_service_t *service, int fd);
-static void service_child_status_change(base_process_service_t *sr, proc_status_t status);
-static void stop_child_status_change(process_service_t *sr, proc_status_t status);
+static dinit_rearm_t ready_notify_event(process_service_t *dc23_service, int fd);
+static void log_output_event(base_process_service_t *dc23_service, int fd);
+static void service_child_status_change(base_process_service_t *sr, dc23_task_phase_t status);
+static void stop_child_status_change(process_service_t *sr, dc23_task_phase_t status);
 
 static void process_timer_callback(void *user)
 {
@@ -125,7 +125,7 @@ static void process_timer_callback(void *user)
      * the callback runs. Leaving it in the timer object makes a later arm or stop pass a stale id
      * to the loop, and timer ids are reused after the 31-bit space wraps: that call would then
      * cancel whatever timer now holds the number. */
-    bps->process_timer.id = DINIT_WATCHER_INVALID;
+    bps->dc23_task_timer.id = DINIT_WATCHER_INVALID;
     base_process_service_timer_expired(bps);
 }
 
@@ -133,15 +133,15 @@ static void process_child_callback([[maybe_unused]] pid_t pid,
         const dinit_proc_status_t *status, void *user)
 {
     base_process_service_t *bps = (base_process_service_t *)user;
-    proc_status_t ps;
+    dc23_task_phase_t ps;
     proc_status_init_empty(&ps);
-    if (status->did_exit) {
-        ps.did_exit = true;
-        ps.exit_status = status->exit_status;
+    if (status->dc23_did_exit) {
+        ps.dc23_did_exit = true;
+        ps.dc23_exit_phase = status->dc23_exit_phase;
     }
     else if (status->did_term) {
-        ps.was_signalled = true;
-        ps.signal_num = status->term_signal;
+        ps.dc23_was_signalled = true;
+        ps.signal_num = status->dc23_term_signal;
     }
     service_child_status_change(bps, ps);
 }
@@ -150,15 +150,15 @@ static void stop_child_callback([[maybe_unused]] pid_t pid,
         const dinit_proc_status_t *status, void *user)
 {
     process_service_t *ps = (process_service_t *)user;
-    proc_status_t pst;
+    dc23_task_phase_t pst;
     proc_status_init_empty(&pst);
-    if (status->did_exit) {
-        pst.did_exit = true;
-        pst.exit_status = status->exit_status;
+    if (status->dc23_did_exit) {
+        pst.dc23_did_exit = true;
+        pst.dc23_exit_phase = status->dc23_exit_phase;
     }
     else if (status->did_term) {
-        pst.was_signalled = true;
-        pst.signal_num = status->term_signal;
+        pst.dc23_was_signalled = true;
+        pst.signal_num = status->dc23_term_signal;
     }
     stop_child_status_change(ps, pst);
 }
@@ -202,13 +202,13 @@ static void proc_timer_add(proc_timer_t *timer)
 /* Arms `timer` to fire `timeout` from now. Returns false when the event loop could not
  * register the timer (out of memory): the timeout will never fire, so the caller has to move
  * the state machine on by itself instead of waiting for a callback that cannot come. */
-static bool proc_timer_arm_rel(proc_timer_t *timer, const dinit_timeval_t *timeout)
+static bool proc_timer_arm_rel(proc_timer_t *timer, const dinit_timeval_t *dc23_timeout)
 {
-    base_process_service_t *bps = (base_process_service_t *)timer->service;
+    base_process_service_t *bps = (base_process_service_t *)timer->dc23_service;
     dinit_timeval_t deadline;
     dinit_event_loop_get_time(dinit_event_loop, &deadline);
-    deadline.sec += timeout->sec;
-    deadline.nsec += timeout->nsec;
+    deadline.sec += dc23_timeout->sec;
+    deadline.nsec += dc23_timeout->nsec;
     if (deadline.nsec >= 1000000000) {
         deadline.nsec -= 1000000000;
         deadline.sec += 1;
@@ -231,64 +231,64 @@ static void proc_timer_stop(proc_timer_t *timer)
 
 /* Returns false when the event loop could not take the watcher: the caller then owns a child
  * whose exit it will never be notified of and must deal with it itself. */
-static bool proc_child_watch_add_cb(proc_child_watcher_t *watcher, pid_t pid,
+static bool proc_child_watch_add_cb(proc_child_watcher_t *dc23_watcher, pid_t pid,
         dinit_child_cb_t cb, void *user)
 {
-    if (watcher->id != DINIT_WATCHER_INVALID) {
-        dinit_event_loop_remove_child(dinit_event_loop, watcher->id);
+    if (dc23_watcher->id != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_child(dinit_event_loop, dc23_watcher->id);
     }
-    watcher->id = dinit_event_loop_add_child(dinit_event_loop, pid, cb, user);
-    return watcher->id != DINIT_WATCHER_INVALID;
+    dc23_watcher->id = dinit_event_loop_add_child(dinit_event_loop, pid, cb, user);
+    return dc23_watcher->id != DINIT_WATCHER_INVALID;
 }
 
-static bool proc_child_watch_add(proc_child_watcher_t *watcher, pid_t pid)
+static bool proc_child_watch_add(proc_child_watcher_t *dc23_watcher, pid_t pid)
 {
-    base_process_service_t *bps = (base_process_service_t *)watcher->service;
-    return proc_child_watch_add_cb(watcher, pid, process_child_callback, bps);
+    base_process_service_t *bps = (base_process_service_t *)dc23_watcher->dc23_service;
+    return proc_child_watch_add_cb(dc23_watcher, pid, process_child_callback, bps);
 }
 
-static void proc_child_watch_stop(proc_child_watcher_t *watcher)
+static void proc_child_watch_stop(proc_child_watcher_t *dc23_watcher)
 {
-    if (watcher->id != DINIT_WATCHER_INVALID) {
-        dinit_event_loop_remove_child(dinit_event_loop, watcher->id);
-        watcher->id = DINIT_WATCHER_INVALID;
+    if (dc23_watcher->id != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_child(dinit_event_loop, dc23_watcher->id);
+        dc23_watcher->id = DINIT_WATCHER_INVALID;
     }
 }
 
-static void proc_child_watch_deregister(proc_child_watcher_t *watcher)
+static void proc_child_watch_deregister(proc_child_watcher_t *dc23_watcher)
 {
-    proc_child_watch_stop(watcher);
+    proc_child_watch_stop(dc23_watcher);
 }
 
 /* Register a watcher for fd. Returns false when the event loop refused the descriptor: the
  * watcher is then left unregistered rather than holding DINIT_WATCHER_INVALID as if it worked. */
-static bool proc_fd_watch_add(proc_fd_watcher_t *watcher, int fd, int events)
+static bool proc_fd_watch_add(proc_fd_watcher_t *dc23_watcher, int fd, int events)
 {
-    if (watcher->id != DINIT_WATCHER_INVALID) {
-        dinit_event_loop_remove_fd(dinit_event_loop, watcher->id);
+    if (dc23_watcher->id != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_fd(dinit_event_loop, dc23_watcher->id);
     }
     unsigned ev = 0;
     if (events == 0 || (events & 1)) ev |= DINIT_EV_READ;
-    watcher->id = dinit_event_loop_add_fd(dinit_event_loop, fd, ev, watcher->cb, watcher->service);
-    return watcher->id != DINIT_WATCHER_INVALID;
+    dc23_watcher->id = dinit_event_loop_add_fd(dinit_event_loop, fd, ev, dc23_watcher->cb, dc23_watcher->dc23_service);
+    return dc23_watcher->id != DINIT_WATCHER_INVALID;
 }
 
-static void proc_fd_watch_set_enabled(proc_fd_watcher_t *watcher, bool enabled)
+static void proc_fd_watch_set_enabled(proc_fd_watcher_t *dc23_watcher, bool enabled)
 {
-    if (watcher->id == DINIT_WATCHER_INVALID) return;
+    if (dc23_watcher->id == DINIT_WATCHER_INVALID) return;
     if (enabled) {
-        dinit_event_loop_enable_fd(dinit_event_loop, watcher->id, DINIT_EV_READ);
+        dinit_event_loop_enable_fd(dinit_event_loop, dc23_watcher->id, DINIT_EV_READ);
     }
     else {
-        dinit_event_loop_disable_fd(dinit_event_loop, watcher->id);
+        dinit_event_loop_disable_fd(dinit_event_loop, dc23_watcher->id);
     }
 }
 
-static void proc_fd_watch_deregister(proc_fd_watcher_t *watcher)
+static void proc_fd_watch_deregister(proc_fd_watcher_t *dc23_watcher)
 {
-    if (watcher->id != DINIT_WATCHER_INVALID) {
-        dinit_event_loop_remove_fd(dinit_event_loop, watcher->id);
-        watcher->id = DINIT_WATCHER_INVALID;
+    if (dc23_watcher->id != DINIT_WATCHER_INVALID) {
+        dinit_event_loop_remove_fd(dinit_event_loop, dc23_watcher->id);
+        dc23_watcher->id = DINIT_WATCHER_INVALID;
     }
 }
 
@@ -331,10 +331,10 @@ static bool dinit_timeval_lt(const dinit_timeval_t *a, const dinit_timeval_t *b)
  * Argument separation
  * ======================================================================== */
 
-const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_indices)
+const char **dc23_disjoin_args(ha_string_t *s, const setting_part_position_t *dc23_arg_indices)
 {
     size_t count = 0;
-    const setting_part_position_t *p = arg_indices;
+    const setting_part_position_t *p = dc23_arg_indices;
     while (p != nullptr) {
         count++;
         p = p->next;
@@ -348,13 +348,13 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
      * offsets can only be read from. Keeping a separate read base preserves exactly what the
      * old (honest-about-nothing) accessor produced for that case, without ever writing through
      * a pointer that may be NULL. */
-    char *cstr = s->str_data;
+    char *cstr = s->dc23_str_data;
     const char *base = (cstr != nullptr) ? cstr : "";
 
     /* NUL-terminate every split segment first. */
-    p = arg_indices;
+    p = dc23_arg_indices;
     while (cstr != nullptr && p != nullptr) {
-        if (p->end < s->str_len) {
+        if (p->end < s->dc23_str_len) {
             cstr[p->end] = 0;
         }
         p = p->next;
@@ -362,7 +362,7 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
 
     /* Now store offsets into the C string. */
     size_t i = 0;
-    p = arg_indices;
+    p = dc23_arg_indices;
     while (p != nullptr) {
         r[i++] = base + p->start;
         p = p->next;
@@ -377,7 +377,7 @@ const char **separate_args(ha_string_t *s, const setting_part_position_t *arg_in
 
 static void bps_exec_succeeded(base_process_service_t *bps)
 {
-    switch (bps->base.record_type) {
+    switch (bps->base.dc23_entry_type) {
     case ST_PROCESS:
         process_service_exec_succeeded((process_service_t *)bps);
         break;
@@ -392,17 +392,17 @@ static void bps_exec_succeeded(base_process_service_t *bps)
     }
 }
 
-static void bps_exec_failed(base_process_service_t *bps, run_proc_err_t errcode)
+static void bps_exec_failed(base_process_service_t *bps, run_proc_err_t dc23_errcode)
 {
-    switch (bps->base.record_type) {
+    switch (bps->base.dc23_entry_type) {
     case ST_PROCESS:
-        process_service_exec_failed((process_service_t *)bps, errcode);
+        process_service_exec_failed((process_service_t *)bps, dc23_errcode);
         break;
     case ST_BGPROCESS:
-        bgproc_service_exec_failed((bgproc_service_t *)bps, errcode);
+        bgproc_service_exec_failed((bgproc_service_t *)bps, dc23_errcode);
         break;
     case ST_SCRIPTED:
-        scripted_service_exec_failed((scripted_service_t *)bps, errcode);
+        scripted_service_exec_failed((scripted_service_t *)bps, dc23_errcode);
         break;
     default:
         break;
@@ -411,7 +411,7 @@ static void bps_exec_failed(base_process_service_t *bps, run_proc_err_t errcode)
 
 static void bps_handle_exit_status(base_process_service_t *bps)
 {
-    switch (bps->base.record_type) {
+    switch (bps->base.dc23_entry_type) {
     case ST_PROCESS:
         process_service_handle_exit_status((process_service_t *)bps);
         break;
@@ -433,40 +433,40 @@ static void bps_handle_exit_status(base_process_service_t *bps)
 /* The child's exec-status pipe became readable. */
 static void exec_status_pipe_event(base_process_service_t *sr, int fd)
 {
-    sr->base.waiting_for_execstat = false;
+    sr->base.dc23_waiting_for_execstat = false;
 
-    run_proc_err_t exec_status;
-    memset(&exec_status, 0, sizeof exec_status);
+    run_proc_err_t dc23_exec_phase;
+    memset(&dc23_exec_phase, 0, sizeof dc23_exec_phase);
     /* This is a single fixed-size record, but one read() is not guaranteed to return all of
      * it: a short read or -1/EINTR used to look like success (r == 0) or like a complete
      * record with uninitialised bytes (0 < r < size). Read until full, retry on EINTR, and
      * let EOF alone mean "no error report". */
     int r = 0;
     for (;;) {
-        int got = (int)bp_read(fd, (char *)&exec_status + r, sizeof(exec_status) - (size_t)r);
+        int got = (int)bp_read(fd, (char *)&dc23_exec_phase + r, sizeof(dc23_exec_phase) - (size_t)r);
         if (got > 0) {
             r += got;
-            if ((size_t)r == sizeof(exec_status)) break;
+            if ((size_t)r == sizeof(dc23_exec_phase)) break;
             continue;
         }
         if (got < 0 && errno == EINTR) continue;
         break;
     }
-    proc_fd_watch_deregister(&sr->child_status_listener);
+    proc_fd_watch_deregister(&sr->dc23_child_phase_watcher);
     bp_close(fd);
 
     if (r > 0) {
         if (sr->pid != -1) {
-            proc_child_watch_deregister(&sr->child_listener);
-            sr->reserved_child_watch = false;
-            if (sr->waiting_stopstart_timer) {
-                proc_timer_stop(&sr->process_timer);
-                sr->waiting_stopstart_timer = false;
+            proc_child_watch_deregister(&sr->dc23_child_watcher);
+            sr->dc23_reserved_child_watch = false;
+            if (sr->dc23_waiting_stopstart_timer) {
+                proc_timer_stop(&sr->dc23_task_timer);
+                sr->dc23_waiting_stopstart_timer = false;
             }
         }
         sr->pid = -1;
-        sr->exec_err_info = exec_status;
-        bps_exec_failed(sr, exec_status);
+        sr->dc23_exec_err_info = dc23_exec_phase;
+        bps_exec_failed(sr, dc23_exec_phase);
     }
     else {
         bps_exec_succeeded(sr);
@@ -476,79 +476,79 @@ static void exec_status_pipe_event(base_process_service_t *sr, int fd)
         }
     }
 
-    service_set_process_queues(sr->base.services);
+    service_set_process_queues(sr->base.dc23_services);
 }
 
 /* The stop command's status pipe became readable. */
 static void stop_status_pipe_event(process_service_t *sr, int fd)
 {
-    sr->base.base.waiting_for_execstat = false;
+    sr->base.base.dc23_waiting_for_execstat = false;
 
-    run_proc_err_t exec_status;
-    memset(&exec_status, 0, sizeof exec_status);
+    run_proc_err_t dc23_exec_phase;
+    memset(&dc23_exec_phase, 0, sizeof dc23_exec_phase);
     /* This is a single fixed-size record, but one read() is not guaranteed to return all of
      * it: a short read or -1/EINTR used to look like success (r == 0) or like a complete
      * record with uninitialised bytes (0 < r < size). Read until full, retry on EINTR, and
      * let EOF alone mean "no error report". */
     int r = 0;
     for (;;) {
-        int got = (int)bp_read(fd, (char *)&exec_status + r, sizeof(exec_status) - (size_t)r);
+        int got = (int)bp_read(fd, (char *)&dc23_exec_phase + r, sizeof(dc23_exec_phase) - (size_t)r);
         if (got > 0) {
             r += got;
-            if ((size_t)r == sizeof(exec_status)) break;
+            if ((size_t)r == sizeof(dc23_exec_phase)) break;
             continue;
         }
         if (got < 0 && errno == EINTR) continue;
         break;
     }
-    proc_fd_watch_deregister(&sr->stop_pipe_watcher);
+    proc_fd_watch_deregister(&sr->dc23_stop_pipe_watcher);
     bp_close(fd);
 
     if (r > 0) {
-        if (sr->stop_pid != -1) {
-            log_parts(DLOG_ERROR, "Service ", service_record_get_name(&sr->base.base),
+        if (sr->dc23_stop_pid != -1) {
+            dc23_log_parts(DLOG_ERROR, "Service ", service_record_get_name(&sr->base.base),
                     ": could not fork for stop command: ",
-                    exec_stage_descriptions[(int)exec_status.stage], ": ",
-                    strerror(exec_status.st_errno), nullptr);
+                    dc23_exec_stage_descriptions[(int)dc23_exec_phase.stage], ": ",
+                    strerror(dc23_exec_phase.dc23_st_errno), nullptr);
 
-            proc_child_watch_deregister(&sr->stop_watcher);
-            sr->reserved_stop_watch = false;
-            sr->stop_pid = -1;
+            proc_child_watch_deregister(&sr->dc23_stop_watcher);
+            sr->dc23_reserved_stop_watch = false;
+            sr->dc23_stop_pid = -1;
             if (sr->base.pid != -1) {
-                if (sr->base.base.term_signal != 0) {
-                    base_process_service_kill_pg(&sr->base, sr->base.base.term_signal);
+                if (sr->base.base.dc23_term_signal != 0) {
+                    base_process_service_kill_pg(&sr->base, sr->base.base.dc23_term_signal);
                 }
-                if (!sr->base.tracking_child) {
-                    sr->stop_issued = false;
+                if (!sr->base.dc23_tracking_child) {
+                    sr->dc23_stop_issued = false;
                     service_record_stopped(&sr->base.base);
                 }
             }
         }
     }
     else {
-        if (sr->stop_pid == -1) {
+        if (sr->dc23_stop_pid == -1) {
             process_service_handle_stop_exit(sr);
         }
     }
 
-    service_set_process_queues(sr->base.base.services);
+    service_set_process_queues(sr->base.base.dc23_services);
 }
 
 /* The readiness notification descriptor became readable. */
-static dinit_rearm_t ready_notify_event(process_service_t *service, int fd)
+static dinit_rearm_t ready_notify_event(process_service_t *dc23_service, int fd)
 {
     char buf[128];
-    if (service_record_get_state(&service->base.base) == SS_STARTING
-            || service->doing_smooth_recovery) {
+    if (service_record_get_state(&dc23_service->base.base) == SS_STARTING
+            || dc23_service->dc23_doing_smooth_recovery) {
         int r = (int)bp_read(fd, buf, sizeof(buf));
         if (r > 0) {
             if (memchr(buf, '\n', (size_t)r) != nullptr) {
-                if (service->base.waiting_stopstart_timer) {
-                    proc_timer_stop(&service->base.process_timer);
-                    service->base.waiting_stopstart_timer = false;
+                if (dc23_service->base.dc23_waiting_stopstart_timer) {
+                    proc_timer_stop(&dc23_service->base.dc23_task_timer);
+                    dc23_service->base.dc23_waiting_stopstart_timer = false;
                 }
-                service->doing_smooth_recovery = false;
-                service_record_started(&service->base.base);
+                dc23_service->dc23_doing_smooth_recovery = false;
+                service_record_started(&dc23_service->base.base);
             }
         }
         else if (r == 0 || (errno != EAGAIN && errno != EINTR)) {
@@ -558,7 +558,7 @@ static dinit_rearm_t ready_notify_event(process_service_t *service, int fd)
              * readiness fd event. Logging here would add a line that upstream does not print,
              * so only genuine read errors are reported. */
             if (r != 0) {
-                log_parts(DLOG_ERROR, "Service ", service_record_get_name(&service->base.base),
+                dc23_log_parts(DLOG_ERROR, "Service ", service_record_get_name(&dc23_service->base.base),
                         ": readiness pipe not readable: ", strerror(errno), nullptr);
             }
             /* The pipe closes when the child exits, but SIGCHLD may not have been
@@ -576,41 +576,41 @@ static dinit_rearm_t ready_notify_event(process_service_t *service, int fd)
              * the ordinary dispatch handles it. The other two waitpid() calls in this file reap a
              * child whose watcher was never registered (proc_child_watch_add failed), so they have
              * no entry to leave behind either. */
-            if (service->base.pid != -1) {
+            if (dc23_service->base.pid != -1) {
                 siginfo_t info;
                 memset(&info, 0, sizeof(info));
-                if (waitid(P_PID, (id_t)service->base.pid, &info, WEXITED | WNOHANG) == 0
+                if (waitid(P_PID, (id_t)dc23_service->base.pid, &info, WEXITED | WNOHANG) == 0
                         && info.si_pid != 0) {
-                    proc_status_t ps;
+                    dc23_task_phase_t ps;
                     memset(&ps, 0, sizeof(ps));
                     if (info.si_code == CLD_EXITED) {
-                        ps.did_exit = true;
-                        ps.exit_status = info.si_status;
+                        ps.dc23_did_exit = true;
+                        ps.dc23_exit_phase = info.si_status;
                     }
                     else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
-                        ps.was_signalled = true;
+                        ps.dc23_was_signalled = true;
                         ps.signal_num = info.si_status;
                     }
-                    service->base.exit_status = ps;
-                    service->base.pid = -1;
-                    proc_child_watch_stop(&service->base.child_listener);
+                    dc23_service->base.dc23_exit_phase = ps;
+                    dc23_service->base.pid = -1;
+                    proc_child_watch_stop(&dc23_service->base.dc23_child_watcher);
                 }
             }
-            if (service->base.waiting_stopstart_timer) {
-                proc_timer_stop(&service->base.process_timer);
-                service->base.waiting_stopstart_timer = false;
+            if (dc23_service->base.dc23_waiting_stopstart_timer) {
+                proc_timer_stop(&dc23_service->base.dc23_task_timer);
+                dc23_service->base.dc23_waiting_stopstart_timer = false;
             }
-            if (service->doing_smooth_recovery) {
-                service->doing_smooth_recovery = false;
-                base_process_service_hard_failure(&service->base);
+            if (dc23_service->dc23_doing_smooth_recovery) {
+                dc23_service->dc23_doing_smooth_recovery = false;
+                base_process_service_hard_failure(&dc23_service->base);
             }
             else {
-                service->base.base.stop_reason = SRD_FAILED;
-                service_record_failed_to_start(&service->base.base, false, false);
-                process_service_bring_down(&service->base.base);
+                dc23_service->base.base.dc23_stop_reason = SRD_FAILED;
+                service_record_failed_to_start(&dc23_service->base.base, false, false);
+                process_service_bring_down(&dc23_service->base.base);
             }
         }
-        service_set_process_queues(service->base.base.services);
+        service_set_process_queues(dc23_service->base.base.dc23_services);
     }
     else {
         int r = (int)bp_read(fd, buf, sizeof(buf));
@@ -622,7 +622,7 @@ static dinit_rearm_t ready_notify_event(process_service_t *service, int fd)
              * dispatch that service's readiness events here. Upstream returns rearm::DISARM at
              * this point; NONE is the C spelling of that. */
             bp_close(fd);
-            service->base.notification_fd = -1;
+            dc23_service->base.dc23_alert_fd = -1;
             return DINIT_REARM_NONE;
         }
     }
@@ -633,21 +633,21 @@ static dinit_rearm_t ready_notify_event(process_service_t *service, int fd)
  * command; process and bgprocess records keep theirs in the process_service part. */
 static pid_t bps_pending_stop_pid(base_process_service_t *bps)
 {
-    if (bps->base.record_type == ST_PROCESS || bps->base.record_type == ST_BGPROCESS) {
-        return ((process_service_t *)bps)->stop_pid;
+    if (bps->base.dc23_entry_type == ST_PROCESS || bps->base.dc23_entry_type == ST_BGPROCESS) {
+        return ((process_service_t *)bps)->dc23_stop_pid;
     }
     return -1;
 }
 
 /* The service's child terminated. */
-static void service_child_status_change(base_process_service_t *sr, proc_status_t status)
+static void service_child_status_change(base_process_service_t *sr, dc23_task_phase_t status)
 {
     sr->pid = -1;
-    sr->exit_status = status;
+    sr->dc23_exit_phase = status;
 
-    proc_child_watch_stop(&sr->child_listener);
+    proc_child_watch_stop(&sr->dc23_child_watcher);
 
-    if (sr->base.waiting_for_execstat) {
+    if (sr->base.dc23_waiting_for_execstat) {
         /* The process is gone but its exec() status has not been read yet, and that pending
          * status is what decides whether the start succeeded; there is nothing left for the
          * start timer to measure. Upstream stops this timer inside handle_exit_status()
@@ -655,244 +655,244 @@ static void service_child_status_change(base_process_service_t *sr, proc_status_
          * timeout), but that code does not run when the early return below is taken. Left
          * armed, an expiry in the gap sees pid == -1 with the record still STARTING and
          * launches the process again - running a scripted service's script a second time. */
-        if (sr->waiting_stopstart_timer && bps_pending_stop_pid(sr) == -1) {
-            proc_timer_stop(&sr->process_timer);
-            sr->waiting_stopstart_timer = false;
+        if (sr->dc23_waiting_stopstart_timer && bps_pending_stop_pid(sr) == -1) {
+            proc_timer_stop(&sr->dc23_task_timer);
+            sr->dc23_waiting_stopstart_timer = false;
         }
         return;
     }
 
     bps_handle_exit_status(sr);
-    service_set_process_queues(sr->base.services);
+    service_set_process_queues(sr->base.dc23_services);
 }
 
 /* The stop command's child terminated. */
-static void stop_child_status_change(process_service_t *sr, proc_status_t status)
+static void stop_child_status_change(process_service_t *sr, dc23_task_phase_t status)
 {
-    sr->stop_pid = -1;
-    sr->stop_status = status;
-    proc_child_watch_stop(&sr->stop_watcher);
+    sr->dc23_stop_pid = -1;
+    sr->dc23_stop_phase = status;
+    proc_child_watch_stop(&sr->dc23_stop_watcher);
 
-    if (sr->base.base.waiting_for_execstat) {
+    if (sr->base.base.dc23_waiting_for_execstat) {
         return;
     }
 
     process_service_handle_stop_exit(sr);
-    service_set_process_queues(sr->base.base.services);
+    service_set_process_queues(sr->base.base.dc23_services);
 }
 
 /* Close and deregister the log output pipe shared by the failure paths below. */
-static void log_output_close(base_process_service_t *service, int fd)
+static void log_output_close(base_process_service_t *dc23_service, int fd)
 {
-    proc_fd_watch_deregister(&service->log_output_listener);
+    proc_fd_watch_deregister(&dc23_service->dc23_log_output_watcher);
     bp_close(fd);
-    bp_close(service->log_output_fd);
-    service->log_input_fd = -1;
-    service->log_output_fd = -1;
+    bp_close(dc23_service->dc23_log_output_fd);
+    dc23_service->dc23_log_input_fd = -1;
+    dc23_service->dc23_log_output_fd = -1;
 }
 
 /* The service's log output pipe became readable. */
-static void log_output_event(base_process_service_t *service, int fd)
+static void log_output_event(base_process_service_t *dc23_service, int fd)
 {
-    if (service->log_buf_size >= service->log_buf_max) {
+    if (dc23_service->dc23_log_buf_size >= dc23_service->dc23_log_buf_max) {
         char buf[1024];
         int r = (int)bp_read(fd, buf, 1024);
         if (r == -1) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                 return;
             }
-            log_parts(DLOG_WARN, "Service ", service_record_get_name(&service->base),
+            dc23_log_parts(DLOG_WARN, "Service ", service_record_get_name(&dc23_service->base),
                     " output not readable: ", strerror(errno), nullptr);
-            log_output_close(service, fd);
+            log_output_close(dc23_service, fd);
             return;
         }
         if (r == 0) {
-            log_output_close(service, fd);
+            log_output_close(dc23_service, fd);
             return;
         }
         return;
     }
 
-    size_t max_read = DINIT_MAX(service->log_buf_max / 8, 256u);
-    if (max_read > service->log_buf_max - service->log_buf_size) {
-        max_read = service->log_buf_max - service->log_buf_size;
+    size_t dc23_max_read = DINIT_MAX(dc23_service->dc23_log_buf_max / 8, 256u);
+    if (dc23_max_read > dc23_service->dc23_log_buf_max - dc23_service->dc23_log_buf_size) {
+        dc23_max_read = dc23_service->dc23_log_buf_max - dc23_service->dc23_log_buf_size;
     }
 
-    unsigned new_size = service->log_buf_size + (unsigned)max_read;
-    if (!base_process_service_ensure_log_buffer_backing(service, new_size)) {
-        proc_fd_watch_deregister(&service->log_output_listener);
+    unsigned dc23_new_size = dc23_service->dc23_log_buf_size + (unsigned)dc23_max_read;
+    if (!base_process_service_ensure_log_buffer_backing(dc23_service, dc23_new_size)) {
+        proc_fd_watch_deregister(&dc23_service->dc23_log_output_watcher);
         bp_close(fd);
-        bp_close(service->log_output_fd);
-        service->log_input_fd = -1;
-        service->log_output_fd = -1;
+        bp_close(dc23_service->dc23_log_output_fd);
+        dc23_service->dc23_log_input_fd = -1;
+        dc23_service->dc23_log_output_fd = -1;
         return;
     }
 
-    max_read = service->log_buffer.count - service->log_buf_size;
+    dc23_max_read = dc23_service->dc23_log_buf.count - dc23_service->dc23_log_buf_size;
 
-    int r = (int)bp_read(fd, (char *)service->log_buffer.data + service->log_buf_size, max_read);
+    int r = (int)bp_read(fd, (char *)dc23_service->dc23_log_buf.data + dc23_service->dc23_log_buf_size, dc23_max_read);
     if (r == -1) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             return;
         }
-        log_parts(DLOG_WARN, "Service ", service_record_get_name(&service->base),
+        dc23_log_parts(DLOG_WARN, "Service ", service_record_get_name(&dc23_service->base),
                 " output not readable: ", strerror(errno), nullptr);
-        log_output_close(service, fd);
+        log_output_close(dc23_service, fd);
         return;
     }
 
     if (r == 0) {
-        log_output_close(service, fd);
+        log_output_close(dc23_service, fd);
         return;
     }
 
-    service->log_buf_size += (unsigned)r;
+    dc23_service->dc23_log_buf_size += (unsigned)r;
 }
 
 /* ========================================================================
  * base_process_service implementation
  * ======================================================================== */
 
-bool base_process_service_init(base_process_service_t *bps, service_set_t *sset, const char *name,
-        service_type_t record_type, ha_string_t *command,
-        const setting_part_position_t *command_offsets,
-        const prelim_dep_t *deplist, size_t deplist_count)
+bool base_process_service_init(base_process_service_t *bps, dc23_unit_set_t *sset, const char *name,
+        dc23_unit_type_t dc23_entry_type, ha_string_t *dc23_command,
+        const setting_part_position_t *dc23_verb_offsets,
+        const prelim_dep_t *dc23_deplist, size_t deplist_count)
 {
     /* A record without its dependencies would start before the services it depends on; a record
      * without its name cannot be looked up at all. Neither is recoverable later, so fail here and
      * let the loader drop the service (and report it) instead of building a half-record. */
-    if (!service_record_init_with_deps(&bps->base, sset, name, record_type, deplist, deplist_count)) {
+    if (!service_record_init_with_deps(&bps->base, sset, name, dc23_entry_type, dc23_deplist, deplist_count)) {
         /* Nothing else in bps is initialised yet, so the caller may only free() the shell; it
          * must not run the destructor (see the note in create_service_from_settings()). */
         return false;
     }
     bps->base.vtable = &base_process_service_vtable;
 
-    ha_string_init(&bps->program_name);
-    bps->exec_arg_parts = nullptr;
-    ha_string_init(&bps->stop_command);
-    bps->stop_arg_parts = nullptr;
-    bps->working_dir = nullptr;
-    bps->env_file = nullptr;
+    ha_string_init(&bps->dc23_prog_name);
+    bps->dc23_exec_arg_parts = nullptr;
+    ha_string_init(&bps->dc23_stop_verb);
+    bps->dc23_stop_arg_parts = nullptr;
+    bps->dc23_working_dir = nullptr;
+    bps->dc23_env_file = nullptr;
     bps->setup_incomplete = false;
 
-    bps->log_type = LT_NONE;
-    bps->logfile = nullptr;
-    bps->logfile_perms = 0;
-    bps->logfile_uid = (uid_t)-1;
-    bps->logfile_gid = (gid_t)-1;
-    bps->log_buf_max = 0;
-    bps->log_buf_size = 0;
-    dvec_init(&bps->log_buffer, 1);
+    bps->dc23_log_type = LT_NONE;
+    bps->dc23_logfile = nullptr;
+    bps->dc23_logfile_perms = 0;
+    bps->dc23_logfile_uid = (uid_t)-1;
+    bps->dc23_logfile_gid = (gid_t)-1;
+    bps->dc23_log_buf_max = 0;
+    bps->dc23_log_buf_size = 0;
+    dvec_init(&bps->dc23_log_buf, 1);
 
-    bps->nice_is_set = false;
+    bps->dc23_nice_is_set = false;
     bps->nice = 0;
 
 #if SUPPORT_IOPRIO
-    bps->ioprio = -1;
+    bps->dc23_ioprio = -1;
 #endif
 
 #if SUPPORT_OOM_ADJ
-    bps->oom_adj_is_set = false;
-    bps->oom_adj = 0;
+    bps->dc23_oom_adj_is_set = false;
+    bps->dc23_oom_adj = 0;
 #endif
 
-    dvec_init(&bps->rlimits, sizeof(service_rlimits_t));
+    dvec_init(&bps->dc23_rlimits, sizeof(service_rlimits_t));
 
 #if SUPPORT_CAPABILITIES
     bps->cap_iab = nullptr;
-    bps->secbits = 0;
+    bps->dc23_secbits = 0;
 #endif
-    bps->base.onstart_flags.no_new_privs = false;
+    bps->base.dc23_onstart_flags.dc23_no_new_privs = false;
 
 #if SUPPORT_CGROUPS
-    bps->run_in_cgroup = nullptr;
+    bps->dc23_run_in_cgroup = nullptr;
 #endif
 
-    bps->child_listener.id = DINIT_WATCHER_INVALID;
-    bps->child_listener.service = bps;
-    bps->child_status_listener.id = DINIT_WATCHER_INVALID;
-    bps->child_status_listener.service = bps;
-    bps->child_status_listener.cb = child_status_fd_callback;
-    bps->process_timer.id = DINIT_WATCHER_INVALID;
-    bps->process_timer.service = bps;
-    bps->log_output_listener.id = DINIT_WATCHER_INVALID;
-    bps->log_output_listener.service = bps;
-    bps->log_output_listener.cb = log_output_fd_callback;
-    dinit_timeval_set(&bps->last_start_time, 0, 0);
+    bps->dc23_child_watcher.id = DINIT_WATCHER_INVALID;
+    bps->dc23_child_watcher.dc23_service = bps;
+    bps->dc23_child_phase_watcher.id = DINIT_WATCHER_INVALID;
+    bps->dc23_child_phase_watcher.dc23_service = bps;
+    bps->dc23_child_phase_watcher.cb = child_status_fd_callback;
+    bps->dc23_task_timer.id = DINIT_WATCHER_INVALID;
+    bps->dc23_task_timer.dc23_service = bps;
+    bps->dc23_log_output_watcher.id = DINIT_WATCHER_INVALID;
+    bps->dc23_log_output_watcher.dc23_service = bps;
+    bps->dc23_log_output_watcher.cb = log_output_fd_callback;
+    dinit_timeval_set(&bps->dc23_last_start_time, 0, 0);
 
-    dinit_timeval_set(&bps->restart_interval_time, 0, 0);
-    bps->restart_interval_count = 0;
+    dinit_timeval_set(&bps->dc23_reboot_period_time, 0, 0);
+    bps->dc23_reboot_period_cnt = 0;
 
-    dinit_timeval_set(&bps->restart_interval, 10, 0);
-    bps->max_restart_interval_count = 3;
-    dinit_timeval_set(&bps->restart_delay, 0, 0);
+    dinit_timeval_set(&bps->dc23_reboot_period, 10, 0);
+    bps->dc23_max_reboot_period_cnt = 3;
+    dinit_timeval_set(&bps->dc23_reboot_delay, 0, 0);
 
-    dinit_timeval_set(&bps->stop_timeout, 10, 0);
-    dinit_timeval_set(&bps->start_timeout, 60, 0);
+    dinit_timeval_set(&bps->dc23_stop_deadline, 10, 0);
+    dinit_timeval_set(&bps->dc23_start_deadline, 60, 0);
 
-    bps->run_as_uid = (uid_t)-1;
-    bps->run_as_gid = (gid_t)-1;
-    bps->force_notification_fd = -1;
-    bps->notification_var = nullptr;
+    bps->dc23_run_as_uid = (uid_t)-1;
+    bps->dc23_run_as_gid = (gid_t)-1;
+    bps->dc23_force_alert_fd = -1;
+    bps->dc23_alert_var = nullptr;
 
     bps->pid = -1;
-    proc_status_init_empty(&bps->exit_status);
-    bps->socket_fd = -1;
-    bps->notification_fd = -1;
-    bps->log_output_fd = -1;
-    bps->log_input_fd = -1;
+    proc_status_init_empty(&bps->dc23_exit_phase);
+    bps->dc23_sock_fd = -1;
+    bps->dc23_alert_fd = -1;
+    bps->dc23_log_output_fd = -1;
+    bps->dc23_log_input_fd = -1;
 
-    bps->waiting_restart_timer = false;
-    bps->waiting_stopstart_timer = false;
-    bps->reserved_child_watch = false;
-    bps->tracking_child = false;
+    bps->dc23_waiting_reboot_timer = false;
+    bps->dc23_waiting_stopstart_timer = false;
+    bps->dc23_reserved_child_watch = false;
+    bps->dc23_tracking_child = false;
 
-    bps->exec_err_info.stage = ES_ARRANGE_FDS;
-    bps->exec_err_info.st_errno = 0;
+    bps->dc23_exec_err_info.stage = ES_ARRANGE_FDS;
+    bps->dc23_exec_err_info.dc23_st_errno = 0;
 
-    if (command != nullptr) {
+    if (dc23_command != nullptr) {
         /* setup_incomplete is what the loader turns into an out-of-memory load failure, so a
          * missing argv is reported there instead of surfacing as a child that dies before
          * exec'ing. The setter itself cannot fail, so the failure of separate_args() is the
          * only thing to check here. */
-        const char **cmd_parts = separate_args(command, command_offsets);
+        const char **cmd_parts = dc23_disjoin_args(dc23_command, dc23_verb_offsets);
         if (cmd_parts == nullptr) {
             bps->setup_incomplete = true;
         }
         else {
-            base_process_service_set_command(bps, command, cmd_parts);
+            base_process_service_set_command(bps, dc23_command, cmd_parts);
         }
     }
 
-    proc_timer_add(&bps->process_timer);
+    proc_timer_add(&bps->dc23_task_timer);
     return true;
 }
 
 void base_process_service_destroy(base_process_service_t *bps)
 {
-    if (bps->reserved_child_watch) {
-        proc_child_watch_deregister(&bps->child_listener);
+    if (bps->dc23_reserved_child_watch) {
+        proc_child_watch_deregister(&bps->dc23_child_watcher);
     }
-    proc_timer_stop(&bps->process_timer);
+    proc_timer_stop(&bps->dc23_task_timer);
     base_process_service_set_log_mode(bps, LT_NONE);
 
-    ha_string_free(&bps->program_name);
-    free(bps->exec_arg_parts);
-    ha_string_free(&bps->stop_command);
-    free(bps->stop_arg_parts);
-    free(bps->working_dir);
-    free(bps->env_file);
-    free(bps->logfile);
-    dvec_free(&bps->log_buffer);
-    dvec_free(&bps->rlimits);
+    ha_string_free(&bps->dc23_prog_name);
+    free(bps->dc23_exec_arg_parts);
+    ha_string_free(&bps->dc23_stop_verb);
+    free(bps->dc23_stop_arg_parts);
+    free(bps->dc23_working_dir);
+    free(bps->dc23_env_file);
+    free(bps->dc23_logfile);
+    dvec_free(&bps->dc23_log_buf);
+    dvec_free(&bps->dc23_rlimits);
 #if SUPPORT_CAPABILITIES
     if (bps->cap_iab) cap_free(bps->cap_iab);
 #endif
 #if SUPPORT_CGROUPS
-    free(bps->run_in_cgroup);
+    free(bps->dc23_run_in_cgroup);
 #endif
-    free(bps->notification_var);
+    free(bps->dc23_alert_var);
 
     service_record_destroy(&bps->base);
 }
@@ -903,89 +903,89 @@ void base_process_service_destroy(base_process_service_t *bps)
  * being left with NULL. This is a plain "do nothing" rather than an assert: an init system
  * that aborts is worse than one that drops a caller's mistake on the floor, and the caller
  * contract ("build the vector first, then hand it over") is stated in the header. */
-void base_process_service_set_command(base_process_service_t *bps, ha_string_t *command,
-        const char **command_parts)
+void base_process_service_set_command(base_process_service_t *bps, ha_string_t *dc23_command,
+        const char **dc23_verb_parts)
 {
-    if (command_parts == nullptr) {
+    if (dc23_verb_parts == nullptr) {
         return;
     }
-    ha_string_free(&bps->program_name);
-    bps->program_name = *command;
-    ha_string_init(command);
+    ha_string_free(&bps->dc23_prog_name);
+    bps->dc23_prog_name = *dc23_command;
+    ha_string_init(dc23_command);
 
-    free(bps->exec_arg_parts);
-    bps->exec_arg_parts = command_parts;
+    free(bps->dc23_exec_arg_parts);
+    bps->dc23_exec_arg_parts = dc23_verb_parts;
 }
 
 /* Same contract as set_command(): build the vector first (separate_args(), at the call site),
  * then hand it over; nothing here can fail. */
-void base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *command,
+void base_process_service_set_stop_command(base_process_service_t *bps, ha_string_t *dc23_command,
         const char **stop_command_parts)
 {
-    ha_string_free(&bps->stop_command);
-    free(bps->stop_arg_parts);
-    bps->stop_arg_parts = stop_command_parts;
+    ha_string_free(&bps->dc23_stop_verb);
+    free(bps->dc23_stop_arg_parts);
+    bps->dc23_stop_arg_parts = stop_command_parts;
     if (stop_command_parts == nullptr) {
         /* No stop command: the service is stopped with the termination signal alone. Clearing
          * here (rather than returning) is what lets a reload of a description that dropped
          * `stop-command` actually drop it. */
-        if (command != nullptr) {
-            ha_string_init(command);
+        if (dc23_command != nullptr) {
+            ha_string_init(dc23_command);
         }
         return;
     }
-    bps->stop_command = *command;
-    ha_string_init(command);
+    bps->dc23_stop_verb = *dc23_command;
+    ha_string_init(dc23_command);
 }
 
-void base_process_service_set_logfile_details(base_process_service_t *bps, char *logfile,
-        int logfile_perms, uid_t logfile_uid, gid_t logfile_gid)
+void base_process_service_set_logfile_details(base_process_service_t *bps, char *dc23_logfile,
+        int dc23_logfile_perms, uid_t dc23_logfile_uid, gid_t dc23_logfile_gid)
 {
-    free(bps->logfile);
-    bps->logfile = logfile;
-    bps->logfile_perms = logfile_perms;
-    bps->logfile_uid = logfile_uid;
-    bps->logfile_gid = logfile_gid;
+    free(bps->dc23_logfile);
+    bps->dc23_logfile = dc23_logfile;
+    bps->dc23_logfile_perms = dc23_logfile_perms;
+    bps->dc23_logfile_uid = dc23_logfile_uid;
+    bps->dc23_logfile_gid = dc23_logfile_gid;
 }
 
-void base_process_service_set_log_mode(base_process_service_t *bps, log_type_id_t log_type)
+void base_process_service_set_log_mode(base_process_service_t *bps, log_type_id_t dc23_log_type)
 {
-    if (bps->log_type == log_type) return;
+    if (bps->dc23_log_type == dc23_log_type) return;
 
-    if (bps->log_output_fd != -1) {
-        if (bps->log_type == LT_BUFFER) {
-            proc_fd_watch_deregister(&bps->log_output_listener);
+    if (bps->dc23_log_output_fd != -1) {
+        if (bps->dc23_log_type == LT_BUFFER) {
+            proc_fd_watch_deregister(&bps->dc23_log_output_watcher);
         }
-        if (log_type != LT_BUFFER && log_type != LT_PIPE) {
-            bp_close(bps->log_output_fd);
-            bp_close(bps->log_input_fd);
-            bps->log_output_fd = -1;
-            bps->log_input_fd = -1;
+        if (dc23_log_type != LT_BUFFER && dc23_log_type != LT_PIPE) {
+            bp_close(bps->dc23_log_output_fd);
+            bp_close(bps->dc23_log_input_fd);
+            bps->dc23_log_output_fd = -1;
+            bps->dc23_log_input_fd = -1;
         }
     }
-    bps->log_type = log_type;
+    bps->dc23_log_type = dc23_log_type;
 }
 
 log_type_id_t base_process_service_get_log_mode(const base_process_service_t *bps)
 {
-    return bps->log_type;
+    return bps->dc23_log_type;
 }
 
 void base_process_service_set_output_pipe_fds(base_process_service_t *bps, int read_fd, int write_fd)
 {
-    bps->log_input_fd = read_fd;
-    bps->log_output_fd = write_fd;
+    bps->dc23_log_input_fd = read_fd;
+    bps->dc23_log_output_fd = write_fd;
 }
 
 void base_process_service_transfer_output_pipe(base_process_service_t *bps, int *read_fd, int *write_fd)
 {
-    *read_fd = bps->log_input_fd;
-    *write_fd = bps->log_output_fd;
-    if (bps->log_type == LT_BUFFER && bps->log_output_fd != -1) {
-        proc_fd_watch_deregister(&bps->log_output_listener);
+    *read_fd = bps->dc23_log_input_fd;
+    *write_fd = bps->dc23_log_output_fd;
+    if (bps->dc23_log_type == LT_BUFFER && bps->dc23_log_output_fd != -1) {
+        proc_fd_watch_deregister(&bps->dc23_log_output_watcher);
     }
-    bps->log_input_fd = -1;
-    bps->log_output_fd = -1;
+    bps->dc23_log_input_fd = -1;
+    bps->dc23_log_output_fd = -1;
 }
 
 void base_process_service_transfer_output_pipe_vt(service_record_t *svc, int *read_fd, int *write_fd)
@@ -995,19 +995,19 @@ void base_process_service_transfer_output_pipe_vt(service_record_t *svc, int *re
 
 int base_process_service_get_output_pipe_fd(base_process_service_t *bps)
 {
-    if (bps->log_input_fd != -1) {
-        return bps->log_input_fd;
+    if (bps->dc23_log_input_fd != -1) {
+        return bps->dc23_log_input_fd;
     }
 
-    int pipefds[2];
-    if (bp_sys_pipe2(pipefds, O_CLOEXEC) == -1) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    int dc23_pipefds[2];
+    if (bp_sys_pipe2(dc23_pipefds, O_CLOEXEC) == -1) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": Can't open output pipe: ", strerror(errno), nullptr);
         return -1;
     }
-    bps->log_input_fd = pipefds[0];
-    bps->log_output_fd = pipefds[1];
-    return bps->log_input_fd;
+    bps->dc23_log_input_fd = dc23_pipefds[0];
+    bps->dc23_log_output_fd = dc23_pipefds[1];
+    return bps->dc23_log_input_fd;
 }
 
 int base_process_service_get_output_pipe_fd_vt(service_record_t *svc)
@@ -1018,18 +1018,18 @@ int base_process_service_get_output_pipe_fd_vt(service_record_t *svc)
 void base_process_service_get_log_buffer(base_process_service_t *bps, const char **out_data,
         unsigned *out_len)
 {
-    *out_data = (const char *)bps->log_buffer.data;
-    *out_len = bps->log_buf_size;
+    *out_data = (const char *)bps->dc23_log_buf.data;
+    *out_len = bps->dc23_log_buf_size;
 }
 
 void base_process_service_clear_log_buffer(base_process_service_t *bps)
 {
-    dvec_free(&bps->log_buffer);
-    dvec_init(&bps->log_buffer, 1);
-    bps->log_buf_size = 0;
+    dvec_free(&bps->dc23_log_buf);
+    dvec_init(&bps->dc23_log_buf, 1);
+    bps->dc23_log_buf_size = 0;
 }
 
-void base_process_service_set_env_file(base_process_service_t *bps, char *env_file_p)
+void base_process_service_set_env_file(base_process_service_t *bps, char *dc23_env_file_p)
 {
     /* Takes ownership of the path, like every other string setting here (working-dir,
      * notification-var, logfile, run-in-cgroup). The loader hands over the string it parsed, so
@@ -1037,15 +1037,15 @@ void base_process_service_set_env_file(base_process_service_t *bps, char *env_fi
      * previous version copied, and a failed copy left the record with no env-file at all while
      * the reload that caused it still reported success. A NULL argument clears the setting: a
      * reload of a description that dropped `env-file` has to drop the old path too. */
-    free(bps->env_file);
-    bps->env_file = env_file_p;
+    free(bps->dc23_env_file);
+    bps->dc23_env_file = dc23_env_file_p;
 }
 
 #if SUPPORT_CGROUPS
-void base_process_service_set_cgroup(base_process_service_t *bps, char *run_in_cgroup_p)
+void base_process_service_set_cgroup(base_process_service_t *bps, char *dc23_run_in_cgroup_p)
 {
-    free(bps->run_in_cgroup);
-    bps->run_in_cgroup = run_in_cgroup_p;
+    free(bps->dc23_run_in_cgroup);
+    bps->dc23_run_in_cgroup = dc23_run_in_cgroup_p;
 }
 #endif
 
@@ -1055,108 +1055,108 @@ void base_process_service_set_cap(base_process_service_t *bps, cap_iab_t iab,
 {
     if (bps->cap_iab) cap_free(bps->cap_iab);
     bps->cap_iab = iab;
-    bps->secbits = sbits;
+    bps->dc23_secbits = sbits;
 }
 #endif
 
-void base_process_service_set_nice(base_process_service_t *bps, int nice_v, bool is_set)
+void base_process_service_set_nice(base_process_service_t *bps, int dc23_nice_v, bool dc23_is_set)
 {
-    bps->nice_is_set = is_set;
-    bps->nice = nice_v;
+    bps->dc23_nice_is_set = dc23_is_set;
+    bps->nice = dc23_nice_v;
 }
 
 #if SUPPORT_IOPRIO
 #endif
 
 #if SUPPORT_OOM_ADJ
-void base_process_service_set_oom_adj(base_process_service_t *bps, short oom_adj_v, bool is_set)
+void base_process_service_set_oom_adj(base_process_service_t *bps, short dc23_oom_adj_v, bool dc23_is_set)
 {
-    bps->oom_adj_is_set = is_set;
-    bps->oom_adj = oom_adj_v;
+    bps->dc23_oom_adj_is_set = dc23_is_set;
+    bps->dc23_oom_adj = dc23_oom_adj_v;
 }
 #endif
 
-void base_process_service_set_rlimits(base_process_service_t *bps, dinit_vector_t *rlimits_p)
+void base_process_service_set_rlimits(base_process_service_t *bps, dinit_vector_t *dc23_rlimits_p)
 {
-    dvec_free(&bps->rlimits);
-    bps->rlimits = *rlimits_p;
-    dvec_init(rlimits_p, sizeof(service_rlimits_t));
+    dvec_free(&bps->dc23_rlimits);
+    bps->dc23_rlimits = *dc23_rlimits_p;
+    dvec_init(dc23_rlimits_p, sizeof(service_rlimits_t));
 }
 
 void base_process_service_set_restart_interval(base_process_service_t *bps,
-        const struct timespec *interval, int max_restarts)
+        const struct timespec *interval, int dc23_max_restarts)
 {
-    dinit_timeval_from_timespec(&bps->restart_interval, interval);
-    bps->max_restart_interval_count = max_restarts;
+    dinit_timeval_from_timespec(&bps->dc23_reboot_period, interval);
+    bps->dc23_max_reboot_period_cnt = dc23_max_restarts;
 }
 
 void base_process_service_set_restart_delay(base_process_service_t *bps,
         const struct timespec *delay)
 {
-    dinit_timeval_from_timespec(&bps->restart_delay, delay);
+    dinit_timeval_from_timespec(&bps->dc23_reboot_delay, delay);
 }
 
 void base_process_service_set_stop_timeout(base_process_service_t *bps,
-        const struct timespec *timeout)
+        const struct timespec *dc23_timeout)
 {
-    dinit_timeval_from_timespec(&bps->stop_timeout, timeout);
+    dinit_timeval_from_timespec(&bps->dc23_stop_deadline, dc23_timeout);
 }
 
 void base_process_service_set_start_timeout(base_process_service_t *bps,
-        const struct timespec *timeout)
+        const struct timespec *dc23_timeout)
 {
-    dinit_timeval_from_timespec(&bps->start_timeout, timeout);
+    dinit_timeval_from_timespec(&bps->dc23_start_deadline, dc23_timeout);
 }
 
-void base_process_service_set_working_dir(base_process_service_t *bps, char *working_dir_p)
+void base_process_service_set_working_dir(base_process_service_t *bps, char *dc23_working_dir_p)
 {
-    free(bps->working_dir);
-    bps->working_dir = working_dir_p;
+    free(bps->dc23_working_dir);
+    bps->dc23_working_dir = dc23_working_dir_p;
 }
 
 void base_process_service_set_notification_fd(base_process_service_t *bps, int fd)
 {
-    bps->force_notification_fd = fd;
+    bps->dc23_force_alert_fd = fd;
 }
 
-void base_process_service_set_notification_var(base_process_service_t *bps, char *varname)
+void base_process_service_set_notification_var(base_process_service_t *bps, char *dc23_varname)
 {
-    free(bps->notification_var);
-    bps->notification_var = varname;
+    free(bps->dc23_alert_var);
+    bps->dc23_alert_var = dc23_varname;
 }
 
 const char *const *base_process_service_get_exec_arg_parts(const base_process_service_t *bps)
 {
-    return bps->exec_arg_parts;
+    return bps->dc23_exec_arg_parts;
 }
 
 run_proc_err_t base_process_service_get_exec_err_info(const base_process_service_t *bps)
 {
-    return bps->exec_err_info;
+    return bps->dc23_exec_err_info;
 }
 
-bool base_process_service_ensure_log_buffer_backing(base_process_service_t *bps, unsigned new_size)
+bool base_process_service_ensure_log_buffer_backing(base_process_service_t *bps, unsigned dc23_new_size)
 {
-    if (bps->log_buffer.count < new_size) {
-        if (bps->log_buffer.capacity < new_size) {
+    if (bps->dc23_log_buf.count < dc23_new_size) {
+        if (bps->dc23_log_buf.capacity < dc23_new_size) {
             /* Doubling was done in `unsigned`, so a capacity above UINT_MAX/2 wrapped to a tiny
              * value; do it in size_t with the shared checked helper and fall back to the
              * requested size if it cannot be doubled. */
-            size_t new_capacity = new_size;
+            size_t dc23_new_cap = dc23_new_size;
             size_t doubled;
-            if (dinit_grow_capacity(bps->log_buffer.capacity, 1, 1, &doubled)
-                    && doubled > new_capacity) {
-                new_capacity = doubled;
+            if (dinit_grow_capacity(bps->dc23_log_buf.capacity, 1, 1, &doubled)
+                    && doubled > dc23_new_cap) {
+                dc23_new_cap = doubled;
             }
-            if (new_capacity > bps->log_buf_max) new_capacity = bps->log_buf_max;
-            if (!dvec_reserve(&bps->log_buffer, new_capacity)) {
-                log_parts(DLOG_WARN, service_record_get_name(&bps->base),
+            if (dc23_new_cap > bps->dc23_log_buf_max) dc23_new_cap = bps->dc23_log_buf_max;
+            if (!dvec_reserve(&bps->dc23_log_buf, dc23_new_cap)) {
+                dc23_log_parts(DLOG_WARN, service_record_get_name(&bps->base),
                         ": cannot increase log buffer; out-of-memory", nullptr);
                 return false;
             }
         }
-        if (!dvec_resize(&bps->log_buffer, new_size)) {
-            log_parts(DLOG_WARN, service_record_get_name(&bps->base),
+        if (!dvec_resize(&bps->dc23_log_buf, dc23_new_size)) {
+            dc23_log_parts(DLOG_WARN, service_record_get_name(&bps->base),
                     ": cannot increase log buffer; out-of-memory", nullptr);
             return false;
         }
@@ -1166,72 +1166,72 @@ bool base_process_service_ensure_log_buffer_backing(base_process_service_t *bps,
 
 bool base_process_service_open_socket(base_process_service_t *bps)
 {
-    if (bps->base.socket_path == nullptr || bps->base.socket_path[0] == '\0'
-            || bps->socket_fd != -1) {
+    if (bps->base.dc23_sock_path == nullptr || bps->base.dc23_sock_path[0] == '\0'
+            || bps->dc23_sock_fd != -1) {
         return true;
     }
 
-    const char *saddrname = bps->base.socket_path;
+    const char *dc23_saddrname = bps->base.dc23_sock_path;
 
-    struct stat stat_buf;
-    if (stat(saddrname, &stat_buf) == 0) {
-        if ((stat_buf.st_mode & S_IFSOCK) == 0) {
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    struct stat dc23_stat_buf;
+    if (stat(dc23_saddrname, &dc23_stat_buf) == 0) {
+        if ((dc23_stat_buf.st_mode & S_IFSOCK) == 0) {
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": activation socket file exists (and is not a socket)", nullptr);
             return false;
         }
     }
     else if (errno != ENOENT) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": error checking activation socket: ", strerror(errno), nullptr);
         return false;
     }
 
-    unlink(saddrname);
+    unlink(dc23_saddrname);
 
-    size_t sockaddr_size = offsetof(struct sockaddr_un, sun_path) + strlen(saddrname) + 1;
-    _cleanup_free_ struct sockaddr_un *name = (struct sockaddr_un *)malloc(sockaddr_size);
+    size_t dc23_sockaddr_size = offsetof(struct sockaddr_un, sun_path) + strlen(dc23_saddrname) + 1;
+    _cleanup_free_ struct sockaddr_un *name = (struct sockaddr_un *)malloc(dc23_sockaddr_size);
     if (name == nullptr) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": opening activation socket: out of memory", nullptr);
         return false;
     }
 
     name->sun_family = AF_UNIX;
-    strcpy(name->sun_path, saddrname);
+    strcpy(name->sun_path, dc23_saddrname);
 
-    _cleanup_bp_fd_ int sockfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (sockfd == -1) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    _cleanup_bp_fd_ int dc23_sockfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (dc23_sockfd == -1) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": error creating activation socket: ", strerror(errno), nullptr);
         return false;
     }
 
-    if (bind(sockfd, (struct sockaddr *)name, (socklen_t)sockaddr_size) == -1) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (bind(dc23_sockfd, (struct sockaddr *)name, (socklen_t)dc23_sockaddr_size) == -1) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": error binding activation socket: ", strerror(errno), nullptr);
         return false;
     }
 
-    if (chown(saddrname, bps->base.socket_uid, bps->base.socket_gid)) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (chown(dc23_saddrname, bps->base.dc23_sock_uid, bps->base.dc23_sock_gid)) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": error setting activation socket owner/group: ", strerror(errno), nullptr);
         return false;
     }
 
-    if (chmod(saddrname, (mode_t)bps->base.socket_perms) == -1) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (chmod(dc23_saddrname, (mode_t)bps->base.dc23_sock_perms) == -1) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": Error setting activation socket permissions: ", strerror(errno), nullptr);
         return false;
     }
 
-    if (listen(sockfd, 128) == -1) {
-        log_parts(DLOG_ERROR, ": error listening on activation socket: ", strerror(errno), nullptr);
+    if (listen(dc23_sockfd, 128) == -1) {
+        dc23_log_parts(DLOG_ERROR, ": error listening on activation socket: ", strerror(errno), nullptr);
         return false;
     }
 
-    bps->socket_fd = sockfd;
-    sockfd = -1;   /* ownership transferred to bps->socket_fd */
+    bps->dc23_sock_fd = dc23_sockfd;
+    dc23_sockfd = -1;   /* ownership transferred to bps->socket_fd */
     return true;
 }
 
@@ -1248,12 +1248,12 @@ bool base_process_service_open_socket(base_process_service_t *bps)
 static void cgroup_kill_all([[maybe_unused]] base_process_service_t *bps)
 {
 #if SUPPORT_CGROUPS
-    if (bps->run_in_cgroup == nullptr || bps->run_in_cgroup[0] == '\0') return;
+    if (bps->dc23_run_in_cgroup == nullptr || bps->dc23_run_in_cgroup[0] == '\0') return;
 
     char cg_rel[PATH_MAX];
     char cg_sub[PATH_MAX];
     char path[PATH_MAX];
-    if (!cgroup_rel_path_resolve(bps->run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)) return;
+    if (!cgroup_rel_path_resolve(bps->dc23_run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)) return;
     if (!cgroup_service_subpath(cg_rel, service_record_get_name(&bps->base), cg_sub, sizeof cg_sub))
         return;
 
@@ -1284,7 +1284,7 @@ void base_process_service_kill_pg(base_process_service_t *bps, int signo)
     if (bps->pid <= 0) {
         return;
     }
-    if (bps->base.onstart_flags.signal_process_only) {
+    if (bps->base.dc23_onstart_flags.dc23_signal_task_only) {
         bp_kill(bps->pid, signo);
     }
     else {
@@ -1313,23 +1313,23 @@ void base_process_service_kill_with_fire(base_process_service_t *bps)
             log_msg_begin_multi(DLOG_WARN, msg_parts);
         }
         log_msg_part_int(bps->pid);
-        log_msg_end(" exceeded allowed stop time; killing.");
+        dc23_log_msg_end(" exceeded allowed stop time; killing.");
         base_process_service_kill_pg(bps, SIGKILL);
     }
 }
 
-bool process_service_get_input_fd(base_process_service_t *bps, int *input_fd);
+bool process_service_get_input_fd(base_process_service_t *bps, int *dc23_input_fd);
 
-bool base_process_service_get_input_fd(base_process_service_t *bps, int *input_fd)
+bool base_process_service_get_input_fd(base_process_service_t *bps, int *dc23_input_fd)
 {
     /* A process-backed service which is the log consumer of another service reads its stdin
      * from that service's output pipe. BGPROCESS embeds process_service_t and has the same
      * `consumer_for` field and the same stdin wiring, which is why upstream applies the
      * relationship to both types. */
     if (service_record_can_consume(&bps->base)) {
-        return process_service_get_input_fd(bps, input_fd);
+        return process_service_get_input_fd(bps, dc23_input_fd);
     }
-    *input_fd = -1;
+    *dc23_input_fd = -1;
     return true;
 }
 
@@ -1340,12 +1340,12 @@ bool base_process_service_get_input_fd(base_process_service_t *bps, int *input_f
 typedef struct {
     base_process_service_t *bps;
     bool armed;
-    bool child_status_registered;
-    bool ready_watcher_registered;
-    int pipefd[2];
-    int control_socket[2];
-    int notify_pipe[2];
-    control_conn_t *control_conn;
+    bool dc23_child_phase_registered;
+    bool dc23_ready_watcher_registered;
+    int dc23_pipefd[2];
+    int dc23_cmd_sock[2];
+    int dc23_notify_pipe[2];
+    dc23_cmd_link_t *dc23_cmd_link;
 } start_ps_ctx_t;
 
 static void start_ps_ctx_cleanup(void *p)
@@ -1354,249 +1354,249 @@ static void start_ps_ctx_cleanup(void *p)
     if (!ctx->armed) return;
     base_process_service_t *bps = ctx->bps;
 
-    if (ctx->child_status_registered) {
-        proc_fd_watch_deregister(&bps->child_status_listener);
+    if (ctx->dc23_child_phase_registered) {
+        proc_fd_watch_deregister(&bps->dc23_child_phase_watcher);
     }
-    if (ctx->ready_watcher_registered) {
-        proc_fd_watch_deregister(&((process_service_t *)bps)->readiness_watcher);
+    if (ctx->dc23_ready_watcher_registered) {
+        proc_fd_watch_deregister(&((process_service_t *)bps)->dc23_readiness_watcher);
     }
-    if (ctx->notify_pipe[0] != -1) bp_close(ctx->notify_pipe[0]);
-    if (ctx->notify_pipe[1] != -1) bp_close(ctx->notify_pipe[1]);
+    if (ctx->dc23_notify_pipe[0] != -1) bp_close(ctx->dc23_notify_pipe[0]);
+    if (ctx->dc23_notify_pipe[1] != -1) bp_close(ctx->dc23_notify_pipe[1]);
 
-    if (bps->base.onstart_flags.pass_cs_fd) {
-        control_conn_free(ctx->control_conn);
-        if (ctx->control_socket[0] != -1) bp_close(ctx->control_socket[0]);
-        if (ctx->control_socket[1] != -1) bp_close(ctx->control_socket[1]);
-    }
-
-    if (bps->log_input_fd != -1) {
-        proc_fd_watch_deregister(&bps->log_output_listener);
-        bp_close(bps->log_input_fd);
-        bp_close(bps->log_output_fd);
-        bps->log_input_fd = -1;
-        bps->log_output_fd = -1;
+    if (bps->base.dc23_onstart_flags.dc23_pass_cs_fd) {
+        control_conn_free(ctx->dc23_cmd_link);
+        if (ctx->dc23_cmd_sock[0] != -1) bp_close(ctx->dc23_cmd_sock[0]);
+        if (ctx->dc23_cmd_sock[1] != -1) bp_close(ctx->dc23_cmd_sock[1]);
     }
 
-    if (ctx->pipefd[0] != -1) bp_close(ctx->pipefd[0]);
-    if (ctx->pipefd[1] != -1) bp_close(ctx->pipefd[1]);
+    if (bps->dc23_log_input_fd != -1) {
+        proc_fd_watch_deregister(&bps->dc23_log_output_watcher);
+        bp_close(bps->dc23_log_input_fd);
+        bp_close(bps->dc23_log_output_fd);
+        bps->dc23_log_input_fd = -1;
+        bps->dc23_log_output_fd = -1;
+    }
+
+    if (ctx->dc23_pipefd[0] != -1) bp_close(ctx->dc23_pipefd[0]);
+    if (ctx->dc23_pipefd[1] != -1) bp_close(ctx->dc23_pipefd[1]);
 }
 #define _cleanup_start_ps_ctx_ c23_cleanup(start_ps_ctx_cleanup) __attribute__((unused))
 
 bool base_process_service_start_ps_process(base_process_service_t *bps, const char *const *args,
-        bool on_console)
+        bool dc23_on_term)
 {
     /* A null argument vector is not "run it with no arguments": it means the argv could not
      * be built (separate_args ran out of memory), and exec'ing with a null argv would run
      * the program with argc == 0 -- looking like success, with the configured arguments
      * silently gone. Refuse the start instead; the caller turns this into a failed start. */
     if (args == nullptr) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't build argument vector (out of memory)", nullptr);
         return false;
     }
     if (bps->setup_incomplete) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": service description could not be fully applied (out of memory)", nullptr);
         return false;
     }
 
-    event_loop_get_time_monotonic(&bps->last_start_time);
+    event_loop_get_time_monotonic(&bps->dc23_last_start_time);
 
     _cleanup_start_ps_ctx_ start_ps_ctx_t ctx = {
         .bps = bps,
         .armed = false,
-        .child_status_registered = false,
-        .ready_watcher_registered = false,
-        .pipefd = {-1, -1},
-        .control_socket = {-1, -1},
-        .notify_pipe = {-1, -1},
-        .control_conn = nullptr,
+        .dc23_child_phase_registered = false,
+        .dc23_ready_watcher_registered = false,
+        .dc23_pipefd = {-1, -1},
+        .dc23_cmd_sock = {-1, -1},
+        .dc23_notify_pipe = {-1, -1},
+        .dc23_cmd_link = nullptr,
     };
 
-    if (bp_sys_pipe2(ctx.pipefd, O_CLOEXEC) != 0) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (bp_sys_pipe2(ctx.dc23_pipefd, O_CLOEXEC) != 0) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't create status check pipe: ", strerror(errno), nullptr);
         return false;
     }
     ctx.armed = true;
 
-    int input_fd;
-    if (!base_process_service_get_input_fd(bps, &input_fd)) {
+    int dc23_input_fd;
+    if (!base_process_service_get_input_fd(bps, &dc23_input_fd)) {
         return false;
     }
 
-    const char *logfile = bps->logfile;
-    if (bps->log_type == LT_LOGFILE || bps->log_type == LT_NONE) {
-        if (logfile == nullptr || logfile[0] == '\0') {
-            logfile = "/dev/null";
+    const char *dc23_logfile = bps->dc23_logfile;
+    if (bps->dc23_log_type == LT_LOGFILE || bps->dc23_log_type == LT_NONE) {
+        if (dc23_logfile == nullptr || dc23_logfile[0] == '\0') {
+            dc23_logfile = "/dev/null";
         }
     }
     else {
-        if (bps->log_output_fd == -1) {
+        if (bps->dc23_log_output_fd == -1) {
             int logfd[2];
             if (bp_sys_pipe2(logfd, O_CLOEXEC) != 0) {
-                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": can't create output pipe: ", strerror(errno), nullptr);
                 return false;
             }
-            bps->log_input_fd = logfd[0];
-            bps->log_output_fd = logfd[1];
-            if (bps->log_type == LT_BUFFER
-                    && !proc_fd_watch_add(&bps->log_output_listener, logfd[0], 0 /* IN_EVENTS */)) {
-                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+            bps->dc23_log_input_fd = logfd[0];
+            bps->dc23_log_output_fd = logfd[1];
+            if (bps->dc23_log_type == LT_BUFFER
+                    && !proc_fd_watch_add(&bps->dc23_log_output_watcher, logfd[0], 0 /* IN_EVENTS */)) {
+                dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": can't watch output pipe: ", strerror(errno), nullptr);
                 return false;
             }
         }
     }
 
-    bool have_notify = (bps->notification_var != nullptr && bps->notification_var[0] != '\0')
-            || bps->force_notification_fd != -1;
+    bool dc23_have_notify = (bps->dc23_alert_var != nullptr && bps->dc23_alert_var[0] != '\0')
+            || bps->dc23_force_alert_fd != -1;
 
-    if (bps->base.onstart_flags.pass_cs_fd) {
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, ctx.control_socket) != 0) {
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (bps->base.dc23_onstart_flags.dc23_pass_cs_fd) {
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, ctx.dc23_cmd_sock) != 0) {
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't create control socket: ", strerror(errno), nullptr);
             return false;
         }
 
-        if (!bp_set_cloexec(ctx.control_socket[0])) {
+        if (!bp_set_cloexec(ctx.dc23_cmd_sock[0])) {
             /* Do not start the service with a descriptor that would survive exec: the child
              * inheriting the daemon's end of the control socket is worse than not starting. */
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't set close-on-exec on the control socket: ", strerror(errno), nullptr);
             return false;
         }
 
-        ctx.control_conn = control_conn_create(dinit_event_loop, bps->base.services, ctx.control_socket[0]);
-        if (ctx.control_conn == nullptr) {
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        ctx.dc23_cmd_link = control_conn_create(dinit_event_loop, bps->base.dc23_services, ctx.dc23_cmd_sock[0]);
+        if (ctx.dc23_cmd_link == nullptr) {
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't launch process; out of memory", nullptr);
             return false;
         }
     }
 
-    if (have_notify) {
-        if (bp_sys_pipe2(ctx.notify_pipe, 0) != 0) {
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (dc23_have_notify) {
+        if (bp_sys_pipe2(ctx.dc23_notify_pipe, 0) != 0) {
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't create notification pipe: ", strerror(errno), nullptr);
             return false;
         }
 
-        if (!bp_set_cloexec(ctx.notify_pipe[0])) {
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        if (!bp_set_cloexec(ctx.dc23_notify_pipe[0])) {
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't set close-on-exec on the notification pipe: ", strerror(errno), nullptr);
             return false;
         }
 
-        if (bps->base.record_type == ST_PROCESS) {
+        if (bps->base.dc23_entry_type == ST_PROCESS) {
             process_service_t *ps = (process_service_t *)bps;
-            if (!proc_fd_watch_add(&ps->readiness_watcher, ctx.notify_pipe[0], 0 /* IN_EVENTS */)) {
-                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+            if (!proc_fd_watch_add(&ps->dc23_readiness_watcher, ctx.dc23_notify_pipe[0], 0 /* IN_EVENTS */)) {
+                dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": can't watch notification pipe: ", strerror(errno), nullptr);
                 return false;
             }
-            ctx.ready_watcher_registered = true;
+            ctx.dc23_ready_watcher_registered = true;
         }
     }
 
-    if (bps->log_type == LT_BUFFER) {
+    if (bps->dc23_log_type == LT_BUFFER) {
         bool enable_log_watch = true;
-        if (bps->log_buf_size > 0) {
-            const char *restarting_msg = "\n(dinit: note: service restarted)\n";
-            size_t restarting_msg_len = strlen(restarting_msg);
-            bool trailing_nl = ((char *)bps->log_buffer.data)[bps->log_buf_size - 1] == '\n';
-            if (trailing_nl) {
-                restarting_msg++;
-                restarting_msg_len--;
+        if (bps->dc23_log_buf_size > 0) {
+            const char *dc23_restarting_msg = "\n(dinit: note: service restarted)\n";
+            size_t dc23_restarting_msg_len = strlen(dc23_restarting_msg);
+            bool dc23_trailing_nl = ((char *)bps->dc23_log_buf.data)[bps->dc23_log_buf_size - 1] == '\n';
+            if (dc23_trailing_nl) {
+                dc23_restarting_msg++;
+                dc23_restarting_msg_len--;
             }
-            if (bps->log_buf_size + restarting_msg_len >= bps->log_buf_max
+            if (bps->dc23_log_buf_size + dc23_restarting_msg_len >= bps->dc23_log_buf_max
                     || !base_process_service_ensure_log_buffer_backing(bps,
-                            bps->log_buf_size + (unsigned)restarting_msg_len)) {
+                            bps->dc23_log_buf_size + (unsigned)dc23_restarting_msg_len)) {
                 enable_log_watch = false;
             }
             else {
-                memcpy((char *)bps->log_buffer.data + bps->log_buf_size, restarting_msg,
-                        restarting_msg_len);
-                bps->log_buf_size += (unsigned)restarting_msg_len;
+                memcpy((char *)bps->dc23_log_buf.data + bps->dc23_log_buf_size, dc23_restarting_msg,
+                        dc23_restarting_msg_len);
+                bps->dc23_log_buf_size += (unsigned)dc23_restarting_msg_len;
             }
         }
         if (enable_log_watch) {
-            proc_fd_watch_set_enabled(&bps->log_output_listener, true);
+            proc_fd_watch_set_enabled(&bps->dc23_log_output_watcher, true);
         }
     }
 
-    if (!proc_fd_watch_add(&bps->child_status_listener, ctx.pipefd[0], 0 /* IN_EVENTS */)) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (!proc_fd_watch_add(&bps->dc23_child_phase_watcher, ctx.dc23_pipefd[0], 0 /* IN_EVENTS */)) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't watch status pipe: ", strerror(errno), nullptr);
         return false;
     }
-    ctx.child_status_registered = true;
+    ctx.dc23_child_phase_registered = true;
 
-    pid_t forkpid = bp_fork();
-    if (forkpid == -1) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    pid_t dc23_forkpid = bp_fork();
+    if (dc23_forkpid == -1) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": could not fork: ", strerror(errno), nullptr);
         return false;
     }
 
-    if (forkpid == 0) {
-        const char *working_dir_c = bps->base.service_dsc_dir;
-        if (bps->working_dir != nullptr && bps->working_dir[0] != '\0') {
-            working_dir_c = bps->working_dir;
+    if (dc23_forkpid == 0) {
+        const char *dc23_working_dir_c = bps->base.dc23_unit_dsc_dir;
+        if (bps->dc23_working_dir != nullptr && bps->dc23_working_dir[0] != '\0') {
+            dc23_working_dir_c = bps->dc23_working_dir;
         }
 
-        run_proc_params_t run_params;
-        memset(&run_params, 0, sizeof(run_params));
-        run_params.args = args;
-        run_params.working_dir = working_dir_c;
-        run_params.logfile = logfile;
-        run_params.wpipefd = ctx.pipefd[1];
-        run_params.uid = bps->run_as_uid;
-        run_params.gid = bps->run_as_gid;
-        run_params.rlimits = (const service_rlimits_t *)bps->rlimits.data;
-        run_params.rlimits_count = bps->rlimits.count;
-        run_params.on_console = on_console;
-        run_params.in_foreground = !bps->base.onstart_flags.shares_console;
-        run_params.unmask_sigint = bps->base.onstart_flags.unmask_intr;
-        run_params.csfd = ctx.control_socket[1];
-        run_params.socket_fd = bps->socket_fd;
-        run_params.notify_fd = ctx.notify_pipe[1];
-        run_params.force_notify_fd = bps->force_notification_fd;
-        run_params.notify_var = bps->notification_var;
-        run_params.env_file = bps->env_file;
-        run_params.output_fd = bps->log_output_fd;
-        run_params.input_fd = input_fd;
-        run_params.nice_is_set = bps->nice_is_set;
-        run_params.nice = bps->nice;
+        run_proc_params_t dc23_run_params;
+        memset(&dc23_run_params, 0, sizeof(dc23_run_params));
+        dc23_run_params.args = args;
+        dc23_run_params.dc23_working_dir = dc23_working_dir_c;
+        dc23_run_params.dc23_logfile = dc23_logfile;
+        dc23_run_params.dc23_wpipefd = ctx.dc23_pipefd[1];
+        dc23_run_params.uid = bps->dc23_run_as_uid;
+        dc23_run_params.gid = bps->dc23_run_as_gid;
+        dc23_run_params.dc23_rlimits = (const service_rlimits_t *)bps->dc23_rlimits.data;
+        dc23_run_params.rlimits_count = bps->dc23_rlimits.count;
+        dc23_run_params.dc23_on_term = dc23_on_term;
+        dc23_run_params.dc23_in_foreground = !bps->base.dc23_onstart_flags.dc23_shares_term;
+        dc23_run_params.dc23_unmask_sigint = bps->base.dc23_onstart_flags.dc23_unmask_intr;
+        dc23_run_params.csfd = ctx.dc23_cmd_sock[1];
+        dc23_run_params.dc23_sock_fd = bps->dc23_sock_fd;
+        dc23_run_params.dc23_notify_fd = ctx.dc23_notify_pipe[1];
+        dc23_run_params.dc23_force_notify_fd = bps->dc23_force_alert_fd;
+        dc23_run_params.dc23_notify_var = bps->dc23_alert_var;
+        dc23_run_params.dc23_env_file = bps->dc23_env_file;
+        dc23_run_params.dc23_output_fd = bps->dc23_log_output_fd;
+        dc23_run_params.dc23_input_fd = dc23_input_fd;
+        dc23_run_params.dc23_nice_is_set = bps->dc23_nice_is_set;
+        dc23_run_params.nice = bps->nice;
 #if SUPPORT_CGROUPS
-        run_params.run_in_cgroup = bps->run_in_cgroup;
+        dc23_run_params.dc23_run_in_cgroup = bps->dc23_run_in_cgroup;
 #endif
 #if SUPPORT_CAPABILITIES
-        run_params.cap_iab = bps->cap_iab;
-        run_params.secbits = bps->secbits;
-        run_params.no_new_privs = bps->base.onstart_flags.no_new_privs;
+        dc23_run_params.cap_iab = bps->cap_iab;
+        dc23_run_params.dc23_secbits = bps->dc23_secbits;
+        dc23_run_params.dc23_no_new_privs = bps->base.dc23_onstart_flags.dc23_no_new_privs;
 #endif
 #if SUPPORT_IOPRIO
-        run_params.ioprio = bps->ioprio;
+        dc23_run_params.dc23_ioprio = bps->dc23_ioprio;
 #endif
 #if SUPPORT_OOM_ADJ
-        run_params.oom_adj_is_set = bps->oom_adj_is_set;
-        run_params.oom_adj = bps->oom_adj;
+        dc23_run_params.dc23_oom_adj_is_set = bps->dc23_oom_adj_is_set;
+        dc23_run_params.dc23_oom_adj = bps->dc23_oom_adj;
 #endif
-        base_process_service_run_child_proc(bps, &run_params);
+        base_process_service_run_child_proc(bps, &dc23_run_params);
         _exit(0);
     }
     else {
-        bps->pid = forkpid;
+        bps->pid = dc23_forkpid;
         /* Set the group here as well as in the child (see run_child_proc): between fork and the
          * child's own setpgid(), getpgid() reports the daemon's group, and a kill_pg() issued in
          * that window would signal the daemon and its siblings instead of the service. */
-        (void) setpgid(forkpid, forkpid);
+        (void) setpgid(dc23_forkpid, dc23_forkpid);
 
         /* Supervise the child: SIGCHLD delivery is turned into a status callback. */
-        if (!proc_child_watch_add(&bps->child_listener, bps->pid)) {
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        if (!proc_child_watch_add(&bps->dc23_child_watcher, bps->pid)) {
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't watch child process: ", strerror(errno), nullptr);
             /* The child is already running and we would never learn it exited: terminate it
              * here rather than leave an unreaped process behind an untracked service. */
@@ -1606,8 +1606,8 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
             bps->pid = -1;
             return false;
         }
-        bps->reserved_child_watch = true;
-        bps->tracking_child = true;
+        bps->dc23_reserved_child_watch = true;
+        bps->dc23_tracking_child = true;
 
 #if USE_UTMPX
         /* Record the new child in the utmp database -- in the parent, and only once the child
@@ -1626,24 +1626,24 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
          *
          * The pid is the same either way, and the entry exists before we return to the event
          * loop -- long before the child's exit can be observed. */
-        if (bps->base.record_type == ST_PROCESS) {
+        if (bps->base.dc23_entry_type == ST_PROCESS) {
             process_service_t *ps = (process_service_t *)bps;
-            if ((ps->inittab_id != nullptr && ps->inittab_id[0] != '\0')
-                    || (ps->inittab_line != nullptr && ps->inittab_line[0] != '\0')) {
-                create_utmp_entry(ps->inittab_id != nullptr ? ps->inittab_id : "",
-                        ps->inittab_line != nullptr ? ps->inittab_line : "", bps->pid);
+            if ((ps->dc23_inittab_id != nullptr && ps->dc23_inittab_id[0] != '\0')
+                    || (ps->dc23_inittab_line != nullptr && ps->dc23_inittab_line[0] != '\0')) {
+                dc23_create_utmp_entry(ps->dc23_inittab_id != nullptr ? ps->dc23_inittab_id : "",
+                        ps->dc23_inittab_line != nullptr ? ps->dc23_inittab_line : "", bps->pid);
             }
         }
 #endif
-        if (bps->base.record_type == ST_BGPROCESS) {
+        if (bps->base.dc23_entry_type == ST_BGPROCESS) {
             ((bgproc_service_t *)bps)->monitoring_daemon = false;
         }
 
-        bp_close(ctx.pipefd[1]);
-        if (ctx.control_socket[1] != -1) bp_close(ctx.control_socket[1]);
-        if (ctx.notify_pipe[1] != -1) bp_close(ctx.notify_pipe[1]);
-        bps->notification_fd = ctx.notify_pipe[0];
-        bps->base.waiting_for_execstat = true;
+        bp_close(ctx.dc23_pipefd[1]);
+        if (ctx.dc23_cmd_sock[1] != -1) bp_close(ctx.dc23_cmd_sock[1]);
+        if (ctx.dc23_notify_pipe[1] != -1) bp_close(ctx.dc23_notify_pipe[1]);
+        bps->dc23_alert_fd = ctx.dc23_notify_pipe[0];
+        bps->base.dc23_waiting_for_execstat = true;
         /* Transfer the surviving descriptors, watchers and control connection to the
          * service: disarm the cleanup context so it does not undo them. */
         ctx.armed = false;
@@ -1653,23 +1653,23 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
 
 bool base_process_service_launch_process(base_process_service_t *bps)
 {
-    if (!base_process_service_start_ps_process(bps, bps->exec_arg_parts,
-            bps->base.have_console || bps->base.onstart_flags.shares_console)) {
+    if (!base_process_service_start_ps_process(bps, bps->dc23_exec_arg_parts,
+            bps->base.dc23_have_term || bps->base.dc23_onstart_flags.dc23_shares_term)) {
         return false;
     }
 
-    if (!dinit_timeval_is_zero(&bps->start_timeout)) {
-        if (!proc_timer_arm_rel(&bps->process_timer, &bps->start_timeout)) {
+    if (!dinit_timeval_is_zero(&bps->dc23_start_deadline)) {
+        if (!proc_timer_arm_rel(&bps->dc23_task_timer, &bps->dc23_start_deadline)) {
             /* The child is running but its start timeout does not exist, so a service that
              * never signals readiness would stay in STARTING forever. The caller only records
              * the failure -- it does not stop the process -- so kill it here, or the service
              * would be reported stopped while its process keeps running unmanaged. */
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": cannot arm the start timeout; out-of-memory", nullptr);
             base_process_service_kill_pg(bps, SIGKILL);
             return false;
         }
-        bps->waiting_stopstart_timer = true;
+        bps->dc23_waiting_stopstart_timer = true;
     }
 
     return true;
@@ -1677,28 +1677,28 @@ bool base_process_service_launch_process(base_process_service_t *bps)
 
 bool base_process_service_restart_ps_process(base_process_service_t *bps)
 {
-    bps->restart_interval_count++;
+    bps->dc23_reboot_period_cnt++;
 
-    dinit_timeval_t current_time;
-    event_loop_get_time_monotonic(&current_time);
+    dinit_timeval_t dc23_current_time;
+    event_loop_get_time_monotonic(&dc23_current_time);
 
     dinit_timeval_t tdiff;
-    dinit_timeval_sub(&current_time, &bps->last_start_time, &tdiff);
+    dinit_timeval_sub(&dc23_current_time, &bps->dc23_last_start_time, &tdiff);
 
-    if (dinit_timeval_leq(&bps->restart_delay, &tdiff)) {
+    if (dinit_timeval_leq(&bps->dc23_reboot_delay, &tdiff)) {
         return base_process_service_launch_process(bps);
     }
     else {
-        dinit_timeval_t timeout;
-        dinit_timeval_sub(&bps->restart_delay, &tdiff, &timeout);
-        if (!proc_timer_arm_rel(&bps->process_timer, &timeout)) {
+        dinit_timeval_t dc23_timeout;
+        dinit_timeval_sub(&bps->dc23_reboot_delay, &tdiff, &dc23_timeout);
+        if (!proc_timer_arm_rel(&bps->dc23_task_timer, &dc23_timeout)) {
             /* Without the timer the restart never happens and the service would sit in
              * STARTING. Refuse the restart: the caller treats it as a start failure. */
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": cannot arm the restart delay; out-of-memory", nullptr);
             return false;
         }
-        bps->waiting_restart_timer = true;
+        bps->dc23_waiting_reboot_timer = true;
     }
     return true;
 }
@@ -1714,13 +1714,13 @@ bool base_process_service_restart_ps_process(base_process_service_t *bps)
  * is what the start-timeout path already does. */
 static void base_process_service_fail_start(base_process_service_t *bps)
 {
-    if (bps->base.stop_reason == SRD_NORMAL) {
-        bps->base.stop_reason = SRD_FAILED;
+    if (bps->base.dc23_stop_reason == SRD_NORMAL) {
+        bps->base.dc23_stop_reason = SRD_FAILED;
     }
 
     if (bps->pid != -1) {
         service_record_failed_to_start(&bps->base, false, false);
-        bps->base.vtable->bring_down(&bps->base);
+        bps->base.vtable->dc23_bring_down(&bps->base);
     }
     else {
         service_record_failed_to_start(&bps->base, false, true);
@@ -1731,31 +1731,31 @@ bool base_process_service_bring_up(service_record_t *svc)
 {
     base_process_service_t *bps = (base_process_service_t *)svc;
 
-    bool start_success;
+    bool dc23_start_ok;
     if (!base_process_service_open_socket(bps)) {
-        start_success = false;
+        dc23_start_ok = false;
     }
     else if (bps->base.start_kind == SVC_START_AUTO_RESTART) {
-        start_success = base_process_service_restart_ps_process(bps);
-        if (!start_success) {
+        dc23_start_ok = base_process_service_restart_ps_process(bps);
+        if (!dc23_start_ok) {
             base_process_service_fail_start(bps);
         }
     }
     else {
-        bps->restart_interval_count = 0;
-        start_success = base_process_service_launch_process(bps);
-        bps->restart_interval_time = bps->last_start_time;
+        bps->dc23_reboot_period_cnt = 0;
+        dc23_start_ok = base_process_service_launch_process(bps);
+        bps->dc23_reboot_period_time = bps->dc23_last_start_time;
     }
 
     /* bring_up() is the last step of the start sequence and its caller ignores the result, so a
      * failure has to be reported here or the service would stay in STARTING forever (and a
      * dinitctl start would wait for an event that never comes). The auto-restart branch above
      * already reported its own failure, which moved the state out of STARTING. */
-    if (!start_success && bps->base.service_state == SS_STARTING) {
+    if (!dc23_start_ok && bps->base.dc23_unit_state == SS_STARTING) {
         base_process_service_fail_start(bps);
     }
 
-    return start_success;
+    return dc23_start_ok;
 }
 
 void base_process_service_bring_down(service_record_t *svc)
@@ -1763,8 +1763,8 @@ void base_process_service_bring_down(service_record_t *svc)
     base_process_service_t *bps = (base_process_service_t *)svc;
 
     if (bps->pid != -1) {
-        if (bps->base.term_signal != 0) {
-            base_process_service_kill_pg(bps, bps->base.term_signal);
+        if (bps->base.dc23_term_signal != 0) {
+            base_process_service_kill_pg(bps, bps->base.dc23_term_signal);
         }
         else {
             base_process_service_kill_pg(bps, SIGKILL);
@@ -1778,16 +1778,16 @@ void base_process_service_bring_down(service_record_t *svc)
 bool base_process_service_can_interrupt_start(service_record_t *svc)
 {
     base_process_service_t *bps = (base_process_service_t *)svc;
-    return bps->waiting_restart_timer || bps->base.onstart_flags.start_interruptible;
+    return bps->dc23_waiting_reboot_timer || bps->base.dc23_onstart_flags.dc23_start_interruptible;
 }
 
 bool base_process_service_issue_start_interrupt(service_record_t *svc)
 {
     base_process_service_t *bps = (base_process_service_t *)svc;
 
-    if (bps->waiting_restart_timer) {
-        proc_timer_stop(&bps->process_timer);
-        bps->waiting_restart_timer = false;
+    if (bps->dc23_waiting_reboot_timer) {
+        proc_timer_stop(&bps->dc23_task_timer);
+        bps->dc23_waiting_reboot_timer = false;
         return true;
     }
     else {
@@ -1797,25 +1797,25 @@ bool base_process_service_issue_start_interrupt(service_record_t *svc)
             log_msg_begin_multi(DLOG_WARN, msg_parts);
         }
         log_msg_part_int(bps->pid);
-        log_msg_end(" (with SIGINT).");
+        dc23_log_msg_end(" (with SIGINT).");
         base_process_service_kill_pg(bps, SIGINT);
 
-        if (!dinit_timeval_is_zero(&bps->stop_timeout)) {
-            if (!proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout)) {
+        if (!dinit_timeval_is_zero(&bps->dc23_stop_deadline)) {
+            if (!proc_timer_arm_rel(&bps->dc23_task_timer, &bps->dc23_stop_deadline)) {
                 /* No timer means the stop would never escalate. Do what the timeout would
                  * have done, now: the child's exit still arrives through the child watcher,
                  * so the state machine keeps moving. */
-                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": cannot arm the stop timeout; out-of-memory", nullptr);
                 base_process_service_kill_pg(bps, SIGKILL);
             }
             else {
-                bps->waiting_stopstart_timer = true;
+                bps->dc23_waiting_stopstart_timer = true;
             }
         }
-        else if (bps->waiting_stopstart_timer) {
-            proc_timer_stop(&bps->process_timer);
-            bps->waiting_stopstart_timer = false;
+        else if (bps->dc23_waiting_stopstart_timer) {
+            proc_timer_stop(&bps->dc23_task_timer);
+            bps->dc23_waiting_stopstart_timer = false;
         }
 
         service_set_state(svc, SS_STOPPING);
@@ -1826,9 +1826,9 @@ bool base_process_service_issue_start_interrupt(service_record_t *svc)
 void base_process_service_becoming_inactive(service_record_t *svc)
 {
     base_process_service_t *bps = (base_process_service_t *)svc;
-    if (bps->socket_fd != -1) {
-        bp_close(bps->socket_fd);
-        bps->socket_fd = -1;
+    if (bps->dc23_sock_fd != -1) {
+        bp_close(bps->dc23_sock_fd);
+        bps->dc23_sock_fd = -1;
     }
 }
 
@@ -1846,22 +1846,22 @@ void base_process_service_destroy_vt(service_record_t *svc)
 
 void base_process_service_hard_failure(base_process_service_t *bps)
 {
-    bps->base.stop_reason = SRD_FAILED;
+    bps->base.dc23_stop_reason = SRD_FAILED;
     service_record_unrecoverable_stop(&bps->base);
-    if (bps->base.waiting_for_deps && !bps->base.pinned_started) {
-        bps->base.waiting_for_deps = false;
-        service_set_add_transition_queue(bps->base.services, &bps->base);
+    if (bps->base.dc23_waiting_for_prereqs && !bps->base.dc23_pinned_running) {
+        bps->base.dc23_waiting_for_prereqs = false;
+        service_set_add_transition_queue(bps->base.dc23_services, &bps->base);
     }
 }
 
 void base_process_service_timer_expired(base_process_service_t *bps)
 {
-    bps->waiting_stopstart_timer = false;
-    bps->waiting_restart_timer = false;
+    bps->dc23_waiting_stopstart_timer = false;
+    bps->dc23_waiting_reboot_timer = false;
 
     if (service_record_get_state(&bps->base) == SS_STOPPING) {
         /* A process service kills its stop command as well as the main process. */
-        if (bps->base.record_type == ST_PROCESS || bps->base.record_type == ST_BGPROCESS) {
+        if (bps->base.dc23_entry_type == ST_PROCESS || bps->base.dc23_entry_type == ST_BGPROCESS) {
             process_service_kill_with_fire(bps);
         }
         else {
@@ -1875,16 +1875,16 @@ void base_process_service_timer_expired(base_process_service_t *bps)
             log_msg_begin_multi(DLOG_WARN, msg_parts);
         }
         log_msg_part_int(bps->pid);
-        log_msg_end(" exceeded allowed start time; cancelling.");
+        dc23_log_msg_end(" exceeded allowed start time; cancelling.");
 
         /* process_service overrides start_timed_out(): a start timeout during smooth recovery is
          * an unrecoverable failure rather than an ordinary start failure. */
-        if (bps->base.record_type == ST_PROCESS) {
+        if (bps->base.dc23_entry_type == ST_PROCESS) {
             process_service_t *ps = (process_service_t *)bps;
-            if (ps->doing_smooth_recovery) {
-                ps->doing_smooth_recovery = false;
+            if (ps->dc23_doing_smooth_recovery) {
+                ps->dc23_doing_smooth_recovery = false;
                 base_process_service_hard_failure(bps);
-                service_set_process_queues(bps->base.services);
+                service_set_process_queues(bps->base.dc23_services);
                 return;
             }
         }
@@ -1901,13 +1901,13 @@ void base_process_service_timer_expired(base_process_service_t *bps)
             }
         }
     }
-    service_set_process_queues(bps->base.services);
+    service_set_process_queues(bps->base.dc23_services);
 }
 
 void base_process_service_start_timed_out(base_process_service_t *bps)
 {
     base_process_service_issue_start_interrupt(&bps->base);
-    bps->base.stop_reason = SRD_TIMEDOUT;
+    bps->base.dc23_stop_reason = SRD_TIMEDOUT;
     service_record_failed_to_start(&bps->base, false, false);
 }
 
@@ -1915,98 +1915,98 @@ void base_process_service_start_timed_out(base_process_service_t *bps)
  * run_child_proc - runs in the forked child
  * ======================================================================== */
 
-static int move_reserved_fd(int *fd, int min_fd)
+static int dc23_move_reserved_fd(int *fd, int dc23_min_fd)
 {
-    int new_fd = fcntl(*fd, F_DUPFD_CLOEXEC, min_fd);
-    if (new_fd != -1) {
+    int dc23_new_fd = fcntl(*fd, F_DUPFD_CLOEXEC, dc23_min_fd);
+    if (dc23_new_fd != -1) {
         close(*fd);
-        *fd = new_fd;
+        *fd = dc23_new_fd;
     }
-    return new_fd;
+    return dc23_new_fd;
 }
 
 /* Report a setup/exec failure in the forked child over the status pipe and leave
  * immediately. _exit() never runs cleanup handlers, so this is a plain function
  * rather than a cleanup scope: it must not touch any parent-side state. */
-static _Noreturn void child_failure_exit(int wpipefd, const run_proc_err_t *err)
+static _Noreturn void child_failure_exit(int dc23_wpipefd, const run_proc_err_t *err)
 {
     run_proc_err_t msg = *err;
-    msg.st_errno = errno;   /* first statement: preserve the caller's errno */
-    if (write(wpipefd, &msg, sizeof(msg)) < 0) {
+    msg.dc23_st_errno = errno;   /* first statement: preserve the caller's errno */
+    if (write(dc23_wpipefd, &msg, sizeof(msg)) < 0) {
         /* best effort: the parent will see EOF instead of the error code */
     }
     _exit(0);
 }
 
 void base_process_service_run_child_proc(base_process_service_t *bps,
-        const run_proc_params_t *params)
+        const run_proc_params_t *dc23_params)
 {
-    const char *const *args = params->args;
-    const char *working_dir = params->working_dir;
-    const char *logfile = params->logfile;
-    bool on_console = params->on_console;
-    bool nice_is_set = params->nice_is_set;
-    int nice = params->nice;
-    int wpipefd = params->wpipefd;
-    int csfd = params->csfd;
-    int notify_fd = params->notify_fd;
-    int force_notify_fd = params->force_notify_fd;
-    const char *notify_var = params->notify_var;
-    uid_t uid = params->uid;
-    gid_t gid = params->gid;
-    const service_rlimits_t *rlimits = params->rlimits;
-    size_t rlimits_count = params->rlimits_count;
-    int output_fd = params->output_fd;
+    const char *const *args = dc23_params->args;
+    const char *dc23_working_dir = dc23_params->dc23_working_dir;
+    const char *dc23_logfile = dc23_params->dc23_logfile;
+    bool dc23_on_term = dc23_params->dc23_on_term;
+    bool dc23_nice_is_set = dc23_params->dc23_nice_is_set;
+    int nice = dc23_params->nice;
+    int dc23_wpipefd = dc23_params->dc23_wpipefd;
+    int csfd = dc23_params->csfd;
+    int dc23_notify_fd = dc23_params->dc23_notify_fd;
+    int dc23_force_notify_fd = dc23_params->dc23_force_notify_fd;
+    const char *dc23_notify_var = dc23_params->dc23_notify_var;
+    uid_t uid = dc23_params->uid;
+    gid_t gid = dc23_params->gid;
+    const service_rlimits_t *dc23_rlimits = dc23_params->dc23_rlimits;
+    size_t rlimits_count = dc23_params->rlimits_count;
+    int dc23_output_fd = dc23_params->dc23_output_fd;
 #if SUPPORT_CAPABILITIES
-    cap_iab_t cap_iab = params->cap_iab;
-    unsigned int secbits = (unsigned int)params->secbits;
-    bool no_new_privs = params->no_new_privs;
+    cap_iab_t cap_iab = dc23_params->cap_iab;
+    unsigned int dc23_secbits = (unsigned int)dc23_params->dc23_secbits;
+    bool dc23_no_new_privs = dc23_params->dc23_no_new_privs;
 #endif
 #if SUPPORT_IOPRIO
-    int ioprio = params->ioprio;
+    int dc23_ioprio = dc23_params->dc23_ioprio;
 #endif
 #if SUPPORT_OOM_ADJ
-    bool oom_adj_is_set = params->oom_adj_is_set;
-    short oom_adj = params->oom_adj;
+    bool dc23_oom_adj_is_set = dc23_params->dc23_oom_adj_is_set;
+    short dc23_oom_adj = dc23_params->dc23_oom_adj;
 #endif
 
-    bool do_set_ctty = on_console && (tcgetsid(0) == -1);
+    bool dc23_do_set_ctty = dc23_on_term && (tcgetsid(0) == -1);
 
-    sigset_t sigall_set;
-    sigfillset(&sigall_set);
-    sigprocmask(SIG_SETMASK, &sigall_set, nullptr);
+    sigset_t dc23_sigall_set;
+    sigfillset(&dc23_sigall_set);
+    sigprocmask(SIG_SETMASK, &dc23_sigall_set, nullptr);
 
     char nbuf[32];
-    char csenvbuf[32];
+    char dc23_csenvbuf[32];
 
-    env_map_t proc_env_map;
-    env_map_init(&proc_env_map);
+    env_map_t dc23_task_env_map;
+    env_map_init(&dc23_task_env_map);
 
     run_proc_err_t err;
     err.stage = ES_ARRANGE_FDS;
 
-    int minfd = (bps->socket_fd == -1) ? 3 : 4;
+    int minfd = (bps->dc23_sock_fd == -1) ? 3 : 4;
 
-    if (params->input_fd != -1) {
-        if (bp_move_fd(params->input_fd, STDIN_FILENO) != 0) child_failure_exit(wpipefd, &err);
+    if (dc23_params->dc23_input_fd != -1) {
+        if (bp_move_fd(dc23_params->dc23_input_fd, STDIN_FILENO) != 0) child_failure_exit(dc23_wpipefd, &err);
     }
 
-    if (force_notify_fd != -1) {
-        if (wpipefd == force_notify_fd) {
-            if (move_reserved_fd(&wpipefd, minfd) == -1) child_failure_exit(wpipefd, &err);
+    if (dc23_force_notify_fd != -1) {
+        if (dc23_wpipefd == dc23_force_notify_fd) {
+            if (dc23_move_reserved_fd(&dc23_wpipefd, minfd) == -1) child_failure_exit(dc23_wpipefd, &err);
         }
-        if (csfd == force_notify_fd) {
-            if (move_reserved_fd(&csfd, minfd) == -1) child_failure_exit(wpipefd, &err);
+        if (csfd == dc23_force_notify_fd) {
+            if (dc23_move_reserved_fd(&csfd, minfd) == -1) child_failure_exit(dc23_wpipefd, &err);
         }
-        if (bps->socket_fd == force_notify_fd) {
-            if (move_reserved_fd(&bps->socket_fd, 0) == -1) child_failure_exit(wpipefd, &err);
+        if (bps->dc23_sock_fd == dc23_force_notify_fd) {
+            if (dc23_move_reserved_fd(&bps->dc23_sock_fd, 0) == -1) child_failure_exit(dc23_wpipefd, &err);
         }
         /* The logging pipe's write end is used after this block, when stdout/stderr are wired
          * up. dup2() below closes whatever sits on the target number, so a force_notify_fd that
          * lands on output_fd silently turns the service's log output into notification data.
          * Move it out of the way first; the local variable is what the later setup reads. */
-        if (output_fd == force_notify_fd) {
-            if (move_reserved_fd(&output_fd, minfd) == -1) child_failure_exit(wpipefd, &err);
+        if (dc23_output_fd == dc23_force_notify_fd) {
+            if (dc23_move_reserved_fd(&dc23_output_fd, minfd) == -1) child_failure_exit(dc23_wpipefd, &err);
         }
 
         /* -1 used to fall through to dup2(-1, force_notify_fd), which fails with EBADF and
@@ -2021,205 +2021,205 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
          * force_notification_fd != -1 makes have_notify true, so a notification pipe is always
          * created above. It is kept because it documents the configuration error, and because
          * `notify_pipe` becoming conditional again would silently resurrect the stale errno.) */
-        if (notify_fd == -1) {
+        if (dc23_notify_fd == -1) {
             errno = EBADF;
-            child_failure_exit(wpipefd, &err);
+            child_failure_exit(dc23_wpipefd, &err);
         }
-        if (notify_fd != force_notify_fd) {
-            if (dup2(notify_fd, force_notify_fd) == -1) child_failure_exit(wpipefd, &err);
-            close(notify_fd);
-            notify_fd = force_notify_fd;
+        if (dc23_notify_fd != dc23_force_notify_fd) {
+            if (dup2(dc23_notify_fd, dc23_force_notify_fd) == -1) child_failure_exit(dc23_wpipefd, &err);
+            close(dc23_notify_fd);
+            dc23_notify_fd = dc23_force_notify_fd;
         }
     }
 
-    if (wpipefd < minfd) {
+    if (dc23_wpipefd < minfd) {
         /* Keep the original descriptor intact until the duplicate succeeds: if fcntl()
          * fails, child_failure_exit() still needs a valid wpipefd to report the error. */
-        int new_wpipe = fcntl(wpipefd, F_DUPFD_CLOEXEC, minfd);
-        if (new_wpipe == -1) child_failure_exit(wpipefd, &err);
-        close(wpipefd);
-        wpipefd = new_wpipe;
+        int new_wpipe = fcntl(dc23_wpipefd, F_DUPFD_CLOEXEC, minfd);
+        if (new_wpipe == -1) child_failure_exit(dc23_wpipefd, &err);
+        close(dc23_wpipefd);
+        dc23_wpipefd = new_wpipe;
     }
 
     if (csfd != -1 && csfd < minfd) {
         csfd = fcntl(csfd, F_DUPFD, minfd);
-        if (csfd == -1) child_failure_exit(wpipefd, &err);
+        if (csfd == -1) child_failure_exit(dc23_wpipefd, &err);
     }
 
-    if (notify_fd < minfd && notify_fd != force_notify_fd) {
-        notify_fd = fcntl(notify_fd, F_DUPFD, minfd);
-        if (notify_fd == -1) child_failure_exit(wpipefd, &err);
+    if (dc23_notify_fd < minfd && dc23_notify_fd != dc23_force_notify_fd) {
+        dc23_notify_fd = fcntl(dc23_notify_fd, F_DUPFD, minfd);
+        if (dc23_notify_fd == -1) child_failure_exit(dc23_wpipefd, &err);
     }
 
-    if (notify_var != nullptr && notify_var[0] != '\0') {
+    if (dc23_notify_var != nullptr && dc23_notify_var[0] != '\0') {
         err.stage = ES_SET_NOTIFYFD_VAR;
-        int req_sz = (int)strlen(notify_var) + 1 + 12 + 1;
-        _cleanup_free_ char *var_str = (char *)malloc((size_t)req_sz);
-        if (var_str == nullptr) child_failure_exit(wpipefd, &err);
-        char *bp = var_str;
-        bp = buf_print_str(bp, notify_var);
+        int dc23_req_sz = (int)strlen(dc23_notify_var) + 1 + 12 + 1;
+        _cleanup_free_ char *dc23_var_str = (char *)malloc((size_t)dc23_req_sz);
+        if (dc23_var_str == nullptr) child_failure_exit(dc23_wpipefd, &err);
+        char *bp = dc23_var_str;
+        bp = buf_print_str(bp, dc23_notify_var);
         bp = buf_print_char(bp, '=');
-        bp = buf_print_int(bp, notify_fd);
+        bp = buf_print_int(bp, dc23_notify_fd);
         (void)bp;
         /* The variable is how the child reports readiness; a service that starts without
          * it would never be considered ready (or would use a stale fd number). */
-        bool var_ok = environment_set_var(&bps->base.service_env, var_str, false);
+        bool var_ok = environment_set_var(&bps->base.dc23_unit_env, dc23_var_str, false);
         if (!var_ok) {
             /* Not a failing system call: environment_set_var() reports allocation failure by
              * returning false, and free() is not obliged to leave errno alone. */
             errno = ENOMEM;
-            child_failure_exit(wpipefd, &err);
+            child_failure_exit(dc23_wpipefd, &err);
         }
     }
 
-    if (bps->socket_fd != -1) {
+    if (bps->dc23_sock_fd != -1) {
         err.stage = ES_SETUP_ACTIVATION_SOCKET;
-        if (bps->socket_fd == 3) {
+        if (bps->dc23_sock_fd == 3) {
             /* dup2(3, 3) is a no-op and would leave the socket close-on-exec. */
-            if (bp_clear_cloexec(3) == -1) child_failure_exit(wpipefd, &err);
+            if (bp_clear_cloexec(3) == -1) child_failure_exit(dc23_wpipefd, &err);
         }
         else {
-            if (dup2(bps->socket_fd, 3) == -1) child_failure_exit(wpipefd, &err);
-            close(bps->socket_fd);
+            if (dup2(bps->dc23_sock_fd, 3) == -1) child_failure_exit(dc23_wpipefd, &err);
+            close(bps->dc23_sock_fd);
         }
         char *np = buf_print_str(nbuf, "LISTEN_PID=");
         np = buf_print_int(np, getpid());
         (void)np;
         /* Without these the child either ignores fd 3 or trusts a socket it should not:
          * fail the exec rather than start it with half an activation environment. */
-        if (!environment_set_var(&bps->base.service_env, "LISTEN_FDS=1", false)
-                || !environment_set_var(&bps->base.service_env, nbuf, false)) {
+        if (!environment_set_var(&bps->base.dc23_unit_env, "LISTEN_FDS=1", false)
+                || !environment_set_var(&bps->base.dc23_unit_env, nbuf, false)) {
             errno = ENOMEM;
-            child_failure_exit(wpipefd, &err);
+            child_failure_exit(dc23_wpipefd, &err);
         }
     }
 
     if (csfd != -1) {
         err.stage = ES_SETUP_CONTROL_SOCKET;
-        char *bp = buf_print_str(csenvbuf, "DINIT_CS_FD=");
+        char *bp = buf_print_str(dc23_csenvbuf, "DINIT_CS_FD=");
         bp = buf_print_int(bp, csfd);
         (void)bp;
-        if (!environment_set_var(&bps->base.service_env, csenvbuf, false)) {
+        if (!environment_set_var(&bps->base.dc23_unit_env, dc23_csenvbuf, false)) {
             errno = ENOMEM;
-            child_failure_exit(wpipefd, &err);
+            child_failure_exit(dc23_wpipefd, &err);
         }
     }
 
     err.stage = ES_READ_ENV_FILE;
-    proc_env_map = environment_build_from_parent(&bps->base.service_env, &main_env);
+    dc23_task_env_map = environment_build_from_parent(&bps->base.dc23_unit_env, &dc23_main_env);
     /* A failed build is not an empty environment: exec'ing with it would drop the service's
      * whole configured environment (or, worse, keep a variable it excluded). */
-    if (env_map_failed(&proc_env_map)) {
+    if (env_map_failed(&dc23_task_env_map)) {
         errno = ENOMEM;
-        child_failure_exit(wpipefd, &err);
+        child_failure_exit(dc23_wpipefd, &err);
     }
 
-    if (working_dir != nullptr && working_dir[0] != '\0') {
+    if (dc23_working_dir != nullptr && dc23_working_dir[0] != '\0') {
         err.stage = ES_CHDIR;
-        if (chdir(working_dir) == -1) child_failure_exit(wpipefd, &err);
+        if (chdir(dc23_working_dir) == -1) child_failure_exit(dc23_wpipefd, &err);
     }
 
-    if (!on_console) {
-        int begin = (params->input_fd == -1) ? 0 : 1;
+    if (!dc23_on_term) {
+        int begin = (dc23_params->dc23_input_fd == -1) ? 0 : 1;
         for (int i = begin; i < 3; i++) {
-            if (i != force_notify_fd) close(i);
+            if (i != dc23_force_notify_fd) close(i);
         }
 
         err.stage = ES_SETUP_STDINOUTERR;
-        if (notify_fd != 0 && params->input_fd == -1
+        if (dc23_notify_fd != 0 && dc23_params->dc23_input_fd == -1
                 && bp_move_fd(open("/dev/null", O_RDONLY), 0) != 0) {
-            child_failure_exit(wpipefd, &err);
+            child_failure_exit(dc23_wpipefd, &err);
         }
 
-        if (output_fd == -1) {
-            output_fd = open(logfile, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR);
-            if (output_fd == -1) {
-                if (bps->log_type == LT_LOGFILE) err.stage = ES_OPEN_LOGFILE;
-                child_failure_exit(wpipefd, &err);
+        if (dc23_output_fd == -1) {
+            dc23_output_fd = open(dc23_logfile, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR);
+            if (dc23_output_fd == -1) {
+                if (bps->dc23_log_type == LT_LOGFILE) err.stage = ES_OPEN_LOGFILE;
+                child_failure_exit(dc23_wpipefd, &err);
             }
-            if (bps->log_type == LT_LOGFILE) {
-                if (fchown(output_fd, bps->logfile_uid, bps->logfile_gid) == -1) child_failure_exit(wpipefd, &err);
-                if (fchmod(output_fd, (mode_t)bps->logfile_perms) == -1) child_failure_exit(wpipefd, &err);
+            if (bps->dc23_log_type == LT_LOGFILE) {
+                if (fchown(dc23_output_fd, bps->dc23_logfile_uid, bps->dc23_logfile_gid) == -1) child_failure_exit(dc23_wpipefd, &err);
+                if (fchmod(dc23_output_fd, (mode_t)bps->dc23_logfile_perms) == -1) child_failure_exit(dc23_wpipefd, &err);
             }
         }
-        if (notify_fd != 1) {
-            if (bp_move_fd(output_fd, 1) != 0) child_failure_exit(wpipefd, &err);
-            if (notify_fd != 2 && dup2(1, 2) != 2) child_failure_exit(wpipefd, &err);
+        if (dc23_notify_fd != 1) {
+            if (bp_move_fd(dc23_output_fd, 1) != 0) child_failure_exit(dc23_wpipefd, &err);
+            if (dc23_notify_fd != 2 && dup2(1, 2) != 2) child_failure_exit(dc23_wpipefd, &err);
         }
-        else if (bp_move_fd(output_fd, 2) != 0) {
-            child_failure_exit(wpipefd, &err);
+        else if (bp_move_fd(dc23_output_fd, 2) != 0) {
+            child_failure_exit(dc23_wpipefd, &err);
         }
 
         setsid();
     }
     else {
-        if (do_set_ctty) {
+        if (dc23_do_set_ctty) {
             setsid();
             ioctl(0, TIOCSCTTY, 0);
         }
         setpgid(0, 0);
-        if (params->in_foreground) {
+        if (dc23_params->dc23_in_foreground) {
             tcsetpgrp(0, getpgrp());
         }
     }
 
     err.stage = ES_SET_RLIMITS;
     for (size_t i = 0; i < rlimits_count; i++) {
-        const service_rlimits_t *limit = &rlimits[i];
-        struct rlimit setlimits;
-        if (!limit->hard_set || !limit->soft_set) {
-            if (getrlimit(rlimit_arg(limit->resource_id), &setlimits) != 0) child_failure_exit(wpipefd, &err);
+        const service_rlimits_t *limit = &dc23_rlimits[i];
+        struct rlimit dc23_setlimits;
+        if (!limit->dc23_hard_set || !limit->dc23_soft_set) {
+            if (getrlimit(rlimit_arg(limit->dc23_resource_id), &dc23_setlimits) != 0) child_failure_exit(dc23_wpipefd, &err);
         }
-        if (limit->hard_set) setlimits.rlim_max = limit->limits.rlim_max;
-        if (limit->soft_set) setlimits.rlim_cur = limit->limits.rlim_cur;
-        if (setrlimit(rlimit_arg(limit->resource_id), &setlimits) != 0) child_failure_exit(wpipefd, &err);
+        if (limit->dc23_hard_set) dc23_setlimits.rlim_max = limit->limits.rlim_max;
+        if (limit->dc23_soft_set) dc23_setlimits.rlim_cur = limit->limits.rlim_cur;
+        if (setrlimit(rlimit_arg(limit->dc23_resource_id), &dc23_setlimits) != 0) child_failure_exit(dc23_wpipefd, &err);
     }
 
-    if (nice_is_set) {
+    if (dc23_nice_is_set) {
         err.stage = ES_SET_PRIO;
         if (nice > 19) nice = 19;
         if (nice < -20) nice = -20;
-        if (setpriority(PRIO_PROCESS, (id_t)getpid(), nice) != 0) child_failure_exit(wpipefd, &err);
+        if (setpriority(PRIO_PROCESS, (id_t)getpid(), nice) != 0) child_failure_exit(dc23_wpipefd, &err);
 
         int ag_fd = open("/proc/self/autogroup", O_WRONLY);
         if (ag_fd != -1) {
-            char nice_out_buf[16];
-            char *end_ptr = buf_print_int(nice_out_buf, nice);
-            *end_ptr++ = '\n';
-            if (write(ag_fd, nice_out_buf, (size_t)(end_ptr - nice_out_buf)) < 0) {
+            char dc23_nice_out_buf[16];
+            char *dc23_end_ptr = buf_print_int(dc23_nice_out_buf, nice);
+            *dc23_end_ptr++ = '\n';
+            if (write(ag_fd, dc23_nice_out_buf, (size_t)(dc23_end_ptr - dc23_nice_out_buf)) < 0) {
                 /* Nothing sensible to do here; the child is about to exec/fail. */
             }
             close(ag_fd);
         }
-        else if (errno != ENOENT) child_failure_exit(wpipefd, &err);
+        else if (errno != ENOENT) child_failure_exit(dc23_wpipefd, &err);
     }
 
 #if SUPPORT_IOPRIO
-    if (ioprio >= 0) {
+    if (dc23_ioprio >= 0) {
         err.stage = ES_SET_PRIO;
-        if (syscall(__NR_ioprio_set, 1, (int)getpid(), ioprio) != 0) child_failure_exit(wpipefd, &err);
+        if (syscall(__NR_ioprio_set, 1, (int)getpid(), dc23_ioprio) != 0) child_failure_exit(dc23_wpipefd, &err);
     }
 #endif
 
 #if SUPPORT_OOM_ADJ
-    if (oom_adj_is_set) {
+    if (dc23_oom_adj_is_set) {
         err.stage = ES_SET_PRIO;
         int fd = open("/proc/self/oom_score_adj", O_WRONLY);
-        if (fd < 0) child_failure_exit(wpipefd, &err);
-        char val_str[16];
-        char *end_ptr = buf_print_int(val_str, oom_adj);
-        *end_ptr++ = '\n';
-        int num_chars = (int)(end_ptr - val_str);
-        if (write(fd, val_str, (size_t)num_chars) < 0) {
+        if (fd < 0) child_failure_exit(dc23_wpipefd, &err);
+        char dc23_val_str[16];
+        char *dc23_end_ptr = buf_print_int(dc23_val_str, dc23_oom_adj);
+        *dc23_end_ptr++ = '\n';
+        int dc23_num_chars = (int)(dc23_end_ptr - dc23_val_str);
+        if (write(fd, dc23_val_str, (size_t)dc23_num_chars) < 0) {
             close(fd);
-            child_failure_exit(wpipefd, &err);
+            child_failure_exit(dc23_wpipefd, &err);
         }
         close(fd);
     }
 #endif
 
 #if SUPPORT_CGROUPS
-    if (params->run_in_cgroup != nullptr && params->run_in_cgroup[0] != '\0') {
+    if (dc23_params->dc23_run_in_cgroup != nullptr && dc23_params->dc23_run_in_cgroup[0] != '\0') {
         err.stage = ES_ENTER_CGROUP;
 
         /* Resolve through the shared helper rather than openat()-ing the configured string:
@@ -2227,15 +2227,15 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
          * This also refuses a ".." component here instead of only at cleanup time. */
         char cg_rel[PATH_MAX];
         char cg_sub[PATH_MAX];
-        if (!cgroup_rel_path_resolve(params->run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)
+        if (!cgroup_rel_path_resolve(dc23_params->dc23_run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)
                 || !cgroup_service_subpath(cg_rel, service_record_get_name(&bps->base), cg_sub,
                         sizeof cg_sub)) {
             errno = EINVAL;
-            child_failure_exit(wpipefd, &err);
+            child_failure_exit(dc23_wpipefd, &err);
         }
 
-        int sys_fs_cgroup_fd = open("/sys/fs/cgroup", O_RDONLY | O_DIRECTORY | O_PATH);
-        if (sys_fs_cgroup_fd == -1) child_failure_exit(wpipefd, &err);
+        int dc23_sys_fs_cgroup_fd = open("/sys/fs/cgroup", O_RDONLY | O_DIRECTORY | O_PATH);
+        if (dc23_sys_fs_cgroup_fd == -1) child_failure_exit(dc23_wpipefd, &err);
 
         /* Give the service a cgroup of its own below the configured one. The configured group is
          * just where the service is attached, so writing to its cgroup.kill would also terminate
@@ -2243,25 +2243,25 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
          * the parent does not allow creating one (permissions, read-only hierarchy), fall back
          * to the configured group and leave cgroup_kill_all() with no group of ours to kill. */
         const char *target = cg_rel;
-        if (mkdirat(sys_fs_cgroup_fd, cg_sub, 0755) == 0 || errno == EEXIST) {
+        if (mkdirat(dc23_sys_fs_cgroup_fd, cg_sub, 0755) == 0 || errno == EEXIST) {
             target = cg_sub;
         }
 
-        int cgroup_dir_fd = openat(sys_fs_cgroup_fd, target,
+        int dc23_cgroup_dir_fd = openat(dc23_sys_fs_cgroup_fd, target,
                 O_RDONLY | O_DIRECTORY | O_PATH);
-        if (cgroup_dir_fd == -1) child_failure_exit(wpipefd, &err);
-        close(sys_fs_cgroup_fd);
+        if (dc23_cgroup_dir_fd == -1) child_failure_exit(dc23_wpipefd, &err);
+        close(dc23_sys_fs_cgroup_fd);
 
-        int cgroup_procs_fd = openat(cgroup_dir_fd, "cgroup.procs", O_WRONLY);
-        if (cgroup_procs_fd == -1) child_failure_exit(wpipefd, &err);
-        close(cgroup_dir_fd);
+        int dc23_cgroup_procs_fd = openat(dc23_cgroup_dir_fd, "cgroup.procs", O_WRONLY);
+        if (dc23_cgroup_procs_fd == -1) child_failure_exit(dc23_wpipefd, &err);
+        close(dc23_cgroup_dir_fd);
 
-        char pidbuf[32];
-        char *end_ptr = buf_print_int(pidbuf, getpid());
-        *end_ptr++ = '\n';
-        int num_chars = (int)(end_ptr - pidbuf);
-        if (write(cgroup_procs_fd, pidbuf, (size_t)num_chars) == -1) child_failure_exit(wpipefd, &err);
-        close(cgroup_procs_fd);
+        char dc23_pidbuf[32];
+        char *dc23_end_ptr = buf_print_int(dc23_pidbuf, getpid());
+        *dc23_end_ptr++ = '\n';
+        int dc23_num_chars = (int)(dc23_end_ptr - dc23_pidbuf);
+        if (write(dc23_cgroup_procs_fd, dc23_pidbuf, (size_t)dc23_num_chars) == -1) child_failure_exit(dc23_wpipefd, &err);
+        close(dc23_cgroup_procs_fd);
     }
 #endif
 
@@ -2270,134 +2270,134 @@ void base_process_service_run_child_proc(base_process_service_t *bps,
 
 #if USE_INITGROUPS
         if (gid != (gid_t)-1) {
-            if (setgroups(0, nullptr)) child_failure_exit(wpipefd, &err);
-            if (setregid(gid, gid) != 0) child_failure_exit(wpipefd, &err);
+            if (setgroups(0, nullptr)) child_failure_exit(dc23_wpipefd, &err);
+            if (setregid(gid, gid) != 0) child_failure_exit(dc23_wpipefd, &err);
         }
         else {
             errno = 0;
             struct passwd *pw = getpwuid(uid);
             if (pw) {
-                if (setregid(pw->pw_gid, pw->pw_gid) != 0) child_failure_exit(wpipefd, &err);
-                if (initgroups(pw->pw_name, pw->pw_gid) != 0) child_failure_exit(wpipefd, &err);
+                if (setregid(pw->pw_gid, pw->pw_gid) != 0) child_failure_exit(dc23_wpipefd, &err);
+                if (initgroups(pw->pw_name, pw->pw_gid) != 0) child_failure_exit(dc23_wpipefd, &err);
             }
             else {
                 if (errno == 0) errno = ENOENT;
-                child_failure_exit(wpipefd, &err);
+                child_failure_exit(dc23_wpipefd, &err);
             }
         }
 #else
         if (gid != (gid_t)-1) {
-            if (setregid(gid, gid) != 0) child_failure_exit(wpipefd, &err);
+            if (setregid(gid, gid) != 0) child_failure_exit(dc23_wpipefd, &err);
         }
 #endif
 
 #if SUPPORT_CAPABILITIES
-        if (cap_setuid(uid) != 0) child_failure_exit(wpipefd, &err);
+        if (cap_setuid(uid) != 0) child_failure_exit(dc23_wpipefd, &err);
 #else
-        if (setreuid(uid, uid) != 0) child_failure_exit(wpipefd, &err);
+        if (setreuid(uid, uid) != 0) child_failure_exit(dc23_wpipefd, &err);
 #endif
     }
 
 #if SUPPORT_CAPABILITIES
     if (cap_iab) {
         err.stage = ES_SET_CAPS;
-        if (cap_iab_set_proc(cap_iab) != 0) child_failure_exit(wpipefd, &err);
+        if (cap_iab_set_proc(cap_iab) != 0) child_failure_exit(dc23_wpipefd, &err);
     }
-    if (secbits) {
+    if (dc23_secbits) {
         err.stage = ES_SET_CAPS;
-        if (cap_set_secbits(secbits) < 0) child_failure_exit(wpipefd, &err);
+        if (cap_set_secbits(dc23_secbits) < 0) child_failure_exit(dc23_wpipefd, &err);
     }
-    if (no_new_privs) {
+    if (dc23_no_new_privs) {
         err.stage = ES_SET_CAPS;
-        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) child_failure_exit(wpipefd, &err);
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) child_failure_exit(dc23_wpipefd, &err);
     }
 #endif
 
     {
-        sigset_t sigwait_set = orig_signal_mask;
-        sigdelset(&sigwait_set, SIGCHLD);
-        sigdelset(&sigwait_set, SIGTERM);
-        if (on_console && params->in_foreground) {
-            if (params->unmask_sigint) {
-                sigdelset(&sigwait_set, SIGINT);
+        sigset_t dc23_sigwait_set = dc23_orig_signal_mask;
+        sigdelset(&dc23_sigwait_set, SIGCHLD);
+        sigdelset(&dc23_sigwait_set, SIGTERM);
+        if (dc23_on_term && dc23_params->dc23_in_foreground) {
+            if (dc23_params->dc23_unmask_sigint) {
+                sigdelset(&dc23_sigwait_set, SIGINT);
             }
             else {
-                sigaddset(&sigwait_set, SIGINT);
+                sigaddset(&dc23_sigwait_set, SIGINT);
             }
-            sigaddset(&sigwait_set, SIGQUIT);
-            sigaddset(&sigwait_set, SIGTSTP);
-            sigaddset(&sigwait_set, SIGTTIN);
-            sigaddset(&sigwait_set, SIGTTOU);
+            sigaddset(&dc23_sigwait_set, SIGQUIT);
+            sigaddset(&dc23_sigwait_set, SIGTSTP);
+            sigaddset(&dc23_sigwait_set, SIGTTIN);
+            sigaddset(&dc23_sigwait_set, SIGTTOU);
         }
-        sigprocmask(SIG_SETMASK, &sigwait_set, nullptr);
+        sigprocmask(SIG_SETMASK, &dc23_sigwait_set, nullptr);
     }
 
     err.stage = ES_DO_EXEC;
     extern char **environ;
     /* Both POSIX prototypes take non-const pointer arrays although they never write through
      * them; the env list and argv here are const-qualified. Round-trip via uintptr_t. */
-    environ = (char **)(uintptr_t)proc_env_map.env_list;
+    environ = (char **)(uintptr_t)dc23_task_env_map.dc23_env_list;
     execvp(args[0], (char *const *)(uintptr_t)args);
     /* execvp only returns on failure (ES_DO_EXEC). */
-    child_failure_exit(wpipefd, &err);
+    child_failure_exit(dc23_wpipefd, &err);
 }
 
 /* ========================================================================
  * process_service implementation
  * ======================================================================== */
 
-bool process_service_init(process_service_t *ps, service_set_t *sset, const char *name,
-        service_type_t s_type, ha_string_t *command, const setting_part_position_t *command_offsets,
-        const prelim_dep_t *depends_p, size_t depends_count)
+bool process_service_init(process_service_t *ps, dc23_unit_set_t *sset, const char *name,
+        dc23_unit_type_t dc23_s_type, ha_string_t *dc23_command, const setting_part_position_t *dc23_verb_offsets,
+        const prelim_dep_t *dc23_depends_p, size_t depends_count)
 {
-    if (!base_process_service_init(&ps->base, sset, name, s_type, command, command_offsets,
-            depends_p, depends_count)) {
+    if (!base_process_service_init(&ps->base, sset, name, dc23_s_type, dc23_command, dc23_verb_offsets,
+            dc23_depends_p, depends_count)) {
         return false;
     }
     /* bgprocess and process behave the same way throughout; only record_type tells them
      * apart, so they share one table. */
     ps->base.base.vtable = &process_service_vtable;
 
-    ps->reserved_stop_watch = false;
-    ps->stop_issued = false;
-    ps->stop_pid = -1;
-    proc_status_init_empty(&ps->stop_status);
-    ps->readiness_watcher.id = DINIT_WATCHER_INVALID;
-    ps->readiness_watcher.service = ps;
-    ps->readiness_watcher.cb = readiness_fd_callback;
-    ps->stop_watcher.id = DINIT_WATCHER_INVALID;
-    ps->stop_watcher.service = ps;
-    ps->stop_pipe_watcher.id = DINIT_WATCHER_INVALID;
-    ps->stop_pipe_watcher.service = ps;
-    ps->stop_pipe_watcher.cb = stop_pipe_fd_callback;
-    ps->doing_smooth_recovery = false;
-    ps->consumer_for = nullptr;
+    ps->dc23_reserved_stop_watch = false;
+    ps->dc23_stop_issued = false;
+    ps->dc23_stop_pid = -1;
+    proc_status_init_empty(&ps->dc23_stop_phase);
+    ps->dc23_readiness_watcher.id = DINIT_WATCHER_INVALID;
+    ps->dc23_readiness_watcher.dc23_service = ps;
+    ps->dc23_readiness_watcher.cb = readiness_fd_callback;
+    ps->dc23_stop_watcher.id = DINIT_WATCHER_INVALID;
+    ps->dc23_stop_watcher.dc23_service = ps;
+    ps->dc23_stop_pipe_watcher.id = DINIT_WATCHER_INVALID;
+    ps->dc23_stop_pipe_watcher.dc23_service = ps;
+    ps->dc23_stop_pipe_watcher.cb = stop_pipe_fd_callback;
+    ps->dc23_doing_smooth_recovery = false;
+    ps->dc23_consumer_for = nullptr;
 #if USE_UTMPX
-    ps->inittab_id = nullptr;
-    ps->inittab_line = nullptr;
+    ps->dc23_inittab_id = nullptr;
+    ps->dc23_inittab_line = nullptr;
 #endif
     return true;
 }
 
-bool process_service_init_default(process_service_t *ps, service_set_t *sset, const char *name,
-        ha_string_t *command, const setting_part_position_t *command_offsets,
-        const prelim_dep_t *depends_p, size_t depends_count)
+bool process_service_init_default(process_service_t *ps, dc23_unit_set_t *sset, const char *name,
+        ha_string_t *dc23_command, const setting_part_position_t *dc23_verb_offsets,
+        const prelim_dep_t *dc23_depends_p, size_t depends_count)
 {
-    return process_service_init(ps, sset, name, ST_PROCESS, command, command_offsets,
-            depends_p, depends_count);
+    return process_service_init(ps, sset, name, ST_PROCESS, dc23_command, dc23_verb_offsets,
+            dc23_depends_p, depends_count);
 }
 
 void process_service_destroy(process_service_t *ps)
 {
-    if (ps->reserved_stop_watch) {
-        proc_child_watch_deregister(&ps->stop_watcher);
+    if (ps->dc23_reserved_stop_watch) {
+        proc_child_watch_deregister(&ps->dc23_stop_watcher);
     }
-    if (ps->consumer_for != nullptr) {
-        service_record_set_log_consumer(ps->consumer_for, nullptr);
+    if (ps->dc23_consumer_for != nullptr) {
+        service_record_set_log_consumer(ps->dc23_consumer_for, nullptr);
     }
 #if USE_UTMPX
-    free(ps->inittab_id);
-    free(ps->inittab_line);
+    free(ps->dc23_inittab_id);
+    free(ps->dc23_inittab_line);
 #endif
     base_process_service_destroy(&ps->base);
 }
@@ -2411,29 +2411,29 @@ void process_service_destroy_vt(service_record_t *svc)
 void process_service_exec_succeeded(process_service_t *ps)
 {
     base_process_service_t *bps = &ps->base;
-    bps->tracking_child = true;
+    bps->dc23_tracking_child = true;
 
-    service_state_t state = service_record_get_state(&bps->base);
+    dc23_unit_state_t state = service_record_get_state(&bps->base);
     if (state == SS_STARTING) {
-        if (bps->force_notification_fd != -1
-                || (bps->notification_var != nullptr && bps->notification_var[0] != '\0')) {
-            proc_fd_watch_set_enabled(&ps->readiness_watcher, true);
+        if (bps->dc23_force_alert_fd != -1
+                || (bps->dc23_alert_var != nullptr && bps->dc23_alert_var[0] != '\0')) {
+            proc_fd_watch_set_enabled(&ps->dc23_readiness_watcher, true);
         }
         else {
-            if (bps->waiting_stopstart_timer) {
-                proc_timer_stop(&bps->process_timer);
-                bps->waiting_stopstart_timer = false;
+            if (bps->dc23_waiting_stopstart_timer) {
+                proc_timer_stop(&bps->dc23_task_timer);
+                bps->dc23_waiting_stopstart_timer = false;
             }
             service_record_started(&bps->base);
         }
     }
     else if (state == SS_STARTED) {
-        if (bps->notification_fd == -1) {
-            if (bps->waiting_stopstart_timer) {
-                proc_timer_stop(&bps->process_timer);
-                bps->waiting_stopstart_timer = false;
+        if (bps->dc23_alert_fd == -1) {
+            if (bps->dc23_waiting_stopstart_timer) {
+                proc_timer_stop(&bps->dc23_task_timer);
+                bps->dc23_waiting_stopstart_timer = false;
             }
-            ps->doing_smooth_recovery = false;
+            ps->dc23_doing_smooth_recovery = false;
         }
     }
     else if (state == SS_STOPPING) {
@@ -2447,27 +2447,27 @@ void process_service_handle_unexpected_termination(process_service_t *ps)
 {
     base_process_service_t *bps = &ps->base;
 
-    bps->base.stop_reason = SRD_TERMINATED;
+    bps->base.dc23_stop_reason = SRD_TERMINATED;
 
-    if (bps->base.failure_conditions == FC_PROCESS_TERMINATES) {
-        bps->base.stop_reason = SRD_TERMINATED_FAILED;
+    if (bps->base.dc23_fault_conditions == FC_PROCESS_TERMINATES) {
+        bps->base.dc23_stop_reason = SRD_TERMINATED_FAILED;
     }
-    else if (bps->base.failure_conditions == FC_PROCESS_ERR) {
-        if (bps->exit_status.was_signalled) {
-            int sig = bps->exit_status.signal_num;
+    else if (bps->base.dc23_fault_conditions == FC_PROCESS_ERR) {
+        if (bps->dc23_exit_phase.dc23_was_signalled) {
+            int sig = bps->dc23_exit_phase.signal_num;
             if (sig != SIGHUP && sig != SIGINT && sig != SIGUSR1 && sig != SIGUSR2 && sig != SIGTERM) {
-                bps->base.stop_reason = SRD_TERMINATED_FAILED;
+                bps->base.dc23_stop_reason = SRD_TERMINATED_FAILED;
             }
         }
         else {
-            if (bps->exit_status.exit_status != 0) {
-                bps->base.stop_reason = SRD_TERMINATED_FAILED;
+            if (bps->dc23_exit_phase.dc23_exit_phase != 0) {
+                bps->base.dc23_stop_reason = SRD_TERMINATED_FAILED;
             }
         }
     }
 
     if (!process_service_check_restart(ps)) {
-        bps->base.desired_state = SS_STOPPED;
+        bps->base.dc23_want_state = SS_STOPPED;
     }
 
     /* Honour chain-to before the stop propagates. Doing it afterwards lets a
@@ -2478,49 +2478,49 @@ void process_service_handle_unexpected_termination(process_service_t *ps)
      * clean exit also ends the service, and the late chain-to in
      * service_record_stopped() then runs after the dependency was released
      * (upstream #603 again). Mirror the decision do_stop() makes. */
-    bool will_restart = bps->base.desired_state == SS_STARTED
-            && !bps->base.pinned_stopped
-            && (bps->base.auto_restart == ARM_ALWAYS
-                || (bps->base.auto_restart == ARM_ON_FAILURE
-                    && (bps->base.stop_reason == SRD_FAILED
-                        || bps->base.stop_reason == SRD_DEPFAILED
-                        || bps->base.stop_reason == SRD_TERMINATED_FAILED)));
+    bool dc23_will_reboot = bps->base.dc23_want_state == SS_STARTED
+            && !bps->base.dc23_pinned_halted
+            && (bps->base.dc23_auto_reboot == ARM_ALWAYS
+                || (bps->base.dc23_auto_reboot == ARM_ON_FAILURE
+                    && (bps->base.dc23_stop_reason == SRD_FAILED
+                        || bps->base.dc23_stop_reason == SRD_DEPFAILED
+                        || bps->base.dc23_stop_reason == SRD_TERMINATED_FAILED)));
 
-    if (!will_restart && !bps->base.chain_to_issued
-            && bps->base.start_on_completion != nullptr
-            && bps->base.start_on_completion[0] != '\0'
-            && (bps->base.onstart_flags.always_chain
-                    || (bps->base.vtable->did_exit_clean(&bps->base)))
-            && !service_set_is_shutting_down(bps->base.services)) {
+    if (!dc23_will_reboot && !bps->base.chain_to_issued
+            && bps->base.dc23_start_on_completion != nullptr
+            && bps->base.dc23_start_on_completion[0] != '\0'
+            && (bps->base.dc23_onstart_flags.dc23_always_chain
+                    || (bps->base.vtable->dc23_did_exit_clean(&bps->base)))
+            && !service_set_is_shutting_down(bps->base.dc23_services)) {
         bps->base.chain_to_issued = true;
-        service_record_t *chain_to = service_set_load_service(bps->base.services,
-                bps->base.start_on_completion);
-        if (chain_to != nullptr) {
-            service_record_start(chain_to);
+        service_record_t *dc23_chain_to = service_set_load_service(bps->base.dc23_services,
+                bps->base.dc23_start_on_completion);
+        if (dc23_chain_to != nullptr) {
+            service_record_start(dc23_chain_to);
         }
         else {
-            log_parts(DLOG_ERROR, "Couldn't chain to service ",
-                    bps->base.start_on_completion, ": couldn't load", nullptr);
+            dc23_log_parts(DLOG_ERROR, "Couldn't chain to service ",
+                    bps->base.dc23_start_on_completion, ": couldn't load", nullptr);
         }
     }
 
-    bps->base.force_stop = true;
+    bps->base.dc23_force_stop = true;
     service_record_do_stop(&bps->base, false);
-    service_set_process_queues(bps->base.services);
+    service_set_process_queues(bps->base.dc23_services);
 
     if (service_record_get_state(&bps->base) == SS_STOPPING) {
-        if (service_record_get_target_state(&bps->base) == SS_STARTED && !bps->base.pinned_stopped) {
+        if (service_record_get_target_state(&bps->base) == SS_STARTED && !bps->base.dc23_pinned_halted) {
             service_record_stopped(&bps->base);
-            service_set_process_queues(bps->base.services);
+            service_set_process_queues(bps->base.dc23_services);
         }
     }
 }
 
 void process_service_do_smooth_recovery(process_service_t *ps)
 {
-    ps->doing_smooth_recovery = true;
+    ps->dc23_doing_smooth_recovery = true;
     if (!base_process_service_restart_ps_process(&ps->base)) {
-        ps->doing_smooth_recovery = false;
+        ps->dc23_doing_smooth_recovery = false;
         base_process_service_hard_failure(&ps->base);
     }
 }
@@ -2529,104 +2529,104 @@ void process_service_handle_exit_status(process_service_t *ps)
 {
     base_process_service_t *bps = &ps->base;
 
-    bool did_exit = bps->exit_status.did_exit;
-    bool was_signalled = bps->exit_status.was_signalled;
-    service_state_t current_state = service_record_get_state(&bps->base);
+    bool dc23_did_exit = bps->dc23_exit_phase.dc23_did_exit;
+    bool dc23_was_signalled = bps->dc23_exit_phase.dc23_was_signalled;
+    dc23_unit_state_t dc23_current_state = service_record_get_state(&bps->base);
 
-    if (bps->notification_fd != -1) {
-        proc_fd_watch_deregister(&ps->readiness_watcher);
-        bp_close(bps->notification_fd);
-        bps->notification_fd = -1;
+    if (bps->dc23_alert_fd != -1) {
+        proc_fd_watch_deregister(&ps->dc23_readiness_watcher);
+        bp_close(bps->dc23_alert_fd);
+        bps->dc23_alert_fd = -1;
     }
 
-    if (!proc_status_did_exit_clean(&bps->exit_status) && current_state != SS_STOPPING) {
-        if (did_exit) {
+    if (!proc_status_did_exit_clean(&bps->dc23_exit_phase) && dc23_current_state != SS_STOPPING) {
+        if (dc23_did_exit) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " process terminated with exit code ", nullptr });
-            log_msg_end_int(bps->exit_status.exit_status);
+            log_msg_end_int(bps->dc23_exit_phase.dc23_exit_phase);
         }
-        else if (was_signalled) {
+        else if (dc23_was_signalled) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " terminated due to signal ", nullptr });
-            log_msg_end_int(bps->exit_status.signal_num);
+            log_msg_end_int(bps->dc23_exit_phase.signal_num);
         }
     }
 
-    if (bps->waiting_stopstart_timer && ps->stop_pid == -1) {
-        proc_timer_stop(&bps->process_timer);
-        bps->waiting_stopstart_timer = false;
+    if (bps->dc23_waiting_stopstart_timer && ps->dc23_stop_pid == -1) {
+        proc_timer_stop(&bps->dc23_task_timer);
+        bps->dc23_waiting_stopstart_timer = false;
     }
 
 #if USE_UTMPX
-    if ((ps->inittab_id != nullptr && ps->inittab_id[0] != '\0')
-            || (ps->inittab_line != nullptr && ps->inittab_line[0] != '\0')) {
-        clear_utmp_entry(ps->inittab_id, ps->inittab_line);
+    if ((ps->dc23_inittab_id != nullptr && ps->dc23_inittab_id[0] != '\0')
+            || (ps->dc23_inittab_line != nullptr && ps->dc23_inittab_line[0] != '\0')) {
+        dc23_clear_utmp_entry(ps->dc23_inittab_id, ps->dc23_inittab_line);
     }
 #endif
 
-    if (ps->doing_smooth_recovery) {
+    if (ps->dc23_doing_smooth_recovery) {
         base_process_service_hard_failure(bps);
     }
-    else if (current_state == SS_STARTING) {
-        bps->base.stop_reason = SRD_FAILED;
+    else if (dc23_current_state == SS_STARTING) {
+        bps->base.dc23_stop_reason = SRD_FAILED;
         service_record_failed_to_start(&bps->base, false, true);
     }
-    else if (current_state == SS_STOPPING) {
-        if (ps->stop_pid == -1) {
-            if (!bps->base.waiting_for_deps) {
-                if (!bps->base.waiting_for_execstat) {
-                    ps->stop_issued = false;
+    else if (dc23_current_state == SS_STOPPING) {
+        if (ps->dc23_stop_pid == -1) {
+            if (!bps->base.dc23_waiting_for_prereqs) {
+                if (!bps->base.dc23_waiting_for_execstat) {
+                    ps->dc23_stop_issued = false;
                     service_record_stopped(&bps->base);
                 }
             }
             else if (service_record_get_target_state(&bps->base) == SS_STARTED
-                    && !bps->base.pinned_stopped) {
+                    && !bps->base.dc23_pinned_halted) {
                 /* We are going down for a restart, but the process died before we signalled
                  * it: that is an unexpected termination, so it counts against the restart
                  * limit like any other. check_restart() clears the target state when the limit
                  * is reached, which makes the stopped() below finish the stop instead of
                  * restarting. (Upstream restarts here without consulting the limit, so it goes
                  * one restart beyond restart-limit-count on this path.) */
-                bps->base.stop_reason = SRD_TERMINATED;
+                bps->base.dc23_stop_reason = SRD_TERMINATED;
                 process_service_check_restart(ps);
                 service_record_stopped(&bps->base);
             }
         }
     }
     else {
-        if (process_service_check_restart(ps) && bps->base.smooth_recovery
-                && current_state == SS_STARTED) {
+        if (process_service_check_restart(ps) && bps->base.dc23_smooth_recovery
+                && dc23_current_state == SS_STARTED) {
             process_service_do_smooth_recovery(ps);
         }
         else {
             process_service_handle_unexpected_termination(ps);
         }
     }
-    service_set_process_queues(bps->base.services);
+    service_set_process_queues(bps->base.dc23_services);
 }
 
-void process_service_exec_failed(process_service_t *ps, run_proc_err_t errcode)
+void process_service_exec_failed(process_service_t *ps, run_proc_err_t dc23_errcode)
 {
     base_process_service_t *bps = &ps->base;
 
-    log_parts(DLOG_ERROR, service_record_get_name(&bps->base), ": execution failed - ",
-            exec_stage_descriptions[(int)errcode.stage], ": ", strerror(errcode.st_errno), nullptr);
+    dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base), ": execution failed - ",
+            dc23_exec_stage_descriptions[(int)dc23_errcode.stage], ": ", strerror(dc23_errcode.dc23_st_errno), nullptr);
 
-    if (bps->waiting_stopstart_timer) {
-        proc_timer_stop(&bps->process_timer);
-        bps->waiting_stopstart_timer = false;
+    if (bps->dc23_waiting_stopstart_timer) {
+        proc_timer_stop(&bps->dc23_task_timer);
+        bps->dc23_waiting_stopstart_timer = false;
     }
 
-    if (bps->notification_fd != -1) {
-        proc_fd_watch_deregister(&ps->readiness_watcher);
-        bp_close(bps->notification_fd);
-        bps->notification_fd = -1;
+    if (bps->dc23_alert_fd != -1) {
+        proc_fd_watch_deregister(&ps->dc23_readiness_watcher);
+        bp_close(bps->dc23_alert_fd);
+        bps->dc23_alert_fd = -1;
     }
 
     if (service_record_get_state(&bps->base) == SS_STARTING) {
-        bps->base.stop_reason = SRD_EXECFAILED;
+        bps->base.dc23_stop_reason = SRD_EXECFAILED;
         service_record_failed_to_start(&bps->base, false, true);
     }
     else {
-        ps->doing_smooth_recovery = false;
+        ps->dc23_doing_smooth_recovery = false;
         base_process_service_hard_failure(bps);
     }
 }
@@ -2636,59 +2636,59 @@ void process_service_bring_down(service_record_t *svc)
     process_service_t *ps = (process_service_t *)svc;
     base_process_service_t *bps = &ps->base;
 
-    ps->doing_smooth_recovery = false;
-    if (ps->stop_pid != -1 || ps->stop_issued) {
+    ps->dc23_doing_smooth_recovery = false;
+    if (ps->dc23_stop_pid != -1 || ps->dc23_stop_issued) {
         return;
     }
-    if (bps->base.waiting_for_execstat) {
+    if (bps->base.dc23_waiting_for_execstat) {
         return;
     }
     else if (bps->pid != -1) {
         bool stop_command_started = false;
-        if (bps->stop_command.str_data != nullptr && bps->stop_command.str_len != 0
-                && !ps->stop_issued) {
-            stop_command_started = process_service_start_stop_process(ps, bps->stop_arg_parts);
+        if (bps->dc23_stop_verb.dc23_str_data != nullptr && bps->dc23_stop_verb.dc23_str_len != 0
+                && !ps->dc23_stop_issued) {
+            stop_command_started = process_service_start_stop_process(ps, bps->dc23_stop_arg_parts);
             if (!stop_command_started) {
-                if (bps->base.term_signal != 0) {
-                    base_process_service_kill_pg(bps, bps->base.term_signal);
+                if (bps->base.dc23_term_signal != 0) {
+                    base_process_service_kill_pg(bps, bps->base.dc23_term_signal);
                 }
                 else {
                     base_process_service_kill_pg(bps, SIGKILL);
                 }
             }
         }
-        else if (bps->base.term_signal != 0) {
-            base_process_service_kill_pg(bps, bps->base.term_signal);
+        else if (bps->base.dc23_term_signal != 0) {
+            base_process_service_kill_pg(bps, bps->base.dc23_term_signal);
         }
 
         if (!stop_command_started) {
-            if (ps->stop_pid == -1 && !bps->tracking_child) {
+            if (ps->dc23_stop_pid == -1 && !bps->dc23_tracking_child) {
                 service_record_stopped(svc);
                 return;
             }
         }
 
-        ps->stop_issued = true;
+        ps->dc23_stop_issued = true;
 
-        if (!dinit_timeval_is_zero(&bps->stop_timeout)) {
-            if (!proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout)) {
+        if (!dinit_timeval_is_zero(&bps->dc23_stop_deadline)) {
+            if (!proc_timer_arm_rel(&bps->dc23_task_timer, &bps->dc23_stop_deadline)) {
                 /* Escalate immediately rather than leave the service in STOPPING with nothing to
                  * wake it up - and escalate the way the timeout itself would, over both groups.
                  * Killing only the main group leaves a stop command that is still running with
                  * no timer behind it: the record then waits for a child that never exits. */
-                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+                dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": cannot arm the stop timeout; out-of-memory", nullptr);
                 process_service_kill_stop_and_main(ps);
             }
             else {
-                bps->waiting_stopstart_timer = true;
+                bps->dc23_waiting_stopstart_timer = true;
             }
         }
     }
     else {
-        if (bps->waiting_restart_timer) {
-            proc_timer_stop(&bps->process_timer);
-            bps->waiting_restart_timer = false;
+        if (bps->dc23_waiting_reboot_timer) {
+            proc_timer_stop(&bps->dc23_task_timer);
+            bps->dc23_waiting_reboot_timer = false;
         }
         service_record_stopped(svc);
     }
@@ -2702,15 +2702,15 @@ static void process_service_kill_stop_and_main(process_service_t *ps)
 {
     base_process_service_kill_pg(&ps->base, SIGKILL);
 
-    if (ps->stop_pid > 0) {
-        pid_t pgid = bp_getpgid(ps->stop_pid);
+    if (ps->dc23_stop_pid > 0) {
+        pid_t pgid = bp_getpgid(ps->dc23_stop_pid);
         if (pgid == -1) {
-            pgid = ps->stop_pid;
+            pgid = ps->dc23_stop_pid;
         }
         /* Same reasoning as in kill_pg(): a stop command that has not reached its own
          * setpgid() yet still belongs to the daemon's group. */
         if (pgid == getpgrp()) {
-            bp_kill(ps->stop_pid, SIGKILL);
+            bp_kill(ps->dc23_stop_pid, SIGKILL);
         }
         else {
             bp_kill(-pgid, SIGKILL);
@@ -2729,10 +2729,10 @@ void process_service_kill_with_fire(base_process_service_t *bps)
             log_msg_begin_multi(DLOG_WARN, msg_parts);
         }
         log_msg_part_int(bps->pid);
-        log_msg_end(" exceeded allowed stop time; killing.");
+        dc23_log_msg_end(" exceeded allowed stop time; killing.");
     }
 
-    if (ps->stop_pid != -1) {
+    if (ps->dc23_stop_pid != -1) {
         {
             const char *msg_parts[] = { "Service ", service_record_get_name(&bps->base),
                     " stop command, with pid ", nullptr };
@@ -2740,8 +2740,8 @@ void process_service_kill_with_fire(base_process_service_t *bps)
         }
         /* The stop command's pid, not the service's: the line above names the stop command, and
          * the group that is about to be killed below is derived from this same pid. */
-        log_msg_part_int(ps->stop_pid);
-        log_msg_end(", exceeded allowed stop time; killing.");
+        log_msg_part_int(ps->dc23_stop_pid);
+        dc23_log_msg_end(", exceeded allowed stop time; killing.");
     }
 
     process_service_kill_stop_and_main(ps);
@@ -2752,7 +2752,7 @@ typedef struct {
     process_service_t *ps;
     bool armed;
     bool watch_registered;
-    int pipefd[2];
+    int dc23_pipefd[2];
 } stop_cmd_ctx_t;
 
 static void stop_cmd_ctx_cleanup(void *p)
@@ -2760,10 +2760,10 @@ static void stop_cmd_ctx_cleanup(void *p)
     stop_cmd_ctx_t *ctx = (stop_cmd_ctx_t *)p;
     if (!ctx->armed) return;
     if (ctx->watch_registered) {
-        proc_fd_watch_deregister(&ctx->ps->stop_pipe_watcher);
+        proc_fd_watch_deregister(&ctx->ps->dc23_stop_pipe_watcher);
     }
-    if (ctx->pipefd[0] != -1) bp_close(ctx->pipefd[0]);
-    if (ctx->pipefd[1] != -1) bp_close(ctx->pipefd[1]);
+    if (ctx->dc23_pipefd[0] != -1) bp_close(ctx->dc23_pipefd[0]);
+    if (ctx->dc23_pipefd[1] != -1) bp_close(ctx->dc23_pipefd[1]);
 }
 #define _cleanup_stop_cmd_ctx_ c23_cleanup(stop_cmd_ctx_cleanup) __attribute__((unused))
 
@@ -2775,99 +2775,99 @@ bool process_service_start_stop_process(process_service_t *ps, const char *const
         .ps = ps,
         .armed = false,
         .watch_registered = false,
-        .pipefd = {-1, -1},
+        .dc23_pipefd = {-1, -1},
     };
-    if (bp_sys_pipe2(ctx.pipefd, O_CLOEXEC) != 0) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (bp_sys_pipe2(ctx.dc23_pipefd, O_CLOEXEC) != 0) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't create status check pipe (for stop command): ", strerror(errno), nullptr);
         return false;
     }
     ctx.armed = true;
 
-    const char *logfile = bps->logfile;
-    if (logfile == nullptr || logfile[0] == '\0') {
-        logfile = "/dev/null";
+    const char *dc23_logfile = bps->dc23_logfile;
+    if (dc23_logfile == nullptr || dc23_logfile[0] == '\0') {
+        dc23_logfile = "/dev/null";
     }
 
-    if (!proc_fd_watch_add(&ps->stop_pipe_watcher, ctx.pipefd[0], 0 /* IN_EVENTS */)) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    if (!proc_fd_watch_add(&ps->dc23_stop_pipe_watcher, ctx.dc23_pipefd[0], 0 /* IN_EVENTS */)) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": can't watch stop pipe: ", strerror(errno), nullptr);
         return false;
     }
     ctx.watch_registered = true;
 
-    pid_t forkpid = bp_fork();
-    if (forkpid == -1) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+    pid_t dc23_forkpid = bp_fork();
+    if (dc23_forkpid == -1) {
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": could not fork (for stop command): ", strerror(errno), nullptr);
         return false;
     }
 
-    ps->reserved_stop_watch = true;
+    ps->dc23_reserved_stop_watch = true;
 
-    if (forkpid == 0) {
-        close(ctx.pipefd[0]);
-        const char *working_dir_c = bps->base.service_dsc_dir;
-        if (bps->working_dir != nullptr && bps->working_dir[0] != '\0') {
-            working_dir_c = bps->working_dir;
+    if (dc23_forkpid == 0) {
+        close(ctx.dc23_pipefd[0]);
+        const char *dc23_working_dir_c = bps->base.dc23_unit_dsc_dir;
+        if (bps->dc23_working_dir != nullptr && bps->dc23_working_dir[0] != '\0') {
+            dc23_working_dir_c = bps->dc23_working_dir;
         }
 
-        run_proc_params_t run_params;
-        memset(&run_params, 0, sizeof(run_params));
-        run_params.args = cmd;
-        run_params.working_dir = working_dir_c;
-        run_params.logfile = logfile;
-        run_params.wpipefd = ctx.pipefd[1];
-        run_params.uid = bps->run_as_uid;
-        run_params.gid = bps->run_as_gid;
-        run_params.rlimits = (const service_rlimits_t *)bps->rlimits.data;
-        run_params.rlimits_count = bps->rlimits.count;
-        run_params.on_console = false;
-        run_params.in_foreground = false;
-        run_params.csfd = -1;
-        run_params.socket_fd = bps->socket_fd;
-        run_params.notify_fd = -1;
-        run_params.force_notify_fd = -1;
-        run_params.notify_var = nullptr;
-        run_params.env_file = bps->env_file;
-        run_params.nice_is_set = bps->nice_is_set;
-        run_params.nice = bps->nice;
+        run_proc_params_t dc23_run_params;
+        memset(&dc23_run_params, 0, sizeof(dc23_run_params));
+        dc23_run_params.args = cmd;
+        dc23_run_params.dc23_working_dir = dc23_working_dir_c;
+        dc23_run_params.dc23_logfile = dc23_logfile;
+        dc23_run_params.dc23_wpipefd = ctx.dc23_pipefd[1];
+        dc23_run_params.uid = bps->dc23_run_as_uid;
+        dc23_run_params.gid = bps->dc23_run_as_gid;
+        dc23_run_params.dc23_rlimits = (const service_rlimits_t *)bps->dc23_rlimits.data;
+        dc23_run_params.rlimits_count = bps->dc23_rlimits.count;
+        dc23_run_params.dc23_on_term = false;
+        dc23_run_params.dc23_in_foreground = false;
+        dc23_run_params.csfd = -1;
+        dc23_run_params.dc23_sock_fd = bps->dc23_sock_fd;
+        dc23_run_params.dc23_notify_fd = -1;
+        dc23_run_params.dc23_force_notify_fd = -1;
+        dc23_run_params.dc23_notify_var = nullptr;
+        dc23_run_params.dc23_env_file = bps->dc23_env_file;
+        dc23_run_params.dc23_nice_is_set = bps->dc23_nice_is_set;
+        dc23_run_params.nice = bps->nice;
 #if SUPPORT_CGROUPS
-        run_params.run_in_cgroup = bps->run_in_cgroup;
+        dc23_run_params.dc23_run_in_cgroup = bps->dc23_run_in_cgroup;
 #endif
 #if SUPPORT_CAPABILITIES
-        run_params.cap_iab = bps->cap_iab;
-        run_params.secbits = bps->secbits;
-        run_params.no_new_privs = bps->base.onstart_flags.no_new_privs;
+        dc23_run_params.cap_iab = bps->cap_iab;
+        dc23_run_params.dc23_secbits = bps->dc23_secbits;
+        dc23_run_params.dc23_no_new_privs = bps->base.dc23_onstart_flags.dc23_no_new_privs;
 #endif
 #if SUPPORT_IOPRIO
-        run_params.ioprio = bps->ioprio;
+        dc23_run_params.dc23_ioprio = bps->dc23_ioprio;
 #endif
 #if SUPPORT_OOM_ADJ
-        run_params.oom_adj_is_set = bps->oom_adj_is_set;
-        run_params.oom_adj = bps->oom_adj;
+        dc23_run_params.dc23_oom_adj_is_set = bps->dc23_oom_adj_is_set;
+        dc23_run_params.dc23_oom_adj = bps->dc23_oom_adj;
 #endif
-        base_process_service_run_child_proc(bps, &run_params);
+        base_process_service_run_child_proc(bps, &dc23_run_params);
         _exit(0);
     }
     else {
-        ps->stop_pid = forkpid;
+        ps->dc23_stop_pid = dc23_forkpid;
         /* Set the group from this side too. The child calls setpgid(0, 0) itself, but only once
          * it runs; until then getpgid() reports the daemon's group and a kill from here would
          * signal the daemon. This call is idempotent with the child's, and failing is expected
          * (EPERM once it has exec'd, ESRCH once it is gone). */
-        (void) setpgid(forkpid, forkpid);
-        if (!proc_child_watch_add_cb(&ps->stop_watcher, forkpid, stop_child_callback, ps)) {
-            log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        (void) setpgid(dc23_forkpid, dc23_forkpid);
+        if (!proc_child_watch_add_cb(&ps->dc23_stop_watcher, dc23_forkpid, stop_child_callback, ps)) {
+            dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                     ": can't watch stop process: ", strerror(errno), nullptr);
-            ps->stop_pid = -1;
-            kill(forkpid, SIGKILL);
-            while (waitpid(forkpid, nullptr, 0) < 0 && errno == EINTR) {
+            ps->dc23_stop_pid = -1;
+            kill(dc23_forkpid, SIGKILL);
+            while (waitpid(dc23_forkpid, nullptr, 0) < 0 && errno == EINTR) {
             }
             return false;
         }
-        bp_close(ctx.pipefd[1]);
-        bps->base.waiting_for_execstat = true;
+        bp_close(ctx.dc23_pipefd[1]);
+        bps->base.dc23_waiting_for_execstat = true;
         ctx.armed = false;
         return true;
     }
@@ -2877,22 +2877,22 @@ void process_service_handle_stop_exit(process_service_t *ps)
 {
     base_process_service_t *bps = &ps->base;
 
-    if (!proc_status_did_exit_clean(&ps->stop_status)) {
-        if (ps->stop_status.did_exit) {
+    if (!proc_status_did_exit_clean(&ps->dc23_stop_phase)) {
+        if (ps->dc23_stop_phase.dc23_did_exit) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " stop command terminated with exit code ", nullptr });
-            log_msg_end_int(ps->stop_status.exit_status);
+            log_msg_end_int(ps->dc23_stop_phase.dc23_exit_phase);
         }
-        else if (ps->stop_status.was_signalled) {
+        else if (ps->dc23_stop_phase.dc23_was_signalled) {
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " stop command terminated due to signal ", nullptr });
-            log_msg_end_int(ps->stop_status.signal_num);
+            log_msg_end_int(ps->dc23_stop_phase.signal_num);
         }
     }
 
-    if (bps->pid == -1 || !bps->tracking_child) {
-        ps->stop_issued = false;
-        if (bps->waiting_stopstart_timer) {
-            bps->waiting_stopstart_timer = false;
-            proc_timer_stop(&bps->process_timer);
+    if (bps->pid == -1 || !bps->dc23_tracking_child) {
+        ps->dc23_stop_issued = false;
+        if (bps->dc23_waiting_stopstart_timer) {
+            bps->dc23_waiting_stopstart_timer = false;
+            proc_timer_stop(&bps->dc23_task_timer);
         }
         service_record_stopped(&bps->base);
     }
@@ -2902,26 +2902,26 @@ bool process_service_check_restart(process_service_t *ps)
 {
     base_process_service_t *bps = &ps->base;
 
-    if (bps->max_restart_interval_count != 0) {
-        dinit_timeval_t current_time;
-        event_loop_get_time_monotonic(&current_time);
+    if (bps->dc23_max_reboot_period_cnt != 0) {
+        dinit_timeval_t dc23_current_time;
+        event_loop_get_time_monotonic(&dc23_current_time);
 
-        dinit_timeval_t int_diff;
-        dinit_timeval_sub(&current_time, &bps->restart_interval_time, &int_diff);
+        dinit_timeval_t dc23_int_diff;
+        dinit_timeval_sub(&dc23_current_time, &bps->dc23_reboot_period_time, &dc23_int_diff);
 
         /* Strict: at exactly `restart-interval` upstream starts a new interval and resets the
          * counter, so an inclusive test here inhibited one restart upstream would allow. */
-        if (dinit_timeval_lt(&int_diff, &bps->restart_interval)) {
-            if (bps->restart_interval_count >= bps->max_restart_interval_count) {
-                log_parts(DLOG_ERROR, "Service ", service_record_get_name(&bps->base),
+        if (dinit_timeval_lt(&dc23_int_diff, &bps->dc23_reboot_period)) {
+            if (bps->dc23_reboot_period_cnt >= bps->dc23_max_reboot_period_cnt) {
+                dc23_log_parts(DLOG_ERROR, "Service ", service_record_get_name(&bps->base),
                         " restarting too quickly; stopping.", nullptr);
-                bps->base.desired_state = SS_STOPPED;
+                bps->base.dc23_want_state = SS_STOPPED;
                 return false;
             }
         }
         else {
-            bps->restart_interval_time = current_time;
-            bps->restart_interval_count = 0;
+            bps->dc23_reboot_period_time = dc23_current_time;
+            bps->dc23_reboot_period_cnt = 0;
         }
     }
 
@@ -2931,7 +2931,7 @@ bool process_service_check_restart(process_service_t *ps)
 bool process_service_bring_up(service_record_t *svc)
 {
     process_service_t *ps = (process_service_t *)svc;
-    ps->doing_smooth_recovery = false;
+    ps->dc23_doing_smooth_recovery = false;
     return base_process_service_bring_up(svc);
 }
 
@@ -2965,11 +2965,11 @@ pid_t process_service_get_pid(service_record_t *svc)
     return base_process_service_get_pid(svc);
 }
 
-bool process_service_get_input_fd(base_process_service_t *bps, int *input_fd)
+bool process_service_get_input_fd(base_process_service_t *bps, int *dc23_input_fd)
 {
     process_service_t *ps = (process_service_t *)bps;
-    if (ps->consumer_for == nullptr) {
-        *input_fd = -1;
+    if (ps->dc23_consumer_for == nullptr) {
+        *dc23_input_fd = -1;
         return true;
     }
 
@@ -2978,24 +2978,24 @@ bool process_service_get_input_fd(base_process_service_t *bps, int *input_fd)
      * process-specific helper here would reinterpret that record as a
      * base_process_service and read a bogus descriptor out of the wrong field, so
      * dispatch through the vtable as upstream does. */
-    int cfd = ps->consumer_for->vtable->get_output_pipe_fd(ps->consumer_for);
+    int cfd = ps->dc23_consumer_for->vtable->dc23_get_output_pipe_fd(ps->dc23_consumer_for);
     if (cfd == -1) return false;
-    *input_fd = cfd;
+    *dc23_input_fd = cfd;
     return true;
 }
 
 void process_service_set_consumer_for(process_service_t *ps, service_record_t *consumed)
 {
-    ps->consumer_for = consumed;
+    ps->dc23_consumer_for = consumed;
 }
 
 
 #if USE_UTMPX
 void process_service_set_utmp_id(process_service_t *ps, const char *id)
 {
-    free(ps->inittab_id);
-    ps->inittab_id = strdup(id);
-    if (ps->inittab_id == nullptr) {
+    free(ps->dc23_inittab_id);
+    ps->dc23_inittab_id = strdup(id);
+    if (ps->dc23_inittab_id == nullptr) {
         /* The utmp record is written from this at shutdown; a NULL there is passed on to
          * pututxline's ut_id. Mark the setup incomplete so the start is refused. */
         ps->base.setup_incomplete = true;
@@ -3004,9 +3004,9 @@ void process_service_set_utmp_id(process_service_t *ps, const char *id)
 
 void process_service_set_utmp_line(process_service_t *ps, const char *line)
 {
-    free(ps->inittab_line);
-    ps->inittab_line = strdup(line);
-    if (ps->inittab_line == nullptr) {
+    free(ps->dc23_inittab_line);
+    ps->dc23_inittab_line = strdup(line);
+    if (ps->dc23_inittab_line == nullptr) {
         ps->base.setup_incomplete = true;
     }
 }
@@ -3018,13 +3018,13 @@ void process_service_set_utmp_line(process_service_t *ps, const char *line)
  * bgproc_service implementation
  * ======================================================================== */
 
-bool bgproc_service_init(bgproc_service_t *bs, service_set_t *sset, const char *name,
-        ha_string_t *command, const setting_part_position_t *command_offsets,
-        const prelim_dep_t *depends_p, size_t depends_count)
+bool bgproc_service_init(bgproc_service_t *bs, dc23_unit_set_t *sset, const char *name,
+        ha_string_t *dc23_command, const setting_part_position_t *dc23_verb_offsets,
+        const prelim_dep_t *dc23_depends_p, size_t depends_count)
 {
-    bs->pid_file = nullptr;
-    if (!process_service_init(&bs->base, sset, name, ST_BGPROCESS, command, command_offsets,
-            depends_p, depends_count)) {
+    bs->dc23_pid_file = nullptr;
+    if (!process_service_init(&bs->base, sset, name, ST_BGPROCESS, dc23_command, dc23_verb_offsets,
+            dc23_depends_p, depends_count)) {
         return false;
     }
     /* Same behaviours as a plain process service, except for destruction: the pid-file path is
@@ -3037,8 +3037,8 @@ void bgproc_service_destroy(bgproc_service_t *bs)
 {
     /* Released before the inherited teardown runs, and freed there only: nothing below touches
      * it again. */
-    free(bs->pid_file);
-    bs->pid_file = nullptr;
+    free(bs->dc23_pid_file);
+    bs->dc23_pid_file = nullptr;
     process_service_destroy(&bs->base);
 }
 
@@ -3053,59 +3053,59 @@ void bgproc_service_exec_succeeded([[maybe_unused]] bgproc_service_t *bs)
     /* For bgproc, successful exec doesn't mean much; process must terminate. */
 }
 
-void bgproc_service_exec_failed(bgproc_service_t *bs, run_proc_err_t errcode)
+void bgproc_service_exec_failed(bgproc_service_t *bs, run_proc_err_t dc23_errcode)
 {
     base_process_service_t *bps = &bs->base.base;
 
-    log_parts(DLOG_ERROR, service_record_get_name(&bps->base), ": execution failed - ",
-            exec_stage_descriptions[(int)errcode.stage], ": ", strerror(errcode.st_errno), nullptr);
+    dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base), ": execution failed - ",
+            dc23_exec_stage_descriptions[(int)dc23_errcode.stage], ": ", strerror(dc23_errcode.dc23_st_errno), nullptr);
 
-    if (bps->waiting_stopstart_timer) {
-        proc_timer_stop(&bps->process_timer);
-        bps->waiting_stopstart_timer = false;
+    if (bps->dc23_waiting_stopstart_timer) {
+        proc_timer_stop(&bps->dc23_task_timer);
+        bps->dc23_waiting_stopstart_timer = false;
     }
 
-    if (bs->base.doing_smooth_recovery) {
-        bs->base.doing_smooth_recovery = false;
+    if (bs->base.dc23_doing_smooth_recovery) {
+        bs->base.dc23_doing_smooth_recovery = false;
         base_process_service_hard_failure(bps);
     }
     else {
-        bps->base.stop_reason = SRD_EXECFAILED;
+        bps->base.dc23_stop_reason = SRD_EXECFAILED;
         service_record_failed_to_start(&bps->base, false, true);
     }
 }
 
-pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *exit_status)
+dc23_pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, dc23_task_phase_t *dc23_exit_phase)
 {
     base_process_service_t *bps = &bs->base.base;
-    const char *pid_file_c = bs->pid_file;
-    int fd = bp_open(pid_file_c, O_CLOEXEC);
+    const char *dc23_pid_file_c = bs->dc23_pid_file;
+    int fd = bp_open(dc23_pid_file_c, O_CLOEXEC);
     if (fd == -1) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base), ": read pid file: ",
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base), ": read pid file: ",
                 strerror(errno), nullptr);
         return PID_RESULT_FAILED;
     }
 
-    char pidbuf[21];
-    int r = (int)complete_read(fd, pidbuf, 20);
+    char dc23_pidbuf[21];
+    int r = (int)dc23_complete_read(fd, dc23_pidbuf, 20);
     if (r < 0) {
-        log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                 ": could not read from pidfile; ", strerror(errno), nullptr);
         bp_close(fd);
         return PID_RESULT_FAILED;
     }
 
     bp_close(fd);
-    pidbuf[r] = 0;
+    dc23_pidbuf[r] = 0;
 
-    bool valid_pid = false;
+    bool dc23_valid_pid = false;
     errno = 0;
     char *eptr;
     /* Base 10, not base 0: a PID file holds a decimal PID, but base 0 enables
      * integer-literal autodetection, so a zero-padded field such as "01234" would be read as
      * octal (668 decimal) and the wrong process would be supervised. */
-    unsigned long long v = strtoull(pidbuf, &eptr, 10);
-    if (errno == 0 && eptr != pidbuf) {
+    unsigned long long v = strtoull(dc23_pidbuf, &eptr, 10);
+    if (errno == 0 && eptr != dc23_pidbuf) {
         /* Only trailing whitespace may follow the digits. Accepting a numeric prefix would
          * turn "123abc" into PID 123. */
         while (*eptr == ' ' || *eptr == '\t' || *eptr == '\n' || *eptr == '\r'
@@ -3116,45 +3116,45 @@ pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *e
          * an unsigned long long, or the cast below would silently truncate it. */
         if (*eptr == '\0' && v > 0 && v <= (unsigned long long)INT_MAX) {
             bps->pid = (pid_t)v;
-            valid_pid = true;
+            dc23_valid_pid = true;
         }
     }
 
-    if (valid_pid) {
-        siginfo_t child_info;
-        child_info.si_pid = 0;
-        int waitid_r = bp_waitid(P_PID, (id_t)bps->pid, &child_info, WNOHANG | WEXITED);
-        if (waitid_r == -1 && errno == ECHILD) {
+    if (dc23_valid_pid) {
+        siginfo_t dc23_child_info;
+        dc23_child_info.si_pid = 0;
+        int dc23_waitid_r = bp_waitid(P_PID, (id_t)bps->pid, &dc23_child_info, WNOHANG | WEXITED);
+        if (dc23_waitid_r == -1 && errno == ECHILD) {
             if (bp_kill(bps->pid, 0) == 0 || errno != ESRCH) {
                 log_msg_begin_multi(DLOG_WARN, (const char *const[]){ service_record_get_name(&bps->base), ": unable to supervise process with pid ", nullptr });
                 log_msg_end_int(bps->pid);
-                bps->tracking_child = false;
+                bps->dc23_tracking_child = false;
                 bs->monitoring_daemon = true;
                 return PID_RESULT_OK;
             }
 
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ service_record_get_name(&bps->base), ": pid read from pidfile (", nullptr });
             log_msg_part_int(bps->pid);
-            log_msg_end(") is not valid");
+            dc23_log_msg_end(") is not valid");
             bps->pid = -1;
             return PID_RESULT_FAILED;
         }
-        else if (waitid_r == 0) {
-            if (child_info.si_pid != 0) {
+        else if (dc23_waitid_r == 0) {
+            if (dc23_child_info.si_pid != 0) {
                 bps->pid = -1;
-                proc_status_init_from_siginfo(exit_status, child_info.si_code,
-                        child_info.si_status);
+                proc_status_init_from_siginfo(dc23_exit_phase, dc23_child_info.si_code,
+                        dc23_child_info.si_status);
                 return PID_RESULT_TERMINATED;
             }
 
-            if (!proc_child_watch_add(&bps->child_listener, bps->pid)) {
-                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+            if (!proc_child_watch_add(&bps->dc23_child_watcher, bps->pid)) {
+                dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": can't watch process from pid file: ", strerror(errno), nullptr);
                 bps->pid = -1;
                 return PID_RESULT_FAILED;
             }
-            bps->tracking_child = true;
-            bps->reserved_child_watch = true;
+            bps->dc23_tracking_child = true;
+            bps->dc23_reserved_child_watch = true;
             bs->monitoring_daemon = true;
             return PID_RESULT_OK;
         }
@@ -3162,7 +3162,7 @@ pid_result_t bgproc_service_read_pid_file(bgproc_service_t *bs, proc_status_t *e
 
     log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ service_record_get_name(&bps->base), ": pid read from pidfile (", nullptr });
     log_msg_part_int(bps->pid);
-    log_msg_end(") is not valid");
+    dc23_log_msg_end(") is not valid");
     bps->pid = -1;
     return PID_RESULT_FAILED;
 }
@@ -3175,43 +3175,43 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
     /* A pid-file read or a start transition can update the exit status we are
      * examining; loop back to re-evaluate the whole state machine from the top. */
     for (;;) {
-        bool did_exit = bps->exit_status.did_exit;
-        bool was_signalled = bps->exit_status.was_signalled;
-        service_state_t current_state = service_record_get_state(&bps->base);
+        bool dc23_did_exit = bps->dc23_exit_phase.dc23_did_exit;
+        bool dc23_was_signalled = bps->dc23_exit_phase.dc23_was_signalled;
+        dc23_unit_state_t dc23_current_state = service_record_get_state(&bps->base);
 
-        if (!proc_status_did_exit_clean(&bps->exit_status) && current_state != SS_STOPPING) {
-            if (did_exit) {
+        if (!proc_status_did_exit_clean(&bps->dc23_exit_phase) && dc23_current_state != SS_STOPPING) {
+            if (dc23_did_exit) {
                 log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " process terminated with exit code ", nullptr });
-                log_msg_end_int(bps->exit_status.exit_status);
+                log_msg_end_int(bps->dc23_exit_phase.dc23_exit_phase);
             }
-            else if (was_signalled) {
+            else if (dc23_was_signalled) {
                 log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " terminated due to signal ", nullptr });
-                log_msg_end_int(bps->exit_status.signal_num);
+                log_msg_end_int(bps->dc23_exit_phase.signal_num);
             }
         }
 
-        if (bps->waiting_stopstart_timer && ps->stop_pid == -1) {
-            proc_timer_stop(&bps->process_timer);
-            bps->waiting_stopstart_timer = false;
+        if (bps->dc23_waiting_stopstart_timer && ps->dc23_stop_pid == -1) {
+            proc_timer_stop(&bps->dc23_task_timer);
+            bps->dc23_waiting_stopstart_timer = false;
         }
 
-        if (ps->doing_smooth_recovery) {
-            ps->doing_smooth_recovery = false;
+        if (ps->dc23_doing_smooth_recovery) {
+            ps->dc23_doing_smooth_recovery = false;
 
-            if (current_state == SS_STOPPING) {
-                if ((did_exit && bps->exit_status.exit_status != 0)
-                        || was_signalled) {
+            if (dc23_current_state == SS_STOPPING) {
+                if ((dc23_did_exit && bps->dc23_exit_phase.dc23_exit_phase != 0)
+                        || dc23_was_signalled) {
                     base_process_service_hard_failure(bps);
                 }
                 else {
-                    if (bs->pid_file != nullptr && bs->pid_file[0] != '\0') {
-                        pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
+                    if (bs->dc23_pid_file != nullptr && bs->dc23_pid_file[0] != '\0') {
+                        dc23_pid_result_t dc23_pid_result = bgproc_service_read_pid_file(bs, &bps->dc23_exit_phase);
 
-                        if (bps->base.waiting_for_deps) {
+                        if (bps->base.dc23_waiting_for_prereqs) {
                             return;
                         }
 
-                        switch (pid_result) {
+                        switch (dc23_pid_result) {
                         case PID_RESULT_FAILED:
                         case PID_RESULT_TERMINATED:
                             base_process_service_hard_failure(bps);
@@ -3222,22 +3222,22 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
                         }
                     }
                 }
-                service_set_process_queues(bps->base.services);
+                service_set_process_queues(bps->base.dc23_services);
                 return;
             }
             else {
-                bool need_stop = false;
-                if ((did_exit && bps->exit_status.exit_status != 0)
-                        || was_signalled) {
-                    need_stop = true;
+                bool dc23_need_stop = false;
+                if ((dc23_did_exit && bps->dc23_exit_phase.dc23_exit_phase != 0)
+                        || dc23_was_signalled) {
+                    dc23_need_stop = true;
                 }
                 else {
-                    if (bs->pid_file != nullptr && bs->pid_file[0] != '\0') {
-                        pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
+                    if (bs->dc23_pid_file != nullptr && bs->dc23_pid_file[0] != '\0') {
+                        dc23_pid_result_t dc23_pid_result = bgproc_service_read_pid_file(bs, &bps->dc23_exit_phase);
 
-                        switch (pid_result) {
+                        switch (dc23_pid_result) {
                         case PID_RESULT_FAILED:
-                            need_stop = true;
+                            dc23_need_stop = true;
                             break;
                         case PID_RESULT_TERMINATED:
                             continue;
@@ -3247,7 +3247,7 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
                     }
                 }
 
-                if (need_stop) {
+                if (dc23_need_stop) {
                     base_process_service_hard_failure(bps);
                 }
 
@@ -3255,12 +3255,12 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
             }
         }
 
-        if (current_state == SS_STARTING) {
-            if (proc_status_did_exit_clean(&bps->exit_status)) {
-                pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
-                switch (pid_result) {
+        if (dc23_current_state == SS_STARTING) {
+            if (proc_status_did_exit_clean(&bps->dc23_exit_phase)) {
+                dc23_pid_result_t dc23_pid_result = bgproc_service_read_pid_file(bs, &bps->dc23_exit_phase);
+                switch (dc23_pid_result) {
                 case PID_RESULT_FAILED:
-                    bps->base.stop_reason = SRD_FAILED;
+                    bps->base.dc23_stop_reason = SRD_FAILED;
                     service_record_failed_to_start(&bps->base, false, true);
                     break;
                 case PID_RESULT_TERMINATED:
@@ -3272,19 +3272,19 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
                 }
             }
             else {
-                bps->base.stop_reason = SRD_FAILED;
+                bps->base.dc23_stop_reason = SRD_FAILED;
                 service_record_failed_to_start(&bps->base, false, true);
             }
         }
-        else if (current_state == SS_STOPPING) {
+        else if (dc23_current_state == SS_STOPPING) {
             /* If the launcher exited cleanly while a stop was pending, the daemon it forked may still
              * be running: read the pid file, take over the daemon, and signal it. */
-            if (!bs->monitoring_daemon && bs->pid_file != nullptr && bs->pid_file[0] != '\0'
-                    && ps->stop_pid == -1 && proc_status_did_exit_clean(&bps->exit_status)) {
-                pid_result_t pid_result = bgproc_service_read_pid_file(bs, &bps->exit_status);
-                if (pid_result == PID_RESULT_OK) {
+            if (!bs->monitoring_daemon && bs->dc23_pid_file != nullptr && bs->dc23_pid_file[0] != '\0'
+                    && ps->dc23_stop_pid == -1 && proc_status_did_exit_clean(&bps->dc23_exit_phase)) {
+                dc23_pid_result_t dc23_pid_result = bgproc_service_read_pid_file(bs, &bps->dc23_exit_phase);
+                if (dc23_pid_result == PID_RESULT_OK) {
                     process_service_bring_down(&bps->base);
-                    service_set_process_queues(bps->base.services);
+                    service_set_process_queues(bps->base.dc23_services);
                     return;
                 }
                 /* Read failed / daemon already gone: nothing to signal, so there is nothing left
@@ -3293,48 +3293,48 @@ void bgproc_service_handle_exit_status(bgproc_service_t *bs)
                  * it in SS_STOPPING for good. */
             }
 
-            if (ps->stop_pid == -1 && !bps->base.waiting_for_execstat) {
-                ps->stop_issued = false;
+            if (ps->dc23_stop_pid == -1 && !bps->base.dc23_waiting_for_execstat) {
+                ps->dc23_stop_issued = false;
                 service_record_stopped(&bps->base);
             }
         }
         else {
-            if (process_service_check_restart(ps) && bps->base.smooth_recovery
-                    && current_state == SS_STARTED) {
+            if (process_service_check_restart(ps) && bps->base.dc23_smooth_recovery
+                    && dc23_current_state == SS_STARTED) {
                 process_service_do_smooth_recovery(ps);
             }
             else {
                 process_service_handle_unexpected_termination(ps);
             }
         }
-        service_set_process_queues(bps->base.services);
+        service_set_process_queues(bps->base.dc23_services);
         break;
     }
 }
 
-void bgproc_service_set_pid_file(bgproc_service_t *bs, char *pid_file)
+void bgproc_service_set_pid_file(bgproc_service_t *bs, char *dc23_pid_file)
 {
-    free(bs->pid_file);
-    bs->pid_file = pid_file;
+    free(bs->dc23_pid_file);
+    bs->dc23_pid_file = dc23_pid_file;
 }
 
 /* ========================================================================
  * scripted_service implementation
  * ======================================================================== */
 
-bool scripted_service_init(scripted_service_t *ss, service_set_t *sset, const char *name,
-        ha_string_t *command, const setting_part_position_t *command_offsets,
-        const prelim_dep_t *depends_p, size_t depends_count)
+bool scripted_service_init(scripted_service_t *ss, dc23_unit_set_t *sset, const char *name,
+        ha_string_t *dc23_command, const setting_part_position_t *dc23_verb_offsets,
+        const prelim_dep_t *dc23_depends_p, size_t depends_count)
 {
-    if (!base_process_service_init(&ss->base, sset, name, ST_SCRIPTED, command, command_offsets,
-            depends_p, depends_count)) {
+    if (!base_process_service_init(&ss->base, sset, name, ST_SCRIPTED, dc23_command, dc23_verb_offsets,
+            dc23_depends_p, depends_count)) {
         ss->base.base.vtable = &scripted_service_vtable;
-        ss->interrupting_start = false;
+        ss->dc23_interrupting_start = false;
         ss->has_run = false;
         return false;
     }
     ss->base.base.vtable = &scripted_service_vtable;
-    ss->interrupting_start = false;
+    ss->dc23_interrupting_start = false;
     ss->has_run = false;
     return true;
 }
@@ -3344,19 +3344,19 @@ void scripted_service_exec_succeeded([[maybe_unused]] scripted_service_t *ss)
     /* For scripted service, this means the start/stop script will now begin. */
 }
 
-void scripted_service_exec_failed(scripted_service_t *ss, run_proc_err_t errcode)
+void scripted_service_exec_failed(scripted_service_t *ss, run_proc_err_t dc23_errcode)
 {
     base_process_service_t *bps = &ss->base;
 
-    log_parts(DLOG_ERROR, service_record_get_name(&bps->base), ": execution failed - ",
-            exec_stage_descriptions[(int)errcode.stage], ": ", strerror(errcode.st_errno), nullptr);
+    dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base), ": execution failed - ",
+            dc23_exec_stage_descriptions[(int)dc23_errcode.stage], ": ", strerror(dc23_errcode.dc23_st_errno), nullptr);
 
-    service_state_t current_state = service_record_get_state(&bps->base);
-    if (current_state == SS_STARTING) {
-        bps->base.stop_reason = SRD_EXECFAILED;
+    dc23_unit_state_t dc23_current_state = service_record_get_state(&bps->base);
+    if (dc23_current_state == SS_STARTING) {
+        bps->base.dc23_stop_reason = SRD_EXECFAILED;
         service_record_failed_to_start(&bps->base, false, true);
     }
-    else if (current_state == SS_STOPPING) {
+    else if (dc23_current_state == SS_STOPPING) {
         service_record_stopped(&bps->base);
     }
 }
@@ -3365,79 +3365,79 @@ void scripted_service_handle_exit_status(scripted_service_t *ss)
 {
     base_process_service_t *bps = &ss->base;
 
-    bool did_exit = bps->exit_status.did_exit;
-    bool was_signalled = bps->exit_status.was_signalled;
-    service_state_t current_state = service_record_get_state(&bps->base);
+    bool dc23_did_exit = bps->dc23_exit_phase.dc23_did_exit;
+    bool dc23_was_signalled = bps->dc23_exit_phase.dc23_was_signalled;
+    dc23_unit_state_t dc23_current_state = service_record_get_state(&bps->base);
 
-    if (bps->waiting_stopstart_timer) {
-        proc_timer_stop(&bps->process_timer);
-        bps->waiting_stopstart_timer = false;
+    if (bps->dc23_waiting_stopstart_timer) {
+        proc_timer_stop(&bps->dc23_task_timer);
+        bps->dc23_waiting_stopstart_timer = false;
     }
 
-    if (current_state == SS_STOPPING) {
-        if (ss->interrupting_start) {
-            if (did_exit && bps->exit_status.exit_status != 0) {
+    if (dc23_current_state == SS_STOPPING) {
+        if (ss->dc23_interrupting_start) {
+            if (dc23_did_exit && bps->dc23_exit_phase.dc23_exit_phase != 0) {
                 log_msg_begin_multi(DLOG_NOTICE, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " start cancelled; exit code ", nullptr });
-                log_msg_end_int(bps->exit_status.exit_status);
+                log_msg_end_int(bps->dc23_exit_phase.dc23_exit_phase);
                 service_record_stopped(&bps->base);
             }
             else {
-                if (was_signalled) {
+                if (dc23_was_signalled) {
                     log_msg_begin_multi(DLOG_NOTICE, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " start cancelled from signal ", nullptr });
-                    log_msg_end_int(bps->exit_status.signal_num);
+                    log_msg_end_int(bps->dc23_exit_phase.signal_num);
                 }
                 base_process_service_bring_down(&bps->base);
             }
-            ss->interrupting_start = false;
+            ss->dc23_interrupting_start = false;
         }
-        else if (proc_status_did_exit_clean(&bps->exit_status)) {
+        else if (proc_status_did_exit_clean(&bps->dc23_exit_phase)) {
             service_record_stopped(&bps->base);
         }
         else {
-            if (did_exit) {
+            if (dc23_did_exit) {
                 log_msg_begin_multi(DLOG_WARN, (const char *const[]){ "Service ",
                         service_record_get_name(&bps->base),
                         " stop command failed with exit code ", nullptr });
-                log_msg_end_int(bps->exit_status.exit_status);
+                log_msg_end_int(bps->dc23_exit_phase.dc23_exit_phase);
             }
-            else if (was_signalled) {
+            else if (dc23_was_signalled) {
                 log_msg_begin_multi(DLOG_WARN, (const char *const[]){ "Service ",
                         service_record_get_name(&bps->base),
                         " stop command terminated due to signal ", nullptr });
-                log_msg_end_int(bps->exit_status.signal_num);
+                log_msg_end_int(bps->dc23_exit_phase.signal_num);
             }
             service_record_stopped(&bps->base);
         }
-        service_set_process_queues(bps->base.services);
+        service_set_process_queues(bps->base.dc23_services);
     }
     else {
-        if (proc_status_did_exit_clean(&bps->exit_status)) {
+        if (proc_status_did_exit_clean(&bps->dc23_exit_phase)) {
             ss->has_run = true;
             service_record_started(&bps->base);
         }
-        else if (was_signalled
-                && bps->exit_status.signal_num == SIGINT
-                && bps->base.onstart_flags.skippable) {
-            bps->base.start_skipped = true;
+        else if (dc23_was_signalled
+                && bps->dc23_exit_phase.signal_num == SIGINT
+                && bps->base.dc23_onstart_flags.dc23_skippable) {
+            bps->base.dc23_start_skipped = true;
             service_record_started(&bps->base);
         }
         else {
-            if (did_exit) {
+            if (dc23_did_exit) {
                 log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ",
                         service_record_get_name(&bps->base),
                         " command failed with exit code ", nullptr });
-                log_msg_end_int(bps->exit_status.exit_status);
+                log_msg_end_int(bps->dc23_exit_phase.dc23_exit_phase);
             }
-            else if (was_signalled) {
+            else if (dc23_was_signalled) {
                 log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ",
                         service_record_get_name(&bps->base),
                         " command terminated due to signal ", nullptr });
-                log_msg_end_int(bps->exit_status.signal_num);
+                log_msg_end_int(bps->dc23_exit_phase.signal_num);
             }
-            bps->base.stop_reason = SRD_FAILED;
+            bps->base.dc23_stop_reason = SRD_FAILED;
             service_record_failed_to_start(&bps->base, false, true);
         }
-        service_set_process_queues(bps->base.services);
+        service_set_process_queues(bps->base.dc23_services);
     }
 }
 
@@ -3450,21 +3450,21 @@ void scripted_service_bring_down(service_record_t *svc)
         return;
     }
 
-    if (bps->stop_command.str_data == nullptr || bps->stop_command.str_len == 0) {
+    if (bps->dc23_stop_verb.dc23_str_data == nullptr || bps->dc23_stop_verb.dc23_str_len == 0) {
         service_record_stopped(svc);
     }
-    else if (!base_process_service_start_ps_process(bps, bps->stop_arg_parts, false)) {
+    else if (!base_process_service_start_ps_process(bps, bps->dc23_stop_arg_parts, false)) {
         service_record_stopped(svc);
     }
     else {
-        if (!dinit_timeval_is_zero(&bps->stop_timeout)) {
-            if (!proc_timer_arm_rel(&bps->process_timer, &bps->stop_timeout)) {
-                log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
+        if (!dinit_timeval_is_zero(&bps->dc23_stop_deadline)) {
+            if (!proc_timer_arm_rel(&bps->dc23_task_timer, &bps->dc23_stop_deadline)) {
+                dc23_log_parts(DLOG_ERROR, service_record_get_name(&bps->base),
                         ": cannot arm the stop timeout; out-of-memory", nullptr);
                 base_process_service_kill_pg(bps, SIGKILL);
             }
             else {
-                bps->waiting_stopstart_timer = true;
+                bps->dc23_waiting_stopstart_timer = true;
             }
         }
     }
@@ -3473,8 +3473,8 @@ void scripted_service_bring_down(service_record_t *svc)
 bool scripted_service_issue_start_interrupt(service_record_t *svc)
 {
     scripted_service_t *ss = (scripted_service_t *)svc;
-    ss->interrupting_start = !base_process_service_issue_start_interrupt(svc);
-    return !ss->interrupting_start;
+    ss->dc23_interrupting_start = !base_process_service_issue_start_interrupt(svc);
+    return !ss->dc23_interrupting_start;
 }
 
 /* ========================================================================
@@ -3484,46 +3484,46 @@ bool scripted_service_issue_start_interrupt(service_record_t *svc)
 static bool base_process_service_did_exit_clean(service_record_t *svc)
 {
     base_process_service_t *bps = (base_process_service_t *)svc;
-    return proc_status_did_exit_clean(&bps->exit_status);
+    return proc_status_did_exit_clean(&bps->dc23_exit_phase);
 }
 
 const service_record_vtable_t base_process_service_vtable = {
-    .bring_up = base_process_service_bring_up,
-    .bring_down = base_process_service_bring_down,
-    .can_interrupt_start = base_process_service_can_interrupt_start,
-    .issue_start_interrupt = base_process_service_issue_start_interrupt,
-    .becoming_inactive = base_process_service_becoming_inactive,
-    .get_output_pipe_fd = base_process_service_get_output_pipe_fd_vt,
-    .transfer_output_pipe = base_process_service_transfer_output_pipe_vt,
-    .get_pid = base_process_service_get_pid,
+    .dc23_bring_up = base_process_service_bring_up,
+    .dc23_bring_down = base_process_service_bring_down,
+    .dc23_can_interrupt_start = base_process_service_can_interrupt_start,
+    .dc23_issue_start_interrupt = base_process_service_issue_start_interrupt,
+    .dc23_becoming_idle = base_process_service_becoming_inactive,
+    .dc23_get_output_pipe_fd = base_process_service_get_output_pipe_fd_vt,
+    .dc23_transfer_output_pipe = base_process_service_transfer_output_pipe_vt,
+    .dc23_get_pid = base_process_service_get_pid,
     .destroy = base_process_service_destroy_vt,
-    .did_exit_clean = base_process_service_did_exit_clean,
+    .dc23_did_exit_clean = base_process_service_did_exit_clean,
 };
 
 const service_record_vtable_t process_service_vtable = {
-    .bring_up = process_service_bring_up,
-    .bring_down = process_service_bring_down,
-    .can_interrupt_start = process_service_can_interrupt_start,
-    .issue_start_interrupt = process_service_issue_start_interrupt,
-    .becoming_inactive = process_service_becoming_inactive,
-    .get_output_pipe_fd = process_service_get_output_pipe_fd,
-    .transfer_output_pipe = process_service_transfer_output_pipe,
-    .get_pid = process_service_get_pid,
+    .dc23_bring_up = process_service_bring_up,
+    .dc23_bring_down = process_service_bring_down,
+    .dc23_can_interrupt_start = process_service_can_interrupt_start,
+    .dc23_issue_start_interrupt = process_service_issue_start_interrupt,
+    .dc23_becoming_idle = process_service_becoming_inactive,
+    .dc23_get_output_pipe_fd = process_service_get_output_pipe_fd,
+    .dc23_transfer_output_pipe = process_service_transfer_output_pipe,
+    .dc23_get_pid = process_service_get_pid,
     .destroy = process_service_destroy_vt,
-    .did_exit_clean = base_process_service_did_exit_clean,
+    .dc23_did_exit_clean = base_process_service_did_exit_clean,
 };
 
 const service_record_vtable_t bgproc_service_vtable = {
-    .bring_up = process_service_bring_up,
-    .bring_down = process_service_bring_down,
-    .can_interrupt_start = process_service_can_interrupt_start,
-    .issue_start_interrupt = process_service_issue_start_interrupt,
-    .becoming_inactive = process_service_becoming_inactive,
-    .get_output_pipe_fd = process_service_get_output_pipe_fd,
-    .transfer_output_pipe = process_service_transfer_output_pipe,
-    .get_pid = process_service_get_pid,
+    .dc23_bring_up = process_service_bring_up,
+    .dc23_bring_down = process_service_bring_down,
+    .dc23_can_interrupt_start = process_service_can_interrupt_start,
+    .dc23_issue_start_interrupt = process_service_issue_start_interrupt,
+    .dc23_becoming_idle = process_service_becoming_inactive,
+    .dc23_get_output_pipe_fd = process_service_get_output_pipe_fd,
+    .dc23_transfer_output_pipe = process_service_transfer_output_pipe,
+    .dc23_get_pid = process_service_get_pid,
     .destroy = bgproc_service_destroy_vt,
-    .did_exit_clean = base_process_service_did_exit_clean,
+    .dc23_did_exit_clean = base_process_service_did_exit_clean,
 };
 
 /* run-once: a start command that succeeded once is not run a second time.
@@ -3541,16 +3541,16 @@ static bool scripted_service_bring_up(service_record_t *svc)
 }
 
 const service_record_vtable_t scripted_service_vtable = {
-    .bring_up = scripted_service_bring_up,
-    .bring_down = scripted_service_bring_down,
-    .can_interrupt_start = base_process_service_can_interrupt_start,
-    .issue_start_interrupt = scripted_service_issue_start_interrupt,
-    .becoming_inactive = base_process_service_becoming_inactive,
-    .get_output_pipe_fd = base_process_service_get_output_pipe_fd_vt,
-    .transfer_output_pipe = base_process_service_transfer_output_pipe_vt,
-    .get_pid = base_process_service_get_pid,
+    .dc23_bring_up = scripted_service_bring_up,
+    .dc23_bring_down = scripted_service_bring_down,
+    .dc23_can_interrupt_start = base_process_service_can_interrupt_start,
+    .dc23_issue_start_interrupt = scripted_service_issue_start_interrupt,
+    .dc23_becoming_idle = base_process_service_becoming_inactive,
+    .dc23_get_output_pipe_fd = base_process_service_get_output_pipe_fd_vt,
+    .dc23_transfer_output_pipe = base_process_service_transfer_output_pipe_vt,
+    .dc23_get_pid = base_process_service_get_pid,
     .destroy = base_process_service_destroy_vt,
     /* Scripted services inherit the exit status of the script, so "the last run exited cleanly"
      * means what it means for any other process-backed record. */
-    .did_exit_clean = base_process_service_did_exit_clean,
+    .dc23_did_exit_clean = base_process_service_did_exit_clean,
 };

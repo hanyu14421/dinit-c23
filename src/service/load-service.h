@@ -49,42 +49,42 @@ enum {
 
 /* Service flags as a bit-field struct. */
 typedef struct service_flags {
-    bool rw_ready : 1;
-    bool log_ready : 1;
-    bool runs_on_console : 1;
-    bool starts_on_console : 1;
-    bool shares_console : 1;
-    bool unmask_intr : 1;
-    bool pass_cs_fd : 1;
-    bool start_interruptible : 1;
-    bool skippable : 1;
-    bool signal_process_only : 1;
-    bool always_chain : 1;
-    bool kill_all_on_stop : 1;
-    bool no_new_privs : 1;
-} service_flags_t;
+    bool dc23_rw_ready : 1;
+    bool dc23_log_ready : 1;
+    bool dc23_runs_on_term : 1;
+    bool dc23_starts_on_term : 1;
+    bool dc23_shares_term : 1;
+    bool dc23_unmask_intr : 1;
+    bool dc23_pass_cs_fd : 1;
+    bool dc23_start_interruptible : 1;
+    bool dc23_skippable : 1;
+    bool dc23_signal_task_only : 1;
+    bool dc23_always_chain : 1;
+    bool dc23_kill_all_on_stop : 1;
+    bool dc23_no_new_privs : 1;
+} dc23_unit_flags_t;
 
-static inline void service_flags_init(service_flags_t *flags)
+static inline void service_flags_init(dc23_unit_flags_t *flags)
 {
     memset(flags, 0, sizeof(*flags));
 }
 
 #if SUPPORT_CAPABILITIES
-typedef struct securebits {
+typedef struct dc23_securebits {
     unsigned long value;
-} securebits_t;
+} dc23_securebits_t;
 
-static inline void securebits_init(securebits_t *sb)
+static inline void securebits_init(dc23_securebits_t *sb)
 {
     sb->value = 0;
 }
 
-static inline void securebits_set(securebits_t *sb, unsigned long bits)
+static inline void securebits_set(dc23_securebits_t *sb, unsigned long bits)
 {
     sb->value |= bits;
 }
 
-static inline void securebits_clear(securebits_t *sb)
+static inline void securebits_clear(dc23_securebits_t *sb)
 {
     sb->value = 0;
 }
@@ -92,40 +92,40 @@ static inline void securebits_clear(securebits_t *sb)
 #endif
 
 /* Resource limits for a particular service & resource. */
-typedef struct service_rlimits {
-    int resource_id;
-    bool soft_set : 1;
-    bool hard_set : 1;
+typedef struct dc23_unit_limits {
+    int dc23_resource_id;
+    bool dc23_soft_set : 1;
+    bool dc23_hard_set : 1;
     struct rlimit limits;
 } service_rlimits_t;
 
 static inline void service_rlimits_init(service_rlimits_t *rl, int id)
 {
-    rl->resource_id = id;
-    rl->soft_set = false;
-    rl->hard_set = false;
+    rl->dc23_resource_id = id;
+    rl->dc23_soft_set = false;
+    rl->dc23_hard_set = false;
     rl->limits.rlim_cur = 0;
     rl->limits.rlim_max = 0;
 }
 
 /* File position reference (non-owning). */
-typedef struct file_pos_ref {
-    unsigned line_num;
-    const char *file_name;
-    int resolve_dir_fd;
+typedef struct dc23_src_pos_ref {
+    unsigned dc23_line_num;
+    const char *dc23_file_name;
+    int dc23_find_dir_fd;
 } file_pos_ref_t;
 
-void file_pos_ref_init(file_pos_ref_t *fpr, const char *file_name, unsigned line_num);
+void file_pos_ref_init(file_pos_ref_t *fpr, const char *dc23_file_name, unsigned dc23_line_num);
 
 static inline unsigned *file_pos_ref_get_line_num_ref(file_pos_ref_t *fpr)
 {
-    return &fpr->line_num;
+    return &fpr->dc23_line_num;
 }
 
 /* Owning file position. */
-typedef struct file_pos {
-    unsigned line_num;
-    char *file_name;
+typedef struct dc23_src_pos {
+    unsigned dc23_line_num;
+    char *dc23_file_name;
 } file_pos_t;
 
 
@@ -138,27 +138,27 @@ typedef enum service_load_error_type {
     SERVICE_LOAD_ERROR_DESCRIPTION
 } service_load_error_type_t;
 
-typedef struct service_load_error {
-    char *service_name;
+typedef struct dc23_load_fault {
+    char *dc23_unit_name;
     const char *source;
     int line;
     service_load_error_type_t type;
 } service_load_error_t;
 
-void service_load_error_init(service_load_error_t *err, const char *service_name,
+void service_load_error_init(service_load_error_t *err, const char *dc23_unit_name,
         const char *source, int line, service_load_error_type_t type);
 void service_load_error_free(service_load_error_t *err);
 
 /* Setting-line operators. */
-typedef enum setting_op {
+typedef enum dc23_opt_op {
     SO_ASSIGN,      /* = */
     SO_COLON,       /* : */
     SO_PLUSASSIGN   /* += */
-} setting_op_t;
+} dc23_opt_op_t;
 
 /* Skip whitespace and embedded comments.
  * i and end are pointers into the current line; count is incremented for each newline. */
-static inline char *skip_comment(char *i, const char *end, unsigned *count)
+static inline char *dc23_skip_comment(char *i, const char *end, unsigned *count)
 {
     bool comment = false;
     while (i != end) {
@@ -178,7 +178,7 @@ static inline char *skip_comment(char *i, const char *end, unsigned *count)
     return i;
 }
 
-static inline char *skip_ws(char *i, const char *end)
+static inline char *dc23_skip_ws(char *i, const char *end)
 {
     while (i != end) {
         char c = *i;
@@ -202,7 +202,7 @@ static inline const char *skip_ws_cstr(const char *i, const char *end)
     return i;
 }
 
-static inline char *skip_ws_ln(char *i, const char *end, unsigned *count)
+static inline char *dc23_skip_ws_ln(char *i, const char *end, unsigned *count)
 {
     while (i != end) {
         if (*i == '\n') (*count)++;
@@ -215,7 +215,7 @@ static inline char *skip_ws_ln(char *i, const char *end, unsigned *count)
     return i;
 }
 
-static inline const char *find_ws(const char *i, const char *end)
+static inline const char *dc23_find_ws(const char *i, const char *end)
 {
     while (i != end) {
         char c = *i;
@@ -230,17 +230,17 @@ static inline const char *find_ws(const char *i, const char *end)
 #include "core/signal-map.h"
 
 /* Validate a service name. */
-static inline bool validate_service_name(const dinit_string_view_t *name_str)
+static inline bool dc23_verify_unit_name(const dinit_string_view_t *dc23_name_str)
 {
-    if (name_str->len == 0) return false;
-    if (dsv_char_at(name_str, 0) == '.') return false;
-    if (dsv_char_at(name_str, 0) == '@') return false;
+    if (dc23_name_str->len == 0) return false;
+    if (dsv_char_at(dc23_name_str, 0) == '.') return false;
+    if (dsv_char_at(dc23_name_str, 0) == '@') return false;
     return true;
 }
 
 /* Read a setting/variable name. The returned string is heap-allocated; caller frees.
  * Returns nullptr on failure. */
-char *read_config_name(char **i, const char *end, bool env, bool *num);
+char *dc23_read_config_name(char **i, const char *end, bool env, bool *num);
 
 /* Read a setting value.
  * setting_val is an in/out ha_string; it is modified by the call.
@@ -255,69 +255,69 @@ typedef struct setting_part_position {
  * unseparated '#' comment). The error has already been reported in that case and the
  * caller must discard the setting: upstream raises service_description_exc, which
  * abandons the whole line, so the setting never takes effect. */
-bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_pos_ref_t input_pos,
-        char **i, const char *end, setting_part_position_t **part_positions, char delimiter);
+bool dc23_read_opt_value(ha_string_t *dc23_opt_val, dc23_opt_op_t dc23_operation, file_pos_ref_t dc23_input_pos,
+        char **i, const char *end, setting_part_position_t **dc23_part_positions, char delimiter);
 
 
 /* Fill environment block with user-specific variables. */
 /* Export USER/LOGNAME/HOME/SHELL/UID/GID for `uid` into `env`. Returns false (and counts a
  * load error) if the passwd entry is unavailable or the variables cannot all be recorded. */
-bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_t *env);
+bool dc23_fill_envctx_userinfo(uid_t uid, const char *dc23_unit_name, environment_t *env);
 
 /* The reason text for a failed passwd lookup: a zero lookup_errno means the id is not in the
  * database, anything else is a database access failure (issue #146). */
 const char *passwd_lookup_error_reason(int lookup_errno);
 
 /* Parse user, group, permissions, times and numeric parameters. */
-uid_t parse_uid_param(file_pos_ref_t input_pos, const char *param, const char *service_name,
-        const char *setting_name, gid_t *group_p);
-gid_t parse_gid_param(file_pos_ref_t input_pos, const char *param, const char *service_name,
-        const char *setting_name);
-int parse_perms(file_pos_ref_t input_pos, const char *paramval, const char *service_name,
-        const char *setting_name);
-void parse_timespec(file_pos_ref_t input_pos, const char *paramval, const char *servicename,
-        const char *paramname, struct timespec *ts);
-unsigned long long parse_unum_param(file_pos_ref_t input_pos, const char *param,
-        const char *service_name, unsigned long long max);
-long long parse_snum_param(file_pos_ref_t input_pos, const char *param, const char *service_name,
+uid_t dc23_parse_uid_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
+        const char *dc23_opt_name, gid_t *dc23_group_p);
+gid_t dc23_parse_gid_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
+        const char *dc23_opt_name);
+int dc23_parse_perms(file_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_unit_name,
+        const char *dc23_opt_name);
+void dc23_parse_timespec(file_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_servicename,
+        const char *dc23_paramname, struct timespec *ts);
+unsigned long long dc23_parse_unum_param(file_pos_ref_t dc23_input_pos, const char *param,
+        const char *dc23_unit_name, unsigned long long max);
+long long dc23_parse_snum_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
         long long min, long long max);
 
 /* Find or create rlimits entry for a resource. */
-service_rlimits_t *find_rlimits(dinit_vector_t *all_rlimits, int resource_id);
+service_rlimits_t *dc23_find_rlimits(dinit_vector_t *dc23_all_rlimits, int dc23_resource_id);
 
 /* Parse a resource limit setting. */
-void parse_rlimit(const char *line, file_pos_ref_t input_pos, const char *service_name,
-        const char *param_name, service_rlimits_t *rlimit);
+void dc23_parse_rlimit(const char *line, file_pos_ref_t dc23_input_pos, const char *dc23_unit_name,
+        const char *dc23_param_name, service_rlimits_t *rlimit);
 
 /* Variable resolution callback type for process_service_file. */
 typedef const char *(*resolve_var_fn)(void *ctx, const char *name);
 typedef void (*process_meta_fn)(void *ctx, const char *begin, const char *end);
 typedef void (*process_line_fn)(void *ctx, const char *line, file_pos_ref_t position,
-        const char *setting, setting_op_t op, char *i, const char *end);
+        const char *dc23_setting, dc23_opt_op_t op, char *i, const char *end);
 
 /* Process a service file line by line. */
-void process_service_file(const char *name, struct file_input_stack *service_input,
-        process_line_fn process_line_func, void *process_line_ctx, const char *argval,
-        resolve_var_fn resolve_var, void *resolve_var_ctx,
-        process_meta_fn process_meta, void *process_meta_ctx);
+void dc23_task_unit_file(const char *name, struct dc23_inputstack *dc23_unit_input,
+        process_line_fn dc23_task_line_func, void *process_line_ctx, const char *dc23_argval,
+        resolve_var_fn dc23_find_var, void *resolve_var_ctx,
+        process_meta_fn dc23_task_meta, void *process_meta_ctx);
 
 /* Dummy callbacks. */
-static inline void null_process_meta([[maybe_unused]] void *ctx,
+static inline void dc23_null_task_meta([[maybe_unused]] void *ctx,
         [[maybe_unused]] const char *begin, [[maybe_unused]] const char *end)
 {
 }
 
-static inline const char *null_resolve_env_var([[maybe_unused]] void *ctx,
+static inline const char *dc23_null_find_env_var([[maybe_unused]] void *ctx,
         [[maybe_unused]] const char *name)
 {
     return nullptr;
 }
 
-static inline const char *resolve_env_var(void *ctx, const char *name)
+static inline const char *dc23_find_env_var(void *ctx, const char *name)
 {
-    const env_map_t *envmap = (const env_map_t *)ctx;
+    const env_map_t *dc23_envmap = (const env_map_t *)ctx;
     dinit_string_view_t sv = dsv_from_cstr(name);
-    return env_map_lookup(envmap, &sv);
+    return env_map_lookup(dc23_envmap, &sv);
 }
 
 /* Count of service-description errors reported by the loader so far. */
@@ -334,7 +334,7 @@ bool load_service_last_error_was_dependency(void);
 #include <service/service-dir.h>
 
 /* Callback receiving each problem found while parsing a service description. */
-typedef void (*load_report_fn)(const char *service_name, const char *file, unsigned line,
+typedef void (*load_report_fn)(const char *dc23_unit_name, const char *file, unsigned line,
         const char *msg, bool warning, void *ctx);
 
 void load_set_report_hook(load_report_fn fn, void *ctx);
@@ -344,27 +344,27 @@ void load_reset_report_state(void);
 
 typedef struct check_dep_info {
     char *name;
-    dependency_type_t dep_type;
+    dependency_type_t dc23_prereq_type;
 } check_dep_info_t;
 
 /* Everything dinit-check needs to know about one service description. */
 typedef struct check_service_info {
     char *name;
-    service_type_t service_type;
-    char *chain_to;
-    char *consumer_of;
+    dc23_unit_type_t dc23_unit_type;
+    char *dc23_chain_to;
+    char *dc23_consumer_of;
     check_dep_info_t *deps;
     size_t deps_count;
-    char **before_svcs;
+    char **dc23_before_svcs;
     size_t before_count;
-    char **after_svcs;
+    char **dc23_after_svcs;
     size_t after_count;
-    log_type_id_t log_type;
+    log_type_id_t dc23_log_type;
     bool log_type_set;
-    char *logfile;
-    char *command;
-    char *stop_command;
-    char *working_dir;
+    char *dc23_logfile;
+    char *dc23_command;
+    char *dc23_stop_verb;
+    char *dc23_working_dir;
     bool has_command;
     bool has_stop_command;
     bool has_working_dir;
@@ -383,11 +383,11 @@ typedef struct check_service_info {
     bool has_skippable;
     bool has_no_new_privs;
     bool has_nice;
-    char *pid_file;
+    char *dc23_pid_file;
     bool has_pid_file;
     bool has_ready_notification;
-    bool kill_all_on_stop;
-    bool smooth_recovery;
+    bool dc23_kill_all_on_stop;
+    bool dc23_smooth_recovery;
 } check_service_info_t;
 
 /* Result codes for load_service_for_check(). */
@@ -417,12 +417,12 @@ bool load_service_exc_was_seen(void);
  * delivered to the report hook; a non-OK return value means the description as a whole could
  * not be read. */
 /* Variable-resolution callback used while parsing a service description for checking. */
-typedef const char *(*check_resolve_env_fn)(void *ctx, const char *var_name);
+typedef const char *(*check_resolve_env_fn)(void *ctx, const char *dc23_var_name);
 
 /* As load_service_for_check(), but with a caller-supplied variable resolver (pass NULL/NULL to
  * resolve against the service's own environment, which is what the dinit daemon would see). */
 int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *name,
-        const char *service_arg, void *res_ctx, check_resolve_env_fn res_fn,
+        const char *dc23_unit_arg, void *res_ctx, check_resolve_env_fn res_fn,
         check_service_info_t *out);
 
 void check_service_info_free(check_service_info_t *info);
@@ -435,7 +435,7 @@ void check_service_info_free(check_service_info_t *info);
  * already depends on the target in a fixed way, and (from the target's description) which
  * service it should be enabled under by default. */
 typedef struct enable_lookup_info {
-    char *waits_for_d;          /* first 'waits-for.d' value, or NULL */
+    char *dc23_waits_for_d;          /* first 'waits-for.d' value, or NULL */
     bool multiple_waits_for_d;  /* a second 'waits-for.d' appeared */
     bool has_fixed_dep;         /* depends-on / depends-ms / waits-for naming `target` */
     char *enable_via;           /* '@meta enable-via <service>' value, or NULL */
@@ -456,24 +456,24 @@ typedef struct enable_lookup_info {
  * itself); `service_arg` is not supported: enable/disable refuses "name@arg" holders.
  *
  * out->waits_for_d / out->enable_via / out->meta_error are heap strings owned by the caller. */
-int load_service_for_enable(const char *fullname, const char *full_path, const char *target,
+int load_service_for_enable(const char *dc23_fullname, const char *dc23_full_path, const char *target,
         void *res_ctx, resolve_var_fn res_fn, enable_lookup_info_t *out);
 
 void enable_lookup_info_free(enable_lookup_info_t *info);
 
-struct service_record;
+struct dc23_unit_entry;
 
 /* Whether `svc` can reach itself through its dependencies (including the before/after ordering
  * links), i.e. whether keeping it would build a cycle. Advances the set's search generation, so
  * a record is walked at most once per call. Exposed because the generation wrap cannot be
  * reached by running the loader: the unit test drives the counter to it. */
-bool dirload_cycle_check(struct service_record *svc, bool *unchecked);
+bool dirload_cycle_check(struct dc23_unit_entry *svc, bool *unchecked);
 
 /* Set the file/line used to report substitution errors found by value_var_subst(). */
 void load_set_value_pos(file_pos_ref_t pos);
 
-void value_var_subst(const char *setting_name, ha_string_t *line,
-        setting_part_position_t **offsets, resolve_var_fn var_resolve, void *var_resolve_ctx,
-        const char *argval);
+void dc23_value_var_subst(const char *dc23_opt_name, ha_string_t *line,
+        setting_part_position_t **dc23_offsets, resolve_var_fn dc23_var_find, void *var_resolve_ctx,
+        const char *dc23_argval);
 
 #endif

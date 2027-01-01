@@ -133,9 +133,9 @@ static void case_env_2(void)
     env_map_t mapping = environment_build_from_parent(&env2, &env1);
 
     /* size() == 6: five variables plus the null terminator. */
-    CHECK(mapping.env_list != NULL);
+    CHECK(mapping.dc23_env_list != NULL);
     size_t listed = 0;
-    while (mapping.env_list[listed] != NULL) listed++;
+    while (mapping.dc23_env_list[listed] != NULL) listed++;
     CHECK(listed == 5);
     CHECK(mapping.env_list_count == 5);
 
@@ -156,13 +156,13 @@ static void case_env_2(void)
 
     for (size_t i = 0; i < sizeof(expectations) / sizeof(expectations[0]); i++) {
         const char *want = expectations[i].value;
-        size_t name_len = strlen(expectations[i].name);
+        size_t dc23_name_len = strlen(expectations[i].name);
         const char *found = NULL;
         for (size_t j = 0; j < mapping.env_list_count; j++) {
-            const char *vv = mapping.env_list[j];
-            if (vv != NULL && strncmp(vv, expectations[i].name, name_len) == 0
-                    && vv[name_len] == '=') {
-                found = vv + name_len + 1;
+            const char *vv = mapping.dc23_env_list[j];
+            if (vv != NULL && strncmp(vv, expectations[i].name, dc23_name_len) == 0
+                    && vv[dc23_name_len] == '=') {
+                found = vv + dc23_name_len + 1;
                 break;
             }
         }
@@ -296,17 +296,17 @@ static void case_repeated_build(void)
 static int bad_setting_lines = 0;
 static int bad_command_lines = 0;
 
-static void count_bad_setting(const void *ctx, int line_num)
+static void count_bad_setting(const void *ctx, int dc23_line_num)
 {
     (void)ctx;
-    (void)line_num;
+    (void)dc23_line_num;
     bad_setting_lines++;
 }
 
-static void count_bad_command(const void *ctx, int line_num)
+static void count_bad_command(const void *ctx, int dc23_line_num)
 {
     (void)ctx;
-    (void)line_num;
+    (void)dc23_line_num;
     bad_command_lines++;
 }
 
@@ -370,7 +370,7 @@ static void case_env_file(void)
     CHECK(!env_map_failed(&map));
     CHECK(map.env_list_count == 1);
     if (map.env_list_count == 1) {
-        CHECK(strcmp(map.env_list[0], "IMPORTED=from-parent") == 0);
+        CHECK(strcmp(map.dc23_env_list[0], "IMPORTED=from-parent") == 0);
     }
     env_map_free(&map);
 
@@ -384,7 +384,7 @@ static void case_env_file(void)
         checks_run++;
     }
     else {
-        CHECK(read_env_file(path2, -1, true, &env2, true));
+        CHECK(dc23_read_env_file(path2, -1, true, &env2, true));
         check_value(&env2, "A", NULL);
         /* "B = 2": the whitespace before the '=' is removed, the value is everything after the
          * '=' verbatim -- the blank after the '=' included, because that is what upstream builds
@@ -404,7 +404,7 @@ static void case_env_file(void)
         checks_run++;
     }
     else {
-        CHECK(read_env_file(path3, -1, true, &env3, true));
+        CHECK(dc23_read_env_file(path3, -1, true, &env3, true));
         check_value(&env3, "LEAD", "LEAD=  two spaces");
         remove(path3);
     }
@@ -424,7 +424,7 @@ static void case_env_file(void)
         checks_run++;
     }
     else {
-        CHECK(read_env_file(path4, -1, true, &env4, true));
+        CHECK(dc23_read_env_file(path4, -1, true, &env4, true));
         environment_t p4;
         environment_init(&p4);
         env_map_t m4 = environment_build_from_parent(&env4, &p4);

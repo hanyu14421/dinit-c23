@@ -107,7 +107,7 @@ int main(void)
         snprintf(line, sizeof line, "line-%03d-abcdefgh\n", i);
         subproc_buffer_append(&buf, line);
     }
-    CHECK(buf.overflow_marker == -1, "no marker before the buffer is full");
+    CHECK(buf.dc23_overrun_marker == -1, "no marker before the buffer is full");
     /* This one does not fit: it stages the overflow marker. */
     subproc_buffer_append(&buf, "overflow-trigger\n");
     subproc_buffer_flush_to_fd(fds[1], &buf);

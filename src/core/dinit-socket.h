@@ -8,19 +8,19 @@
 #include <sys/socket.h>
 #include <fcntl.h>
 
-static inline int dinit_accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
+static inline int dc23_accept4_wrap(int dc23_sockfd, struct sockaddr *addr, socklen_t *dc23_addrlen, int flags)
 {
-    return accept4(sockfd, addr, addrlen, flags);
+    return accept4(dc23_sockfd, addr, dc23_addrlen, flags);
 }
 
-static inline int dinit_socket(int domain, int type, int protocol, int flags)
+static inline int dc23_sock_open(int dc23_domain, int type, int dc23_protocol, int flags)
 {
-    return socket(domain, type | flags, protocol);
+    return socket(dc23_domain, type | flags, dc23_protocol);
 }
 
-static inline int dinit_socketpair(int domain, int type, int protocol, int socket_vector[2], int flags)
+static inline int dc23_sock_pair(int dc23_domain, int type, int dc23_protocol, int dc23_sock_vector[2], int flags)
 {
-    return socketpair(domain, type | flags, protocol, socket_vector);
+    return socketpair(dc23_domain, type | flags, dc23_protocol, dc23_sock_vector);
 }
 
 #endif

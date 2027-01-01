@@ -37,7 +37,7 @@ static const char *current_case = "";
     } \
 } while (0)
 
-static const char *state_name(service_state_t st)
+static const char *state_name(dc23_unit_state_t st)
 {
     switch (st) {
     case SS_STOPPED: return "STOPPED";
@@ -48,24 +48,24 @@ static const char *state_name(service_state_t st)
     }
 }
 
-static void check_state_at(service_record_t *svc, service_state_t expected, int line)
+static void check_state_at(service_record_t *svc, dc23_unit_state_t expected, int line)
 {
     checks_run++;
-    if (svc->service_state != expected) {
+    if (svc->dc23_unit_state != expected) {
         checks_failed++;
         printf("FAIL [%s] line %d: %s state is %s, expected %s\n", current_case, line,
-                svc->service_name ? svc->service_name : "?", state_name(svc->service_state),
+                svc->dc23_unit_name ? svc->dc23_unit_name : "?", state_name(svc->dc23_unit_state),
                 state_name(expected));
     }
 }
 
-static void check_target_at(service_record_t *svc, service_state_t expected, int line)
+static void check_target_at(service_record_t *svc, dc23_unit_state_t expected, int line)
 {
     checks_run++;
-    if (svc->desired_state != expected) {
+    if (svc->dc23_want_state != expected) {
         checks_failed++;
         printf("FAIL [%s] line %d: %s target is %s, expected %s\n", current_case, line,
-                svc->service_name ? svc->service_name : "?", state_name(svc->desired_state),
+                svc->dc23_unit_name ? svc->dc23_unit_name : "?", state_name(svc->dc23_want_state),
                 state_name(expected));
     }
 }
@@ -73,7 +73,7 @@ static void check_target_at(service_record_t *svc, service_state_t expected, int
 #define STATE(svc, st) check_state_at((svc), (st), __LINE__)
 #define TARGET(svc, st) check_target_at((svc), (st), __LINE__)
 
-static const char *reason_name(stopped_reason_t r)
+static const char *reason_name(dc23_halted_reason_t r)
 {
     switch (r) {
     case SRD_NORMAL: return "NORMAL";
@@ -88,13 +88,13 @@ static const char *reason_name(stopped_reason_t r)
     }
 }
 
-static void check_reason_at(service_record_t *svc, stopped_reason_t expected, int line)
+static void check_reason_at(service_record_t *svc, dc23_halted_reason_t expected, int line)
 {
     checks_run++;
-    if (svc->stop_reason != expected) {
+    if (svc->dc23_stop_reason != expected) {
         checks_failed++;
         printf("FAIL [%s] line %d: %s stop reason is %s, expected %s\n", current_case, line,
-                svc->service_name ? svc->service_name : "?", reason_name(svc->stop_reason),
+                svc->dc23_unit_name ? svc->dc23_unit_name : "?", reason_name(svc->dc23_stop_reason),
                 reason_name(expected));
     }
 }
@@ -110,14 +110,14 @@ typedef struct test_service {
     int bring_up_count;  /* how many times bring_up() ran: a restart shows up here */
     bool bring_up_reqd;
     bool bring_down_reqd;
-    bool start_interruptible;
+    bool dc23_start_interruptible;
     bool auto_stop;      /* call stopped() immediately from bring_down() */
     /* Sampling hook for ordering tests: when bring_up() runs, record the state of
      * another record. This is how "the prepared-by restart must see us stopped" is
      * checked from the outside, without reading the implementation. */
     service_record_t *observe;
-    service_state_t observed;          /* sampled when bring_up() runs */
-    service_state_t observed_bring_down; /* sampled when bring_down() runs */
+    dc23_unit_state_t observed;          /* sampled when bring_up() runs */
+    dc23_unit_state_t observed_bring_down; /* sampled when bring_down() runs */
     bool exit_dirty;                   /* did_exit_clean() answers false */
 } test_service_t;
 
@@ -125,7 +125,7 @@ static bool ts_bring_up(service_record_t *svc)
 {
     test_service_t *ts = (test_service_t *)svc;
     if (ts->observe != NULL) {
-        ts->observed = ts->observe->service_state;
+        ts->observed = ts->observe->dc23_unit_state;
     }
     ts->bring_up_count++;
     ts->bring_up_reqd = true;
@@ -136,7 +136,7 @@ static void ts_bring_down(service_record_t *svc)
 {
     test_service_t *ts = (test_service_t *)svc;
     if (ts->observe != NULL) {
-        ts->observed_bring_down = ts->observe->service_state;
+        ts->observed_bring_down = ts->observe->dc23_unit_state;
     }
     ts->bring_down_reqd = true;
     if (ts->auto_stop) {
@@ -152,7 +152,7 @@ static bool ts_did_exit_clean(service_record_t *svc)
 
 static bool ts_can_interrupt_start(service_record_t *svc)
 {
-    return ((test_service_t *)svc)->start_interruptible;
+    return ((test_service_t *)svc)->dc23_start_interruptible;
 }
 
 static bool ts_issue_start_interrupt(service_record_t *svc)
@@ -173,37 +173,37 @@ static void ts_destroy(service_record_t *svc)
 }
 
 static const service_record_vtable_t test_service_vtable = {
-    .did_exit_clean = ts_did_exit_clean,
-    .bring_up = ts_bring_up,
-    .bring_down = ts_bring_down,
-    .can_interrupt_start = ts_can_interrupt_start,
-    .issue_start_interrupt = ts_issue_start_interrupt,
-    .becoming_inactive = service_record_default_becoming_inactive,
-    .get_output_pipe_fd = service_record_default_get_output_pipe_fd,
-    .transfer_output_pipe = service_record_default_transfer_output_pipe,
-    .get_pid = ts_get_pid,
+    .dc23_did_exit_clean = ts_did_exit_clean,
+    .dc23_bring_up = ts_bring_up,
+    .dc23_bring_down = ts_bring_down,
+    .dc23_can_interrupt_start = ts_can_interrupt_start,
+    .dc23_issue_start_interrupt = ts_issue_start_interrupt,
+    .dc23_becoming_idle = service_record_default_becoming_inactive,
+    .dc23_get_output_pipe_fd = service_record_default_get_output_pipe_fd,
+    .dc23_transfer_output_pipe = service_record_default_transfer_output_pipe,
+    .dc23_get_pid = ts_get_pid,
     .destroy = ts_destroy,
 };
 
 /* Equipment */
-static test_service_t *ts_new(service_set_t *sset, const char *name)
+static test_service_t *ts_new(dc23_unit_set_t *sset, const char *name)
 {
     test_service_t *ts = (test_service_t *)calloc(1, sizeof(test_service_t));
     if (ts == NULL) abort();
     service_record_init(&ts->base, sset, name);
-    ts->base.record_type = ST_INTERNAL;
+    ts->base.dc23_entry_type = ST_INTERNAL;
     ts->base.vtable = &test_service_vtable;
     ts->auto_stop = true;
     service_set_add_service(sset, &ts->base);
     return ts;
 }
 
-static service_record_t *sr_new(service_set_t *sset, const char *name)
+static service_record_t *sr_new(dc23_unit_set_t *sset, const char *name)
 {
     service_record_t *svc = (service_record_t *)calloc(1, sizeof(service_record_t));
     if (svc == NULL) abort();
     service_record_init(svc, sset, name);
-    svc->record_type = ST_INTERNAL;
+    svc->dc23_entry_type = ST_INTERNAL;
     service_set_add_service(sset, svc);
     return svc;
 }
@@ -229,32 +229,32 @@ static void ts_started(test_service_t *ts)
 static void ts_stopped(test_service_t *ts)
 {
     /* all of these hold when the service is stopped */
-    CHECK(ts->base.service_state != SS_STOPPED);
+    CHECK(ts->base.dc23_unit_state != SS_STOPPED);
     CHECK(ts->bring_down_reqd);
-    CHECK(!ts->base.waiting_for_deps);
+    CHECK(!ts->base.dc23_waiting_for_prereqs);
     ts->bring_down_reqd = false;
     service_record_stopped(&ts->base);
 }
 
 static void ts_failed(test_service_t *ts)
 {
-    ts->base.stop_reason = SRD_FAILED;
+    ts->base.dc23_stop_reason = SRD_FAILED;
     service_record_forced_stop(&ts->base);
 }
 
 static void ts_failed_to_start(test_service_t *ts)
 {
-    ts->base.stop_reason = SRD_FAILED;
+    ts->base.dc23_stop_reason = SRD_FAILED;
     /* failed_to_start() uses the default immediate_stop=true */
     service_record_failed_to_start(&ts->base, false, true);
 }
 
 static void set_restart(service_record_t *svc, auto_restart_mode_t mode)
 {
-    svc->auto_restart = mode;
+    svc->dc23_auto_reboot = mode;
 }
 
-static int active_count(service_set_t *sset)
+static int active_count(dc23_unit_set_t *sset)
 {
     return service_set_count_active_services(sset);
 }
@@ -267,7 +267,7 @@ static int active_count(service_set_t *sset)
 static void basic_test1(void)
 {
     current_case = "basic1";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
@@ -298,7 +298,7 @@ static void basic_test1(void)
 static void basic_test2(void)
 {
     current_case = "basic2";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
@@ -337,7 +337,7 @@ static void basic_test2(void)
 static void basic_test3(void)
 {
     current_case = "basic3";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
@@ -363,7 +363,7 @@ static void basic_test3(void)
 static void basic_test4(void)
 {
     current_case = "basic4";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
@@ -406,7 +406,7 @@ static void basic_test4(void)
 static void basic_test5(void)
 {
     current_case = "basic5";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
@@ -445,7 +445,7 @@ static void basic_test5(void)
 static void basic_test6(void)
 {
     current_case = "basic6";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
@@ -500,7 +500,7 @@ static void basic_test6(void)
 static void basic_test7(void)
 {
     current_case = "basic7";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
@@ -530,7 +530,7 @@ static void basic_test7(void)
 static void basic_test8(void)
 {
     current_case = "basic8";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
@@ -582,7 +582,7 @@ static void basic_test8(void)
 static void basic_test9(void)
 {
     current_case = "basic9";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
@@ -641,7 +641,7 @@ static void basic_test9(void)
 static void basic_test10(void)
 {
     current_case = "basic10";
-    service_set_t sset;
+    dc23_unit_set_t sset;
     service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
@@ -682,7 +682,7 @@ static void basic_test10(void)
 static void test_pin1(void)
 {
     current_case = "pin1";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -719,7 +719,7 @@ static void test_pin1(void)
 static void test_pin2(void)
 {
     current_case = "pin2";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -748,7 +748,7 @@ static void test_pin2(void)
 static void test_pin3(void)
 {
     current_case = "pin3";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -792,7 +792,7 @@ static void test_pin3(void)
 static void test_pin4(void)
 {
     current_case = "pin4";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_pin_start(s1);
@@ -817,7 +817,7 @@ static void test_pin4(void)
 static void test_pin5(void)
 {
     current_case = "pin5";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -852,7 +852,7 @@ static void test_pin5(void)
 static void test_pin6(void)
 {
     current_case = "pin6";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -875,7 +875,7 @@ static void test_pin6(void)
 static void test_pin7(void)
 {
     current_case = "pin7";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_pin_stop(s1);
@@ -893,7 +893,7 @@ static void test_pin7(void)
 static void test_pin8(void)
 {
     current_case = "pin8";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -921,7 +921,7 @@ static void test_pin8(void)
 static void test_pin9(void)
 {
     current_case = "pin9";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -944,7 +944,7 @@ static void test_pin9(void)
 static void test_pin10(void)
 {
     current_case = "pin10";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -981,7 +981,7 @@ static void test_pin10(void)
 static void test_stopped_chain(void)
 {
     current_case = "stopped-chain";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *target = ts_new(&sset, "chain-target");
@@ -997,7 +997,7 @@ static void test_stopped_chain(void)
     service_record_stop(&s1->base, false);
     service_set_process_queues(&sset);
     /* The process exit path replaces the reason after the stop was requested. */
-    s1->base.stop_reason = SRD_TERMINATED;
+    s1->base.dc23_stop_reason = SRD_TERMINATED;
     ts_stopped(s1);
     service_set_process_queues(&sset);
 
@@ -1006,7 +1006,7 @@ static void test_stopped_chain(void)
 
     /* The same shape, but the service failed instead of exiting cleanly: no chain. */
     current_case = "stopped-chain-dirty";
-    service_set_t sset2; service_set_init(&sset2);
+    dc23_unit_set_t sset2; service_set_init(&sset2);
     test_service_t *s2 = ts_new(&sset2, "test-service-2");
     test_service_t *target2 = ts_new(&sset2, "chain-target-2");
     s2->auto_stop = false;
@@ -1019,7 +1019,7 @@ static void test_stopped_chain(void)
 
     service_record_stop(&s2->base, false);
     service_set_process_queues(&sset2);
-    s2->base.stop_reason = SRD_TERMINATED;
+    s2->base.dc23_stop_reason = SRD_TERMINATED;
     s2->exit_dirty = true;                 /* exited, but not cleanly */
     ts_stopped(s2);
 
@@ -1032,7 +1032,7 @@ static void test_stopped_chain(void)
 static void test_stopped_no_chain_on_failed_start(void)
 {
     current_case = "stopped-failed-no-chain";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *target = ts_new(&sset, "chain-target");
@@ -1044,7 +1044,7 @@ static void test_stopped_no_chain_on_failed_start(void)
     ts_started(s1);
     service_set_process_queues(&sset);
 
-    s1->base.stop_reason = SRD_FAILED;
+    s1->base.dc23_stop_reason = SRD_FAILED;
     service_record_failed_to_start(&s1->base, false, true);
     service_set_process_queues(&sset);
 
@@ -1060,7 +1060,7 @@ static void test_stopped_no_chain_on_failed_start(void)
 static void test_stopped_prepared_by_restart(void)
 {
     current_case = "stopped-prepared-by-restart";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *svc = ts_new(&sset, "test-service");
     test_service_t *prep = ts_new(&sset, "prepared-by-service");
@@ -1083,7 +1083,7 @@ static void test_stopped_prepared_by_restart(void)
     service_set_process_queues(&sset);
     STATE(&svc->base, SS_STOPPING);
 
-    svc->base.stop_reason = SRD_DEPRESTART;
+    svc->base.dc23_stop_reason = SRD_DEPRESTART;
     ts_stopped(svc);
     service_set_process_queues(&sset);
 
@@ -1099,7 +1099,7 @@ static void test_stopped_prepared_by_restart(void)
 static void test_softdep1(void)
 {
     current_case = "softdep1";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -1120,7 +1120,7 @@ static void test_softdep1(void)
 static void test_softdep2(void)
 {
     current_case = "softdep2";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -1142,7 +1142,7 @@ static void test_softdep2(void)
 static void test_softdep3(void)
 {
     current_case = "softdep3";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1163,7 +1163,7 @@ static void test_softdep3(void)
 static void test_softdep4(void)
 {
     current_case = "softdep4";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -1178,7 +1178,7 @@ static void test_softdep4(void)
     /* s1->stop() (bring_down=true); the test service's bring_down() is then invoked directly */
     service_record_stop(&s1->base, true);
     service_set_process_queues(&sset);
-    s1->base.vtable->bring_down(&s1->base);
+    s1->base.vtable->dc23_bring_down(&s1->base);
     service_set_process_queues(&sset);
 
     STATE(&s1->base, SS_STOPPED);
@@ -1190,7 +1190,7 @@ static void test_softdep4(void)
 static void test_softdep5(void)
 {
     current_case = "softdep5";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -1219,7 +1219,7 @@ static void test_softdep5(void)
 static void test_softdep6(void)
 {
     current_case = "softdep6";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s1 = sr_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -1247,7 +1247,7 @@ static void test_softdep6(void)
 static void test_softdep7(void)
 {
     current_case = "softdep7";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     service_record_t *s2 = sr_new(&sset, "test-service-2");
@@ -1287,7 +1287,7 @@ static void test_softdep7(void)
 static void test_softdep8(void)
 {
     current_case = "softdep8";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     s1->auto_stop = false;
@@ -1329,10 +1329,10 @@ typedef struct test_listener {
     bool stop_cancelled;
 } test_listener_t;
 
-static void tl_event(service_listener_t *listener, service_record_t *svc, service_event_t event)
+static void tl_event(service_listener_t *dc23_observer, service_record_t *svc, dc23_unit_note_t event)
 {
     (void)svc;
-    test_listener_t *tl = (test_listener_t *)listener;
+    test_listener_t *tl = (test_listener_t *)dc23_observer;
     switch (event) {
     case SEVT_STARTED: tl->got_started = true; break;
     case SEVT_STOPPED: tl->got_stopped = true; break;
@@ -1345,24 +1345,24 @@ static void tl_event(service_listener_t *listener, service_record_t *svc, servic
 static void tl_init(test_listener_t *tl)
 {
     memset(tl, 0, sizeof(*tl));
-    tl->base.service_event = tl_event;
+    tl->base.dc23_unit_note = tl_event;
 }
 
 /* A start cancelled while queued for the console is removed from the console queue. */
 static void test_other1(void)
 {
     current_case = "other1";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
     dep(&s2->base, &s1->base, DT_REGULAR);
-    s2->base.onstart_flags.starts_on_console = 1;
+    s2->base.dc23_onstart_flags.dc23_starts_on_term = 1;
 
     /* s3 runs and starts on the console */
     test_service_t *s3 = ts_new(&sset, "test-service-3");
-    s3->base.onstart_flags.starts_on_console = 1;
-    s3->base.onstart_flags.runs_on_console = 1;
+    s3->base.dc23_onstart_flags.dc23_starts_on_term = 1;
+    s3->base.dc23_onstart_flags.dc23_runs_on_term = 1;
 
     service_set_start_service(&sset, &s3->base);
     service_set_process_queues(&sset);
@@ -1404,7 +1404,7 @@ static void test_other1(void)
 static void test_other2(void)
 {
     current_case = "other2";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     service_record_t *s4 = sr_new(&sset, "test-service-4");
     service_record_t *s3 = sr_new(&sset, "test-service-3");
@@ -1436,7 +1436,7 @@ static void test_other2(void)
 static void test_other3(void)
 {
     current_case = "other3";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1481,7 +1481,7 @@ static void test_other3(void)
 static void test_other4(void)
 {
     current_case = "other4";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1519,7 +1519,7 @@ static void test_other4(void)
 static void test_other5(void)
 {
     current_case = "other5";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1564,7 +1564,7 @@ static void test_other5(void)
 static void test_other6(void)
 {
     current_case = "other6";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1603,16 +1603,16 @@ static void test_other6(void)
 static void test_log1(void)
 {
     current_case = "log1";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
-    init_log(true /* syslog format */);
-    enable_console_log(false);          /* keep the test output clean */
+    dc23_init_log(true /* syslog format */);
+    dc23_allow_term_log(false);          /* keep the test output clean */
 
     int fds[2] = { -1, -1 };
     CHECK(pipe(fds) == 0);
-    setup_main_log(fds[1]);
+    dc23_setup_main_log(fds[1]);
 
-    dinit_log(DLOG_ERROR, "test one");
+    dc23_log_emit(DLOG_ERROR, "test one");
 
     char buf[128];
     ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
@@ -1625,7 +1625,7 @@ static void test_log1(void)
         }
     }
 
-    close_log();
+    dc23_close_log();
     close(fds[0]);
     close(fds[1]);
 }
@@ -1634,27 +1634,27 @@ static void test_log1(void)
 static void test_log2(void)
 {
     current_case = "log2";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
-    init_log(true);
-    enable_console_log(false);
+    dc23_init_log(true);
+    dc23_allow_term_log(false);
 
     int logfd = open("/dev/full", O_WRONLY | O_CLOEXEC);
     CHECK(logfd >= 0);
-    setup_main_log(logfd);
-    CHECK(external_log_open);
+    dc23_setup_main_log(logfd);
+    CHECK(dc23_external_log_open);
 
-    dinit_log(DLOG_ERROR, "test two");
+    dc23_log_emit(DLOG_ERROR, "test two");
 
     /* The failing stream must have been closed and the flag cleared. */
-    CHECK(!external_log_open);
+    CHECK(!dc23_external_log_open);
     CHECK(fcntl(logfd, F_GETFD) == -1);
 
     /* Logging again must not crash or write to the dead descriptor. */
-    dinit_log(DLOG_ERROR, "test three");
-    CHECK(!external_log_open);
+    dc23_log_emit(DLOG_ERROR, "test three");
+    CHECK(!dc23_external_log_open);
 
-    close_log();
+    dc23_close_log();
 }
 
 /* --------------------------------------------------------------------------
@@ -1665,7 +1665,7 @@ static void test_log2(void)
 static void test_order1(void)
 {
     current_case = "order1";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1724,7 +1724,7 @@ static void test_order1(void)
 static void test_order2(void)
 {
     current_case = "order2";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1773,7 +1773,7 @@ static void test_order2(void)
 static void test_order3(void)
 {
     current_case = "order3";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1823,7 +1823,7 @@ static void test_order3(void)
 static void test_order4(void)
 {
     current_case = "order4";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1899,7 +1899,7 @@ static void test_order4(void)
 static void test_order5(void)
 {
     current_case = "order5";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -1920,7 +1920,7 @@ static void test_order5(void)
     service_set_process_queues(&sset);
     STATE(&s2->base, SS_STARTED);
     /* One reference: the explicit start of s1 itself. The ordering link from s2 adds none. */
-    CHECK(s1->base.required_by == 1);
+    CHECK(s1->base.dc23_required_by == 1);
 
     /* The ordering link is not a hold: s1 stops on request while s2 stays up. */
     service_record_stop(&s1->base, true);
@@ -1942,7 +1942,7 @@ static void test_order5(void)
     service_set_process_queues(&sset);
     STATE(&s1->base, SS_STARTED);
     /* Still one reference after the restart: s2's ordering link must not reacquire a hold. */
-    CHECK(s1->base.required_by == 1);
+    CHECK(s1->base.dc23_required_by == 1);
 
     service_record_stop(&s1->base, true);
     service_set_process_queues(&sset);
@@ -1963,7 +1963,7 @@ static void test_order5(void)
 static void test_restart_stop1(void)
 {
     current_case = "restart_stop1";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     s1->auto_stop = false;
@@ -1990,7 +1990,7 @@ static void test_restart_stop1(void)
 static void test_restart_stop2(void)
 {
     current_case = "restart_stop2";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -2029,7 +2029,7 @@ static void test_restart_stop2(void)
 static void test_restart_stop3(void)
 {
     current_case = "restart_stop3";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -2068,7 +2068,7 @@ static void test_restart_stop3(void)
 static void test_restart_stop4(void)
 {
     current_case = "restart_stop4";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -2119,14 +2119,14 @@ static void test_restart_stop4(void)
 static void test_release_from_failed(void)
 {
     current_case = "release_from_failed";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
     test_service_t *s3 = ts_new(&sset, "test-service-3");
     dep(&s3->base, &s1->base, DT_REGULAR);
     dep(&s3->base, &s2->base, DT_WAITS_FOR);
-    s2->start_interruptible = true;
+    s2->dc23_start_interruptible = true;
 
     service_set_start_service(&sset, &s3->base);
     BU(s1);
@@ -2146,7 +2146,7 @@ static void test_release_from_failed(void)
 static void test_service_failure(void)
 {
     current_case = "service_failure";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     test_service_t *s2 = ts_new(&sset, "test-service-2");
@@ -2290,7 +2290,7 @@ static void test_dll(void)
 static void test_stopcancel1(void)
 {
     current_case = "stopcancel1";
-    service_set_t sset; service_set_init(&sset);
+    dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *a = ts_new(&sset, "test-service-a");
     test_service_t *b = ts_new(&sset, "test-service-b");
@@ -2320,7 +2320,7 @@ static void test_stopcancel1(void)
     service_set_process_queues(&sset);
     STATE(&b->base, SS_STOPPING);
     STATE(&a->base, SS_STOPPING);
-    CHECK(a->base.waiting_for_deps);
+    CHECK(a->base.dc23_waiting_for_prereqs);
 
     /* c now starts, which requires a. */
     service_set_start_service(&sset, &c->base);
@@ -2334,7 +2334,7 @@ static void test_stopcancel1(void)
     /* And c is no longer blocked on it. */
     STATE(&c->base, SS_STARTING);
     CHECK(c->bring_up_reqd);
-    CHECK(!c->base.waiting_for_deps);
+    CHECK(!c->base.dc23_waiting_for_prereqs);
 }
 
 int main(void)

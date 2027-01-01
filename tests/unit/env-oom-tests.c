@@ -34,7 +34,7 @@
 
 #include "env/dinit-env.h"
 
-static int verbose;
+static int dc23_verbose;
 static int checks;
 static int failures;
 
@@ -78,7 +78,7 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
     environment_t env;
     environment_init(&parent);
     environment_init(&env);
-    env.keep_parent_env = true;
+    env.dc23_keep_parent_env = true;
 
     if (parent_has_vars) {
         /* environment_build() walks the real environ, so the parent contributes through it, not
@@ -133,12 +133,12 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
      * keeps this independent of the index being available at all. */
     {
         for (size_t i = 0; i < map.env_list_count; i++) {
-            if ((undef_pundef_ok && env_name_is(map.env_list[i], "PUNDEF"))
-                    || (undef_pinherit_ok && env_name_is(map.env_list[i], "PINHERIT"))) {
+            if ((undef_pundef_ok && env_name_is(map.dc23_env_list[i], "PUNDEF"))
+                    || (undef_pinherit_ok && env_name_is(map.dc23_env_list[i], "PINHERIT"))) {
                 bad = 1;
-                if (verbose) {
+                if (dc23_verbose) {
                     printf("  leaked: undefined variable \"%s\" is in the built environment\n",
-                            map.env_list[i]);
+                            map.dc23_env_list[i]);
                 }
                 break;
             }
@@ -152,12 +152,12 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
     }
 
     for (size_t i = 0; i < map.env_list_count; i++) {
-        const char *var = map.env_list[i];
+        const char *var = map.dc23_env_list[i];
         dinit_string_view_t name = env_find_var_name(var);
         const char *val = env_map_lookup(&map, &name);
         if (val == NULL) {
             bad = 1;
-            if (verbose) {
+            if (dc23_verbose) {
                 printf("  inconsistent: entry \"%s\" is listed but not indexed\n", var);
             }
             break;
@@ -186,7 +186,7 @@ static void probe_set_var(long arm)
     environment_t env;
     environment_init(&parent);
     environment_init(&env);
-    env.keep_parent_env = true;
+    env.dc23_keep_parent_env = true;
 
     shim_arm(arm);
     bool set_ok = environment_set_var(&env, "PNEW=value", false);
@@ -228,7 +228,7 @@ static void probe_atomic(long arm)
         environment_t env;
         environment_init(&parent);
         environment_init(&env);
-        env.keep_parent_env = true;
+        env.dc23_keep_parent_env = true;
         CHECK(environment_set_var(&env, "POLD=old", false), "seeding POLD must work");
 
         shim_arm(arm);
@@ -253,7 +253,7 @@ static void probe_atomic(long arm)
         environment_t env;
         environment_init(&parent);
         environment_init(&env);
-        env.keep_parent_env = true;
+        env.dc23_keep_parent_env = true;
         CHECK(environment_set_var(&env, "POLD=old", false), "seeding POLD must work");
 
         shim_arm(arm);
@@ -277,7 +277,7 @@ static void probe_atomic(long arm)
         environment_t env;
         environment_init(&parent);
         environment_init(&env);
-        env.keep_parent_env = false;   /* makes the import mark allocate */
+        env.dc23_keep_parent_env = false;   /* makes the import mark allocate */
         CHECK(environment_set_var(&env, "POLD=old", false), "seeding POLD must work");
 
         shim_arm(arm);
@@ -306,7 +306,7 @@ static void probe_build_direct(long arm)
 
     environment_t env;
     environment_init(&env);
-    env.keep_parent_env = true;
+    env.dc23_keep_parent_env = true;
     CHECK(environment_undefine_var(&env, "PDIRECT", false),
             "arm=%ld: recording an undefine must succeed before the build", arm);
 
@@ -320,12 +320,12 @@ static void probe_build_direct(long arm)
     }
     else {
         for (size_t i = 0; i < map.env_list_count; i++) {
-            CHECK(!env_name_is(map.env_list[i], "PDIRECT"),
+            CHECK(!env_name_is(map.dc23_env_list[i], "PDIRECT"),
                     "arm=%ld: undefined variable \"%s\" reached the built environment", arm,
-                    map.env_list[i]);
-            dinit_string_view_t n = env_find_var_name(map.env_list[i]);
+                    map.dc23_env_list[i]);
+            dinit_string_view_t n = env_find_var_name(map.dc23_env_list[i]);
             CHECK(env_map_lookup(&map, &n) != nullptr,
-                    "arm=%ld: entry \"%s\" is listed but not indexed", arm, map.env_list[i]);
+                    "arm=%ld: entry \"%s\" is listed but not indexed", arm, map.dc23_env_list[i]);
         }
     }
     env_map_free(&map);
@@ -348,7 +348,7 @@ static void probe_build_direct(long arm)
 static bool read_directive_file(environment_t *env)
 {
     environment_init(env);
-    return read_env_file("env-oom-out.env", -1, false, env, true);
+    return dc23_read_env_file("env-oom-out.env", -1, false, env, true);
 }
 
 static void probe_env_file(long arm)
@@ -376,7 +376,7 @@ static void probe_env_file(long arm)
     if (arm == -1) {
         /* Uninjected control: the file must be read whole. */
         CHECK(ok, "uninjected read of a directive file must succeed");
-        CHECK(!env.keep_parent_env, "\"!clear\" must leave inheritance off");
+        CHECK(!env.dc23_keep_parent_env, "\"!clear\" must leave inheritance off");
     }
     else if (!ok) {
         /* A failed read is allowed to have applied part of the file; what is not allowed is
@@ -392,7 +392,7 @@ static void probe_env_file(long arm)
     CHECK(!env_map_failed(&map), "arm=%ld: the build after the read failed", arm);
     CHECK(map.env_list_count == 2, "arm=%ld: expected 2 entries (FINHERIT, FSET), got %zu", arm,
             map.env_list_count);
-    CHECK(!env.keep_parent_env, "arm=%ld: inheritance is still on after \"!clear\"", arm);
+    CHECK(!env.dc23_keep_parent_env, "arm=%ld: inheritance is still on after \"!clear\"", arm);
     env_map_free(&map);
     environment_free(&parent);
     environment_free(&env);
@@ -400,8 +400,8 @@ static void probe_env_file(long arm)
 
 struct scenario {
     const char *name;
-    bool undefine;
-    bool set_vars;
+    bool dc23_undefine;
+    bool dc23_set_vars;
     bool parent_vars;
     int extra_vars;
 };
@@ -421,7 +421,7 @@ int main(int argc, char **argv)
     long single_arm = -1;
     int want_trace = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-v") == 0) verbose = 1;
+        if (strcmp(argv[i], "-v") == 0) dc23_verbose = 1;
         else if (strcmp(argv[i], "--trace") == 0) want_trace = 1;
         else if (strcmp(argv[i], "--arm") == 0 && i + 1 < argc) single_arm = strtol(argv[++i], NULL, 10);
         else {
@@ -471,7 +471,7 @@ int main(int argc, char **argv)
         long allocations = shim_count != NULL ? shim_count() : 0;
         shim_disarm();
         environment_free(&env);
-        if (verbose) printf("env file: %ld allocation points\n", allocations);
+        if (dc23_verbose) printf("env file: %ld allocation points\n", allocations);
         env_file_points = allocations;
         for (long k = 1; k <= allocations; k++) {
             if (single_arm >= 0 && k != single_arm) continue;
@@ -487,21 +487,21 @@ int main(int argc, char **argv)
         /* Count the allocations of one uninjected run, so the arm sweep covers exactly them. */
         long allocations = 0;
         shim_arm(0x7fffffffL); /* arm without firing: just reset the allocation counter */
-        int baseline = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, sc->extra_vars, &allocations);
+        int baseline = run_scenario(sc->dc23_undefine, sc->dc23_set_vars, sc->parent_vars, sc->extra_vars, &allocations);
         shim_disarm();
 
         CHECK(baseline >= 0, "%s: uninjected build must be consistent", sc->name);
 
-        if (verbose) {
+        if (dc23_verbose) {
             printf("%s: %ld allocation points (built %d entries)\n", sc->name, allocations,
                     baseline);
         }
 
         for (long k = 1; k <= allocations; k++) {
             if (single_arm >= 0 && k != single_arm) continue;
-            bool old = verbose;
+            bool old = dc23_verbose;
             shim_arm(k);
-            int built = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, sc->extra_vars, NULL);
+            int built = run_scenario(sc->dc23_undefine, sc->dc23_set_vars, sc->parent_vars, sc->extra_vars, NULL);
             if (old && built < 0) {
                 printf("  arm=%ld produced an inconsistent map\n", k);
             }
@@ -519,7 +519,7 @@ int main(int argc, char **argv)
             for (long k = 1; k <= allocations; k++) {
                 for (long gap = 1; gap <= 3 && k + gap <= allocations; gap++) {
                     shim_arm2(k, k + gap);
-                    int built = run_scenario(sc->undefine, sc->set_vars, sc->parent_vars, sc->extra_vars, NULL);
+                    int built = run_scenario(sc->dc23_undefine, sc->dc23_set_vars, sc->parent_vars, sc->extra_vars, NULL);
                     CHECK(built >= 0,
                             "%s: arm2=(%ld,%ld) left an entry that no lookup can find",
                             sc->name, k, k + gap);

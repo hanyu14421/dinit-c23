@@ -53,11 +53,11 @@ static int istream_load_into_buf(dio_istream_t *is, unsigned len)
     } while (r < 0 && errno == EINTR);
 
     if (r == 0) {
-        is->eof_state = true;
+        is->dc23_eof_state = true;
         return -1;
     }
     if (r < 0) {
-        is->io_error = errno;
+        is->dc23_io_fault = errno;
         return -1;
     }
     return r;
@@ -71,9 +71,9 @@ void dio_istream_init(dio_istream_t *is)
 {
     is->fd = -1;
     is->buf = nullptr;
-    is->io_error = 0;
-    is->eof_state = false;
-    is->string_failed = false;
+    is->dc23_io_fault = 0;
+    is->dc23_eof_state = false;
+    is->dc23_text_broken = false;
 }
 
 bool dio_istream_init_fd(dio_istream_t *is, int fd)
@@ -99,7 +99,7 @@ bool dio_istream_close(dio_istream_t *is)
     if (is->fd < 0) {
         /* Only mark an error if none has been recorded yet. */
         if (dio_istream_good(is)) {
-            is->io_error = EBADF;
+            is->dc23_io_fault = EBADF;
         }
         return false;
     }
@@ -108,7 +108,7 @@ bool dio_istream_close(dio_istream_t *is)
     is->buf = nullptr;
 
     if (close(is->fd) < 0) {
-        is->io_error = errno;
+        is->dc23_io_fault = errno;
         is->fd = -1;
         return false;
     }
@@ -120,18 +120,18 @@ bool dio_istream_close(dio_istream_t *is)
 int dio_istream_get_state(const dio_istream_t *is)
 {
     int bits = 0;
-    if (is->eof_state) bits |= DIO_EOF_BIT;
+    if (is->dc23_eof_state) bits |= DIO_EOF_BIT;
     if (is->buf == nullptr) bits |= DIO_BUFFER_FAIL_BIT;
-    if (is->string_failed) bits |= DIO_INPUT_FAIL_BIT;
-    if (is->io_error != 0) bits |= DIO_IO_FAIL_BIT;
+    if (is->dc23_text_broken) bits |= DIO_INPUT_FAIL_BIT;
+    if (is->dc23_io_fault != 0) bits |= DIO_IO_FAIL_BIT;
     return bits;
 }
 
 void dio_istream_clear(dio_istream_t *is)
 {
-    is->eof_state = false;
-    is->string_failed = false;
-    is->io_error = 0;
+    is->dc23_eof_state = false;
+    is->dc23_text_broken = false;
+    is->dc23_io_fault = 0;
 }
 
 bool dio_istream_good(const dio_istream_t *is)
@@ -141,7 +141,7 @@ bool dio_istream_good(const dio_istream_t *is)
 
 bool dio_istream_eof(const dio_istream_t *is)
 {
-    return is->eof_state;
+    return is->dc23_eof_state;
 }
 
 bool dio_istream_buffer_failure(const dio_istream_t *is)
@@ -151,7 +151,7 @@ bool dio_istream_buffer_failure(const dio_istream_t *is)
 
 bool dio_istream_input_failure(const dio_istream_t *is)
 {
-    return is->string_failed;
+    return is->dc23_text_broken;
 }
 
 
@@ -167,7 +167,7 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
     if (!ha_string_append_parts(dest, "", 0)) {
         /* Without this the caller sees a plain "no more lines" and accepts a description that
          * was cut in half. */
-        is->string_failed = true;
+        is->dc23_text_broken = true;
         return false;
     }
 
@@ -189,7 +189,7 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
     while (eptr == nullptr) {
         /* No delimiter found yet: append the entire contiguous chunk and refill. */
         if (!ha_string_append_parts(dest, ptr, len)) {
-            is->string_failed = true;
+            is->dc23_text_broken = true;
             return false;
         }
         cpbuffer_consume(is->buf, len);
@@ -200,7 +200,7 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
                 /* End of input without a trailing delimiter: the accumulated text is still a
                  * (final) line. Returning false here silently dropped the last line of any file
                  * that does not end with a newline. */
-                if (dest->str_len > 0 && !is->string_failed && is->io_error == 0) {
+                if (dest->dc23_str_len > 0 && !is->dc23_text_broken && is->dc23_io_fault == 0) {
                     return true;
                 }
                 return false;
@@ -214,7 +214,7 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
 
     unsigned index = (unsigned)(eptr - ptr);
     if (!ha_string_append_parts(dest, ptr, index)) {
-        is->string_failed = true;
+        is->dc23_text_broken = true;
         return false;
     }
     cpbuffer_consume(is->buf, index + 1); /* Consume the delimiter as well. */
@@ -227,7 +227,7 @@ bool dio_istream_get_line_until_eof(dio_istream_t *is, ha_string_t *dest, char d
 
     bool r = dio_istream_get_line(is, dest, delim);
     if (!r) {
-        if (is->io_error == 0 && !is->string_failed) return true;
+        if (is->dc23_io_fault == 0 && !is->dc23_text_broken) return true;
         return false;
     }
     return true;

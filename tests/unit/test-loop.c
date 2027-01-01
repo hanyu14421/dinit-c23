@@ -221,33 +221,33 @@ dinit_fd_watcher_t dinit_event_loop_add_fd(dinit_event_loop_t *loop, int fd, uns
     return w->id;
 }
 
-void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher)
+void dinit_event_loop_remove_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher)
 {
     (void)loop;
     for (size_t i = 0; i < loop_fd_count; i++) {
-        if (loop_fds[i].id == watcher) {
+        if (loop_fds[i].id == dc23_watcher) {
             loop_fds[i] = loop_fds[--loop_fd_count];
             return;
         }
     }
 }
 
-void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher)
+void dinit_event_loop_disable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher)
 {
     (void)loop;
     for (size_t i = 0; i < loop_fd_count; i++) {
-        if (loop_fds[i].id == watcher) {
+        if (loop_fds[i].id == dc23_watcher) {
             loop_fds[i].active = false;
         }
     }
 }
 
-void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t watcher,
+void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t dc23_watcher,
         unsigned events)
 {
     (void)loop;
     for (size_t i = 0; i < loop_fd_count; i++) {
-        if (loop_fds[i].id == watcher) {
+        if (loop_fds[i].id == dc23_watcher) {
             loop_fds[i].active = true;
             loop_fds[i].events = events;
         }
@@ -268,11 +268,11 @@ dinit_timer_watcher_t dinit_event_loop_add_timer(dinit_event_loop_t *loop,
     return t->id;
 }
 
-void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t watcher)
+void dinit_event_loop_remove_timer(dinit_event_loop_t *loop, dinit_timer_watcher_t dc23_watcher)
 {
     (void)loop;
     for (size_t i = 0; i < loop_timer_count; i++) {
-        if (loop_timers[i].id == watcher) {
+        if (loop_timers[i].id == dc23_watcher) {
             loop_timers[i] = loop_timers[--loop_timer_count];
             return;
         }
@@ -292,11 +292,11 @@ dinit_child_watcher_t dinit_event_loop_add_child(dinit_event_loop_t *loop, pid_t
     return w->id;
 }
 
-void dinit_event_loop_remove_child(dinit_event_loop_t *loop, dinit_child_watcher_t watcher)
+void dinit_event_loop_remove_child(dinit_event_loop_t *loop, dinit_child_watcher_t dc23_watcher)
 {
     (void)loop;
     for (size_t i = 0; i < loop_child_count; i++) {
-        if (loop_children[i].id == watcher) {
+        if (loop_children[i].id == dc23_watcher) {
             loop_children[i] = loop_children[--loop_child_count];
             return;
         }
@@ -313,10 +313,10 @@ dinit_signal_watcher_t dinit_event_loop_add_signal(dinit_event_loop_t *loop, int
     return DINIT_WATCHER_INVALID;
 }
 
-void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watcher_t watcher)
+void dinit_event_loop_remove_signal(dinit_event_loop_t *loop, dinit_signal_watcher_t dc23_watcher)
 {
     (void)loop;
-    (void)watcher;
+    (void)dc23_watcher;
 }
 
 void dinit_event_loop_get_time(dinit_event_loop_t *loop, dinit_timeval_t *tv)

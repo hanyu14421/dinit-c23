@@ -9,15 +9,15 @@
 #include <stddef.h>
 #include <signal.h>
 
-typedef struct signal_name_number_pair {
+typedef struct dc23_sig_pair {
     const char *name;
     int number;
 } signal_name_number_pair_t;
 
-extern const signal_name_number_pair_t signal_to_int_map[];
+extern const signal_name_number_pair_t dc23_signal_to_int_map[];
 extern const size_t signal_to_int_map_count;
 
 /* Convert a signal name to its number. Returns -1 if not found. */
-int signal_name_to_number(const char *signame);
+int dc23_signal_name_to_num(const char *dc23_signame);
 
 #endif

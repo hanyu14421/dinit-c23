@@ -69,7 +69,7 @@ static void (*shim_trace)(int);
  * inconsistency fails the suite immediately instead of joining a list of known ones. */
 #define KNOWN_INCONSISTENT_MAX 0
 
-static int verbose;
+static int dc23_verbose;
 static int problems;
 
 /* A crash under injection is a finding, not a reason to lose the stack that shows where it
@@ -98,7 +98,7 @@ static void install_crash_handler(void)
 /* Step marker, so that a crash under injection says which step it was. */
 static void trace(const char *what)
 {
-    if (verbose) fprintf(stderr, "  step: %s\n", what);
+    if (dc23_verbose) fprintf(stderr, "  step: %s\n", what);
 }
 
 DINIT_PRINTF_FMT(1, 2)
@@ -167,7 +167,7 @@ static bool loader_init(void)
     clearenv();
     setenv("PATH", "/usr/bin:/bin", 1);
 
-    environment_init(&main_env);
+    environment_init(&dc23_main_env);
 
     char tmpl[] = "/tmp/oomtestsXXXXXX";
     char *d = mkdtemp(tmpl);
@@ -244,9 +244,9 @@ static void check_dangling_consumers(const char *where);
 
 static void check_graph(const char *where)
 {
-    service_set_t *set = &sset->base;
+    dc23_unit_set_t *set = &sset->base;
     for (size_t i = 0; i < set->records_count; i++) {
-        service_record_t *r = set->records[i];
+        service_record_t *r = set->dc23_entries[i];
         if (r == NULL) {
             problem("%s: records[%zu] is NULL", where, i);
             continue;
@@ -256,17 +256,17 @@ static void check_graph(const char *where)
             problem("%s: records[%zu] has no name", where, i);
             continue;
         }
-        if (r->service_state < SS_STOPPED || r->service_state > SS_STOPPING) {
-            problem("%s: %s has state %d", where, name, (int)r->service_state);
+        if (r->dc23_unit_state < SS_STOPPED || r->dc23_unit_state > SS_STOPPING) {
+            problem("%s: %s has state %d", where, name, (int)r->dc23_unit_state);
         }
         /* The consumer link is bidirectional, and a mismatch here is the defect this
          * suite was built for: 'b' consumes 'a' means b->consumer_for == a AND
          * a->log_consumer == b. A reload that fails half way used to write only the
          * second half, and the damage surfaced much later as a dangling pointer. */
-        if (r->record_type == ST_PROCESS || r->record_type == ST_BGPROCESS
-                || r->record_type == ST_SCRIPTED) {
+        if (r->dc23_entry_type == ST_PROCESS || r->dc23_entry_type == ST_BGPROCESS
+                || r->dc23_entry_type == ST_SCRIPTED) {
             process_service_t *ps = (process_service_t *)r;
-            service_record_t *producer = ps->consumer_for;
+            service_record_t *producer = ps->dc23_consumer_for;
             if (producer != NULL
                     && service_record_get_log_consumer(producer) != ps) {
                 const char *pname = service_record_get_name(producer);
@@ -277,14 +277,14 @@ static void check_graph(const char *where)
         }
         {
             process_service_t *ps = service_record_get_log_consumer(r);
-            if (ps != NULL && ps->consumer_for != r) {
+            if (ps != NULL && ps->dc23_consumer_for != r) {
                 const char *cname = service_record_get_name(&ps->base.base);
                 problem("%s: %s is consumed by %s, which points elsewhere", where, name,
                         cname != NULL ? cname : "(noname)");
             }
         }
         for (size_t j = 0; j < r->depends_on_count; j++) {
-            service_dep_t *dep = r->depends_on[j];
+            service_dep_t *dep = r->dc23_depends_on[j];
             if (dep == NULL) {
                 problem("%s: %s depends_on[%zu] is NULL", where, name, j);
                 continue;
@@ -297,7 +297,7 @@ static void check_graph(const char *where)
             }
         }
         for (size_t j = 0; j < r->dependents_count; j++) {
-            service_dep_t *dep = r->dependents[j];
+            service_dep_t *dep = r->dc23_dependents[j];
             if (dep == NULL) {
                 problem("%s: %s dependents[%zu] is NULL", where, name, j);
                 continue;
@@ -324,11 +324,11 @@ static size_t count_matching_deps(service_record_t *from, service_record_t *to,
 {
     size_t n = 0;
     for (size_t i = 0; i < from->depends_on_count; i++) {
-        if (from->depends_on[i]->to == to && from->depends_on[i]->dep_type == type) n++;
+        if (from->dc23_depends_on[i]->to == to && from->dc23_depends_on[i]->dc23_prereq_type == type) n++;
     }
     size_t m = 0;
     for (size_t i = 0; i < to->dependents_count; i++) {
-        if (to->dependents[i]->from == from && to->dependents[i]->dep_type == type) m++;
+        if (to->dc23_dependents[i]->from == from && to->dc23_dependents[i]->dc23_prereq_type == type) m++;
     }
     if (n != m) {
         problem("dependency count mismatch: %s has %zu links, %s has %zu",
@@ -352,10 +352,10 @@ static int run_sequence(void)
     service_record_t *chain = dirload_service_set_load_service(sset, "chain", NULL, 0);
     if (chain == NULL) {
         check_graph("load chain failed");
-        if (verbose) {
+        if (dc23_verbose) {
             fprintf(stderr, "   after failed load: %zu records\n", sset->base.records_count);
             for (size_t i = 0; i < sset->base.records_count; i++) {
-                service_record_t *r = sset->base.records[i];
+                service_record_t *r = sset->base.dc23_entries[i];
                 fprintf(stderr, "    [%zu] %s deps=%zu\n", i,
                         r && service_record_get_name(r) ? service_record_get_name(r) : "(null)",
                         r ? r->depends_on_count : 0);
@@ -397,18 +397,18 @@ static int run_sequence(void)
         service_record_t *sb = service_set_find_service(&sset->base, "b", false);
         if (sa != NULL) {
             base_process_service_t *ba = (base_process_service_t *)sa;
-            if (ba->env_file == NULL) problem("'a' loaded without its env-file");
+            if (ba->dc23_env_file == NULL) problem("'a' loaded without its env-file");
             if (ba->setup_incomplete) problem("'a' marked incomplete after a successful load");
-            if (ba->working_dir == NULL) problem("'a' loaded without its working-dir");
+            if (ba->dc23_working_dir == NULL) problem("'a' loaded without its working-dir");
             /* A resource limit the description asked for must not go missing from a load that
              * reported success: the service would then run with whatever it inherited. */
             bool have_nofile = false, have_core = false, have_data = false, have_addr = false;
-            for (size_t i = 0; i < ba->rlimits.count; i++) {
-                service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&ba->rlimits, i);
-                if (rl->resource_id == RLIMIT_NOFILE) have_nofile = true;
-                if (rl->resource_id == RLIMIT_CORE) have_core = true;
-                if (rl->resource_id == RLIMIT_DATA) have_data = true;
-                if (rl->resource_id == RLIMIT_AS) have_addr = true;
+            for (size_t i = 0; i < ba->dc23_rlimits.count; i++) {
+                service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&ba->dc23_rlimits, i);
+                if (rl->dc23_resource_id == RLIMIT_NOFILE) have_nofile = true;
+                if (rl->dc23_resource_id == RLIMIT_CORE) have_core = true;
+                if (rl->dc23_resource_id == RLIMIT_DATA) have_data = true;
+                if (rl->dc23_resource_id == RLIMIT_AS) have_addr = true;
             }
             if (!have_nofile) problem("'a' loaded without its rlimit-nofile");
             if (!have_core) problem("'a' loaded without its rlimit-core");
@@ -417,25 +417,25 @@ static int run_sequence(void)
         }
         if (sb != NULL) {
             base_process_service_t *bb = (base_process_service_t *)sb;
-            if (bb->working_dir == NULL) problem("'b' loaded without its working-dir");
+            if (bb->dc23_working_dir == NULL) problem("'b' loaded without its working-dir");
         }
     }
 
     service_record_t *b = service_set_find_service(&sset->base, "b", false);
     service_record_t *a = service_set_find_service(&sset->base, "a", false);
     if (b == NULL || a == NULL) {
-        if (verbose) {
+        if (dc23_verbose) {
             fprintf(stderr, "   set: %zu records\n", sset->base.records_count);
             for (size_t i = 0; i < sset->base.records_count; i++) {
-                service_record_t *r = sset->base.records[i];
+                service_record_t *r = sset->base.dc23_entries[i];
                 fprintf(stderr, "   [%zu] %s type=%d deps=%zu dstates=%zu\n", i,
                         r && service_record_get_name(r) ? service_record_get_name(r) : "(null)",
-                        r ? (int)r->record_type : -1, r ? r->depends_on_count : 0,
+                        r ? (int)r->dc23_entry_type : -1, r ? r->depends_on_count : 0,
                         r ? r->dependents_count : 0);
                 for (size_t j = 0; r && j < r->depends_on_count; j++) {
-                    service_dep_t *d = r->depends_on[j];
+                    service_dep_t *d = r->dc23_depends_on[j];
                     fprintf(stderr, "        dep[%zu] type=%d to=%s from=%s\n", j,
-                            d ? (int)d->dep_type : -1,
+                            d ? (int)d->dc23_prereq_type : -1,
                             d && d->to ? (service_record_get_name(d->to) ?
                                     service_record_get_name(d->to) : "(noname)") : "(null)",
                             d && d->from == r ? "self" : "OTHER");
@@ -512,16 +512,16 @@ static int run_sequence(void)
         service_record_t *ph = service_set_find_service(&sset->base, "a", true);
         if (ph == NULL) {
             problem("unloading 'a' left no placeholder (%zu records)", sset->base.records_count);
-            for (size_t i = 0; verbose && i < sset->base.records_count; i++) {
-                service_record_t *r = sset->base.records[i];
+            for (size_t i = 0; dc23_verbose && i < sset->base.records_count; i++) {
+                service_record_t *r = sset->base.dc23_entries[i];
                 fprintf(stderr, "   record %zu: name=%s type=%d\n", i,
                         r ? (service_record_get_name(r) ? service_record_get_name(r) : "(null)")
                           : "(rec null)",
-                        r ? (int)r->record_type : -1);
+                        r ? (int)r->dc23_entry_type : -1);
             }
         }
-        else if (ph->record_type != ST_PLACEHOLDER) {
-            problem("unloading 'a' did not leave a placeholder (type %d)", (int)ph->record_type);
+        else if (ph->dc23_entry_type != ST_PLACEHOLDER) {
+            problem("unloading 'a' did not leave a placeholder (type %d)", (int)ph->dc23_entry_type);
         }
         /* Load it back: the pipe and the consumer must move onto the new record. */
     trace("load a back");
@@ -595,15 +595,15 @@ static int run_sequence(void)
  * the candidate) is what makes this safe to run after a dangling pointer was created. */
 static void check_dangling_consumers(const char *where)
 {
-    service_set_t *set = &sset->base;
+    dc23_unit_set_t *set = &sset->base;
     for (size_t i = 0; i < set->records_count; i++) {
-        service_record_t *r = set->records[i];
+        service_record_t *r = set->dc23_entries[i];
         if (r == NULL) continue;
-        process_service_t *consumer = service_record_get_log_consumer(r);
-        if (consumer == NULL) continue;
+        process_service_t *dc23_consumer = service_record_get_log_consumer(r);
+        if (dc23_consumer == NULL) continue;
         bool in_set = false;
         for (size_t j = 0; j < set->records_count; j++) {
-            if (set->records[j] == (service_record_t *)consumer) { in_set = true; break; }
+            if (set->dc23_entries[j] == (service_record_t *)dc23_consumer) { in_set = true; break; }
         }
         if (!in_set) {
             const char *name = service_record_get_name(r);
@@ -674,14 +674,14 @@ static void write_check_service(void)
 static void verify_check_info(const check_service_info_t *info, long arm)
 {
     if (info->name == nullptr) problem("arm=%ld: exported without a name", arm);
-    if (info->chain_to == nullptr) problem("arm=%ld: exported without chain-to", arm);
-    if (info->logfile == nullptr) problem("arm=%ld: exported without logfile", arm);
-    if (info->working_dir == nullptr) problem("arm=%ld: exported without working-dir", arm);
-    if (info->pid_file == nullptr) problem("arm=%ld: exported without pid-file", arm);
-    if (info->has_command && info->command == nullptr) {
+    if (info->dc23_chain_to == nullptr) problem("arm=%ld: exported without chain-to", arm);
+    if (info->dc23_logfile == nullptr) problem("arm=%ld: exported without logfile", arm);
+    if (info->dc23_working_dir == nullptr) problem("arm=%ld: exported without working-dir", arm);
+    if (info->dc23_pid_file == nullptr) problem("arm=%ld: exported without pid-file", arm);
+    if (info->has_command && info->dc23_command == nullptr) {
         problem("arm=%ld: command flag set without a command", arm);
     }
-    if (info->has_stop_command && info->stop_command == nullptr) {
+    if (info->has_stop_command && info->dc23_stop_verb == nullptr) {
         problem("arm=%ld: stop-command flag set without a command", arm);
     }
     for (size_t i = 0; i < info->deps_count; i++) {
@@ -690,10 +690,10 @@ static void verify_check_info(const check_service_info_t *info, long arm)
         }
     }
     for (size_t i = 0; i < info->before_count; i++) {
-        if (info->before_svcs[i] == nullptr) problem("arm=%ld: before entry %zu is null", arm, i);
+        if (info->dc23_before_svcs[i] == nullptr) problem("arm=%ld: before entry %zu is null", arm, i);
     }
     for (size_t i = 0; i < info->after_count; i++) {
-        if (info->after_svcs[i] == nullptr) problem("arm=%ld: after entry %zu is null", arm, i);
+        if (info->dc23_after_svcs[i] == nullptr) problem("arm=%ld: after entry %zu is null", arm, i);
     }
 }
 
@@ -701,10 +701,10 @@ static void verify_check_info(const check_service_info_t *info, long arm)
  * could read: that is its design (report as much as possible, then exit non-zero). An export
  * that silently loses a field without a single report is what issue #20 is about. */
 static int export_reports;
-static void export_report_hook(const char *service_name, const char *file, unsigned line,
+static void export_report_hook(const char *dc23_unit_name, const char *file, unsigned line,
         const char *msg, bool warning, void *ctx)
 {
-    (void)service_name; (void)file; (void)line; (void)msg; (void)warning; (void)ctx;
+    (void)dc23_unit_name; (void)file; (void)line; (void)msg; (void)warning; (void)ctx;
     export_reports++;
 }
 
@@ -827,7 +827,7 @@ static int run_one(long arm_at)
     int steps = run_sequence();
     if (shim_disarm != NULL) shim_disarm();
 
-    if (verbose) {
+    if (dc23_verbose) {
         printf("arm=%ld steps=%d allocations=%ld problems=%d\n", arm_at, steps,
                 shim_count != NULL ? shim_count() : -1L, problems);
     }
@@ -905,7 +905,7 @@ static long class_baseline(void)
 
 static void case_add_service_oom(void)
 {
-    service_set_t set;
+    dc23_unit_set_t set;
     memset(&set, 0, sizeof(set));
 
     uintptr_t fake[8] = { 0 };
@@ -913,7 +913,7 @@ static void case_add_service_oom(void)
     for (int i = 0; i < 4; i++) {
         if (!service_set_add_service(&set, (service_record_t *)&fake[i])) {
             problem("add_service refused a record before any injection");
-            free(set.records);
+            free(set.dc23_entries);
             return;
         }
     }
@@ -933,7 +933,7 @@ static void case_add_service_oom(void)
         problem("a refused add changed the record count to %zu", set.records_count);
     }
     for (size_t i = 0; i < set.records_count && i < 4; i++) {
-        if (set.records[i] != (service_record_t *)&fake[i]) {
+        if (set.dc23_entries[i] != (service_record_t *)&fake[i]) {
             problem("a refused add disturbed the existing records");
             break;
         }
@@ -947,7 +947,7 @@ static void case_add_service_oom(void)
         problem("the retried add left %zu records", set.records_count);
     }
 
-    free(set.records);
+    free(set.dc23_entries);
 }
 
 static void usage(void)
@@ -974,26 +974,26 @@ static void case_record_config_oom(void)
     bool ok = service_record_set_socket_details(&svc, "new.sock", S_IRUSR | S_IWUSR | S_IRGRP, (uid_t)21, (gid_t)22);
     if (shim_disarm != NULL) shim_disarm();
     if (ok) {
-        if (svc.socket_path == NULL || strcmp(svc.socket_path, "new.sock") != 0) {
+        if (svc.dc23_sock_path == NULL || strcmp(svc.dc23_sock_path, "new.sock") != 0) {
             problem("a committed socket path is \"%s\"",
-                    svc.socket_path != NULL ? svc.socket_path : "(null)");
+                    svc.dc23_sock_path != NULL ? svc.dc23_sock_path : "(null)");
         }
     }
     else {
-        if (svc.socket_path == NULL || strcmp(svc.socket_path, "old.sock") != 0) {
+        if (svc.dc23_sock_path == NULL || strcmp(svc.dc23_sock_path, "old.sock") != 0) {
             problem("a failed socket copy destroyed the old path (\"%s\")",
-                    svc.socket_path != NULL ? svc.socket_path : "(null)");
+                    svc.dc23_sock_path != NULL ? svc.dc23_sock_path : "(null)");
         }
-        if (svc.socket_perms != (S_IRUSR | S_IWUSR) || svc.socket_uid != (uid_t)11
-                || svc.socket_gid != (gid_t)12) {
+        if (svc.dc23_sock_perms != (S_IRUSR | S_IWUSR) || svc.dc23_sock_uid != (uid_t)11
+                || svc.dc23_sock_gid != (gid_t)12) {
             problem("a failed socket copy changed permissions or ownership");
         }
         if (!service_record_set_socket_details(&svc, "retry.sock", S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, 1, 2)) {
             problem("socket details still failed after the injection was withdrawn");
         }
     }
-    free(svc.socket_path);
-    svc.socket_path = NULL;
+    free(svc.dc23_sock_path);
+    svc.dc23_sock_path = NULL;
 
     /* chain-to */
     if (!service_record_set_chain_to(&svc, "old-target")) {
@@ -1003,23 +1003,23 @@ static void case_record_config_oom(void)
     ok = service_record_set_chain_to(&svc, "new-target");
     if (shim_disarm != NULL) shim_disarm();
     if (ok) {
-        if (svc.start_on_completion == NULL || strcmp(svc.start_on_completion, "new-target") != 0) {
+        if (svc.dc23_start_on_completion == NULL || strcmp(svc.dc23_start_on_completion, "new-target") != 0) {
             problem("a committed chain-to is \"%s\"",
-                    svc.start_on_completion != NULL ? svc.start_on_completion : "(null)");
+                    svc.dc23_start_on_completion != NULL ? svc.dc23_start_on_completion : "(null)");
         }
     }
     else {
-        if (svc.start_on_completion == NULL
-                || strcmp(svc.start_on_completion, "old-target") != 0) {
+        if (svc.dc23_start_on_completion == NULL
+                || strcmp(svc.dc23_start_on_completion, "old-target") != 0) {
             problem("a failed chain-to copy lost the old target (\"%s\")",
-                    svc.start_on_completion != NULL ? svc.start_on_completion : "(null)");
+                    svc.dc23_start_on_completion != NULL ? svc.dc23_start_on_completion : "(null)");
         }
         if (!service_record_set_chain_to(&svc, "retry-target")) {
             problem("chain-to still failed after the injection was withdrawn");
         }
     }
-    free(svc.start_on_completion);
-    svc.start_on_completion = NULL;
+    free(svc.dc23_start_on_completion);
+    svc.dc23_start_on_completion = NULL;
 
     /* service description directory */
     if (!service_record_set_service_dsc_dir(&svc, "/old/dir")) {
@@ -1029,27 +1029,27 @@ static void case_record_config_oom(void)
     ok = service_record_set_service_dsc_dir(&svc, "/new/dir");
     if (shim_disarm != NULL) shim_disarm();
     if (ok) {
-        if (svc.service_dsc_dir == NULL || strcmp(svc.service_dsc_dir, "/new/dir") != 0) {
+        if (svc.dc23_unit_dsc_dir == NULL || strcmp(svc.dc23_unit_dsc_dir, "/new/dir") != 0) {
             problem("a committed description directory is \"%s\"",
-                    svc.service_dsc_dir != NULL ? svc.service_dsc_dir : "(null)");
+                    svc.dc23_unit_dsc_dir != NULL ? svc.dc23_unit_dsc_dir : "(null)");
         }
     }
     else {
-        if (svc.service_dsc_dir == NULL || strcmp(svc.service_dsc_dir, "/old/dir") != 0) {
+        if (svc.dc23_unit_dsc_dir == NULL || strcmp(svc.dc23_unit_dsc_dir, "/old/dir") != 0) {
             problem("a failed description-directory copy lost the old value (\"%s\")",
-                    svc.service_dsc_dir != NULL ? svc.service_dsc_dir : "(null)");
+                    svc.dc23_unit_dsc_dir != NULL ? svc.dc23_unit_dsc_dir : "(null)");
         }
         if (!service_record_set_service_dsc_dir(&svc, "/retry/dir")) {
             problem("description directory still failed after the injection was withdrawn");
         }
     }
-    free(svc.service_dsc_dir);
-    svc.service_dsc_dir = NULL;
+    free(svc.dc23_unit_dsc_dir);
+    svc.dc23_unit_dsc_dir = NULL;
 
     /* init_loading: a record whose name could not be allocated must not be marked as loading
      * (the flag suppresses reloads and changes what the control protocol reports). */
     {
-        service_set_t set;
+        dc23_unit_set_t set;
         memset(&set, 0, sizeof(set));
         service_record_t fresh;
         if (shim_arm != NULL) shim_arm(1);
@@ -1058,11 +1058,11 @@ static void case_record_config_oom(void)
         if (init_ok) {
             problem("init_loading reported success when the name could not be allocated");
         }
-        else if (fresh.is_loading) {
+        else if (fresh.dc23_is_loading) {
             problem("a record whose name could not be allocated is marked as loading");
         }
-        free(fresh.service_name);
-        environment_free(&fresh.service_env);
+        free(fresh.dc23_unit_name);
+        environment_free(&fresh.dc23_unit_env);
     }
 }
 
@@ -1073,7 +1073,7 @@ int main(int argc, char **argv)
     install_crash_handler();
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-v") == 0) verbose = 1;
+        if (strcmp(argv[i], "-v") == 0) dc23_verbose = 1;
         else if (strcmp(argv[i], "--arm") == 0 && i + 1 < argc) { single_arm = (long)strtol(argv[++i], NULL, 10); }
         else if (strcmp(argv[i], "--trace") == 0) { trace_shim = 1; }
         else if (strcmp(argv[i], "--help") == 0) { usage(); return 0; }

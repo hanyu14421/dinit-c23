@@ -16,14 +16,14 @@
 /* `nullptr` is supplied by core/dinit-compat.h (force-included); see the note there. */
 
 typedef struct file_input_frame {
-    char *file_name;        /* heap allocated */
-    dio_istream_t stream;   /* owns the fd */
-    int resolve_dir_fd;     /* dir fd for resolving relative includes */
-    unsigned line_num;
+    char *dc23_file_name;        /* heap allocated */
+    dio_istream_t dc23_stream;   /* owns the fd */
+    int dc23_find_dir_fd;     /* dir fd for resolving relative includes */
+    unsigned dc23_line_num;
     struct file_input_frame *next;
 } file_input_frame_t;
 
-typedef struct file_input_stack {
+typedef struct dc23_inputstack {
     file_input_frame_t *top;
     ha_string_t line;        /* reused line buffer */
     /* Sticky: set when a frame could not be read to the end (allocation failure in
@@ -36,8 +36,8 @@ typedef struct file_input_stack {
 } file_input_stack_t;
 
 void file_input_stack_init(file_input_stack_t *stk);
-bool file_input_stack_push(file_input_stack_t *stk, const char *file_name,
-                            dio_istream_t *stream, int resolve_dir_fd);
+bool file_input_stack_push(file_input_stack_t *stk, const char *dc23_file_name,
+                            dio_istream_t *dc23_stream, int dc23_find_dir_fd);
 
 /* Read the next line from the topmost file.  Returns false when the stack is
  * empty (i.e. all files exhausted).  The returned pointer is valid until the

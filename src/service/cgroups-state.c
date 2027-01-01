@@ -95,15 +95,15 @@ bool cgroup_rel_path_resolve(const char *configured, const char *base, char *out
     return true;
 }
 
-bool cgroup_service_subpath(const char *rel, const char *service_name, char *out, size_t out_size)
+bool cgroup_service_subpath(const char *rel, const char *dc23_unit_name, char *out, size_t out_size)
 {
-    if (rel == NULL || rel[0] == '\0' || service_name == NULL || out == NULL) return false;
+    if (rel == NULL || rel[0] == '\0' || dc23_unit_name == NULL || out == NULL) return false;
 
     /* Fixed-size buffer: this also runs on the child side, and the two sides only agree if they
      * truncate identically. 100 characters is far more than a cgroup name needs. */
     char name[100];
     size_t n = 0;
-    for (const char *p = service_name; *p != '\0' && n + 1 < sizeof name; p++) {
+    for (const char *p = dc23_unit_name; *p != '\0' && n + 1 < sizeof name; p++) {
         char c = *p;
         bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
                 || c == '.' || c == '-' || c == '_';

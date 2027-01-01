@@ -118,7 +118,7 @@ static dirload_service_set_t *sset;
 
 static void loader_init(void)
 {
-    environment_init(&main_env);
+    environment_init(&dc23_main_env);
 
     service_dir_opt_init(&dir_opts);
     service_dir_opt_add_specified_service_dir(&dir_opts, svc_dir);
@@ -217,9 +217,9 @@ static void case_env_subst(void)
 {
     current_case = "env-subst";
 
-    environment_set_var(&main_env, "ONEVAR=a", true);
-    environment_set_var(&main_env, "TWOVAR=hellohello", true);
-    environment_set_var(&main_env, "THREEVAR=", true);
+    environment_set_var(&dc23_main_env, "ONEVAR=a", true);
+    environment_set_var(&dc23_main_env, "TWOVAR=hellohello", true);
+    environment_set_var(&dc23_main_env, "THREEVAR=", true);
     /* FOURVAR is deliberately left undefined. */
 
     write_service("t2",
@@ -283,9 +283,9 @@ static void case_word_split(void)
 {
     current_case = "word-split";
 
-    environment_set_var(&main_env, "EMPTY=", true);
-    environment_set_var(&main_env, "WS=    ", true);
-    environment_set_var(&main_env, "PADDED= p ", true);
+    environment_set_var(&dc23_main_env, "EMPTY=", true);
+    environment_set_var(&dc23_main_env, "WS=    ", true);
+    environment_set_var(&dc23_main_env, "PADDED= p ", true);
 
     /* "$/EMPTY" with nothing around it disappears entirely */
     write_service("t4", "type = process\ncommand = /bin/echo $/EMPTY foo\n");
@@ -347,7 +347,7 @@ static void case_word_split(void)
 
     /* a split after an earlier substitution that changed the value length: the
      * part offsets must be re-based onto the substituted string */
-    environment_set_var(&main_env, "LONGVAR=0123456789abc", true);
+    environment_set_var(&dc23_main_env, "LONGVAR=0123456789abc", true);
     write_service("t12", "type = process\ncommand = /bin/echo A=${LONGVAR} B=$/{WS}mid C\n");
     bps = load_proc("t12");
     CHECK(bps != NULL);
@@ -430,26 +430,26 @@ static void case_plus_assign(void)
 
 #define RV(op, text) do { \
         strcpy(buf, text); i = buf; e = buf + strlen(buf); \
-        read_setting_value(&val, (op), pos, &i, e, &parts, ' '); \
+        dc23_read_opt_value(&val, (op), pos, &i, e, &parts, ' '); \
     } while (0)
 
     RV(SO_ASSIGN, "echo one");
-    CHECK(val.str_data != NULL && strcmp(val.str_data, "echo one") == 0);
+    CHECK(val.dc23_str_data != NULL && strcmp(val.dc23_str_data, "echo one") == 0);
     CHECK(parts_count(parts) == 2);
 
     RV(SO_ASSIGN, "echo two");
-    CHECK(val.str_data != NULL && strcmp(val.str_data, "echo two") == 0);
+    CHECK(val.dc23_str_data != NULL && strcmp(val.dc23_str_data, "echo two") == 0);
     CHECK(parts_count(parts) == 2);
 
     RV(SO_PLUSASSIGN, "three");
-    CHECK(val.str_data != NULL && strcmp(val.str_data, "echo two three") == 0);
+    CHECK(val.dc23_str_data != NULL && strcmp(val.dc23_str_data, "echo two three") == 0);
     CHECK(parts_count(parts) == 3);
 
     RV(SO_ASSIGN, "echo \"space \"");
-    CHECK(val.str_data != NULL && strcmp(val.str_data, "echo space ") == 0);
+    CHECK(val.dc23_str_data != NULL && strcmp(val.dc23_str_data, "echo space ") == 0);
 
     RV(SO_PLUSASSIGN, "three");
-    CHECK(val.str_data != NULL && strcmp(val.str_data, "echo space  three") == 0);
+    CHECK(val.dc23_str_data != NULL && strcmp(val.dc23_str_data, "echo space  three") == 0);
     CHECK(parts_count(parts) == 3);
 
 #undef RV
@@ -522,34 +522,34 @@ static void case_consumer_of_bgprocess(void)
     service_record_t *cons = load("cp-cons");
     CHECK(cons != NULL);
     if (prod == NULL || cons == NULL) return;
-    CHECK(cons->record_type == ST_BGPROCESS);
+    CHECK(cons->dc23_entry_type == ST_BGPROCESS);
     CHECK(service_record_can_consume(cons));
 
     /* Both ends of the relationship are in place. */
-    CHECK(((process_service_t *)cons)->consumer_for == prod);
+    CHECK(((process_service_t *)cons)->dc23_consumer_for == prod);
     CHECK((service_record_t *)service_record_get_log_consumer(prod) == cons);
 
     /* And the child's stdin is wired to the producer's output pipe, which is the part that
      * actually delivers data: without the type fix this returned -1. */
-    int input_fd = -1;
-    CHECK(base_process_service_get_input_fd((base_process_service_t *)cons, &input_fd));
-    CHECK(input_fd != -1);
+    int dc23_input_fd = -1;
+    CHECK(base_process_service_get_input_fd((base_process_service_t *)cons, &dc23_input_fd));
+    CHECK(dc23_input_fd != -1);
 
     /* A running consumer may not change which producer it reads from. */
-    cons->service_state = SS_STARTED;
+    cons->dc23_unit_state = SS_STARTED;
     write_service("cp-cons", "type = bgprocess\ncommand = /bin/sh -c 'cat'\n"
             "pid-file = /run/cp-cons.pid\nconsumer-of = cp-other\n");
     CHECK(dirload_service_set_reload_service(sset, cons) == NULL);
 
     /* A stopped one may, and the change is applied rather than merely accepted: the old producer
      * stops being consumed and the new one is. */
-    cons->service_state = SS_STOPPED;
+    cons->dc23_unit_state = SS_STOPPED;
     service_record_t *reloaded = dirload_service_set_reload_service(sset, cons);
     CHECK(reloaded != NULL);
     if (reloaded == NULL) return;
     service_record_t *other = service_set_find_service(&sset->base, "cp-other", true);
     CHECK(other != NULL);
-    CHECK(((process_service_t *)reloaded)->consumer_for == other);
+    CHECK(((process_service_t *)reloaded)->dc23_consumer_for == other);
     CHECK((service_record_t *)service_record_get_log_consumer(prod) == NULL);
 }
 
@@ -585,17 +585,17 @@ static void case_settings(void)
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
-    CHECK(bps->base.auto_restart == ARM_ALWAYS);
-    CHECK(bps->base.term_signal == SIGTERM);
-    CHECK(bps->stop_timeout.sec == 2 && bps->stop_timeout.nsec == 500000000);
-    CHECK(bps->restart_delay.sec == 0 && bps->restart_delay.nsec == 250000000);
-    CHECK(bps->nice_is_set && bps->nice == 5);
+    CHECK(bps->base.dc23_auto_reboot == ARM_ALWAYS);
+    CHECK(bps->base.dc23_term_signal == SIGTERM);
+    CHECK(bps->dc23_stop_deadline.sec == 2 && bps->dc23_stop_deadline.nsec == 500000000);
+    CHECK(bps->dc23_reboot_delay.sec == 0 && bps->dc23_reboot_delay.nsec == 250000000);
+    CHECK(bps->dc23_nice_is_set && bps->nice == 5);
 
     /* rlimit-nofile applies to the child; the loader must have accepted it. */
-    CHECK(bps->rlimits.count == 1);
-    if (bps->rlimits.count == 1) {
-        service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&bps->rlimits, 0);
-        CHECK(rl->resource_id == RLIMIT_NOFILE);
+    CHECK(bps->dc23_rlimits.count == 1);
+    if (bps->dc23_rlimits.count == 1) {
+        service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&bps->dc23_rlimits, 0);
+        CHECK(rl->dc23_resource_id == RLIMIT_NOFILE);
         CHECK(rl->limits.rlim_cur == 128);
         CHECK(rl->limits.rlim_max == 256);
     }
@@ -610,7 +610,7 @@ static void case_settings(void)
     write_service("s3", "type = process\ncommand = /bin/sleep 1\ntermsignal = TERM\n");
     bps = load_proc("s3");
     CHECK(bps != NULL);
-    if (bps != NULL) CHECK(bps->base.term_signal == SIGTERM);
+    if (bps != NULL) CHECK(bps->base.dc23_term_signal == SIGTERM);
 }
 
 /* "extra": the three console modes are mutually exclusive, decided by word order.
@@ -636,9 +636,9 @@ static void case_console_options(void)
     service_record_t *r = load("cons1");
     CHECK(r != NULL);
     if (r != NULL) {
-        CHECK(!r->onstart_flags.shares_console);
-        CHECK(r->onstart_flags.runs_on_console);
-        CHECK(r->onstart_flags.starts_on_console);
+        CHECK(!r->dc23_onstart_flags.dc23_shares_term);
+        CHECK(r->dc23_onstart_flags.dc23_runs_on_term);
+        CHECK(r->dc23_onstart_flags.dc23_starts_on_term);
     }
 
     current_case = "console-options-reversed";
@@ -648,9 +648,9 @@ static void case_console_options(void)
     r = load("cons2");
     CHECK(r != NULL);
     if (r != NULL) {
-        CHECK(r->onstart_flags.shares_console);
-        CHECK(!r->onstart_flags.runs_on_console);
-        CHECK(!r->onstart_flags.starts_on_console);
+        CHECK(r->dc23_onstart_flags.dc23_shares_term);
+        CHECK(!r->dc23_onstart_flags.dc23_runs_on_term);
+        CHECK(!r->dc23_onstart_flags.dc23_starts_on_term);
     }
 
     current_case = "console-options-plus-assign";
@@ -670,9 +670,9 @@ static void case_console_options(void)
     r = load("cons4");
     CHECK(r != NULL);
     if (r != NULL) {
-        CHECK(!r->onstart_flags.shares_console);
-        CHECK(!r->onstart_flags.runs_on_console);
-        CHECK(r->onstart_flags.starts_on_console);
+        CHECK(!r->dc23_onstart_flags.dc23_shares_term);
+        CHECK(!r->dc23_onstart_flags.dc23_runs_on_term);
+        CHECK(r->dc23_onstart_flags.dc23_starts_on_term);
     }
 
     /* The non-console flags accumulate even across a plain '=' line: upstream never clears
@@ -685,8 +685,8 @@ static void case_console_options(void)
     r = load("cons5");
     CHECK(r != NULL);
     if (r != NULL) {
-        CHECK(r->onstart_flags.log_ready);
-        CHECK(r->onstart_flags.shares_console);
+        CHECK(r->dc23_onstart_flags.dc23_log_ready);
+        CHECK(r->dc23_onstart_flags.dc23_shares_term);
     }
 
     /* A typo still fails the whole description rather than half-applying the line. */
@@ -785,16 +785,16 @@ static void case_extra_settings(void)
     CHECK(bps != NULL);
     if (bps != NULL) {
         /* Naming a log file selects file logging. */
-        CHECK(bps->log_type == LT_LOGFILE);
-        CHECK(bps->logfile_perms == (S_IRUSR | S_IWUSR | S_IRGRP));
-        CHECK(bps->log_buf_max == 2048);
-        CHECK(bps->base.failure_conditions == FC_PROCESS_TERMINATES);
-        CHECK(bps->base.auto_restart == ARM_ON_FAILURE);
+        CHECK(bps->dc23_log_type == LT_LOGFILE);
+        CHECK(bps->dc23_logfile_perms == (S_IRUSR | S_IWUSR | S_IRGRP));
+        CHECK(bps->dc23_log_buf_max == 2048);
+        CHECK(bps->base.dc23_fault_conditions == FC_PROCESS_TERMINATES);
+        CHECK(bps->base.dc23_auto_reboot == ARM_ON_FAILURE);
 #if SUPPORT_IOPRIO
-        CHECK(bps->ioprio == ((2 << 13) | 4));
+        CHECK(bps->dc23_ioprio == ((2 << 13) | 4));
 #endif
 #if SUPPORT_OOM_ADJ
-        CHECK(bps->oom_adj_is_set && bps->oom_adj == 100);
+        CHECK(bps->dc23_oom_adj_is_set && bps->dc23_oom_adj == 100);
 #endif
     }
 
@@ -804,7 +804,7 @@ static void case_extra_settings(void)
             "ready-notification = pipefd:3\n");
     bps = load_proc("e2");
     CHECK(bps != NULL);
-    if (bps != NULL) CHECK(bps->force_notification_fd == 3);
+    if (bps != NULL) CHECK(bps->dc23_force_alert_fd == 3);
 
     write_service("e3",
             "type = process\n"
@@ -813,8 +813,8 @@ static void case_extra_settings(void)
     bps = load_proc("e3");
     CHECK(bps != NULL);
     if (bps != NULL) {
-        CHECK(bps->notification_var != NULL
-                && strcmp(bps->notification_var, "READYVAR") == 0);
+        CHECK(bps->dc23_alert_var != NULL
+                && strcmp(bps->dc23_alert_var, "READYVAR") == 0);
     }
 
     /* prepared-by becomes a dependency of the "prepared" type. */
@@ -829,7 +829,7 @@ static void case_extra_settings(void)
         bool found = false;
         for (size_t i = 0; i < ndeps; i++) {
             service_dep_t *d = deps[i];
-            if (d != NULL && d->dep_type == DT_PREPARED_BY) found = true;
+            if (d != NULL && d->dc23_prereq_type == DT_PREPARED_BY) found = true;
         }
         CHECK(found);
     }
@@ -862,7 +862,7 @@ static void case_dep_types(void)
 
     int n_regular = 0, n_waits = 0, n_ms = 0, n_before = 0, n_after = 0;
     for (size_t i = 0; i < count; i++) {
-        switch (deps[i]->dep_type) {
+        switch (deps[i]->dc23_prereq_type) {
         case DT_REGULAR: n_regular++; break;
         case DT_WAITS_FOR: n_waits++; break;
         case DT_MILESTONE: n_ms++; break;
@@ -887,7 +887,7 @@ static void case_dep_types(void)
         service_record_get_dependencies(other, &odeps, &ocount);
         int found_before = 0;
         for (size_t i = 0; i < ocount; i++) {
-            if (odeps[i]->dep_type == DT_BEFORE) found_before++;
+            if (odeps[i]->dc23_prereq_type == DT_BEFORE) found_before++;
         }
         CHECK(found_before == 1);
     }
@@ -977,13 +977,13 @@ static void case_unload_invariants_by_type(void)
     if (n == 1) {
         CHECK(arr[0]->to == x);
         CHECK(arr[0]->from == ph);
-        CHECK(arr[0]->dep_type == DT_BEFORE);
+        CHECK(arr[0]->dc23_prereq_type == DT_BEFORE);
     }
     service_record_get_dependencies(ph, &arr, &n);
     CHECK(n == 1);   /* only the before link: the after link is owned by iv-after */
     if (n == 1) {
         CHECK(arr[0]->to == x);
-        CHECK(arr[0]->dep_type == DT_BEFORE);
+        CHECK(arr[0]->dc23_prereq_type == DT_BEFORE);
     }
 
     /* --- DT_AFTER: "after after core" is now "after after placeholder". --- */
@@ -991,13 +991,13 @@ static void case_unload_invariants_by_type(void)
     CHECK_MSG(n == 1, "iv-after owns %zu links, expected 1", n);
     if (n == 1) {
         CHECK(arr[0]->to == ph);
-        CHECK(arr[0]->dep_type == DT_AFTER);
+        CHECK(arr[0]->dc23_prereq_type == DT_AFTER);
     }
     (void)service_record_get_dependents(ph, &arr, &n);
     CHECK(n == 1);
     if (n == 1) {
         CHECK(arr[0]->from == after);
-        CHECK(arr[0]->dep_type == DT_AFTER);
+        CHECK(arr[0]->dc23_prereq_type == DT_AFTER);
     }
 
     /* --- hard / soft / milestone / waits-for dependents: removed from both sides. None of
@@ -1113,7 +1113,7 @@ static void case_placeholder_migration(void)
     if (count == 1 && deps != NULL && deps[0] != NULL) {
         CHECK(deps[0]->from == a);
         CHECK(deps[0]->to == b);
-        CHECK(deps[0]->dep_type == DT_BEFORE);
+        CHECK(deps[0]->dc23_prereq_type == DT_BEFORE);
     }
     free(deps);
     if (link == NULL) return;
@@ -1139,7 +1139,7 @@ static void case_placeholder_migration(void)
         CHECK(deps[0] == link);
         CHECK(deps[0]->from == ph);
         CHECK(deps[0]->to == b);
-        CHECK(deps[0]->dep_type == DT_BEFORE);
+        CHECK(deps[0]->dc23_prereq_type == DT_BEFORE);
     }
     free(deps);
 
@@ -1156,7 +1156,7 @@ static void case_placeholder_migration(void)
     CHECK(count == 1);
     if (count == 1) {
         CHECK(deps[0]->to == ph);
-        CHECK(deps[0]->dep_type == DT_AFTER);
+        CHECK(deps[0]->dc23_prereq_type == DT_AFTER);
     }
 
     /* Reload: the fresh record takes the placeholder's links over instead of starting empty. */
@@ -1173,7 +1173,7 @@ static void case_placeholder_migration(void)
     if (count == 1) {
         CHECK(deps[0]->from == a2);
         CHECK(deps[0]->to == b);
-        CHECK(deps[0]->dep_type == DT_BEFORE);
+        CHECK(deps[0]->dc23_prereq_type == DT_BEFORE);
     }
     free(deps);
 
@@ -1181,14 +1181,14 @@ static void case_placeholder_migration(void)
     CHECK(count == 1);
     if (count == 1) {
         CHECK(deps[0]->to == b);
-        CHECK(deps[0]->dep_type == DT_BEFORE);
+        CHECK(deps[0]->dc23_prereq_type == DT_BEFORE);
     }
 
     (void)service_record_get_dependents(a2, &deps, &count);
     CHECK(count == 1);
     if (count == 1) {
         CHECK(deps[0]->from == c);
-        CHECK(deps[0]->dep_type == DT_AFTER);
+        CHECK(deps[0]->dc23_prereq_type == DT_AFTER);
     }
     free(deps);
 
@@ -1196,7 +1196,7 @@ static void case_placeholder_migration(void)
     CHECK(count == 1);
     if (count == 1) {
         CHECK(deps[0]->to == a2);
-        CHECK(deps[0]->dep_type == DT_AFTER);
+        CHECK(deps[0]->dc23_prereq_type == DT_AFTER);
     }
 }
 
@@ -1238,11 +1238,11 @@ static void case_unload_refuses_corrupt_graph(void)
     service_dep_t *lost = NULL;
     size_t idx = (size_t)-1;
     for (size_t i = 0; i < core->dependents_count; i++) {
-        if (core->dependents[i]->from == b) { lost = core->dependents[i]; idx = i; break; }
+        if (core->dc23_dependents[i]->from == b) { lost = core->dc23_dependents[i]; idx = i; break; }
     }
     CHECK(lost != NULL);
     if (lost == NULL) return;
-    memmove(&core->dependents[idx], &core->dependents[idx + 1],
+    memmove(&core->dc23_dependents[idx], &core->dc23_dependents[idx + 1],
             (core->dependents_count - idx - 1) * sizeof(service_dep_t *));
     core->dependents_count--;
 
@@ -1257,10 +1257,10 @@ static void case_unload_refuses_corrupt_graph(void)
     CHECK(service_set_find_service(&sset->base, "cg-a", false) == a);
     CHECK(service_set_find_service(&sset->base, "cg-b", false) == b);
     CHECK(service_set_find_service(&sset->base, "cg-c", false) == c);
-    CHECK(b->depends_on_count == 1 && b->depends_on[0] == lost);
+    CHECK(b->depends_on_count == 1 && b->dc23_depends_on[0] == lost);
 
     /* Repair and retry: the same request must now go through. */
-    core->dependents[core->dependents_count++] = lost;
+    core->dc23_dependents[core->dependents_count++] = lost;
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
             "after repair: %s", err ? err : "(none)");
     CHECK(service_set_unload_service(&sset->base, core));
@@ -1280,8 +1280,8 @@ static void case_unload_refuses_corrupt_graph(void)
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
             "cg2 start: %s", err ? err : "(none)");
 
-    service_dep_t *orphan = core2->depends_on[0];
-    core2->depends_on[0] = NULL;
+    service_dep_t *orphan = core2->dc23_depends_on[0];
+    core2->dc23_depends_on[0] = NULL;
     core2->depends_on_count = 0;
     /* x2->dependents still references it: one side says the link exists, the other does not. */
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) != 0,
@@ -1289,9 +1289,9 @@ static void case_unload_refuses_corrupt_graph(void)
     CHECK_MSG(!service_set_unload_service(&sset->base, core2),
             "unload must refuse when the owning side does not know the link");
     CHECK(service_set_find_service(&sset->base, "cg2-core", false) == core2);
-    CHECK(x2->dependents_count == 1 && x2->dependents[0] == orphan);
+    CHECK(x2->dependents_count == 1 && x2->dc23_dependents[0] == orphan);
 
-    core2->depends_on[0] = orphan;
+    core2->dc23_depends_on[0] = orphan;
     core2->depends_on_count = 1;
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
             "cg2 after repair: %s", err ? err : "(none)");
@@ -1346,7 +1346,7 @@ static void case_migrate_short_reservation(void)
     CHECK_MSG(core->dependents_count == 5, "core owns %zu links after rollback",
             core->dependents_count);
     for (size_t i = 0; i < core->dependents_count; i++) {
-        CHECK(core->dependents[i]->to == core);
+        CHECK(core->dc23_dependents[i]->to == core);
     }
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
             "after rollback: %s", err ? err : "(none)");
@@ -1356,7 +1356,7 @@ static void case_migrate_short_reservation(void)
     CHECK(target->dependents_count == 5);
     CHECK(core->dependents_count == 0);
     for (size_t i = 0; i < target->dependents_count; i++) {
-        CHECK(target->dependents[i]->to == target);
+        CHECK(target->dc23_dependents[i]->to == target);
     }
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
             "after migration: %s", err ? err : "(none)");
@@ -1444,7 +1444,7 @@ static void case_socket_listen(void)
     base_process_service_t *bps = load_proc("sock1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
-    check_str("socket path", "/tmp/dinit-unit-test.sock", ((service_record_t *)bps)->socket_path);
+    check_str("socket path", "/tmp/dinit-unit-test.sock", ((service_record_t *)bps)->dc23_sock_path);
 }
 
 /* "extra": environment file for the service, applied at load time. */
@@ -1484,10 +1484,10 @@ static unsigned last_error_line;
 static char last_error_msg[512];
 static char last_error_setting[128];
 
-static void capture_report(const char *service_name, const char *file, unsigned line,
+static void capture_report(const char *dc23_unit_name, const char *file, unsigned line,
         const char *msg, bool warning, void *ctx)
 {
-    (void)service_name; (void)file; (void)warning; (void)ctx;
+    (void)dc23_unit_name; (void)file; (void)warning; (void)ctx;
     last_error_line = line;
     snprintf(last_error_msg, sizeof(last_error_msg), "%s", msg);
     (void)last_error_setting;
@@ -1500,7 +1500,7 @@ static void case_continuation(void)
 {
     current_case = "continuation";
 
-    environment_set_var(&main_env, "arg=cont1", true);
+    environment_set_var(&dc23_main_env, "arg=cont1", true);
     write_service("cont1",
             "command = command1 $arg arg1 \\\n"
             "  # insert info about command2 here\\\n"
@@ -1513,7 +1513,7 @@ static void case_continuation(void)
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
-    CHECK(((service_record_t *)bps)->record_type == ST_PROCESS);
+    CHECK(((service_record_t *)bps)->dc23_entry_type == ST_PROCESS);
     check_str("arg0", "command1", arg_at(bps, 0));
     check_str("arg1", "cont1", arg_at(bps, 1));
     check_str("arg2", "arg1", arg_at(bps, 2));
@@ -1597,7 +1597,7 @@ static void case_passwd_lookup_reason(void)
     environment_t env;
     environment_init(&env);
     unsigned errors_before = load_service_description_errors();
-    CHECK(!fill_environment_userinfo((uid_t)4000000, "pw-missing", &env));
+    CHECK(!dc23_fill_envctx_userinfo((uid_t)4000000, "pw-missing", &env));
     CHECK(load_service_description_errors() == errors_before + 1);
     environment_free(&env);
 }
@@ -1639,25 +1639,25 @@ static void case_rlimit_bounds(void)
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
-    CHECK(bps->rlimits.count == 2);
+    CHECK(bps->dc23_rlimits.count == 2);
 
     service_rlimits_t *core = NULL;
     service_rlimits_t *data = NULL;
-    for (size_t i = 0; i < (size_t)bps->rlimits.count; i++) {
-        service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&bps->rlimits, i);
-        if (rl->resource_id == RLIMIT_CORE) core = rl;
-        if (rl->resource_id == RLIMIT_DATA) data = rl;
+    for (size_t i = 0; i < (size_t)bps->dc23_rlimits.count; i++) {
+        service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&bps->dc23_rlimits, i);
+        if (rl->dc23_resource_id == RLIMIT_CORE) core = rl;
+        if (rl->dc23_resource_id == RLIMIT_DATA) data = rl;
     }
 
     CHECK(core != NULL);
     if (core != NULL) {
-        CHECK(core->soft_set && !core->hard_set);
+        CHECK(core->dc23_soft_set && !core->dc23_hard_set);
         CHECK(core->limits.rlim_cur == 60);
     }
 
     CHECK(data != NULL);
     if (data != NULL) {
-        CHECK(data->soft_set && data->hard_set);
+        CHECK(data->dc23_soft_set && data->dc23_hard_set);
         CHECK(data->limits.rlim_cur == RLIM_INFINITY);
         CHECK(data->limits.rlim_max == RLIM_INFINITY);
     }
@@ -1669,32 +1669,32 @@ static void case_rlimit_bounds(void)
 static void case_snum_minimum(void)
 {
     current_case = "snum-minimum";
-    file_pos_ref_t pos = { .line_num = 1, .file_name = "test", .resolve_dir_fd = -1 };
+    file_pos_ref_t pos = { .dc23_line_num = 1, .dc23_file_name = "test", .dc23_find_dir_fd = -1 };
 
     load_reset_report_state();
     last_error_line = 0;
     last_error_msg[0] = '\0';
     load_set_report_hook(capture_report, NULL);
 
-    long long v = parse_snum_param(pos, "-9223372036854775808", "svc", LLONG_MIN, LLONG_MAX);
+    long long v = dc23_parse_snum_param(pos, "-9223372036854775808", "svc", LLONG_MIN, LLONG_MAX);
     CHECK(v == LLONG_MIN);
     CHECK(last_error_line == 0);
 
-    v = parse_snum_param(pos, "9223372036854775807", "svc", LLONG_MIN, LLONG_MAX);
+    v = dc23_parse_snum_param(pos, "9223372036854775807", "svc", LLONG_MIN, LLONG_MAX);
     CHECK(v == LLONG_MAX);
 
     /* The ordinary negative path must not be collateral damage of recognising the minimum.
        Leading space is accepted (the standard conversion skips it); this case used to carry a
        trailing space too, which upstream rejects - see case_numeric_parse. */
-    v = parse_snum_param(pos, " -20", "svc", -20, 19);
+    v = dc23_parse_snum_param(pos, " -20", "svc", -20, 19);
     CHECK(v == -20);
 
     last_error_line = 0;
-    (void)parse_snum_param(pos, "-20 ", "svc", -20, 19);
+    (void)dc23_parse_snum_param(pos, "-20 ", "svc", -20, 19);
     CHECK(last_error_line != 0);
 
     /* Only the error report matters here, so the return value is deliberately unused. */
-    (void)parse_snum_param(pos, "-9223372036854775809", "svc", LLONG_MIN, LLONG_MAX);
+    (void)dc23_parse_snum_param(pos, "-9223372036854775809", "svc", LLONG_MIN, LLONG_MAX);
     CHECK(last_error_line != 0);
     CHECK(strstr(last_error_msg, "outside allowed range") != NULL);
 
@@ -1707,7 +1707,7 @@ static void case_snum_minimum(void)
 static void case_timespec_seconds_range(void)
 {
     current_case = "timespec-seconds-range";
-    file_pos_ref_t pos = { .line_num = 1, .file_name = "test", .resolve_dir_fd = -1 };
+    file_pos_ref_t pos = { .dc23_line_num = 1, .dc23_file_name = "test", .dc23_find_dir_fd = -1 };
     struct timespec ts;
 
     load_reset_report_state();
@@ -1716,14 +1716,14 @@ static void case_timespec_seconds_range(void)
     load_set_report_hook(capture_report, NULL);
 
     memset(&ts, 0, sizeof ts);
-    parse_timespec(pos, "922337203685477579", "svc", "stop-timeout", &ts);
+    dc23_parse_timespec(pos, "922337203685477579", "svc", "stop-timeout", &ts);
     if (sizeof(time_t) >= 8) {
         CHECK(last_error_line == 0);
         CHECK((long long)ts.tv_sec == 922337203685477579LL);
     }
 
     memset(&ts, 0, sizeof ts);
-    parse_timespec(pos, "12.345", "svc", "stop-timeout", &ts);
+    dc23_parse_timespec(pos, "12.345", "svc", "stop-timeout", &ts);
     CHECK((long long)ts.tv_sec == 12 && (long)ts.tv_nsec == 345000000);
 
     last_error_line = 0;
@@ -1731,7 +1731,7 @@ static void case_timespec_seconds_range(void)
     /* 9223372036854775800 is below LLONG_MAX, so the old prefix-only guard was rejecting a
      * value the destination can represent. The boundary case now has to be one past it. */
     memset(&ts, 0, sizeof ts);
-    parse_timespec(pos, "9223372036854775800", "svc", "stop-timeout", &ts);
+    dc23_parse_timespec(pos, "9223372036854775800", "svc", "stop-timeout", &ts);
     if (sizeof(time_t) >= 8) {
         CHECK(last_error_line == 0);
         CHECK((long long)ts.tv_sec == 9223372036854775800LL);
@@ -1739,7 +1739,7 @@ static void case_timespec_seconds_range(void)
 
     /* The last digit is the one that decides: the prefix equals LLONG_MAX/10 here. */
     memset(&ts, 0, sizeof ts);
-    parse_timespec(pos, "9223372036854775807", "svc", "stop-timeout", &ts);
+    dc23_parse_timespec(pos, "9223372036854775807", "svc", "stop-timeout", &ts);
     if (sizeof(time_t) >= 8) {
         CHECK(last_error_line == 0);
         CHECK((long long)ts.tv_sec == 9223372036854775807LL);
@@ -1748,7 +1748,7 @@ static void case_timespec_seconds_range(void)
     last_error_line = 0;
     last_error_msg[0] = '\0';
     memset(&ts, 0, sizeof ts);
-    parse_timespec(pos, "9223372036854775808", "svc", "stop-timeout", &ts);
+    dc23_parse_timespec(pos, "9223372036854775808", "svc", "stop-timeout", &ts);
     CHECK(last_error_line == 1);
     CHECK(strstr(last_error_msg, "too-large value") != NULL);
 
@@ -1777,9 +1777,9 @@ static void case_rlimit_type_max(void)
     if (bps != NULL) {
         CHECK(last_error_line == 0);
         service_rlimits_t *rl = NULL;
-        for (size_t i = 0; i < (size_t)bps->rlimits.count; i++) {
-            service_rlimits_t *cand = (service_rlimits_t *)dvec_get(&bps->rlimits, i);
-            if (cand->resource_id == RLIMIT_NOFILE) rl = cand;
+        for (size_t i = 0; i < (size_t)bps->dc23_rlimits.count; i++) {
+            service_rlimits_t *cand = (service_rlimits_t *)dvec_get(&bps->dc23_rlimits, i);
+            if (cand->dc23_resource_id == RLIMIT_NOFILE) rl = cand;
         }
         CHECK(rl != NULL);
         if (rl != NULL) {
@@ -1834,7 +1834,7 @@ static void case_path_env_subst(void)
 {
     current_case = "path-env-subst";
 
-    environment_set_var(&main_env, "username=testsuccess", true);
+    environment_set_var(&dc23_main_env, "username=testsuccess", true);
 
     write_service("pe1",
             "type = process\n"
@@ -1845,7 +1845,7 @@ static void case_path_env_subst(void)
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
-    check_str("logfile", "/some/foo/testsuccess/foo/dir", bps->logfile);
+    check_str("logfile", "/some/foo/testsuccess/foo/dir", bps->dc23_logfile);
 }
 
 /* Ported from loadtests.cc test_dir_env_subst: "waits-for.d" names a directory whose
@@ -1862,7 +1862,7 @@ static int count_before_dependents(service_record_t *svc, service_record_t *from
     (void)service_record_get_dependents(svc, &deps, &n);
     int c = 0;
     for (size_t i = 0; i < n; i++) {
-        if (deps[i]->dep_type == DT_BEFORE && deps[i]->from == from) {
+        if (deps[i]->dc23_prereq_type == DT_BEFORE && deps[i]->from == from) {
             c++;
         }
     }
@@ -1878,7 +1878,7 @@ static int count_after_deps(service_record_t *svc, service_record_t *to)
     service_record_get_dependencies(svc, &deps, &n);
     int c = 0;
     for (size_t i = 0; i < n; i++) {
-        if (deps[i]->dep_type == DT_AFTER && deps[i]->to == to) {
+        if (deps[i]->dc23_prereq_type == DT_AFTER && deps[i]->to == to) {
             c++;
         }
     }
@@ -1998,8 +1998,8 @@ static void case_export_passwd_subst(void)
      * value the passwd database cannot produce, so the two sources disagree and the assertion
      * below says which one won. */
     char *saved_user = nullptr;
-    (void)environment_get(&main_env, "USER", &saved_user);
-    environment_set_var(&main_env, "USER=parent-env-user", true);
+    (void)environment_get(&dc23_main_env, "USER", &saved_user);
+    environment_set_var(&dc23_main_env, "USER=parent-env-user", true);
 
     write_service("pwv1",
             "load-options = export-passwd-vars\n"
@@ -2009,7 +2009,7 @@ static void case_export_passwd_subst(void)
     CHECK(bps != NULL);
     if (bps == NULL) {
         if (saved_user != nullptr) {
-            environment_set_var(&main_env, saved_user, true);
+            environment_set_var(&dc23_main_env, saved_user, true);
             free(saved_user);
         }
         return;
@@ -2030,7 +2030,7 @@ static void case_export_passwd_subst(void)
     }
 
     if (saved_user != nullptr) {
-        environment_set_var(&main_env, saved_user, true);
+        environment_set_var(&dc23_main_env, saved_user, true);
         free(saved_user);
     }
 }
@@ -2235,7 +2235,7 @@ static void case_dir_env_subst(void)
 {
     current_case = "dir-env-subst";
 
-    environment_set_var(&main_env, "DIR=./d1/", true);
+    environment_set_var(&dc23_main_env, "DIR=./d1/", true);
 
     write_service("dirtest1", "type = internal\nwaits-for.d = $DIR/d2\n");
     write_service("d1/d2/dirtest2", "type = internal\n");
@@ -2257,7 +2257,7 @@ static void case_dir_env_subst(void)
 
     int found2 = 0, found3 = 0, waits = 0;
     for (size_t i = 0; i < count; i++) {
-        if (deps[i]->dep_type == DT_WAITS_FOR) waits++;
+        if (deps[i]->dc23_prereq_type == DT_WAITS_FOR) waits++;
         const char *n = service_record_get_name(deps[i]->to);
         if (n != NULL && strcmp(n, "dirtest2") == 0) found2++;
         if (n != NULL && strcmp(n, "dirtest3") == 0) found3++;
@@ -2292,7 +2292,7 @@ static void case_dep_dir_entry_failure(void)
         if (count == 1) {
             const char *n = service_record_get_name(deps[0]->to);
             CHECK(n != NULL && strcmp(n, "ddok-dep") == 0);
-            CHECK(deps[0]->dep_type == DT_REGULAR);
+            CHECK(deps[0]->dc23_prereq_type == DT_REGULAR);
         }
     }
 
@@ -2352,10 +2352,10 @@ static void case_env_file_dir_fd_dup_fail(void)
 
     write_service("dupdir-svc", "type = internal\n");
 
-    int (*saved_dup)(int) = bp_sys.dup;
-    bp_sys.dup = fail_dup;
+    int (*saved_dup)(int) = dc23_bp_sys.dup;
+    dc23_bp_sys.dup = fail_dup;
     service_record_t *rec = load("dupdir-svc");
-    bp_sys.dup = saved_dup;
+    dc23_bp_sys.dup = saved_dup;
 
     CHECK(rec == NULL);
 
@@ -2395,7 +2395,7 @@ static void case_numeric_parse(void)
     write_service("n5", "type = process\ncommand = /bin/sleep 1\nnice = -1\n");
     base_process_service_t *bps = load_proc("n5");
     CHECK(bps != NULL);
-    if (bps != NULL) CHECK(bps->nice_is_set && bps->nice == -1);
+    if (bps != NULL) CHECK(bps->dc23_nice_is_set && bps->nice == -1);
     /* A sign in front of a base-0 conversion is still one sign in front of a number. */
     write_service("n7", "type = process\ncommand = /bin/sleep 1\nnice = -0x10\n");
     bps = load_proc("n7");
@@ -2415,18 +2415,18 @@ static void case_ioprio_none(void)
     write_service("p1", "type = process\ncommand = /bin/sleep 1\nioprio = none\n");
     base_process_service_t *bps = load_proc("p1");
     CHECK(bps != NULL);
-    if (bps != NULL) CHECK(bps->ioprio == 0);
+    if (bps != NULL) CHECK(bps->dc23_ioprio == 0);
 
     /* Unspecified stays "not set", so the child makes no ioprio_set call at all. */
     write_service("p2", "type = process\ncommand = /bin/sleep 1\n");
     bps = load_proc("p2");
     CHECK(bps != NULL);
-    if (bps != NULL) CHECK(bps->ioprio == -1);
+    if (bps != NULL) CHECK(bps->dc23_ioprio == -1);
 
     write_service("p3", "type = process\ncommand = /bin/sleep 1\nioprio = idle\n");
     bps = load_proc("p3");
     CHECK(bps != NULL);
-    if (bps != NULL) CHECK(bps->ioprio >= 0);
+    if (bps != NULL) CHECK(bps->dc23_ioprio >= 0);
 }
 #endif
 
@@ -2454,9 +2454,9 @@ static void case_run_as_group(void)
     base_process_service_t *bps = load_proc("ra1");
     CHECK(bps != NULL);
     if (bps != NULL) {
-        CHECK(bps->run_as_uid == pw->pw_uid);
+        CHECK(bps->dc23_run_as_uid == pw->pw_uid);
         /* Unset sentinel: the child resolves the account and calls initgroups(). */
-        CHECK(bps->run_as_gid == (gid_t)-1);
+        CHECK(bps->dc23_run_as_gid == (gid_t)-1);
     }
 
     /* A numeric id with an explicit group takes the explicit-group path. */
@@ -2466,8 +2466,8 @@ static void case_run_as_group(void)
     bps = load_proc("ra2");
     CHECK(bps != NULL);
     if (bps != NULL) {
-        CHECK(bps->run_as_uid == pw->pw_uid);
-        CHECK(bps->run_as_gid == (gid_t)4242);
+        CHECK(bps->dc23_run_as_uid == pw->pw_uid);
+        CHECK(bps->dc23_run_as_gid == (gid_t)4242);
     }
 
     /* A named user also stays at the sentinel, which is this port's established behaviour
@@ -2477,14 +2477,14 @@ static void case_run_as_group(void)
     bps = load_proc("ra3");
     CHECK(bps != NULL);
     if (bps != NULL) {
-        CHECK(bps->run_as_uid == pw->pw_uid);
+        CHECK(bps->dc23_run_as_uid == pw->pw_uid);
 #if USE_INITGROUPS
         /* The child resolves the account and calls initgroups(). */
-        CHECK(bps->run_as_gid == (gid_t)-1);
+        CHECK(bps->dc23_run_as_gid == (gid_t)-1);
 #else
         /* Without initgroups() the child can only apply a literal group, so the account's
          * primary group has to be resolved at load time. */
-        CHECK(bps->run_as_gid == pw->pw_gid);
+        CHECK(bps->dc23_run_as_gid == pw->pw_gid);
 #endif
     }
 
@@ -2493,7 +2493,7 @@ static void case_run_as_group(void)
             "run-as = root\nrun-as-group = 4242\n");
     bps = load_proc("ra4");
     CHECK(bps != NULL);
-    if (bps != NULL) CHECK(bps->run_as_gid == (gid_t)4242);
+    if (bps != NULL) CHECK(bps->dc23_run_as_gid == (gid_t)4242);
 }
 
 int main(void)
@@ -2568,7 +2568,7 @@ int main(void)
      * the (intentional) accumulation of records in this test binary. */
     dirload_service_set_destroy(sset);
     free(sset);
-    environment_free(&main_env);
+    environment_free(&dc23_main_env);
 
     printf("\n%d checks, %d failures\n", checks_run, checks_failed);
     return checks_failed == 0 ? 0 : 1;

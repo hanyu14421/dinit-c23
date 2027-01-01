@@ -31,12 +31,12 @@
 #include "control/dinit-client.h"
 
 static int checks;
-static int failed;
+static int dc23_failed;
 
 #define CHECK(cond, ...) do { \
     checks++; \
     if (!(cond)) { \
-        failed++; \
+        dc23_failed++; \
         printf("FAIL %s:%d: ", __FILE__, __LINE__); \
         printf(__VA_ARGS__); \
         printf("\n"); \
@@ -64,15 +64,15 @@ static void wstr(const char *s)
 
 /* Write the fixed part of a LOAD_MECH reply. `pktsize` is written as given, which is the point of
  * the malformed cases: the caller controls what the header claims. */
-static void w_header(uint32_t pktsize, uint32_t entries, uint32_t cwd_len)
+static void w_header(uint32_t dc23_pktsize, uint32_t dc23_alt_entries, uint32_t dc23_cwd_len)
 {
     char type = (char)CP_RPLY_LOADER_MECH;
     char mech = (char)SSET_TYPE_DIRLOAD;
     wbytes(&type, 1);
     wbytes(&mech, 1);
-    wbytes(&pktsize, sizeof pktsize);
-    wbytes(&entries, sizeof entries);
-    wbytes(&cwd_len, sizeof cwd_len);
+    wbytes(&dc23_pktsize, sizeof dc23_pktsize);
+    wbytes(&dc23_alt_entries, sizeof dc23_alt_entries);
+    wbytes(&dc23_cwd_len, sizeof dc23_cwd_len);
 }
 
 /* Run the parser against the accumulated wire. */
@@ -91,7 +91,7 @@ static dinit_client_result_t parse(char ***paths, size_t *count)
      * end-of-file instead of blocking, while the client's own command write still succeeds. */
     shutdown(sv[1], SHUT_WR);
 
-    cpbuffer_t rbuf;
+    dc23_ringbuf_t rbuf;
     if (!cpbuffer_init(&rbuf, 1024)) {
         printf("out of memory\n");
         exit(1);
@@ -124,12 +124,12 @@ int main(void)
         const char *cwd = "/root";
         const char *a = "svc";
         const char *b = "/etc/dinit.d";
-        uint32_t cwd_len = (uint32_t)strlen(cwd) + 1;
+        uint32_t dc23_cwd_len = (uint32_t)strlen(cwd) + 1;
         uint32_t la = (uint32_t)strlen(a) + 1;
         uint32_t lb = (uint32_t)strlen(b) + 1;
-        uint32_t total = 2 + 3 * sizeof(uint32_t) + cwd_len + (sizeof(uint32_t) + la)
+        uint32_t total = 2 + 3 * sizeof(uint32_t) + dc23_cwd_len + (sizeof(uint32_t) + la)
                 + (sizeof(uint32_t) + lb);
-        w_header(total, 2, cwd_len);
+        w_header(total, 2, dc23_cwd_len);
         wstr(cwd);
         wbytes(&la, sizeof la);
         wstr(a);
@@ -161,8 +161,8 @@ int main(void)
     /* 3. A cwd length that reaches past the advertised end. */
     {
         const char *cwd = "/root";
-        uint32_t cwd_len = (uint32_t)strlen(cwd) + 1;
-        w_header(2 + 3 * sizeof(uint32_t) + cwd_len - 1, 0, cwd_len);
+        uint32_t dc23_cwd_len = (uint32_t)strlen(cwd) + 1;
+        w_header(2 + 3 * sizeof(uint32_t) + dc23_cwd_len - 1, 0, dc23_cwd_len);
         wstr(cwd);
         paths = nullptr;
         count = 0;
@@ -175,9 +175,9 @@ int main(void)
      * its word. The old parser would have asked calloc() for 0x40000000 pointers. */
     {
         const char *cwd = "/root";
-        uint32_t cwd_len = (uint32_t)strlen(cwd) + 1;
-        uint32_t total = 2 + 3 * sizeof(uint32_t) + cwd_len;
-        w_header(total, 0x40000000u, cwd_len);
+        uint32_t dc23_cwd_len = (uint32_t)strlen(cwd) + 1;
+        uint32_t total = 2 + 3 * sizeof(uint32_t) + dc23_cwd_len;
+        w_header(total, 0x40000000u, dc23_cwd_len);
         wstr(cwd);
         paths = nullptr;
         count = 0;
@@ -190,11 +190,11 @@ int main(void)
     {
         const char *cwd = "/root";
         const char *a = "svc";
-        uint32_t cwd_len = (uint32_t)strlen(cwd) + 1;
+        uint32_t dc23_cwd_len = (uint32_t)strlen(cwd) + 1;
         uint32_t la = (uint32_t)strlen(a) + 1;
         /* The header claims one byte less than the entry really needs. */
-        uint32_t total = 2 + 3 * sizeof(uint32_t) + cwd_len + sizeof(uint32_t) + la - 1;
-        w_header(total, 1, cwd_len);
+        uint32_t total = 2 + 3 * sizeof(uint32_t) + dc23_cwd_len + sizeof(uint32_t) + la - 1;
+        w_header(total, 1, dc23_cwd_len);
         wstr(cwd);
         wbytes(&la, sizeof la);
         wstr(a);
@@ -209,9 +209,9 @@ int main(void)
      * bytes it does not consume would be read as the start of the next reply. */
     {
         const char *cwd = "/root";
-        uint32_t cwd_len = (uint32_t)strlen(cwd) + 1;
-        uint32_t total = 2 + 3 * sizeof(uint32_t) + cwd_len + 8;
-        w_header(total, 0, cwd_len);
+        uint32_t dc23_cwd_len = (uint32_t)strlen(cwd) + 1;
+        uint32_t total = 2 + 3 * sizeof(uint32_t) + dc23_cwd_len + 8;
+        w_header(total, 0, dc23_cwd_len);
         wstr(cwd);
         paths = nullptr;
         count = 0;
@@ -220,6 +220,6 @@ int main(void)
         free_paths(paths, count);
     }
 
-    printf("%d checks, %d failures\n", checks, failed);
-    return failed == 0 ? 0 : 1;
+    printf("%d checks, %d failures\n", checks, dc23_failed);
+    return dc23_failed == 0 ? 0 : 1;
 }

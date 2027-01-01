@@ -31,38 +31,38 @@
 #include <core/c23_ext.h>
 
 /* bp_sys function table. Default entries point to the real system calls. */
-typedef struct bp_sys {
-    int (*pipe2)(int pipefd[2], int flags);
+typedef struct dc23_bp_sys {
+    int (*pipe2)(int dc23_pipefd[2], int flags);
     pid_t (*fork)(void);
     int (*fcntl)(int fd, int cmd, ...);
-    int (*open)(const char *pathname, int flags, ...);
-    int (*openat)(int dirfd, const char *pathname, int flags, ...);
+    int (*open)(const char *dc23_pathname, int flags, ...);
+    int (*openat)(int dirfd, const char *dc23_pathname, int flags, ...);
     int (*close)(int fd);
-    int (*fstatat)(int dirfd, const char *pathname, struct stat *statbuf, int flags);
+    int (*fstatat)(int dirfd, const char *dc23_pathname, struct stat *dc23_statbuf, int flags);
     int (*kill)(pid_t pid, int sig);
     pid_t (*getpgid)(pid_t pid);
     int (*tcsetpgrp)(int fd, pid_t pgrp);
     pid_t (*getpgrp)(void);
     ssize_t (*read)(int fd, void *buf, size_t count);
     ssize_t (*write)(int fd, const void *buf, size_t count);
-    ssize_t (*writev)(int fd, const struct iovec *iov, int iovcnt);
-    int (*waitid)(idtype_t idtype, id_t id, siginfo_t *infop, int options);
-    ssize_t (*readlinkat)(int dirfd, const char *pathname, char *buf, size_t bufsiz);
+    ssize_t (*writev)(int fd, const struct iovec *iov, int dc23_iovcnt);
+    int (*waitid)(idtype_t dc23_idtype, id_t id, siginfo_t *infop, int dc23_options);
+    ssize_t (*readlinkat)(int dirfd, const char *dc23_pathname, char *buf, size_t bufsiz);
     int (*dup)(int oldfd);
     char *(*getenv)(const char *name);
 } bp_sys_t;
 
-extern bp_sys_t bp_sys;
+extern bp_sys_t dc23_bp_sys;
 
 /* Inline wrappers that delegate to the current bp_sys table. */
-static inline int bp_sys_pipe2(int pipefd[2], int flags)
+static inline int bp_sys_pipe2(int dc23_pipefd[2], int flags)
 {
-    return bp_sys.pipe2(pipefd, flags);
+    return dc23_bp_sys.pipe2(dc23_pipefd, flags);
 }
 
 static inline pid_t bp_fork(void)
 {
-    return bp_sys.fork();
+    return dc23_bp_sys.fork();
 }
 
 /* Two wrappers instead of one varargs function: a varargs list cannot be forwarded to a
@@ -72,12 +72,12 @@ static inline pid_t bp_fork(void)
  * pipe -- those descriptors were inherited across exec. */
 static inline int bp_fcntl(int fd, int cmd)
 {
-    return bp_sys.fcntl(fd, cmd);
+    return dc23_bp_sys.fcntl(fd, cmd);
 }
 
 static inline int bp_fcntl_arg(int fd, int cmd, int arg)
 {
-    return bp_sys.fcntl(fd, cmd, arg);
+    return dc23_bp_sys.fcntl(fd, cmd, arg);
 }
 
 /* Set FD_CLOEXEC. Returns false if either call fails: a descriptor that may survive exec is a
@@ -101,32 +101,32 @@ static inline bool bp_set_cloexec(int fd)
 # define BP_WANTS_MODE(f) (((f) & O_CREAT) != 0)
 #endif
 
-static inline int bp_open(const char *pathname, int flags)
+static inline int bp_open(const char *dc23_pathname, int flags)
 {
     assert(!BP_WANTS_MODE(flags));
-    return bp_sys.open(pathname, flags);
+    return dc23_bp_sys.open(dc23_pathname, flags);
 }
 
 /* Only for O_CREAT (or O_TMPFILE): the mode must reach the real open(). */
-static inline int bp_open_mode(const char *pathname, int flags, mode_t mode)
+static inline int bp_open_mode(const char *dc23_pathname, int flags, mode_t mode)
 {
-    return bp_sys.open(pathname, flags, mode);
+    return dc23_bp_sys.open(dc23_pathname, flags, mode);
 }
 
-static inline int bp_openat(int dirfd, const char *pathname, int flags)
+static inline int bp_openat(int dirfd, const char *dc23_pathname, int flags)
 {
     assert(!BP_WANTS_MODE(flags));
-    return bp_sys.openat(dirfd, pathname, flags);
+    return dc23_bp_sys.openat(dirfd, dc23_pathname, flags);
 }
 
-static inline int bp_openat_mode(int dirfd, const char *pathname, int flags, mode_t mode)
+static inline int bp_openat_mode(int dirfd, const char *dc23_pathname, int flags, mode_t mode)
 {
-    return bp_sys.openat(dirfd, pathname, flags, mode);
+    return dc23_bp_sys.openat(dirfd, dc23_pathname, flags, mode);
 }
 
 static inline int bp_close(int fd)
 {
-    return bp_sys.close(fd);
+    return dc23_bp_sys.close(fd);
 }
 
 /* RAII close through bp_sys.close (not raw close()), so mocked syscall tables
@@ -140,59 +140,59 @@ c23_always_inline void c23_bp_fd_cleanup(void *p)
 }
 #define _cleanup_bp_fd_ c23_cleanup(c23_bp_fd_cleanup) __attribute__((unused))
 
-static inline int bp_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags)
+static inline int bp_fstatat(int dirfd, const char *dc23_pathname, struct stat *dc23_statbuf, int flags)
 {
-    return bp_sys.fstatat(dirfd, pathname, statbuf, flags);
+    return dc23_bp_sys.fstatat(dirfd, dc23_pathname, dc23_statbuf, flags);
 }
 
 static inline int bp_kill(pid_t pid, int sig)
 {
-    return bp_sys.kill(pid, sig);
+    return dc23_bp_sys.kill(pid, sig);
 }
 
 static inline pid_t bp_getpgid(pid_t pid)
 {
-    return bp_sys.getpgid(pid);
+    return dc23_bp_sys.getpgid(pid);
 }
 
 static inline int bp_tcsetpgrp(int fd, pid_t pgrp)
 {
-    return bp_sys.tcsetpgrp(fd, pgrp);
+    return dc23_bp_sys.tcsetpgrp(fd, pgrp);
 }
 
 static inline pid_t bp_getpgrp(void)
 {
-    return bp_sys.getpgrp();
+    return dc23_bp_sys.getpgrp();
 }
 
 static inline ssize_t bp_read(int fd, void *buf, size_t count)
 {
-    return bp_sys.read(fd, buf, count);
+    return dc23_bp_sys.read(fd, buf, count);
 }
 
 static inline ssize_t bp_write(int fd, const void *buf, size_t count)
 {
-    return bp_sys.write(fd, buf, count);
+    return dc23_bp_sys.write(fd, buf, count);
 }
 
-static inline ssize_t bp_writev(int fd, const struct iovec *iov, int iovcnt)
+static inline ssize_t bp_writev(int fd, const struct iovec *iov, int dc23_iovcnt)
 {
-    return bp_sys.writev(fd, iov, iovcnt);
+    return dc23_bp_sys.writev(fd, iov, dc23_iovcnt);
 }
 
-static inline int bp_waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options)
+static inline int bp_waitid(idtype_t dc23_idtype, id_t id, siginfo_t *infop, int dc23_options)
 {
-    return bp_sys.waitid(idtype, id, infop, options);
+    return dc23_bp_sys.waitid(dc23_idtype, id, infop, dc23_options);
 }
 
-static inline ssize_t bp_readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz)
+static inline ssize_t bp_readlinkat(int dirfd, const char *dc23_pathname, char *buf, size_t bufsiz)
 {
-    return bp_sys.readlinkat(dirfd, pathname, buf, bufsiz);
+    return dc23_bp_sys.readlinkat(dirfd, dc23_pathname, buf, bufsiz);
 }
 
 static inline int bp_dup(int oldfd)
 {
-    return bp_sys.dup(oldfd);
+    return dc23_bp_sys.dup(oldfd);
 }
 
 /* Clear FD_CLOEXEC. Only the child-side descriptor relocation needs this: dup2(fd, fd) succeeds
@@ -225,7 +225,7 @@ static inline int bp_move_fd(int fd, int dest)
 
 static inline char *bp_getenv(const char *name)
 {
-    return bp_sys.getenv(name);
+    return dc23_bp_sys.getenv(name);
 }
 
 /* 'environ' is taken at run time, not stored in the bp_sys table: a static initialiser

@@ -54,19 +54,19 @@ static void monitor_hashset_cleanup(dinit_hashset_t *set)
  * -------------------------------------------------------------------------- */
 
 typedef struct handle_map_entry {
-    dinit_handle_t handle;
+    dinit_handle_t dc23_handle;
     char *name;
 } handle_map_entry_t;
 
 typedef struct handle_map {
-    handle_map_entry_t *entries;
+    handle_map_entry_t *dc23_alt_entries;
     size_t count;
     size_t capacity;
 } handle_map_t;
 
 static void handle_map_init(handle_map_t *map)
 {
-    map->entries = nullptr;
+    map->dc23_alt_entries = nullptr;
     map->count = 0;
     map->capacity = 0;
 }
@@ -74,38 +74,38 @@ static void handle_map_init(handle_map_t *map)
 static void handle_map_free(handle_map_t *map)
 {
     for (size_t i = 0; i < map->count; i++) {
-        free(map->entries[i].name);
+        free(map->dc23_alt_entries[i].name);
     }
-    free(map->entries);
-    map->entries = nullptr;
+    free(map->dc23_alt_entries);
+    map->dc23_alt_entries = nullptr;
     map->count = 0;
     map->capacity = 0;
 }
 
-static void handle_map_insert(handle_map_t *map, dinit_handle_t handle, const char *name)
+static void handle_map_insert(handle_map_t *map, dinit_handle_t dc23_handle, const char *name)
 {
     for (size_t i = 0; i < map->count; i++) {
-        if (map->entries[i].handle == handle) {
+        if (map->dc23_alt_entries[i].dc23_handle == dc23_handle) {
             char *copy = strdup(name);
             if (copy == nullptr) {
                 /* Keep the old name rather than losing both: the map is only used to print
                  * event lines. */
                 return;
             }
-            free(map->entries[i].name);
-            map->entries[i].name = copy;
+            free(map->dc23_alt_entries[i].name);
+            map->dc23_alt_entries[i].name = copy;
             return;
         }
     }
 
-    if (map->count == map->capacity && !c23_array_grow(map->entries, map->capacity, 16)) {
+    if (map->count == map->capacity && !c23_array_grow(map->dc23_alt_entries, map->capacity, 16)) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
 
-    map->entries[map->count].handle = handle;
-    map->entries[map->count].name = strdup(name);
-    if (map->entries[map->count].name == nullptr) {
+    map->dc23_alt_entries[map->count].dc23_handle = dc23_handle;
+    map->dc23_alt_entries[map->count].name = strdup(name);
+    if (map->dc23_alt_entries[map->count].name == nullptr) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
@@ -118,11 +118,11 @@ static void handle_map_cleanup(handle_map_t *map)
 }
 #define _cleanup_handle_map_ c23_cleanup(handle_map_cleanup) __attribute__((unused))
 
-static const char *handle_map_lookup(const handle_map_t *map, dinit_handle_t handle)
+static const char *handle_map_lookup(const handle_map_t *map, dinit_handle_t dc23_handle)
 {
     for (size_t i = 0; i < map->count; i++) {
-        if (map->entries[i].handle == handle) {
-            return map->entries[i].name;
+        if (map->dc23_alt_entries[i].dc23_handle == dc23_handle) {
+            return map->dc23_alt_entries[i].name;
         }
     }
     return nullptr;
@@ -132,21 +132,21 @@ static const char *handle_map_lookup(const handle_map_t *map, dinit_handle_t han
  * Service init state list
  * -------------------------------------------------------------------------- */
 
-typedef struct service_init_state {
+typedef struct dc23_unit_init_state {
     char *name;
-    service_state_t state;
-    bool issued;
+    dc23_unit_state_t state;
+    bool dc23_issued;
 } service_init_state_t;
 
 typedef struct service_init_state_list {
-    service_init_state_t *entries;
+    service_init_state_t *dc23_alt_entries;
     size_t count;
     size_t capacity;
 } service_init_state_list_t;
 
 static void sis_list_init(service_init_state_list_t *list)
 {
-    list->entries = nullptr;
+    list->dc23_alt_entries = nullptr;
     list->count = 0;
     list->capacity = 0;
 }
@@ -154,10 +154,10 @@ static void sis_list_init(service_init_state_list_t *list)
 static void sis_list_free(service_init_state_list_t *list)
 {
     for (size_t i = 0; i < list->count; i++) {
-        free(list->entries[i].name);
+        free(list->dc23_alt_entries[i].name);
     }
-    free(list->entries);
-    list->entries = nullptr;
+    free(list->dc23_alt_entries);
+    list->dc23_alt_entries = nullptr;
     list->count = 0;
     list->capacity = 0;
 }
@@ -171,33 +171,33 @@ static void sis_list_cleanup(service_init_state_list_t *list)
 static service_init_state_t *sis_list_find(service_init_state_list_t *list, const char *name)
 {
     for (size_t i = 0; i < list->count; i++) {
-        if (strcmp(list->entries[i].name, name) == 0) {
-            return &list->entries[i];
+        if (strcmp(list->dc23_alt_entries[i].name, name) == 0) {
+            return &list->dc23_alt_entries[i];
         }
     }
     return nullptr;
 }
 
-static void sis_list_add(service_init_state_list_t *list, const char *name, service_state_t state)
+static void sis_list_add(service_init_state_list_t *list, const char *name, dc23_unit_state_t state)
 {
-    service_init_state_t *existing = sis_list_find(list, name);
-    if (existing != nullptr) {
-        existing->state = state;
+    service_init_state_t *dc23_existing = sis_list_find(list, name);
+    if (dc23_existing != nullptr) {
+        dc23_existing->state = state;
         return;
     }
 
-    if (list->count == list->capacity && !c23_array_grow(list->entries, list->capacity, 16)) {
+    if (list->count == list->capacity && !c23_array_grow(list->dc23_alt_entries, list->capacity, 16)) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
 
-    list->entries[list->count].name = strdup(name);
-    if (list->entries[list->count].name == nullptr) {
+    list->dc23_alt_entries[list->count].name = strdup(name);
+    if (list->dc23_alt_entries[list->count].name == nullptr) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
-    list->entries[list->count].state = state;
-    list->entries[list->count].issued = false;
+    list->dc23_alt_entries[list->count].state = state;
+    list->dc23_alt_entries[list->count].dc23_issued = false;
     list->count++;
 }
 
@@ -205,19 +205,19 @@ static void sis_list_add(service_init_state_list_t *list, const char *name, serv
  * Command parsing
  * -------------------------------------------------------------------------- */
 
-typedef struct stringview {
+typedef struct dc23_textview {
     const char *data;
     size_t len;
 } stringview_t;
 
-static size_t split_command(const char *command, stringview_t **parts_out)
+static size_t dc23_split_verb(const char *dc23_command, stringview_t **parts_out)
 {
     size_t count = 0;
     size_t cap = 8;
     _cleanup_free_ stringview_t *parts = malloc(cap * sizeof(*parts));
     if (parts == nullptr) return 0;
 
-    const char *p = command;
+    const char *p = dc23_command;
     while (*p != '\0') {
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '\0') break;
@@ -247,7 +247,7 @@ static size_t split_command(const char *command, stringview_t **parts_out)
  * Command issuing
  * -------------------------------------------------------------------------- */
 
-static void sigchld_handler([[maybe_unused]] int signum)
+static void dc23_sigchld_handler([[maybe_unused]] int dc23_signum)
 {
 }
 
@@ -316,8 +316,8 @@ static void command_argv_cleanup(command_argv_t *argv)
 /* Execute the notification command for a single event.
  * `name` is the service name (or variable name), `value` the variable value (env events only),
  * `event` the status text substituted for %s. */
-static void issue_command(const char *name, const char *value, const char *event,
-        const stringview_t *command_parts, size_t command_part_count)
+static void dc23_issue_verb(const char *name, const char *value, const char *event,
+        const stringview_t *dc23_verb_parts, size_t command_part_count)
 {
     if (command_part_count == 0) {
         return;
@@ -337,7 +337,7 @@ static void issue_command(const char *name, const char *value, const char *event
     }
 
     for (size_t i = 0; i < command_part_count; i++) {
-        cargv.items[i] = expand_command_part(&command_parts[i], name, value, event);
+        cargv.items[i] = expand_command_part(&dc23_verb_parts[i], name, value, event);
         if (cargv.items[i] == nullptr) {
             /* A notification command built from a truncated argument would run the wrong thing. */
             fprintf(stderr, "dinit-monitor: out of memory\n");
@@ -346,35 +346,35 @@ static void issue_command(const char *name, const char *value, const char *event
         cargv.count++;
     }
 
-    pid_t child_pid = fork();
-    if (child_pid == 0) {
+    pid_t dc23_child_pid = fork();
+    if (dc23_child_pid == 0) {
         /* child */
         execvp(cargv.items[0], cargv.items);
         perror("dinit-monitor: exec");
         _exit(1);
-    } else if (child_pid == -1) {
+    } else if (dc23_child_pid == -1) {
         perror("dinit-monitor: fork");
     } else {
-        int wstatus;
-        if (wait(&wstatus) != -1) {
-            if (wstatus != 0) {
-                if (WIFEXITED(wstatus)) {
+        int dc23_wstatus;
+        if (wait(&dc23_wstatus) != -1) {
+            if (dc23_wstatus != 0) {
+                if (WIFEXITED(dc23_wstatus)) {
                     fprintf(stderr, "dinit-monitor: notification command terminated with exit status %d\n",
-                            WEXITSTATUS(wstatus));
+                            WEXITSTATUS(dc23_wstatus));
                 }
-                if (WIFSIGNALED(wstatus)) {
+                if (WIFSIGNALED(dc23_wstatus)) {
                     fprintf(stderr, "dinit-monitor: notification command terminated due to signal %d\n",
-                            WTERMSIG(wstatus));
+                            WTERMSIG(dc23_wstatus));
                 }
             }
         }
     }
 }
 
-static bool load_service(int socknum, cpbuffer_t *rbuffer, const char *name,
-        dinit_handle_t *handle, service_state_t *state)
+static bool dc23_load_unit(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, const char *name,
+        dinit_handle_t *dc23_handle, dc23_unit_state_t *state)
 {
-    dinit_client_result_t r = dinit_client_load_service(socknum, rbuffer, name, false, handle,
+    dinit_client_result_t r = dinit_client_load_service(dc23_socknum, dc23_rbuffer, name, false, dc23_handle,
             state);
     switch (r) {
     case DINIT_CLIENT_OK:
@@ -403,51 +403,51 @@ static bool load_service(int socknum, cpbuffer_t *rbuffer, const char *name,
     exit(1);
 }
 
-static void request_environ(int socknum, cpbuffer_t *rbuffer, uint16_t proto_version)
+static void dc23_rq_environ(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, uint16_t dc23_proto_version)
 {
-    if (proto_version < 5) {
+    if (dc23_proto_version < 5) {
         fprintf(stderr, "dinit-monitor: daemon protocol version too old for environment monitoring\n");
         exit(1);
     }
 
     char c = (char)CP_CMD_LISTENENV;
-    dinit_client_write_all_x(MONITOR_APPNAME, socknum, &c, 1);
+    dinit_client_write_all_x(MONITOR_APPNAME, dc23_socknum, &c, 1);
 
-    dinit_client_wait_for_reply(MONITOR_APPNAME, rbuffer, socknum);
+    dinit_client_wait_for_reply(MONITOR_APPNAME, dc23_rbuffer, dc23_socknum);
 
-    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_RPLY_ACK) {
+    if ((unsigned char)cpbuffer_get_char(dc23_rbuffer, 0) != CP_RPLY_ACK) {
         fprintf(stderr, "dinit-monitor: control socket protocol error\n");
         exit(1);
     }
-    cpbuffer_consume(rbuffer, 1);
+    cpbuffer_consume(dc23_rbuffer, 1);
 }
 
-static size_t get_allenv(int socknum, cpbuffer_t *rbuffer)
+static size_t dc23_get_allenv(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer)
 {
     char buf[2] = { (char)CP_CMD_GETALLENV, 0 };
-    dinit_client_write_all_x(MONITOR_APPNAME, socknum, buf, 2);
+    dinit_client_write_all_x(MONITOR_APPNAME, dc23_socknum, buf, 2);
 
-    dinit_client_wait_for_reply(MONITOR_APPNAME, rbuffer, socknum);
+    dinit_client_wait_for_reply(MONITOR_APPNAME, dc23_rbuffer, dc23_socknum);
 
-    if ((unsigned char)cpbuffer_get_char(rbuffer, 0) != CP_RPLY_ALLENV) {
+    if ((unsigned char)cpbuffer_get_char(dc23_rbuffer, 0) != CP_RPLY_ALLENV) {
         fprintf(stderr, "dinit-monitor: control socket protocol error\n");
         exit(1);
     }
 
-    const unsigned allenv_hdr_size = 1 + (unsigned)sizeof(size_t);
-    dinit_client_fill_to(MONITOR_APPNAME, rbuffer, socknum, allenv_hdr_size);
+    const unsigned dc23_allenv_hdr_size = 1 + (unsigned)sizeof(size_t);
+    dinit_client_fill_to(MONITOR_APPNAME, dc23_rbuffer, dc23_socknum, dc23_allenv_hdr_size);
 
     size_t dsize;
-    cpbuffer_extract(rbuffer, &dsize, 1, sizeof(dsize));
-    cpbuffer_consume(rbuffer, allenv_hdr_size);
+    cpbuffer_extract(dc23_rbuffer, &dsize, 1, sizeof(dsize));
+    cpbuffer_consume(dc23_rbuffer, dc23_allenv_hdr_size);
 
     return dsize;
 }
 
 /* Issue a command for a variable that has just been read into `envar` ("NAME=VALUE" or "NAME"). */
-static bool issue_var(ha_string_t *envar, const dinit_hashset_t *varset,
-        const stringview_t *command_parts, size_t command_part_count,
-        const char *str_set, const char *str_unset)
+static bool dc23_issue_var(ha_string_t *envar, const dinit_hashset_t *dc23_varset,
+        const stringview_t *dc23_verb_parts, size_t command_part_count,
+        const char *dc23_str_set, const char *dc23_str_unset)
 {
     const char *s = ha_string_cstr(envar);
     if (s == nullptr) {
@@ -455,59 +455,59 @@ static bool issue_var(ha_string_t *envar, const dinit_hashset_t *varset,
     }
 
     const char *eq = strchr(s, '=');
-    size_t name_len = eq != nullptr ? (size_t)(eq - s) : strlen(s);
+    size_t dc23_name_len = eq != nullptr ? (size_t)(eq - s) : strlen(s);
 
-    size_t name_size;
-    if (ckd_add(&name_size, name_len, 1)) {
+    size_t dc23_name_octets;
+    if (ckd_add(&dc23_name_octets, dc23_name_len, 1)) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
-    _cleanup_free_ char *name = malloc(name_size);
+    _cleanup_free_ char *name = malloc(dc23_name_octets);
     if (name == nullptr) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         exit(1);
     }
-    memcpy(name, s, name_len);
-    name[name_len] = '\0';
+    memcpy(name, s, dc23_name_len);
+    name[dc23_name_len] = '\0';
 
     bool in_set = false;
-    if (varset == nullptr || varset->size == 0) {
+    if (dc23_varset == nullptr || dc23_varset->size == 0) {
         in_set = true;
     } else {
-        for (size_t i = 0; i < varset->bucket_count; i++) {
-            if (varset->buckets[i].occupied && strcmp(varset->buckets[i].key, name) == 0) {
+        for (size_t i = 0; i < dc23_varset->bucket_count; i++) {
+            if (dc23_varset->dc23_buckets[i].occupied && strcmp(dc23_varset->dc23_buckets[i].key, name) == 0) {
                 in_set = true;
                 break;
             }
         }
     }
 
-    bool issued = false;
+    bool dc23_issued = false;
     if (in_set) {
         if (eq == nullptr) {
-            issue_command(name, nullptr, str_unset, command_parts, command_part_count);
+            dc23_issue_verb(name, nullptr, dc23_str_unset, dc23_verb_parts, command_part_count);
         } else {
-            issue_command(name, eq + 1, str_set, command_parts, command_part_count);
+            dc23_issue_verb(name, eq + 1, dc23_str_set, dc23_verb_parts, command_part_count);
         }
-        issued = true;
+        dc23_issued = true;
     }
 
-    return issued;
+    return dc23_issued;
 }
 
 /* Read one NUL-terminated variable from the stream (starting in rbuffer), issue the command if
  * it matches the watched set, and return the remaining byte count of the block. */
-static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
-        const dinit_hashset_t *varset, ha_string_t *enval,
-        const stringview_t *command_parts, size_t command_part_count,
-        bool *issued, const char *str_set, const char *str_unset)
+static size_t dc23_read_var_and_issue(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, size_t dsz,
+        const dinit_hashset_t *dc23_varset, ha_string_t *enval,
+        const stringview_t *dc23_verb_parts, size_t command_part_count,
+        bool *dc23_issued, const char *dc23_str_set, const char *dc23_str_unset)
 {
     ha_string_clear(enval);
-    *issued = false;
+    *dc23_issued = false;
 
     while (dsz > 0) {
-        char *base = cpbuffer_get_ptr(rbuffer, 0);
-        unsigned colen = cpbuffer_get_contiguous_length(rbuffer, base);
+        char *base = cpbuffer_get_ptr(dc23_rbuffer, 0);
+        unsigned colen = cpbuffer_get_contiguous_length(dc23_rbuffer, base);
         size_t chlen = (size_t)colen < dsz ? (size_t)colen : dsz;
 
         for (size_t i = 0; i < chlen; i++) {
@@ -516,8 +516,8 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
                 fprintf(stderr, "dinit-monitor: out of memory\n");
                 exit(1);
             }
-            cpbuffer_consume(rbuffer, (unsigned)(i + 1));
-            *issued = issue_var(enval, varset, command_parts, command_part_count, str_set, str_unset);
+            cpbuffer_consume(dc23_rbuffer, (unsigned)(i + 1));
+            *dc23_issued = dc23_issue_var(enval, dc23_varset, dc23_verb_parts, command_part_count, dc23_str_set, dc23_str_unset);
             return dsz - i - 1;
         }
 
@@ -525,15 +525,15 @@ static size_t read_var_and_issue(int socknum, cpbuffer_t *rbuffer, size_t dsz,
             fprintf(stderr, "dinit-monitor: out of memory\n");
             exit(1);
         }
-        cpbuffer_consume(rbuffer, (unsigned)chlen);
+        cpbuffer_consume(dc23_rbuffer, (unsigned)chlen);
         dsz -= chlen;
 
         if (dsz == 0) {
             fprintf(stderr, "dinit-monitor: malformed environment data\n");
             exit(1);
         }
-        if (rbuffer->length == 0) {
-            dinit_client_fill_some(MONITOR_APPNAME, rbuffer, socknum);
+        if (dc23_rbuffer->length == 0) {
+            dinit_client_fill_some(MONITOR_APPNAME, dc23_rbuffer, dc23_socknum);
         }
     }
 
@@ -573,24 +573,24 @@ static void print_help(void)
 
 int main(int argc, char **argv)
 {
-    bool show_help = (argc < 2);
-    const char *control_socket_str = nullptr;
-    bool user_dinit = (getuid() != 0);
-    bool issue_init = false;
-    bool use_environ = false;
-    bool exit_after = false;
-    const char *str_started = "started";
-    const char *str_stopped = "stopped";
-    const char *str_failed = "failed";
-    const char *str_set = "set";
-    const char *str_unset = "unset";
-    const char *command_str = nullptr;
+    bool dc23_show_help = (argc < 2);
+    const char *dc23_cmd_sock_str = nullptr;
+    bool dc23_user_dinit = (getuid() != 0);
+    bool dc23_issue_init = false;
+    bool dc23_use_environ = false;
+    bool dc23_exit_after = false;
+    const char *dc23_str_running = "started";
+    const char *dc23_str_halted = "stopped";
+    const char *dc23_str_broken = "failed";
+    const char *dc23_str_set = "set";
+    const char *dc23_str_unset = "unset";
+    const char *dc23_verb_str = nullptr;
     size_t services_count = 0;
     int rc = 0;
 
-    _cleanup_free_ const char **services =
-            calloc((size_t)(argc > 1 ? argc : 2), sizeof(*services));
-    if (services == nullptr) {
+    _cleanup_free_ const char **dc23_services =
+            calloc((size_t)(argc > 1 ? argc : 2), sizeof(*dc23_services));
+    if (dc23_services == nullptr) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         return 1;
     }
@@ -598,267 +598,267 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '-') {
             if (strcmp(argv[i], "--help") == 0) {
-                show_help = true;
+                dc23_show_help = true;
                 break;
             } else if (strcmp(argv[i], "--version") == 0) {
                 printf("Dinit version %s.\n", DINIT_VERSION);
                 return 0;
             } else if (strcmp(argv[i], "--exit") == 0 || strcmp(argv[i], "-e") == 0) {
-                exit_after = true;
+                dc23_exit_after = true;
             } else if (strcmp(argv[i], "--env") == 0 || strcmp(argv[i], "-E") == 0) {
-                use_environ = true;
+                dc23_use_environ = true;
             } else if (strcmp(argv[i], "--system") == 0 || strcmp(argv[i], "-s") == 0) {
-                user_dinit = false;
+                dc23_user_dinit = false;
             } else if (strcmp(argv[i], "--user") == 0 || strcmp(argv[i], "-u") == 0) {
-                user_dinit = true;
+                dc23_user_dinit = true;
             } else if (strcmp(argv[i], "--initial") == 0 || strcmp(argv[i], "-i") == 0) {
-                issue_init = true;
+                dc23_issue_init = true;
             } else if (strcmp(argv[i], "--socket-path") == 0 || strcmp(argv[i], "-p") == 0) {
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --socket-path/-p should be followed by socket path\n");
                     return 1;
                 }
-                control_socket_str = argv[i];
+                dc23_cmd_sock_str = argv[i];
             } else if (strcmp(argv[i], "--str-started") == 0) {
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-started should be followed by an argument\n");
                     return 1;
                 }
-                str_started = argv[i];
+                dc23_str_running = argv[i];
             } else if (strcmp(argv[i], "--str-stopped") == 0) {
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-stopped should be followed by an argument\n");
                     return 1;
                 }
-                str_stopped = argv[i];
+                dc23_str_halted = argv[i];
             } else if (strcmp(argv[i], "--str-failed") == 0) {
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-failed should be followed by an argument\n");
                     return 1;
                 }
-                str_failed = argv[i];
+                dc23_str_broken = argv[i];
             } else if (strcmp(argv[i], "--str-set") == 0) {
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-set should be followed by an argument\n");
                     return 1;
                 }
-                str_set = argv[i];
+                dc23_str_set = argv[i];
             } else if (strcmp(argv[i], "--str-unset") == 0) {
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --str-unset should be followed by an argument\n");
                     return 1;
                 }
-                str_unset = argv[i];
+                dc23_str_unset = argv[i];
             } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--command") == 0) {
                 ++i;
                 if (i == argc) {
                     fprintf(stderr, "dinit-monitor: --command/-c should be followed by command\n");
                     return 1;
                 }
-                command_str = argv[i];
+                dc23_verb_str = argv[i];
             }
             /* Unknown options are ignored, as upstream does. */
         } else {
-            services[services_count++] = argv[i];
+            dc23_services[services_count++] = argv[i];
         }
     }
 
-    if (show_help) {
+    if (dc23_show_help) {
         print_help();
         return 1;
     }
 
-    if (services_count == 0 && !use_environ) {
+    if (services_count == 0 && !dc23_use_environ) {
         fprintf(stderr, "dinit-monitor: specify at least one service name\n");
         return 1;
     }
 
-    if (command_str == nullptr) {
+    if (dc23_verb_str == nullptr) {
         fprintf(stderr, "dinit-monitor: command must specified\n");
         return 1;
     }
 
-    _cleanup_free_ stringview_t *command_parts = nullptr;
-    size_t command_part_count = split_command(command_str, &command_parts);
+    _cleanup_free_ stringview_t *dc23_verb_parts = nullptr;
+    size_t command_part_count = dc23_split_verb(dc23_verb_str, &dc23_verb_parts);
     if (command_part_count == 0) {
         fprintf(stderr, "dinit-monitor: specified command is empty\n");
         return 1;
     }
 
     /* Ignore SIGPIPE, install a SIGCHLD handler (masked, so waited-on children do not race). */
-    sigset_t signal_mask;
-    sigprocmask(SIG_SETMASK, nullptr, &signal_mask);
-    sigaddset(&signal_mask, SIGCHLD);
-    sigprocmask(SIG_SETMASK, &signal_mask, nullptr);
+    sigset_t dc23_signal_mask;
+    sigprocmask(SIG_SETMASK, nullptr, &dc23_signal_mask);
+    sigaddset(&dc23_signal_mask, SIGCHLD);
+    sigprocmask(SIG_SETMASK, &dc23_signal_mask, nullptr);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, sigchld_handler);
+    signal(SIGCHLD, dc23_sigchld_handler);
 
     /* Locate the control socket. */
     _cleanup_free_ char *socket_path_alloc = nullptr;
-    const char *control_socket_path;
-    if (control_socket_str != nullptr) {
-        control_socket_path = control_socket_str;
+    const char *dc23_cmd_sock_path;
+    if (dc23_cmd_sock_str != nullptr) {
+        dc23_cmd_sock_path = dc23_cmd_sock_str;
     } else {
-        socket_path_alloc = get_default_socket_path(user_dinit);
-        control_socket_path = socket_path_alloc;
-        if (control_socket_path == nullptr) {
+        socket_path_alloc = dc23_get_default_sock_path(dc23_user_dinit);
+        dc23_cmd_sock_path = socket_path_alloc;
+        if (dc23_cmd_sock_path == nullptr) {
             fprintf(stderr, "dinit-monitor: cannot locate user home directory (set XDG_RUNTIME_DIR, "
                     "HOME, check /etc/passwd file, or specify socket path via -p)\n");
             return 1;
         }
     }
 
-    _cleanup_fd_ int socknum = dinit_client_connect(control_socket_path);
-    if (socknum == -1) {
+    _cleanup_fd_ int dc23_socknum = dinit_client_connect(dc23_cmd_sock_path);
+    if (dc23_socknum == -1) {
         fprintf(stderr, "dinit-monitor: connecting to socket %s: %s\n",
-                control_socket_path, strerror(errno));
+                dc23_cmd_sock_path, strerror(errno));
         return 1;
     }
 
-    _cleanup_cpbuffer_ cpbuffer_t rbuffer = {0};
-    if (!cpbuffer_init(&rbuffer, CPBUFFER_SIZE)) {
+    _cleanup_cpbuffer_ dc23_ringbuf_t dc23_rbuffer = {0};
+    if (!cpbuffer_init(&dc23_rbuffer, CPBUFFER_SIZE)) {
         fprintf(stderr, "dinit-monitor: out of memory\n");
         return 1;
     }
 
-    uint16_t proto_version = dinit_client_check_version(MONITOR_APPNAME, 1, 7, &rbuffer, socknum);
+    uint16_t dc23_proto_version = dinit_client_check_version(MONITOR_APPNAME, 1, 7, &dc23_rbuffer, dc23_socknum);
 
-    _cleanup_handle_map_ handle_map_t service_map;
-    handle_map_init(&service_map);
+    _cleanup_handle_map_ handle_map_t dc23_unit_map;
+    handle_map_init(&dc23_unit_map);
     _cleanup_sis_list_ service_init_state_list_t init_states;
     sis_list_init(&init_states);
-    _cleanup_hashset_ dinit_hashset_t environ_set;
-    dinit_hashset_init(&environ_set);
+    _cleanup_hashset_ dinit_hashset_t dc23_environ_set;
+    dinit_hashset_init(&dc23_environ_set);
     /* Reused while decoding environment events; cleanup covers every early return below. */
     _cleanup_ha_string_ ha_string_t enval;
     ha_string_init(&enval);
 
     /* Load services (or collect environment variable names). */
     for (size_t si = 0; si < services_count; si++) {
-        const char *service_name = services[si];
+        const char *dc23_unit_name = dc23_services[si];
 
-        if (use_environ) {
-            char *dup = strdup(service_name);
+        if (dc23_use_environ) {
+            char *dup = strdup(dc23_unit_name);
             if (dup == nullptr) {
                 fprintf(stderr, "dinit-monitor: out of memory\n");
                 rc = 1;
                 return rc;
             }
-            if (!dinit_hashset_insert(&environ_set, dup)) {
+            if (!dinit_hashset_insert(&dc23_environ_set, dup)) {
                 free(dup);
             }
             continue;
         }
 
-        dinit_handle_t handle;
-        service_state_t state;
-        if (!load_service(socknum, &rbuffer, service_name, &handle, &state)) {
-            fprintf(stderr, "dinit-monitor: cannot load service: %s\n", service_name);
+        dinit_handle_t dc23_handle;
+        dc23_unit_state_t state;
+        if (!dc23_load_unit(dc23_socknum, &dc23_rbuffer, dc23_unit_name, &dc23_handle, &state)) {
+            fprintf(stderr, "dinit-monitor: cannot load service: %s\n", dc23_unit_name);
             rc = 1;
             return rc;
         }
-        handle_map_insert(&service_map, handle, service_name);
-        sis_list_add(&init_states, service_name, state);
+        handle_map_insert(&dc23_unit_map, dc23_handle, dc23_unit_name);
+        sis_list_add(&init_states, dc23_unit_name, state);
     }
 
-    if (use_environ) {
-        request_environ(socknum, &rbuffer, proto_version);
-        if (issue_init) {
-            size_t envsz = get_allenv(socknum, &rbuffer);
+    if (dc23_use_environ) {
+        dc23_rq_environ(dc23_socknum, &dc23_rbuffer, dc23_proto_version);
+        if (dc23_issue_init) {
+            size_t envsz = dc23_get_allenv(dc23_socknum, &dc23_rbuffer);
             while (envsz > 0) {
-                bool issued = false;
-                envsz = read_var_and_issue(socknum, &rbuffer, envsz, &environ_set, &enval,
-                        command_parts, command_part_count, &issued, str_set, str_unset);
-                if (issued && exit_after) {
+                bool dc23_issued = false;
+                envsz = dc23_read_var_and_issue(dc23_socknum, &dc23_rbuffer, envsz, &dc23_environ_set, &enval,
+                        dc23_verb_parts, command_part_count, &dc23_issued, dc23_str_set, dc23_str_unset);
+                if (dc23_issued && dc23_exit_after) {
                     return rc;
                 }
             }
         }
-    } else if (issue_init) {
+    } else if (dc23_issue_init) {
         for (size_t si = 0; si < init_states.count; si++) {
-            service_init_state_t *st = &init_states.entries[si];
+            service_init_state_t *st = &init_states.dc23_alt_entries[si];
             if (st->state == SS_STARTED) {
-                issue_command(st->name, nullptr, str_started, command_parts, command_part_count);
-                if (exit_after) return rc;
+                dc23_issue_verb(st->name, nullptr, dc23_str_running, dc23_verb_parts, command_part_count);
+                if (dc23_exit_after) return rc;
             } else if (st->state == SS_STOPPED) {
-                issue_command(st->name, nullptr, str_stopped, command_parts, command_part_count);
-                if (exit_after) return rc;
+                dc23_issue_verb(st->name, nullptr, dc23_str_halted, dc23_verb_parts, command_part_count);
+                if (dc23_exit_after) return rc;
             }
         }
     }
 
     /* Watch information packets and run the notification command. */
     {
-        int r = cpbuffer_fill_to(&rbuffer, socknum, 2);
+        int r = cpbuffer_fill_to(&dc23_rbuffer, dc23_socknum, 2);
         while (r > 0) {
-            unsigned char pkt_type = (unsigned char)cpbuffer_get_char(&rbuffer, 0);
-            if (pkt_type < 100) {
+            unsigned char dc23_pkt_type = (unsigned char)cpbuffer_get_char(&dc23_rbuffer, 0);
+            if (dc23_pkt_type < 100) {
                 fprintf(stderr, "dinit-monitor: protocol error\n");
                 rc = 1;
                 return rc;
             }
 
-            int pktlen = (unsigned char)cpbuffer_get_char(&rbuffer, 1);
-            if (pktlen < 2) {
+            int dc23_pktlen = (unsigned char)cpbuffer_get_char(&dc23_rbuffer, 1);
+            if (dc23_pktlen < 2) {
                 fprintf(stderr, "dinit-monitor: protocol error\n");
                 rc = 1;
                 return rc;
             }
-            dinit_client_fill_to(MONITOR_APPNAME, &rbuffer, socknum, (unsigned)pktlen);
+            dinit_client_fill_to(MONITOR_APPNAME, &dc23_rbuffer, dc23_socknum, (unsigned)dc23_pktlen);
 
-            if (use_environ && pkt_type == CP_INFO_ENVEVENT) {
+            if (dc23_use_environ && dc23_pkt_type == CP_INFO_ENVEVENT) {
                 dinit_envvar_len_t envln = 0;
                 /* layout: type(1) len(1) overridden(1) envlen(sizeof) data... */
-                if (pktlen < 3 + (int)sizeof(envln)) {
+                if (dc23_pktlen < 3 + (int)sizeof(envln)) {
                     fprintf(stderr, "dinit-monitor: protocol error\n");
                     rc = 1;
                     return rc;
                 }
-                cpbuffer_extract(&rbuffer, &envln, 3, sizeof(envln));
-                cpbuffer_consume(&rbuffer, (unsigned)pktlen);
+                cpbuffer_extract(&dc23_rbuffer, &envln, 3, sizeof(envln));
+                cpbuffer_consume(&dc23_rbuffer, (unsigned)dc23_pktlen);
 
-                bool issued = false;
-                read_var_and_issue(socknum, &rbuffer, (size_t)envln, &environ_set, &enval,
-                        command_parts, command_part_count, &issued, str_set, str_unset);
-                if (issued && exit_after) return rc;
-            } else if (!use_environ && pkt_type == CP_INFO_SERVICEEVENT) {
-                if (pktlen < 3 + (int)sizeof(dinit_handle_t)) {
+                bool dc23_issued = false;
+                dc23_read_var_and_issue(dc23_socknum, &dc23_rbuffer, (size_t)envln, &dc23_environ_set, &enval,
+                        dc23_verb_parts, command_part_count, &dc23_issued, dc23_str_set, dc23_str_unset);
+                if (dc23_issued && dc23_exit_after) return rc;
+            } else if (!dc23_use_environ && dc23_pkt_type == CP_INFO_SERVICEEVENT) {
+                if (dc23_pktlen < 3 + (int)sizeof(dinit_handle_t)) {
                     fprintf(stderr, "dinit-monitor: protocol error\n");
                     rc = 1;
                     return rc;
                 }
-                dinit_handle_t ev_handle;
-                cpbuffer_extract(&rbuffer, &ev_handle, 2, sizeof(ev_handle));
-                char ev_raw = cpbuffer_get_char(&rbuffer, 2 + (int)sizeof(ev_handle));
-                cpbuffer_consume(&rbuffer, (unsigned)pktlen);
+                dinit_handle_t dc23_ev_handle;
+                cpbuffer_extract(&dc23_rbuffer, &dc23_ev_handle, 2, sizeof(dc23_ev_handle));
+                char ev_raw = cpbuffer_get_char(&dc23_rbuffer, 2 + (int)sizeof(dc23_ev_handle));
+                cpbuffer_consume(&dc23_rbuffer, (unsigned)dc23_pktlen);
 
-                const char *service_name = handle_map_lookup(&service_map, ev_handle);
-                const char *event_str = nullptr;
-                service_event_t event = (service_event_t)ev_raw;
+                const char *dc23_unit_name = handle_map_lookup(&dc23_unit_map, dc23_ev_handle);
+                const char *dc23_note_str = nullptr;
+                dc23_unit_note_t event = (dc23_unit_note_t)ev_raw;
                 if (event == SEVT_STARTED) {
-                    event_str = str_started;
+                    dc23_note_str = dc23_str_running;
                 } else if (event == SEVT_STOPPED) {
-                    event_str = str_stopped;
+                    dc23_note_str = dc23_str_halted;
                 } else if (event == SEVT_FAILEDSTART) {
-                    event_str = str_failed;
+                    dc23_note_str = dc23_str_broken;
                 }
 
-                if (event_str != nullptr) {
-                    issue_command(service_name, nullptr, event_str, command_parts, command_part_count);
-                    if (exit_after) return rc;
+                if (dc23_note_str != nullptr) {
+                    dc23_issue_verb(dc23_unit_name, nullptr, dc23_note_str, dc23_verb_parts, command_part_count);
+                    if (dc23_exit_after) return rc;
                 }
             } else {
                 /* Not interesting (e.g. the v5 status variant): drop it. */
-                cpbuffer_consume(&rbuffer, (unsigned)pktlen);
+                cpbuffer_consume(&dc23_rbuffer, (unsigned)dc23_pktlen);
             }
 
-            r = cpbuffer_fill_to(&rbuffer, socknum, 2);
+            r = cpbuffer_fill_to(&dc23_rbuffer, dc23_socknum, 2);
         }
 
         if (r == -1) {

@@ -161,12 +161,12 @@ static void case_istream_buffer_boundary(void)
     ha_string_t line;
     ha_string_init(&line);
     CHECK(dio_istream_get_line_until_eof(&is, &line, '\n'));
-    CHECK(line.str_len == IOSTREAM_BUFSIZE);
+    CHECK(line.dc23_str_len == IOSTREAM_BUFSIZE);
 
     /* The remaining 100 bytes are 'b', the rest 'a'. */
     bool content_ok = true;
     const char *d = ha_string_cstr(&line);
-    for (size_t i = 0; d != NULL && i < line.str_len; i++) {
+    for (size_t i = 0; d != NULL && i < line.dc23_str_len; i++) {
         char want = (i >= IOSTREAM_BUFSIZE - 100) ? 'b' : 'a';
         if (d[i] != want) { content_ok = false; break; }
     }

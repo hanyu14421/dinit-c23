@@ -29,7 +29,7 @@
  * bp_sys function table
  * -------------------------------------------------------------------------- */
 
-extern bp_sys_t bp_sys;  /* defined in baseproc-sys.c */
+extern bp_sys_t dc23_bp_sys;  /* defined in baseproc-sys.c */
 
 /* --------------------------------------------------------------------------
  * Path helpers
@@ -69,7 +69,7 @@ char *combine_paths_cstr(const char *p1, const char *p2)
     return r;
 }
 
-dinit_string_view_t parent_path(dinit_string_view_t p)
+dinit_string_view_t dc23_parent_path(dinit_string_view_t p)
 {
     size_t spos = dsv_rfind(&p, '/');
     if (spos == (size_t)-1) {
@@ -87,41 +87,41 @@ dinit_string_view_t parent_path(dinit_string_view_t p)
     return dsv_from_parts(p.s, spos);
 }
 
-bool readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_len)
+bool dc23_readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_len)
 {
     struct stat sb;
     if (bp_fstatat(dirfd, path, &sb, AT_SYMLINK_NOFOLLOW) == -1) {
         return false;
     }
 
-    size_t buf_size = (size_t)sb.st_size + 1;
-    _cleanup_free_ char *buf = (char *)malloc(buf_size);
+    size_t dc23_buf_size = (size_t)sb.st_size + 1;
+    _cleanup_free_ char *buf = (char *)malloc(dc23_buf_size);
     if (buf == nullptr) {
         errno = ENOMEM;
         return false;
     }
 
     for (;;) {
-        ssize_t r = bp_readlinkat(dirfd, path, buf, buf_size);
+        ssize_t r = bp_readlinkat(dirfd, path, buf, dc23_buf_size);
         if (r < 0) {
             return false;
         }
-        if ((size_t)r >= buf_size) {
-            size_t new_size;
+        if ((size_t)r >= dc23_buf_size) {
+            size_t dc23_new_size;
             /* Doubling a size_t buffer size: at the top of the range the growth check
              * catches the overflow instead of wrapping to 0 and handing readlinkat() an
              * empty buffer. */
-            if (!dinit_grow_capacity(buf_size, buf_size, 1, &new_size)) {
+            if (!dinit_grow_capacity(dc23_buf_size, dc23_buf_size, 1, &dc23_new_size)) {
                 errno = ENAMETOOLONG;
                 return false;
             }
-            char *new_buf = (char *)realloc(buf, new_size);
+            char *new_buf = (char *)realloc(buf, dc23_new_size);
             if (new_buf == nullptr) {
                 errno = ENOMEM;
                 return false;
             }
             buf = new_buf;
-            buf_size = new_size;
+            dc23_buf_size = dc23_new_size;
             continue;
         }
         buf[r] = '\0';
@@ -132,24 +132,24 @@ bool readlink_at_str(int dirfd, const char *path, char **out_str, size_t *out_le
     }
 }
 
-open_with_dir_result_t open_with_dir(const char *dirname, const char *basename, int resolve_fd)
+open_with_dir_result_t dc23_open_with_dir(const char *dirname, const char *basename, int dc23_find_fd)
 {
     open_with_dir_result_t result = { -1, -1 };
 
     _cleanup_free_ char *path_buf = nullptr;
     size_t path_buf_size = 0;
 
-    bool close_resolve_fd = false;
-    bool close_parent_dir_fd;
-    long link_resolve_times = sysconf(_SC_SYMLOOP_MAX);
-    if (link_resolve_times < 0) link_resolve_times = 40;
+    bool dc23_close_find_fd = false;
+    bool dc23_close_parent_dir_fd;
+    long dc23_link_find_times = sysconf(_SC_SYMLOOP_MAX);
+    if (dc23_link_find_times < 0) dc23_link_find_times = 40;
 
 #if defined(O_SEARCH)
-    int dir_search_flag = O_SEARCH;
+    int dc23_dir_search_flag = O_SEARCH;
 #elif defined(O_PATH)
-    int dir_search_flag = O_PATH;
+    int dc23_dir_search_flag = O_PATH;
 #else
-    int dir_search_flag = O_DIRECTORY | O_RDONLY;
+    int dc23_dir_search_flag = O_DIRECTORY | O_RDONLY;
 #endif
 
     const char *cur_dirname = dirname;
@@ -160,55 +160,55 @@ begin:
      * statement keeps -Wpedantic quiet without moving the variable's scope. (C23 allows the
      * declaration directly after the label, but this file has to build on older compilers.) */
     ;
-    int parent_dir_fd;
+    int dc23_parent_dir_fd;
     if (cur_dirname == nullptr || cur_dirname[0] == '\0') {
-        parent_dir_fd = resolve_fd;
-        close_parent_dir_fd = close_resolve_fd;
+        dc23_parent_dir_fd = dc23_find_fd;
+        dc23_close_parent_dir_fd = dc23_close_find_fd;
     }
     else {
-        parent_dir_fd = bp_openat(resolve_fd, cur_dirname, dir_search_flag | O_DIRECTORY);
-        if (close_resolve_fd) bp_close(resolve_fd);
-        if (parent_dir_fd == -1) {
-            result.file_fd = -errno;
+        dc23_parent_dir_fd = bp_openat(dc23_find_fd, cur_dirname, dc23_dir_search_flag | O_DIRECTORY);
+        if (dc23_close_find_fd) bp_close(dc23_find_fd);
+        if (dc23_parent_dir_fd == -1) {
+            result.dc23_file_fd = -errno;
             return result;
         }
-        close_parent_dir_fd = true;
+        dc23_close_parent_dir_fd = true;
     }
 
-    int file_fd = bp_openat(parent_dir_fd, cur_basename, O_RDONLY | O_NOFOLLOW);
-    if (file_fd == -1) {
+    int dc23_file_fd = bp_openat(dc23_parent_dir_fd, cur_basename, O_RDONLY | O_NOFOLLOW);
+    if (dc23_file_fd == -1) {
         if (errno == ELOOP) {
-            if (link_resolve_times == 0) {
-                if (close_parent_dir_fd) bp_close(parent_dir_fd);
-                result.file_fd = -ELOOP;
+            if (dc23_link_find_times == 0) {
+                if (dc23_close_parent_dir_fd) bp_close(dc23_parent_dir_fd);
+                result.dc23_file_fd = -ELOOP;
                 return result;
             }
-            link_resolve_times--;
+            dc23_link_find_times--;
 
             _cleanup_free_ char *link_path = nullptr;
             size_t link_len = 0;
-            if (!readlink_at_str(parent_dir_fd, cur_basename, &link_path, &link_len)) {
+            if (!dc23_readlink_at_str(dc23_parent_dir_fd, cur_basename, &link_path, &link_len)) {
                 int saved_errno = errno;
-                if (close_parent_dir_fd) bp_close(parent_dir_fd);
-                result.file_fd = -saved_errno;
+                if (dc23_close_parent_dir_fd) bp_close(dc23_parent_dir_fd);
+                result.dc23_file_fd = -saved_errno;
                 return result;
             }
 
-            size_t needed;
-            if (ckd_add(&needed, link_len, 1)) {
-                if (close_parent_dir_fd) bp_close(parent_dir_fd);
-                result.file_fd = -ENAMETOOLONG;
+            size_t dc23_needed;
+            if (ckd_add(&dc23_needed, link_len, 1)) {
+                if (dc23_close_parent_dir_fd) bp_close(dc23_parent_dir_fd);
+                result.dc23_file_fd = -ENAMETOOLONG;
                 return result;
             }
             /* path_buf is NULL on the first symlink, with path_buf_size == 0 and needed >= 2,
              * so this always allocates then; stating it explicitly keeps the invariant local
              * (and the analyser can see it: `needed > 0` is not something it derives). */
-            if (path_buf == nullptr || needed > path_buf_size) {
-                path_buf_size = needed;
+            if (path_buf == nullptr || dc23_needed > path_buf_size) {
+                path_buf_size = dc23_needed;
                 char *new_path_buf = (char *)realloc(path_buf, path_buf_size);
                 if (new_path_buf == nullptr) {
-                    if (close_parent_dir_fd) bp_close(parent_dir_fd);
-                    result.file_fd = -ENOMEM;
+                    if (dc23_close_parent_dir_fd) bp_close(dc23_parent_dir_fd);
+                    result.dc23_file_fd = -ENOMEM;
                     return result;
                 }
                 path_buf = new_path_buf;
@@ -216,19 +216,19 @@ begin:
             memcpy(path_buf, link_path, link_len + 1);
 
             cur_dirname = path_buf;
-            cur_basename = base_name(cur_dirname);
+            cur_basename = dc23_base_name(cur_dirname);
             if (cur_basename == cur_dirname) {
                 cur_dirname = "";
             }
             else if (cur_basename[0] == '\0') {
-                if (close_parent_dir_fd) bp_close(parent_dir_fd);
-                result.file_fd = -ENOENT;
+                if (dc23_close_parent_dir_fd) bp_close(dc23_parent_dir_fd);
+                result.dc23_file_fd = -ENOENT;
                 return result;
             }
             else {
-                dinit_string_view_t path_ish = dsv_from_parts(cur_dirname,
+                dinit_string_view_t dc23_path_ish = dsv_from_parts(cur_dirname,
                         (size_t)(cur_basename - cur_dirname));
-                dinit_string_view_t pp = parent_path(path_ish);
+                dinit_string_view_t pp = dc23_parent_path(dc23_path_ish);
                 if (pp.len == 1) {
                     cur_dirname = "/";
                 }
@@ -240,39 +240,39 @@ begin:
                      * which this function owns, so the write goes through path_buf: casting the
                      * const view back to char * would silently disable -Wcast-qual for every
                      * other cast in this file. */
-                    size_t pp_off = (size_t)(pp.s - path_ish.s);
+                    size_t pp_off = (size_t)(pp.s - dc23_path_ish.s);
                     cur_dirname = pp.s;
                     path_buf[pp_off + pp.len] = '\0';
                 }
             }
 
-            resolve_fd = parent_dir_fd;
-            close_resolve_fd = true;
+            dc23_find_fd = dc23_parent_dir_fd;
+            dc23_close_find_fd = true;
             goto begin;
         }
 
         int saved_errno = errno;
-        if (close_parent_dir_fd) bp_close(parent_dir_fd);
-        result.file_fd = -saved_errno;
+        if (dc23_close_parent_dir_fd) bp_close(dc23_parent_dir_fd);
+        result.dc23_file_fd = -saved_errno;
         return result;
     }
 
-    if (!close_parent_dir_fd) {
-        if (parent_dir_fd == AT_FDCWD) {
-            parent_dir_fd = bp_open(".", dir_search_flag | O_DIRECTORY);
+    if (!dc23_close_parent_dir_fd) {
+        if (dc23_parent_dir_fd == AT_FDCWD) {
+            dc23_parent_dir_fd = bp_open(".", dc23_dir_search_flag | O_DIRECTORY);
         }
         else {
-            parent_dir_fd = bp_dup(parent_dir_fd);
+            dc23_parent_dir_fd = bp_dup(dc23_parent_dir_fd);
         }
-        if (parent_dir_fd == -1) {
+        if (dc23_parent_dir_fd == -1) {
             int saved_errno = errno;
-            bp_close(file_fd);
-            result.file_fd = -saved_errno;
+            bp_close(dc23_file_fd);
+            result.dc23_file_fd = -saved_errno;
             return result;
         }
     }
 
-    result.parent_fd = parent_dir_fd;
-    result.file_fd = file_fd;
+    result.parent_fd = dc23_parent_dir_fd;
+    result.dc23_file_fd = dc23_file_fd;
     return result;
 }

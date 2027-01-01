@@ -39,17 +39,17 @@
 #define STATUS_BUFFER5_SIZE   (6 + 2 * sizeof(int))
 #define STATUS_BUFFER6_SIZE   (6 + 2 * sizeof(int) + sizeof(struct timespec))
 
-struct service_record;
-struct service_set;
+struct dc23_unit_entry;
+struct dc23_unit_pool;
 
-typedef struct control_conn control_conn_t;
+typedef struct dc23_cmd_link dc23_cmd_link_t;
 
 /* Forward declaration of callback used by the event loop. */
-dinit_rearm_t control_conn_cb(int fd, unsigned revents, void *user);
+dinit_rearm_t dc23_cmd_link_cb(int fd, unsigned revents, void *user);
 
-extern control_conn_t *rollback_handler_conn;
+extern dc23_cmd_link_t *dc23_rollback_handler_link;
 
-extern int active_control_conns;
+extern int dc23_live_cmd_conns;
 
 /* Outgoing packet. Each packet is represented as a dynamically allocated byte buffer. */
 typedef struct outbuf_packet {
@@ -61,33 +61,33 @@ typedef struct outbuf_packet {
 
 /* Entry mapping a service record to one or more handles allocated by this connection. */
 typedef struct service_key_entry {
-    struct service_record *service;
-    dinit_handle_t handle;
+    struct dc23_unit_entry *dc23_service;
+    dinit_handle_t dc23_handle;
 } service_key_entry_t;
 
 /* Entry mapping a handle back to a service record. */
 typedef struct key_service_entry {
-    dinit_handle_t handle;
-    struct service_record *service;
+    dinit_handle_t dc23_handle;
+    struct dc23_unit_entry *dc23_service;
 } key_service_entry_t;
 
-struct control_conn {
-    service_listener_t service_listener;
-    env_listener_t env_listener;
+struct dc23_cmd_link {
+    service_listener_t dc23_unit_watcher;
+    env_listener_t dc23_env_watcher;
 
-    dinit_fd_watcher_t fd_watcher;
+    dinit_fd_watcher_t dc23_fd_watcher;
     dinit_event_loop_t *loop;
-    struct service_set *services;
+    struct dc23_unit_pool *dc23_services;
     int fd;
 
-    bool bad_conn_close; /* close when finished output? */
-    bool oom_close;      /* emit a final OOM status once before closing */
+    bool dc23_bad_link_close; /* close when finished output? */
+    bool dc23_oom_close;      /* emit a final OOM status once before closing */
     bool oom_replied;    /* the OOM reply has been queued or written */
 
-    unsigned chklen;
+    unsigned dc23_chklen;
 
     /* Receive buffer. */
-    cpbuffer_t rbuf;
+    dc23_ringbuf_t rbuf;
 
     /* Service <-> handle mappings. */
     service_key_entry_t *service_keys;
@@ -102,18 +102,18 @@ struct control_conn {
     dinit_handle_t next_handle;
 
     /* Outgoing packet list and total buffered size. */
-    dlist_t outbuf;
-    unsigned outbuf_size;
+    dlist_t dc23_outbuf;
+    unsigned dc23_outbuf_size;
 
     /* Whether this connection is registered as an environment listener. */
     bool env_listener_registered;
 
     /* Control protocol version negotiated by this client (0 until QUERYVERSION).
      * Selects which packet variant is sent for unsolicited notifications. */
-    unsigned proto_version;
+    unsigned dc23_proto_version;
 
     /* Link in the daemon-wide list of live control connections. */
-    struct control_conn *next_tracked;
+    struct dc23_cmd_link *next_tracked;
 };
 
 /* Create a new control connection and register its fd watcher.
@@ -122,33 +122,33 @@ struct control_conn {
  * (used just before exec'ing the shutdown program). */
 void control_conn_close_all(void);
 
-control_conn_t *control_conn_create(dinit_event_loop_t *loop, struct service_set *services_p,
+dc23_cmd_link_t *control_conn_create(dinit_event_loop_t *loop, struct dc23_unit_pool *dc23_units_p,
         int fd);
 
 /* Free a control connection (closes fd, removes watcher, releases handles). */
-void control_conn_free(control_conn_t *conn);
+void control_conn_free(dc23_cmd_link_t *conn);
 
 /* Relay a service state change to a registered watcher.
  * May run re-entrantly while an incoming packet is being decoded. */
-void control_conn_service_event(service_listener_t *listener, struct service_record *service,
-        service_event_t event);
+void control_conn_service_event(service_listener_t *dc23_observer, struct dc23_unit_entry *dc23_service,
+        dc23_unit_note_t event);
 
 /* Process environment event broadcast. */
-void control_conn_environ_event(env_listener_t *listener, environment_t *env,
-        const char *var_and_val, bool overridden);
+void control_conn_environ_event(env_listener_t *dc23_observer, environment_t *env,
+        const char *dc23_var_and_val, bool dc23_overridden);
 
-bool control_conn_data_ready(control_conn_t *conn);
+bool control_conn_data_ready(dc23_cmd_link_t *conn);
 
 /* Write queued outgoing data. Returns true if the connection should be closed. */
-bool control_conn_send_data(control_conn_t *conn);
+bool control_conn_send_data(dc23_cmd_link_t *conn);
 
 /* Set input/output watches appropriately. */
-void control_conn_set_watches(control_conn_t *conn);
+void control_conn_set_watches(dc23_cmd_link_t *conn);
 
 /* Whether `conn` is the only connection referring to `svc`, and refers to it by exactly one
  * handle. Unload and a replacing reload destroy the record, so they need this as a fact about
  * holders, not as an inference from the service layer's listener count. */
-bool control_conn_is_only_holder(control_conn_t *conn, struct service_record *svc);
+bool control_conn_is_only_holder(dc23_cmd_link_t *conn, struct dc23_unit_entry *svc);
 
 /* Verify that the per-connection handle maps and the records' listener sets describe the same set
  * of (connection, record) pairs. Exposed for the unit tests. */
@@ -158,9 +158,9 @@ bool control_check_handle_invariants(void);
  * refers to `new_rec` afterwards, for every live connection, and the listener registration moves
  * with the handles. Called before the old record is destroyed, so no handle is left pointing at
  * freed storage. */
-void control_conn_replace_service(struct service_record *old_rec, struct service_record *new_rec);
+void control_conn_replace_service(struct dc23_unit_entry *old_rec, struct dc23_unit_entry *new_rec);
 
 /* Mark connection for closure due to out-of-memory condition. */
-void control_conn_do_oom_close(control_conn_t *conn);
+void control_conn_do_oom_close(dc23_cmd_link_t *conn);
 
 #endif

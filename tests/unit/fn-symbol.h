@@ -15,9 +15,9 @@
 
 /* Copy the address of `name` into `*dest`. dest_size must be sizeof(*dest). Returns false when the
  * symbol is missing (the caller decides whether that is a skip or a failure). */
-static inline bool fn_symbol_resolve(void *dest, size_t dest_size, void *handle, const char *name)
+static inline bool fn_symbol_resolve(void *dest, size_t dest_size, void *dc23_handle, const char *name)
 {
-    void *sym = dlsym(handle, name);
+    void *sym = dlsym(dc23_handle, name);
     if (sym == NULL) {
         memset(dest, 0, dest_size);
         return false;

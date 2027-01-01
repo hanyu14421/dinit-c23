@@ -11,25 +11,25 @@
 
 #if USE_UTMPX
 
-static inline void set_current_time(struct utmpx *record)
+static inline void dc23_set_current_time(struct utmpx *record)
 {
-    struct timeval curtime;
-    gettimeofday(&curtime, NULL);
+    struct timeval dc23_curtime;
+    gettimeofday(&dc23_curtime, NULL);
     /* struct utmpx defines these as int32_t on Linux; the truncation is part of the ABI. */
-    record->ut_tv.tv_sec = (int32_t)curtime.tv_sec;
-    record->ut_tv.tv_usec = (int32_t)curtime.tv_usec;
+    record->ut_tv.tv_sec = (int32_t)dc23_curtime.tv_sec;
+    record->ut_tv.tv_usec = (int32_t)dc23_curtime.tv_usec;
 }
 
-static inline bool log_boot(void)
+static inline bool dc23_log_boot(void)
 {
     struct utmpx record;
     memset(&record, 0, sizeof(record));
     record.ut_type = BOOT_TIME;
 
-    set_current_time(&record);
+    dc23_set_current_time(&record);
 
 #if USE_UPDWTMPX
-    updwtmpx(_PATH_WTMPX, &record);
+    dc23_updwtmpx(_PATH_WTMPX, &record);
 #endif
 
 #if CLEAR_UTMP_ON_BOOT
@@ -37,56 +37,56 @@ static inline bool log_boot(void)
 #endif
 
     setutxent();
-    bool success = (pututxline(&record) != NULL);
+    bool dc23_ok = (pututxline(&record) != NULL);
     endutxent();
 
-    return success;
+    return dc23_ok;
 }
 
-static inline bool create_utmp_entry(const char *utmp_id, const char *utmp_line, pid_t pid)
+static inline bool dc23_create_utmp_entry(const char *dc23_utmp_id, const char *dc23_utmp_line, pid_t pid)
 {
     struct utmpx record;
     memset(&record, 0, sizeof(record));
 
     record.ut_type = INIT_PROCESS;
     record.ut_pid = pid;
-    set_current_time(&record);
+    dc23_set_current_time(&record);
     /* Bound-copy with silent truncation: these fields are fixed-width arrays and the caller
      * may pass an arbitrarily long name/line. memcpy() keeps -Wstringop-truncation quiet and
      * behaves identically on glibc and musl (neither NUL-terminates when the field is full). */
-    memcpy(record.ut_id, utmp_id, strnlen(utmp_id, sizeof(record.ut_id)));
-    memcpy(record.ut_line, utmp_line, strnlen(utmp_line, sizeof(record.ut_line)));
+    memcpy(record.ut_id, dc23_utmp_id, strnlen(dc23_utmp_id, sizeof(record.ut_id)));
+    memcpy(record.ut_line, dc23_utmp_line, strnlen(dc23_utmp_line, sizeof(record.ut_line)));
 
     setutxent();
-    bool success = (pututxline(&record) != NULL);
+    bool dc23_ok = (pututxline(&record) != NULL);
     endutxent();
 
-    return success;
+    return dc23_ok;
 }
 
-static inline void clear_utmp_entry(const char *utmp_id, const char *utmp_line)
+static inline void dc23_clear_utmp_entry(const char *dc23_utmp_id, const char *dc23_utmp_line)
 {
     /* Both are used unconditionally below (strnlen and the *utmp_id test), so a null here is a
      * caller bug, not a "no id" case. */
-    assert(utmp_id != nullptr);
-    assert(utmp_line != nullptr);
+    assert(dc23_utmp_id != nullptr);
+    assert(dc23_utmp_line != nullptr);
 
     struct utmpx record;
     memset(&record, 0, sizeof(record));
 
     record.ut_type = DEAD_PROCESS;
-    set_current_time(&record);
+    dc23_set_current_time(&record);
     /* Bound-copy with silent truncation: these fields are fixed-width arrays and the caller
      * may pass an arbitrarily long name/line. memcpy() keeps -Wstringop-truncation quiet and
      * behaves identically on glibc and musl (neither NUL-terminates when the field is full). */
-    memcpy(record.ut_id, utmp_id, strnlen(utmp_id, sizeof(record.ut_id)));
-    memcpy(record.ut_line, utmp_line, strnlen(utmp_line, sizeof(record.ut_line)));
+    memcpy(record.ut_id, dc23_utmp_id, strnlen(dc23_utmp_id, sizeof(record.ut_id)));
+    memcpy(record.ut_line, dc23_utmp_line, strnlen(dc23_utmp_line, sizeof(record.ut_line)));
 
     struct utmpx *result;
 
     setutxent();
 
-    if (*utmp_id) {
+    if (*dc23_utmp_id) {
         result = getutxid(&record);
     }
     else {
@@ -103,19 +103,19 @@ static inline void clear_utmp_entry(const char *utmp_id, const char *utmp_line)
 
 #else
 
-static inline bool log_boot(void)
+static inline bool dc23_log_boot(void)
 {
     return true;
 }
 
-static inline bool create_utmp_entry([[maybe_unused]] const char *utmp_id,
-        [[maybe_unused]] const char *utmp_line, [[maybe_unused]] pid_t pid)
+static inline bool dc23_create_utmp_entry([[maybe_unused]] const char *dc23_utmp_id,
+        [[maybe_unused]] const char *dc23_utmp_line, [[maybe_unused]] pid_t pid)
 {
     return true;
 }
 
-static inline void clear_utmp_entry([[maybe_unused]] const char *utmp_id,
-        [[maybe_unused]] const char *utmp_line)
+static inline void dc23_clear_utmp_entry([[maybe_unused]] const char *dc23_utmp_id,
+        [[maybe_unused]] const char *dc23_utmp_line)
 {
 }
 

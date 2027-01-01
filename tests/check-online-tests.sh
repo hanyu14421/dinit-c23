@@ -205,6 +205,15 @@ run_cli_with_env invalid-dep DEPNAME=.bogus -- -d "$ROOT/tree" probe
 run_cli_case no-var-warn -d "$ROOT/tree" boot
 run_cli_case svc-name-in-path -d "$ROOT/tree" expname
 
+# 'command += ...' keeps an existing empty argument (#180): after 'command = ""' the empty
+# string is still argument 0, so the checker warns about an empty executable. The port used the
+# length of the accumulated command to decide between append and replace, dropped the argument and
+# made /bin/echo the executable - no warning at all.
+mkdir -p "$ROOT/plus-empty"
+printf 'type = internal\nwaits-for = x\ncommand = /bin/true\n' > "$ROOT/plus-empty/boot"
+printf 'type = process\ncommand = ""\ncommand += /bin/echo hello\n' > "$ROOT/plus-empty/x"
+run_cli_case plus-assign-empty-part -d "$ROOT/plus-empty" boot
+
 # Malformed line continuations (#181): upstream throws out of the line parser, so nothing that
 # follows is parsed and the failure is a service-level one ("Unable to load service '<svc>': ..."
 # from the checker). Reporting the problem and then parsing the truncated prefix made

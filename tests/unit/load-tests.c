@@ -453,6 +453,49 @@ static void case_plus_assign_command(void)
 
 }
 
+/* '+=' must not replace an existing command whose text happens to be empty (issue #180).
+ *
+ * `command = ""` records one argument with the range [0,0); the append path used the length of
+ * the accumulated command to choose between "append" and "replace", so an empty existing command
+ * took the replace branch, dropped that argument and made '/bin/echo' the executable. Upstream
+ * keeps it: the empty string stays argument 0, which is also why the reference checker warns
+ * "command executable '' is not an absolute path" for this description. */
+static void case_plus_assign_empty_part(void)
+{
+    current_case = "plus-assign-empty-part";
+    write_service("pempty",
+            "type = process\n"
+            "command = \"\"\n"
+            "command += /bin/echo hello\n");
+
+    base_process_service_t *bps = load_proc("pempty");
+    CHECK(bps != NULL);
+    if (bps == NULL) return;
+    /* The empty quoted part survives the append, so argument 0 is still the empty string and
+     * the executable is '' - which is why the reference checker warns "command executable ''
+     * is not an absolute path" for this description. Arguments 1 and 2 are the artefact of a
+     * zero-length part sharing offset 0 with the next part: separate_args() terminates the
+     * buffer at offset 0, so both read as an empty string. Upstream's separate_args() writes
+     * the same NULs before taking c_str() and both daemons fail to exec with ENOENT. */
+    check_str("arg0 is the empty quoted part", "", arg_at(bps, 0));
+    check_str("arg1 (shares offset 0)", "", arg_at(bps, 1));
+    check_str("arg2", "hello", arg_at(bps, 2));
+    CHECK(arg_at(bps, 3) == NULL);
+
+    /* The ordinary shape for '+=': an empty part appended to a non-empty command stays an
+     * argument instead of replacing the command, and nothing is truncated. */
+    current_case = "plus-assign-empty-tail";
+    write_service("pempty2",
+            "type = process\n"
+            "command = /usr/bin/env\n"
+            "command += \"\"\n");
+    bps = load_proc("pempty2");
+    CHECK(bps != NULL);
+    if (bps == NULL) return;
+    check_str("arg0", "/usr/bin/env", arg_at(bps, 0));
+    check_str("arg1 is the empty appended part", "", arg_at(bps, 1));
+    CHECK(arg_at(bps, 2) == NULL);
+}
 /* "extra": upstream's finalise() rules that the port had been missing entirely.
  *
  * A bgprocess without a pid file cannot ever be monitored -- upstream refuses the
@@ -2626,6 +2669,7 @@ int main(void)
     case_comments();
     case_plus_assign();
     case_plus_assign_command();
+    case_plus_assign_empty_part();
     case_finalise_rules();
     case_consumer_of_bgprocess();
     case_include();

@@ -265,7 +265,10 @@ static void check_command_path(const char *service_name, const char *setting_nam
 {
     struct stat st;
 
-    if (command == nullptr || command[0] == '\0') {
+    /* An empty executable is *not* skipped: it is what a command whose first argument is an
+     * empty string (command = "" then command += /bin/echo) actually names, and upstream warns
+     * about it as "command executable '' is not an absolute path" rather than staying quiet. */
+    if (command == nullptr) {
         return;
     }
     if (command[0] != '/') {

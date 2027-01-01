@@ -2503,10 +2503,22 @@ static bool replace_strdup(char **dst, const char *str, file_pos_ref_t position,
 static bool apply_command_setting(ha_string_t *dst, setting_part_position_t **dst_parts,
         ha_string_t *val, setting_part_position_t **parts, setting_op_t op)
 {
-    if (op == SO_PLUSASSIGN && dst->str_len != 0) {
-        unsigned offset = (unsigned)dst->str_len + 1;
-        if (!ha_string_append_char(dst, ' ')
-                || !ha_string_append_cstr(dst, ha_string_cstr(val))) {
+    if (op == SO_PLUSASSIGN) {
+        /* '+=' never replaces: upstream's read_setting_value() appends to the accumulated value
+         * and appends the new part positions to the existing ones, using the delimiter only when
+         * the value is non-empty. Testing the value length here to choose between append and
+         * replace threw away an existing argument that happened to be empty:
+         *   command = ""            -> one argument, range [0,0)
+         *   command += /bin/echo    -> that empty argument stays argument 0, so the executable
+         *                              is still '' and '/bin/echo' is argument 1
+         * The port instead replaced the command and ran /bin/echo. */
+        unsigned offset = (unsigned)dst->str_len;
+        bool need_delim = dst->str_len != 0;
+        if (need_delim) {
+            if (!ha_string_append_char(dst, ' ')) return false;
+            offset += 1;
+        }
+        if (!ha_string_append_cstr(dst, ha_string_cstr(val))) {
             return false;
         }
         return part_positions_append_shifted(dst_parts, *parts, offset);

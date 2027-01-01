@@ -1134,6 +1134,221 @@ static void cptest_dep_depth_limit(void)
     ctx_free(&c);
 }
 
+/* The packet that adds (or removes) a regular dependency between the two handles. */
+static void dep_packet(pkt_t *p, cp_cmd_t cmd, dinit_handle_t h1, dinit_handle_t h2)
+{
+    pkt_start(p, cmd);
+    pkt_byte(p, DT_REGULAR);
+    pkt_handle(p, h1);
+    pkt_handle(p, h2);
+}
+
+/* How many allocations one dependency-control request makes, so the sweep below can arm each of
+ * them in turn. Runs the request once with the shim armed far beyond any real count. */
+static long dep_request_allocations(cp_cmd_t cmd)
+{
+    cpt_t c;
+    ctx_init(&c);
+    add_sr(&c.sset, "test-service-1");
+    add_sr(&c.sset, "test-service-2");
+    dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+    dinit_handle_t h2 = find_service(&c, "test-service-2", SS_STOPPED, SS_STOPPED);
+
+    pkt_t p;
+    dep_packet(&p, cmd, h1, h2);
+
+    shim_arm(0x7fffffffL);
+    feed(&c, p.buf, p.len);
+    pump(&c);
+    long allocations = shim_count();
+    shim_disarm();
+    ctx_free(&c);
+    return allocations;
+}
+
+/* Sweep every allocation point of one ADD_DEP request.
+ *
+ * Upstream's control packet path catches std::bad_alloc and answers with the protocol's
+ * out-of-memory reply. An allocation failure that reaches the client as NAK instead reads as "the
+ * dependency was refused", and one that closes the connection reads as a transport error - both
+ * tell the caller the wrong thing under memory pressure. So the reply must be ACK or the OOM
+ * indicator at every arm point, and the graph must never be left half-changed: if the edge was
+ * added, the depth of the dependent has to match it; if it was not, neither may be there. */
+static void cptest_adddep_oom(void)
+{
+    if (shim_arm == NULL || shim_disarm == NULL || shim_count == NULL) {
+        printf("SKIP [adddep-oom]: libfailalloc.so is not preloaded\n");
+        return;
+    }
+
+    long allocations = dep_request_allocations(CP_CMD_ADD_DEP);
+    CHECK(allocations > 0);
+
+    long oom_replies = 0;
+    for (long arm = 1; arm <= allocations; arm++) {
+        cpt_t c;
+        ctx_init(&c);
+        service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+        add_sr(&c.sset, "test-service-2");
+        dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
+        dinit_handle_t h2 = find_service(&c, "test-service-2", SS_STOPPED, SS_STOPPED);
+
+        pkt_t p;
+        dep_packet(&p, CP_CMD_ADD_DEP, h1, h2);
+
+        shim_arm(arm);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        shim_disarm();
+
+        rbuf_t r;
+        collect(&c, &r);
+        if (r.len == 0) {
+            printf("FAIL [adddep-oom] arm %ld: connection closed without a reply\n", arm);
+            checks_run++;
+            checks_failed++;
+        }
+        else if (r.buf[0] != (unsigned char)CP_RPLY_ACK
+                && r.buf[0] != (unsigned char)CP_RPLY_OOM) {
+            printf("FAIL [adddep-oom] arm %ld: reply 0x%02x is neither ACK nor OOM\n", arm,
+                    r.buf[0]);
+            checks_run++;
+            checks_failed++;
+        }
+        if (r.len > 0 && r.buf[0] == (unsigned char)CP_RPLY_OOM) {
+            oom_replies++;
+        }
+
+        service_dep_t **deps = NULL;
+        size_t dep_count = 1;
+        service_record_get_dependencies(s1, &deps, &dep_count);
+        bool reply_oom = (r.len > 0 && r.buf[0] == (unsigned char)CP_RPLY_OOM);
+        if (reply_oom) {
+            /* Nothing may survive a failed add: no edge, and the depth of the dependent still
+             * has to describe the graph it is actually in. */
+            CHECK(dep_count == 0);
+            CHECK(service_record_get_dep_depth(s1) == 0);
+        }
+        else if (r.len > 0 && r.buf[0] == (unsigned char)CP_RPLY_ACK) {
+            CHECK(dep_count == 1);
+            CHECK(service_record_get_dep_depth(s1) == 1);
+        }
+
+        ctx_free(&c);
+    }
+    /* A sweep that never hit the OOM reply would pass without testing anything. */
+    CHECK(oom_replies > 0);
+}
+
+/* The same sweep for REM_DEP. Removing an edge cannot deepen the graph, so every allocation
+ * failure on this path is an allocation failure: once the reply was split, all of them had to
+ * become the OOM indicator. A NAK here would be read as "that dependency was not there", which is
+ * a different statement. The graph is a chain so that the removal has dependents to propagate to
+ * (that propagation - the dependents snapshot and the update vector - is what allocates). */
+static void remdep_chain(cpt_t *c, service_record_t **s0_out, dinit_handle_t *h1,
+        dinit_handle_t *h2)
+{
+    service_record_t *s0 = add_sr(&c->sset, "test-service-0");
+    service_record_t *s1 = add_sr(&c->sset, "test-service-1");
+    service_record_t *s2 = add_sr(&c->sset, "test-service-2");
+    service_record_add_dep(s0, s1, DT_REGULAR);
+    service_record_add_dep(s1, s2, DT_REGULAR);
+    service_record_set_dep_depth(s1, 1);
+    service_record_set_dep_depth(s0, 2);
+    *s0_out = s0;
+    *h1 = find_service(c, "test-service-1", SS_STOPPED, SS_STOPPED);
+    *h2 = find_service(c, "test-service-2", SS_STOPPED, SS_STOPPED);
+}
+
+static void cptest_remdep_oom(void)
+{
+    if (shim_arm == NULL || shim_disarm == NULL || shim_count == NULL) {
+        printf("SKIP [remdep-oom]: libfailalloc.so is not preloaded\n");
+        return;
+    }
+
+    long allocations;
+    {
+        cpt_t c;
+        ctx_init(&c);
+        service_record_t *s0;
+        dinit_handle_t h1, h2;
+        remdep_chain(&c, &s0, &h1, &h2);
+        (void)s0;
+        pkt_t p;
+        dep_packet(&p, CP_CMD_REM_DEP, h1, h2);
+        shim_arm(0x7fffffffL);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        allocations = shim_count();
+        shim_disarm();
+        ctx_free(&c);
+    }
+    CHECK(allocations > 0);
+
+    long oom_replies = 0;
+    for (long arm = 1; arm <= allocations; arm++) {
+        cpt_t c;
+        ctx_init(&c);
+        service_record_t *s0;
+        dinit_handle_t h1, h2;
+        remdep_chain(&c, &s0, &h1, &h2);
+
+        pkt_t p;
+        dep_packet(&p, CP_CMD_REM_DEP, h1, h2);
+
+        shim_arm(arm);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        shim_disarm();
+
+        rbuf_t r;
+        collect(&c, &r);
+        if (r.len == 0) {
+            printf("FAIL [remdep-oom] arm %ld: connection closed without a reply\n", arm);
+            checks_run++;
+            checks_failed++;
+        }
+        else if (r.buf[0] != (unsigned char)CP_RPLY_ACK
+                && r.buf[0] != (unsigned char)CP_RPLY_OOM) {
+            printf("FAIL [remdep-oom] arm %ld: reply 0x%02x is neither ACK nor OOM\n", arm,
+                    r.buf[0]);
+            checks_run++;
+            checks_failed++;
+        }
+
+        bool reply_oom = (r.len > 0 && r.buf[0] == (unsigned char)CP_RPLY_OOM);
+        if (reply_oom) {
+            oom_replies++;
+        }
+
+        service_dep_t **deps = NULL;
+        size_t dep_count = 1;
+        service_record_get_dependencies(s0, &deps, &dep_count);
+        CHECK(dep_count == 1);              /* s0 -> s1 never touched */
+
+        /* The edge that was being removed either went or stayed with its depth; there is no
+         * third state, and in particular no surviving half-propagated depth. */
+        size_t rm_count = 1;
+        service_record_get_dependencies(
+                service_from_handle(c.conn, h1), &deps, &rm_count);
+        if (reply_oom) {
+            CHECK(rm_count == 1);
+            CHECK(service_record_get_dep_depth(service_from_handle(c.conn, h1)) == 1);
+            CHECK(service_record_get_dep_depth(s0) == 2);
+        }
+        else if (r.len > 0 && r.buf[0] == (unsigned char)CP_RPLY_ACK) {
+            CHECK(rm_count == 0);
+            CHECK(service_record_get_dep_depth(service_from_handle(c.conn, h1)) == 0);
+            CHECK(service_record_get_dep_depth(s0) == 1);
+        }
+
+        ctx_free(&c);
+    }
+    /* A sweep that never hit the OOM reply would pass without testing anything. */
+    CHECK(oom_replies > 0);
+}
+
 static void cptest_enableservice(void)
 {
     cpt_t c;
@@ -2545,6 +2760,8 @@ int main(void)
     RUN_TEST(cptest_unload);
     RUN_TEST(cptest_addrmdeps);
     RUN_TEST(cptest_dep_depth_limit);
+    RUN_TEST(cptest_adddep_oom);
+    RUN_TEST(cptest_remdep_oom);
     RUN_TEST(cptest_enableservice);
     RUN_TEST(cptest_enable_v7);
     RUN_TEST(cptest_restart);

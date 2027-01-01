@@ -55,7 +55,15 @@ static size_t count_handles_for_service(const control_conn_t *conn, const servic
 static bool is_valid_shutdown_type(shutdown_type_t t);
 static bool is_valid_control_dep_type(int t);
 static bool control_validate_service_name(const char *name);
-static bool would_create_cycle(service_record_t *start, service_record_t *target);
+/* Three outcomes, because two were not enough: an allocation failure inside the walk is not a
+ * cycle, and reporting it as one told the client its dependency was refused. */
+typedef enum cycle_check {
+    CYCLE_NONE,
+    CYCLE_FOUND,
+    CYCLE_OOM
+} cycle_check_t;
+
+static cycle_check_t would_create_cycle(service_record_t *start, service_record_t *target);
 static void fill_status_buffer(char *buffer, service_record_t *service);
 static void fill_status_buffer5(char *buffer, service_record_t *service);
 static void fill_status_buffer6(char *buffer, service_record_t *service);
@@ -1103,23 +1111,25 @@ static void fill_status_buffer6(char *buffer, service_record_t *service)
     memcpy(buffer + 6 + 2 * sizeof(int), &mod_time, sizeof(mod_time));
 }
 
-static bool would_create_cycle(service_record_t *start, service_record_t *target)
+static cycle_check_t would_create_cycle(service_record_t *start, service_record_t *target)
 {
     _cleanup_free_ service_record_t **stack = nullptr;
     size_t scount = 0, scap = 0;
     _cleanup_free_ service_record_t **visited = nullptr;
     size_t vcount = 0, vcap = 0;
-    bool cycle = false;
+    cycle_check_t result = CYCLE_NONE;
 
+/* Growing either array can fail, and that is a separate outcome from "this edge would close a
+ * loop": the caller answers it with the protocol's out-of-memory reply, not with a NAK. */
 #define PUSH(s) do { \
     if (scount == scap && \
-            c23_unlikely(!c23_array_grow(stack, scap, 4))) { cycle = true; } \
+            c23_unlikely(!c23_array_grow(stack, scap, 4))) { result = CYCLE_OOM; } \
     else { stack[scount++] = (s); } \
 } while (0)
 
     PUSH(start);
 
-    while (scount > 0 && !cycle) {
+    while (scount > 0 && result == CYCLE_NONE) {
         service_record_t *sr = stack[--scount];
 
         bool seen = false;
@@ -1135,7 +1145,7 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
 
         if (vcount == vcap &&
                 c23_unlikely(!c23_array_grow(visited, vcap, 4))) {
-            cycle = true;
+            result = CYCLE_OOM;
             break;
         }
         visited[vcount++] = sr;
@@ -1143,10 +1153,10 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
         service_dep_t **deps;
         size_t dcount;
         service_record_get_dependencies(sr, &deps, &dcount);
-        for (size_t i = 0; i < dcount && !cycle; i++) {
+        for (size_t i = 0; i < dcount && result == CYCLE_NONE; i++) {
             service_record_t *dep_to = deps[i]->to;
             if (dep_to == target) {
-                cycle = true;
+                result = CYCLE_FOUND;
                 break;
             }
             PUSH(dep_to);
@@ -1155,7 +1165,7 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
 
 #undef PUSH
 
-    return cycle;
+    return result;
 }
 
 /* --------------------------------------------------------------------------
@@ -1971,10 +1981,14 @@ static bool add_service_dep(control_conn_t *conn, bool do_enable, bool with_stat
     }
 
     if (!dep_exists) {
-        if (would_create_cycle(to_service, from_service)) {
+        cycle_check_t cycle = would_create_cycle(to_service, from_service);
+        if (cycle == CYCLE_OOM) {
+            return ctl_reply_oom(conn, pkt_size);
+        }
+        if (cycle == CYCLE_FOUND) {
             char nak[1] = { (char)CP_RPLY_NAK };
             if (!queue_packet_copy(conn, nak, 1)) {
-                    control_conn_do_oom_close(conn);
+                control_conn_do_oom_close(conn);
                 return false;
             }
             cpbuffer_consume(&conn->rbuf, pkt_size);

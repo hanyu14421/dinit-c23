@@ -2163,14 +2163,6 @@ static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency
     return add_prelim_dep(&s->depends, name, type);
 }
 
-/* Validate a value that names another service. The class comes from the table
- * (setting_details_t::name_kind), so a setting cannot be added without deciding
- * what kind of name it holds, and the parser enforces it in one place instead of
- * each case body remembering. Upstream has three distinct messages here and uses
- * the offending name as the report context for dependency names only; both are
- * reproduced below.
- *
- * Returns false when the value was rejected (the error has been reported). */
 /* Variable resolver for the real parse pass. Which map a reference is resolved against
  * depends on what is being substituted, not on where the line sits in the file:
  *
@@ -2182,16 +2174,34 @@ static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency
  *     substitutes with.
  *
  * When the description has no env-file and no load-options the two maps are identical and
- * pre_envmap is not built at all. */
+ * pre_envmap is not built at all.
+ *
+ * A caller-supplied resolver (dinit-check for its offline warning, the enable path for its own
+ * environment) is called first, but its answer is only a fallback: its map is the daemon
+ * environment, which is a subset of the one built here -- 'settings_envmap' is 'settings_env'
+ * layered over it -- so taking the value from it dropped exactly the variables the description
+ * added. That was #100 on the checker path: '$DINIT_SERVICE' and every env-file variable were
+ * invisible to 'working-dir', 'command' and the rest, while the daemon resolved them. The value
+ * therefore comes from the map, the caller is still consulted for what it does on the side (the
+ * offline warning) and for the names the map does not define. */
 static const char *resolve_var_service(void *ctx, const char *name)
 {
     daemon_settings_t *s = (daemon_settings_t *)ctx;
-    if ((s->subst_pre_load || subst_pre_load_phase) && s->pre_envmap_valid) {
-        return resolve_env_var(&s->pre_envmap, name);
-    }
-    return resolve_env_var(&s->settings_envmap, name);
+    env_map_t *map = ((s->subst_pre_load || subst_pre_load_phase) && s->pre_envmap_valid)
+            ? &s->pre_envmap : &s->settings_envmap;
+    const char *theirs = s->res_fn != nullptr ? s->res_fn(s->res_ctx, name) : nullptr;
+    const char *ours = resolve_env_var(map, name);
+    return ours != nullptr ? ours : theirs;
 }
 
+/* Validate a value that names another service. The class comes from the table
+ * (setting_details_t::name_kind), so a setting cannot be added without deciding
+ * what kind of name it holds, and the parser enforces it in one place instead of
+ * each case body remembering. Upstream has three distinct messages here and uses
+ * the offending name as the report context for dependency names only; both are
+ * reproduced below.
+ *
+ * Returns false when the value was rejected (the error has been reported). */
 static bool validate_name_setting(const setting_details_t *details, const char *value,
         const char *service_name, file_pos_ref_t position)
 {
@@ -2476,18 +2486,14 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
      * value so that the part list stays in sync with the substituted text. */
     load_set_value_pos(position);
     unsigned errs_before_subst = load_description_errors;
-    if (s->res_fn != nullptr) {
-        value_var_subst(setting, &val, &parts, s->res_fn, s->res_ctx, s->argval);
-    }
-    else {
-        /* Which environment this value is substituted from is a property of the setting, not
-         * of its position in the file: upstream resolves the dependency-name settings and the
-         * env-file path while reading (main environment only) and everything else in
-         * finalise() (service environment). See resolve_var_service(). */
-        s->subst_pre_load = (details != nullptr) && details->pre_load_subst;
-        value_var_subst(setting, &val, &parts, resolve_var_service, s, s->argval);
-        s->subst_pre_load = false;
-    }
+    /* Which environment this value is substituted from is a property of the setting, not of
+     * its position in the file: upstream resolves the dependency-name settings and the
+     * env-file path while reading (main environment only) and everything else in finalise()
+     * (service environment). See resolve_var_service(), which also chains to the caller's
+     * resolver when one was given. */
+    s->subst_pre_load = (details != nullptr) && details->pre_load_subst;
+    value_var_subst(setting, &val, &parts, resolve_var_service, s, s->argval);
+    s->subst_pre_load = false;
     if (load_description_errors != errs_before_subst) {
         /* Upstream throws out of the line at this point, so nothing from a value whose
          * substitution failed is stored. Continuing anyway was storing the literal "$"
@@ -6372,9 +6378,15 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
             return CHECK_LOAD_OUT_OF_MEMORY;
         }
 
+        /* The second pass is the real parse and must substitute against the environment the
+         * daemon will actually use - the one build_subst_environment() just built, which carries
+         * the passwd variables, DINIT_SERVICE and the selected env-file. The caller's resolver
+         * describes the daemon's environment only (upstream's menv), which is right for the
+         * pre-pass but would hide '$DINIT_SERVICE' and every env-file variable from values like
+         * 'working-dir' and 'command'. Upstream reaches the same state by rebuilding renvmap
+         * before finalise() and having resolve_var look through it. */
         process_service_file(fullname, &stack2, process_service_line, &settings, argval,
-                res_fn ? res_fn : resolve_var_service,
-                res_fn ? res_ctx : (void *)&settings, null_process_meta, nullptr);
+                resolve_var_service, (void *)&settings, null_process_meta, nullptr);
         file_input_stack_destroy(&stack2);
     }
 

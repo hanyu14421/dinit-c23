@@ -75,6 +75,11 @@ setup_tree() {
     printf 'type = process\ndepends-on = $DEPNAME\ncommand = /bin/true\n' > "$sd/probe"
     printf 'type = process\ndepends-on = $REMOTE_ONLY\ncommand = /bin/true\n' > "$sd/hasvar"
     printf 'type = process\ncommand = $DIRVAR/bin/true\n' > "$sd/cmdvar"
+    # #100: a variable the description itself adds (here from 'export-service-name') has to be
+    # visible to the values substituted for the file-path settings. The logfile check prints the
+    # substituted directory, so both implementations must print the same path - 'd100-expname'
+    # here, 'd100-' if the substitution silently falls back to the daemon environment alone.
+    printf 'type = process\ncommand = /bin/true\nload-options = export-service-name\nlog-type = file\nlogfile = /nonexistent/d100-$DINIT_SERVICE/x.log\n' > "$sd/expname"
 }
 
 # ---------------------------------------------------------------- CLI cases (no daemon)
@@ -198,6 +203,7 @@ run_cli_with_env var-warn DEPNAME=a -- -d "$ROOT/tree" probe
 run_cli_with_env var-warn-cmd DIRVAR=/usr -- -d "$ROOT/tree" cmdvar
 run_cli_with_env invalid-dep DEPNAME=.bogus -- -d "$ROOT/tree" probe
 run_cli_case no-var-warn -d "$ROOT/tree" boot
+run_cli_case svc-name-in-path -d "$ROOT/tree" expname
 
 # Syntax cases: a small tree that exercises the assignment-operator matrix (which settings
 # accept '+=' / ':' at all) and the rlimit-* names.

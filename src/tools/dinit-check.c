@@ -440,6 +440,9 @@ static service_dir_pathlist_t service_dirs;
  * environment plus any env file; online it is whatever the daemon reports. */
 static env_map_t check_envmap;
 static bool var_subst_warning_issued;
+/* The reference implementation declares its "may differ" warning flag inside the per-service
+ * load, so the warning is issued once for each service that substitutes something, not once per
+ * run. Reset it here for the same output. */
 static bool offline_operation = true;
 
 static const char *check_resolve_env_var([[maybe_unused]] void *ctx, const char *name)
@@ -462,6 +465,7 @@ static check_svc_t *load_service(const char *name)
     }
 
     check_service_info_t info;
+    var_subst_warning_issued = false;
     int r = load_service_for_check_res(&service_dirs, name, nullptr, nullptr,
             check_resolve_env_var, &info);
     if (r != CHECK_LOAD_OK) {

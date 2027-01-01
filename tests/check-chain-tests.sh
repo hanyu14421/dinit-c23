@@ -93,6 +93,22 @@ for ((i = 0; i < n; i++)); do
 done
 check_case long-chain "$ROOT/longchain" s0 0 "No problems found."
 
+# A wide queue instead of a long chain: many services queued from one place. The queue used to
+# look up a name by scanning both the loaded set and the queue itself, which made loading N
+# independent services O(N^2) (5000 services took 0.49s before and 0.25s after, 20000 took 4.8s
+# before and 1.0s after - both dominated by reading the files once the queue is a table). The case
+# pins the outcome; a return to scanning shows up as the suite slowing down by seconds here.
+mkdir -p "$ROOT/wide"
+printf 'type = internal\n' > "$ROOT/wide/boot"
+n=3000
+wide=""
+for ((i = 0; i < n; i++)); do
+    printf 'type = internal\n' > "$ROOT/wide/s$i"
+    wide+="waits-for = s$i"$'\n'
+done
+printf '%s' "$wide" >> "$ROOT/wide/boot"
+check_case wide-queue "$ROOT/wide" boot 0 "No problems found."
+
 # The same length closed into a ring: exactly one cycle is reported, not one per starting point,
 # and the report names the service it comes back round to.
 mkdir -p "$ROOT/longring"

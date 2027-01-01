@@ -78,28 +78,25 @@ static size_t services_cap;
 
 static bool errors_found;
 
-static check_svc_t *find_svc(const char *name)
-{
-    for (size_t i = 0; i < services_count; i++) {
-        if (strcmp(services[i]->name, name) == 0) {
-            return services[i];
-        }
-    }
-    return nullptr;
-}
-
-/* Name -> index, for the chain-to walk.
+/* Name -> service, the one lookup structure of the checker.
  *
- * find_svc() above is a linear scan, which is fine for the handful of lookups the dependency
- * checks make, but the chain-to cycle walk visits every service and follows every link, so a
- * linear lookup per step turns a linear walk quadratic. This is an ordinary open-addressing
- * table built once over the loaded set (names are unique: the loader rejects duplicates), so
- * the walk is linear in the number of services, as the functional-graph algorithm allows.
- * No deletions, so linear probing without tombstones is enough. */
+ * Names are unique (the loader rejects duplicate definitions), and nothing is ever removed, so
+ * an open-addressing table with linear probing and no tombstones is enough.
+ *
+ * Every lookup in the tool goes through here. A linear scan over the loaded set looked harmless
+ * while each check was O(1) per service, but three places are quadratic in the number of
+ * services without it: the queue (每追加一个服务都要扫一遍已加载集合和待办队列), the queue's own
+ * duplicate scan, and the secondary checks, which resolve a name for every edge of every
+ * service. On 20 000 services that is 15 s of scanning for a check that has no work to do. */
 typedef struct {
     check_svc_t **slots;    /* nullptr = empty */
     size_t cap;             /* power of two */
+    size_t count;
 } name_map_t;
+
+/* Defined further down with the rest of the checker's allocation helpers. */
+static void *check_alloc(void *p);
+static void name_map_grow(name_map_t *map);
 
 static uint64_t name_hash(const char *name)
 {
@@ -113,12 +110,31 @@ static uint64_t name_hash(const char *name)
 
 static void name_map_insert(name_map_t *map, check_svc_t *svc)
 {
+    /* Keep the load factor under 1/2, which is what makes probing terminate quickly. */
+    if (map->cap == 0 || (map->count + 1) * 2 > map->cap) {
+        name_map_grow(map);
+    }
     size_t mask = map->cap - 1;
     size_t i = (size_t)(name_hash(svc->name) & mask);
     while (map->slots[i] != nullptr) {
         i = (i + 1) & mask;
     }
     map->slots[i] = svc;
+    map->count++;
+}
+
+static void name_map_grow(name_map_t *map)
+{
+    check_svc_t **old_slots = map->slots;
+    size_t old_cap = map->cap;
+    size_t new_cap = old_cap != 0 ? old_cap * 2 : 32;
+    map->slots = check_alloc(calloc(new_cap, sizeof(check_svc_t *)));
+    map->cap = new_cap;
+    map->count = 0;
+    for (size_t i = 0; i < old_cap; i++) {
+        if (old_slots[i] != nullptr) name_map_insert(map, old_slots[i]);
+    }
+    free(old_slots);
 }
 
 static check_svc_t *name_map_find(const name_map_t *map, const char *name)
@@ -131,6 +147,14 @@ static check_svc_t *name_map_find(const name_map_t *map, const char *name)
         i = (i + 1) & mask;
     }
     return nullptr;
+}
+
+/* The loaded set, and the lookup every caller uses. */
+static name_map_t svc_map;
+
+static check_svc_t *find_svc(const char *name)
+{
+    return name_map_find(&svc_map, name);
 }
 
 /* The checker's own bookkeeping is not something it can continue without: a half-built
@@ -168,6 +192,7 @@ static check_svc_t *add_svc(const char *name)
         return nullptr;
     }
     services[services_count++] = svc;
+    name_map_insert(&svc_map, svc);
     check_svc_t *result = svc;
     svc = nullptr;   /* ownership transferred */
     return result;
@@ -200,6 +225,67 @@ static pending_svc_t *pending;
 static size_t pending_count;
 static size_t pending_cap;
 
+/* Name -> index in `pending`, so queueing stays linear. Queue entries are never removed (the
+ * array is drained by index), so a stored index stays valid across growth. */
+typedef struct {
+    const char *name;
+    size_t index;
+} pend_slot_t;
+
+typedef struct {
+    pend_slot_t *slots;     /* name == nullptr = empty */
+    size_t cap;
+    size_t count;
+} pend_map_t;
+
+static pend_map_t pend_map;
+
+static void pend_map_grow(pend_map_t *map)
+{
+    pend_slot_t *old_slots = map->slots;
+    size_t old_cap = map->cap;
+    size_t new_cap = old_cap != 0 ? old_cap * 2 : 64;
+    map->slots = check_alloc(calloc(new_cap, sizeof(pend_slot_t)));
+    map->cap = new_cap;
+    size_t mask = new_cap - 1;
+    map->count = 0;
+    for (size_t i = 0; i < old_cap; i++) {
+        if (old_slots[i].name == nullptr) continue;
+        size_t j = (size_t)(name_hash(old_slots[i].name) & mask);
+        while (map->slots[j].name != nullptr) j = (j + 1) & mask;
+        map->slots[j] = old_slots[i];
+        map->count++;
+    }
+    free(old_slots);
+}
+
+static void pend_map_insert(pend_map_t *map, const char *name, size_t index)
+{
+    if (map->cap == 0 || (map->count + 1) * 2 > map->cap) {
+        pend_map_grow(map);
+    }
+    size_t mask = map->cap - 1;
+    size_t i = (size_t)(name_hash(name) & mask);
+    while (map->slots[i].name != nullptr) {
+        i = (i + 1) & mask;
+    }
+    map->slots[i].name = name;
+    map->slots[i].index = index;
+    map->count++;
+}
+
+static size_t *pend_map_find(pend_map_t *map, const char *name)
+{
+    if (map->cap == 0) return nullptr;
+    size_t mask = map->cap - 1;
+    size_t i = (size_t)(name_hash(name) & mask);
+    while (map->slots[i].name != nullptr) {
+        if (strcmp(map->slots[i].name, name) == 0) return &map->slots[i].index;
+        i = (i + 1) & mask;
+    }
+    return nullptr;
+}
+
 static void add_service_to_check(const char *name, unsigned dep_depth)
 {
     if (dep_depth > MAX_DEP_DEPTH + 1) {
@@ -211,11 +297,10 @@ static void add_service_to_check(const char *name, unsigned dep_depth)
         if (dep_depth > svc->dep_depth) svc->dep_depth = dep_depth;
         return;
     }
-    for (size_t i = 0; i < pending_count; i++) {
-        if (strcmp(pending[i].name, name) == 0) {
-            if (dep_depth > pending[i].dep_depth) pending[i].dep_depth = dep_depth;
-            return;
-        }
+    size_t *queued = pend_map_find(&pend_map, name);
+    if (queued != nullptr) {
+        if (dep_depth > pending[*queued].dep_depth) pending[*queued].dep_depth = dep_depth;
+        return;
     }
     if (pending_count == pending_cap
             && !c23_array_grow(pending, pending_cap, 16)) {
@@ -225,6 +310,7 @@ static void add_service_to_check(const char *name, unsigned dep_depth)
     }
     pending[pending_count].name = check_alloc(strdup(name));
     pending[pending_count].dep_depth = dep_depth;
+    pend_map_insert(&pend_map, pending[pending_count].name, pending_count);
     pending_count++;
 }
 
@@ -1086,15 +1172,8 @@ int main(int argc, char **argv)
          * proceeds - new, on the current path, done - and remembering each node's position on
          * the path finds every cycle in one pass per node: O(N) pointer steps, where the
          * restart-from-every-service version with a per-step scan of the path was O(N^3). */
-        size_t cap = 16;
-        while (cap < services_count * 2) cap *= 2;
-        name_map_t map;
-        map.cap = cap;
-        map.slots = check_alloc(calloc(cap, sizeof(check_svc_t *)));
         for (size_t i = 0; i < services_count; i++) {
-            if (services[i] == nullptr) continue;
-            services[i]->walk_index = i;
-            name_map_insert(&map, services[i]);
+            if (services[i] != nullptr) services[i]->walk_index = i;
         }
 
         enum { NODE_NEW = 0, NODE_ON_PATH = 1, NODE_DONE = 2 };
@@ -1134,7 +1213,7 @@ int main(int argc, char **argv)
                 if (svc->chain_to == nullptr || svc->chain_to[0] == '\0') {
                     break;
                 }
-                check_svc_t *next = name_map_find(&map, svc->chain_to);
+                check_svc_t *next = find_svc(svc->chain_to);
                 if (next == nullptr) {
                     break;      /* already reported by the loader if it matters */
                 }

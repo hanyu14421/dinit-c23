@@ -652,7 +652,10 @@ if get_option('tests')
         'DINIT_NEW' : meson.current_build_dir(),
       },
       depends : [dinit_exe, dinitctl_exe, dinit_check_exe],
-      timeout : 120)
+      # The long-chain/long-ring/wide-queue fixtures are thousands of small files, and the cost of
+      # the suite is dominated by creating and opening them (3000 files: ~0.2s of CPU, ~8s of wall
+      # time on a container filesystem). 120s was already tight before the wide-queue case.
+      timeout : 300)
 
     # The analyser baseline gate's own behaviour: a second diagnostic in a file/category pair the
     # baseline already accepts has to fail the check. The gate compares counts for exactly that

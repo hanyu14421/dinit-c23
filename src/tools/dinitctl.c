@@ -2839,16 +2839,23 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
             result = EXIT_FAILURE;
         }
         else if (verbose) {
+            /* Upstream's wording, and it names only the service that was enabled: the source
+             * of the dependency is visible in the link path and does not belong in the line. */
             fputs("Service '", stdout);
             fputs(to, stdout);
-            fputs("' enabled (dependency of '", stdout);
-            fputs(from, stdout);
-            fputs("').\n", stdout);
+            fputs("' has been enabled.\n", stdout);
         }
     }
     else if (result == EXIT_SUCCESS) {
         if (!exists) {
-            fputs(DINITCTL_APPNAME ": service not currently enabled\n", stderr);
+            /* Upstream goes straight to unlink() and reports the errno, which for a missing
+             * entry is ENOENT; the same words here, with the inspection's errno standing in.
+             * Same verdict as before - only the wording moved to upstream's. */
+            fputs(DINITCTL_APPNAME ": could not unlink dependency entry ", stderr);
+            fputs(link_path, stderr);
+            fputs(": ", stderr);
+            fputs(strerror(link_err), stderr);
+            fputs("\n", stderr);
             result = EXIT_FAILURE;
         }
         else if (unlink(link_path) != 0) {
@@ -2877,7 +2884,7 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         else if (verbose) {
             fputs("Service '", stdout);
             fputs(to, stdout);
-            fputs("' disabled.\n", stdout);
+            fputs("' has been disabled.\n", stdout);
         }
     }
 

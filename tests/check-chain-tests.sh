@@ -76,6 +76,43 @@ printf 'type = internal\n' > "$ROOT/empty/boot"
 printf 'type = process\ncommand = /bin/true\nchain-to =\n' > "$ROOT/empty/a"
 check_case empty-target "$ROOT/empty" a 1 "chain-to"
 
+# Long chains: the walk must stay a walk. Every service has at most one chain-to successor, so
+# colouring nodes as the path is built finds every cycle in one pass per node; the version that
+# restarted from each service and scanned the accumulated path per step took 10.5s on the 2000-node
+# case below (and 150s at 5000 nodes). The cases pin the outcome, not a time budget: a regression
+# in complexity shows up as the suite taking minutes.
+mkdir -p "$ROOT/longchain"
+printf 'type = internal\n' > "$ROOT/longchain/boot"
+n=2000
+for ((i = 0; i < n; i++)); do
+    if ((i + 1 < n)); then
+        printf 'type = internal\nchain-to = s%d\n' $((i + 1)) > "$ROOT/longchain/s$i"
+    else
+        printf 'type = internal\n' > "$ROOT/longchain/s$i"
+    fi
+done
+check_case long-chain "$ROOT/longchain" s0 0 "No problems found."
+
+# The same length closed into a ring: exactly one cycle is reported, not one per starting point,
+# and the report names the service it comes back round to.
+mkdir -p "$ROOT/longring"
+printf 'type = internal\n' > "$ROOT/longring/boot"
+n=2000
+for ((i = 0; i < n; i++)); do
+    printf 'type = internal\nchain-to = s%d\n' $(((i + 1) % n)) > "$ROOT/longring/s$i"
+done
+out=$("$CHECK" -d "$ROOT/longring" s0 2>&1); rc=$?
+cycles=$(printf '%s\n' "$out" | grep -c "Found chain-to cycle:")
+if [ $rc -eq 1 ] && [ "$cycles" -eq 1 ] && printf '%s\n' "$out" | grep -q " -> s0\."; then
+    pass=$((pass + 1))
+    [ -n "$VERBOSE" ] && echo "  PASS long-ring"
+else
+    fail=$((fail + 1))
+    failed_cases="$failed_cases long-ring"
+    echo "  FAIL long-ring (rc $rc, cycle blocks $cycles)"
+    printf '%s\n' "$out" | tail -3 | sed 's/^/    | /'
+fi
+
 # A name that cannot be a service name is refused where it is written, with the position.
 mkdir -p "$ROOT/badname"
 printf 'type = internal\n' > "$ROOT/badname/boot"

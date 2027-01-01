@@ -66,6 +66,7 @@ typedef struct check_svc {
 
     unsigned dep_depth;
     unsigned topology_index;
+    size_t walk_index;        /* position in services[], for the chain-to walk */
     bool visited;
     bool cycle_free;
     bool smooth_recovery;
@@ -83,6 +84,51 @@ static check_svc_t *find_svc(const char *name)
         if (strcmp(services[i]->name, name) == 0) {
             return services[i];
         }
+    }
+    return nullptr;
+}
+
+/* Name -> index, for the chain-to walk.
+ *
+ * find_svc() above is a linear scan, which is fine for the handful of lookups the dependency
+ * checks make, but the chain-to cycle walk visits every service and follows every link, so a
+ * linear lookup per step turns a linear walk quadratic. This is an ordinary open-addressing
+ * table built once over the loaded set (names are unique: the loader rejects duplicates), so
+ * the walk is linear in the number of services, as the functional-graph algorithm allows.
+ * No deletions, so linear probing without tombstones is enough. */
+typedef struct {
+    check_svc_t **slots;    /* nullptr = empty */
+    size_t cap;             /* power of two */
+} name_map_t;
+
+static uint64_t name_hash(const char *name)
+{
+    uint64_t h = 1469598103934665603u;   /* FNV-1a */
+    for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; p++) {
+        h ^= *p;
+        h *= 1099511628211u;
+    }
+    return h;
+}
+
+static void name_map_insert(name_map_t *map, check_svc_t *svc)
+{
+    size_t mask = map->cap - 1;
+    size_t i = (size_t)(name_hash(svc->name) & mask);
+    while (map->slots[i] != nullptr) {
+        i = (i + 1) & mask;
+    }
+    map->slots[i] = svc;
+}
+
+static check_svc_t *name_map_find(const name_map_t *map, const char *name)
+{
+    if (map->cap == 0) return nullptr;
+    size_t mask = map->cap - 1;
+    size_t i = (size_t)(name_hash(name) & mask);
+    while (map->slots[i] != nullptr) {
+        if (strcmp(map->slots[i]->name, name) == 0) return map->slots[i];
+        i = (i + 1) & mask;
     }
     return nullptr;
 }
@@ -1031,51 +1077,73 @@ int main(int argc, char **argv)
      * the first again. Upstream's checker cannot see this at all (its service record is built
      * without chain_to, so the check that would have used it is dead code); the target is loaded
      * here, which makes the loop visible. */
-    {
-        size_t path_cap = services_count + 1;
-        _cleanup_free_ check_svc_t **path = check_alloc(calloc(path_cap, sizeof(check_svc_t *)));
+    if (!errors_found && services_count != 0) {
+        /* Every service has at most one chain-to successor, so the links form a functional
+         * graph: out-degree <= 1, every cycle is a rho shape. Colouring nodes as the walk
+         * proceeds - new, on the current path, done - and remembering each node's position on
+         * the path finds every cycle in one pass per node: O(N) pointer steps, where the
+         * restart-from-every-service version with a per-step scan of the path was O(N^3). */
+        size_t cap = 16;
+        while (cap < services_count * 2) cap *= 2;
+        name_map_t map;
+        map.cap = cap;
+        map.slots = check_alloc(calloc(cap, sizeof(check_svc_t *)));
+        for (size_t i = 0; i < services_count; i++) {
+            if (services[i] == nullptr) continue;
+            services[i]->walk_index = i;
+            name_map_insert(&map, services[i]);
+        }
 
-        for (size_t i = 0; i < services_count && !errors_found; i++) {
-            check_svc_t *start = services[i];
-            if (start == nullptr || start->chain_to == nullptr || start->chain_to[0] == '\0') {
+        enum { NODE_NEW = 0, NODE_ON_PATH = 1, NODE_DONE = 2 };
+        _cleanup_free_ unsigned char *state = check_alloc(calloc(services_count, 1));
+        _cleanup_free_ size_t *on_path_at = check_alloc(calloc(services_count, sizeof(size_t)));
+        _cleanup_free_ size_t *path = check_alloc(calloc(services_count, sizeof(size_t)));
+
+        for (size_t i = 0; i < services_count; i++) {
+            if (state[i] != NODE_NEW) {
                 continue;
             }
 
-            size_t len = 0;
-            path[len++] = start;
-            check_svc_t *walk = start;
-            while (walk != nullptr && walk->chain_to != nullptr && walk->chain_to[0] != '\0') {
-                check_svc_t *next = find_svc(walk->chain_to);
-                if (next == nullptr) {
-                    break;      /* already reported by the loader if it matters */
-                }
-
-                size_t repeat = len;
-                for (size_t k = 0; k < len; k++) {
-                    if (path[k] == next) {
-                        repeat = k;
-                        break;
-                    }
-                }
-                if (repeat != len) {
+            size_t path_len = 0;
+            size_t cur = i;
+            while (true) {
+                if (state[cur] == NODE_ON_PATH) {
                     /* A loop: print it from where it comes back round. */
+                    size_t repeat = on_path_at[cur];
                     fprintf(stderr, "Found chain-to cycle:\n");
-                    fprintf(stderr, "    %s", path[repeat]->name);
-                    for (size_t k = repeat + 1; k < len; k++) {
-                        fprintf(stderr, " -> %s", path[k]->name);
+                    fprintf(stderr, "    %s", services[path[repeat]]->name);
+                    for (size_t k = repeat + 1; k < path_len; k++) {
+                        fprintf(stderr, " -> %s", services[path[k]]->name);
                     }
-                    fprintf(stderr, " -> %s.\n", next->name);
+                    fprintf(stderr, " -> %s.\n", services[cur]->name);
                     errors_found = true;
                     break;
                 }
+                if (state[cur] == NODE_DONE) {
+                    break;      /* the path runs into one already known to be cycle-free */
+                }
 
-                if (len == path_cap) {
-                    /* Cannot happen for a finite service set: a path longer than the set has
-                     * already repeated. Cheap insurance against a heap overrun if it does. */
+                state[cur] = NODE_ON_PATH;
+                on_path_at[cur] = path_len;
+                path[path_len++] = cur;
+
+                check_svc_t *svc = services[cur];
+                if (svc->chain_to == nullptr || svc->chain_to[0] == '\0') {
                     break;
                 }
-                path[len++] = next;
-                walk = next;
+                check_svc_t *next = name_map_find(&map, svc->chain_to);
+                if (next == nullptr) {
+                    break;      /* already reported by the loader if it matters */
+                }
+                cur = next->walk_index;
+            }
+
+            /* Everything on this path is cycle-free (a cycle would have broken out above). */
+            for (size_t k = 0; k < path_len; k++) {
+                state[path[k]] = NODE_DONE;
+            }
+            if (errors_found) {
+                break;      /* report the first cycle, as before */
             }
         }
     }

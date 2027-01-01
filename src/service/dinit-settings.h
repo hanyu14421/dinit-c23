@@ -49,12 +49,6 @@
 /* Spellings the port has always accepted; not in upstream's table. Keeping them in
  * all_settings[] is what makes them visible to the parser, to the '+=' check and to
  * dinit-check, instead of being handled by a comparison buried in the dispatch code. */
-#define DINIT_SETTING_RESTART_INTERVAL       "restart-interval"
-#define DINIT_SETTING_MAX_RESTARTS           "max-restarts"
-#define DINIT_SETTING_RUN_AS_GROUP           "run-as-group"
-#define DINIT_SETTING_READY_NOTIFICATION_FD  "ready-notification-fd"
-#define DINIT_SETTING_READY_NOTIFICATION_VAR "ready-notification-var"
-#define DINIT_SETTING_RUN_ONCE               "run-once"
 #define DINIT_SETTING_STOP_TIMEOUT           "stop-timeout"
 #define DINIT_SETTING_START_TIMEOUT          "start-timeout"
 #define DINIT_SETTING_RUN_AS                 "run-as"
@@ -110,12 +104,6 @@ typedef enum setting_id {
 #if SUPPORT_OOM_ADJ
     SETTING_OOM_SCORE_ADJ,
 #endif
-    SETTING_RUN_ONCE,
-    SETTING_RESTART_INTERVAL,
-    SETTING_MAX_RESTARTS,
-    SETTING_RUN_AS_GROUP,
-    SETTING_READY_NOTIFICATION_FD,
-    SETTING_READY_NOTIFICATION_VAR,
     SETTING_LAST
 } setting_id_t;
 

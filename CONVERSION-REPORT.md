@@ -264,7 +264,7 @@ exec 成功/失败、stop 命令完成、daemon 退出都是通过"给真实 fd 
 | `failure-conditions` | `process-stops` | 一致 |
 | `restart = on-failure` | — | 一致（`failure` 保留为旧别名） |
 | `termsignal`（已废弃拼写） | `TERM` | 一致 |
-| `ready-notification = pipefd:N` / `pipevar:VAR` | — | 一致（旧的 `-fd` / `-var` 保留） |
+| `ready-notification = pipefd:N` / `pipevar:VAR` | — | 一致（`-fd` / `-var` 已删除，见末节"语言层对齐"） |
 | `prepared-by` | — | 一致，生成 `DT_PREPARED_BY` 依赖 |
 | `ioprio` | `best-effort:4` | 一致；运行时 `ionice -p` 实测 `best-effort:4` |
 | `oom-score-adj` | `100` | 一致；运行时 `/proc/<pid>/oom_score_adj` 实测 `100` |
@@ -3929,3 +3929,65 @@ SKIP 消息与 Alpine 上一字不差。所以 160 这个数**不随 libc 变，
 **"永久"的含义**：不是"以后再说"，而是今后在任何非 Linux 主机上 meson 配置都会失败、
 绕过 meson 直接编译会在第一个包含 `mconfig.h` 的翻译单元上 `#error`。将来若要支持，
 必须显式删掉这两处守卫——这个动作在 diff 里必然可见，比散落各处的 `#ifdef` 更难被忽略。
+
+---
+
+## 语言层对齐：拆掉移植自己发明的语法与行为选择
+
+此前这个移植在语言层比上游"多"了两类东西，都写在 README 的偏离清单里。既然目标改成
+**语法与语义都对齐上游**，这两类全部拆掉，只保留"上游本身坏掉"的那批修正。
+
+### 一、六个 port-only 设置全部删除
+
+| 删掉的设置 | 上游对应 | 处理 |
+|-----------|---------|------|
+| `run-once` | 无 | 删宏、枚举、表项、解析分支、`service_record_t.run_once` 字段、`scripted_service_bring_up()` 捷径（vtable 回到 `base_process_service_bring_up`） |
+| `restart-interval` | `restart-limit-interval` | 删别名分支，只留上游名 |
+| `max-restarts` | `restart-limit-count` | 同上 |
+| `run-as-group` | 无（上游没有指定组的写法） | 删宏/枚举/表项/分支；`run_as_gid` 一侧的 sentinel 语义（#144）保留 |
+| `ready-notification-fd` / `-var` | `ready-notification = pipefd:N` / `pipevar:VAR` | 删旧拼写，只留上游写法 |
+
+落点是 `dinit-settings.h` 的 6 个 `DINIT_SETTING_*`、枚举项，`settings.c` 的 6 行表项，
+`load-service.c` 的 5 个 `SETTING_*` 分支（含 `restart-interval` / `max-restarts` 的
+fallthrough 标签）。现在这六个名字走到 `lookup_setting()` 返回 `NULL`，报错与上游同一句
+`unrecognised setting`。
+
+`tests/unit/settings-tests.c` 的 `test_port_only_settings` 翻成 `test_no_port_only_settings`：
+断言这六个名字**必须查不到**，防止以后有人把扩展悄悄加回来。
+
+### 二、空值不再拒绝
+
+`parse_timespec()` 对上上游 `parse_duration()`：空串/纯空白直接得 0，不再报
+`empty value for <setting>`。受影响的设置是 `stop-timeout`、`start-timeout`、
+`restart-limit-interval`、`restart-delay` —— 空值分别等于"不用定时器/不限次数/不等待"。
+
+`tests/unit/load-tests.c` 的 `case_restart_time_values` 相应翻转：空值与纯空白必须
+加载成功且两侧都为 0。对拍确认：
+
+```
+$ printf 'type = process\ncommand = /bin/true\nrestart-limit-interval =\nrestart-delay =   \n' > svc/x
+$ ref/dinit-check -d svc x        # No problems found
+$ new/dinit-check -d svc x        # No problems found
+```
+
+仍保留拒绝的两处是**上游确凿的缺陷**：空 `depends-on.d`/`depends-ms.d`/`waits-for.d`
+（上游把父目录与 "" 拼起来，随后把同级所有服务当依赖读进来，在 checker 里通常表现为自环），
+空 `run-in-cgroup`（上游会解析到 cgroup 根，`cgroup.kill` 清理会波及其他进程）。这两类在
+`tests/diff/known-divergences.txt` 里作为"deliberate refusals"存档。
+
+### 三、结果
+
+- `settings-matrix.py`：**1036 cases, 0 unexpected differences, 0 unused entries**
+  （对齐前是 1150 例 —— 少掉的正是六个 port-only 设置的行）。
+- `meson test --no-suite long`：**31/31 OK**，`load-tests` 586 checks 0 failures。
+- `tests/diff/known-divergences.txt`：删掉 6 条 port-only、8 条空值条目；剩余条目只剩
+  文本形状（file:line、逗号 vs 冒号、错误信息拼接）与上表那批上游缺陷。
+
+### 四、明确没有动的（留作后续议题）
+
+- 诊断文本形状：`Service 'x' (file:line): setting` 带位置、`depends-on.d` 用冒号而非逗号、
+  缺参数时上游"整篇失败单句"vs 这里"逐设置报错 + 多一条 `command setting not specified`"。
+- `options` 的逐词处理（上游按字面整串比较）。
+- 每服务 cgroup 子组、`dinitctl enable` 的链接目标（上游写的是悬空目标）、`chain-to` 死代码、
+  `@include` 里 `x.d` 的相对锚点、mtime 取 fd、两趟一致性拒绝 —— 这些是上游缺陷类修正，
+  按"不保留上游的坏行为"保留。

@@ -867,14 +867,13 @@ void parse_timespec(file_pos_ref_t input_pos, const char *paramval, const char *
 
     const char *p = paramval;
     while (*p == ' ' || *p == '\t') p++;
-    if (*p == '\0') {
-        /* Upstream reads an empty value as 0, and 0 for stop-timeout means "wait
-         * forever". A line truncated by an editor then turns into a stop that
-         * never completes, with nothing in the log to explain it. Divergence,
-         * deliberate: refuse the value instead of accepting it. */
-        report_parse_error(input_pos, servicename, "empty value for %s", paramname);
-        return;
-    }
+    /* An empty value is 0, exactly as upstream reads it: for stop-/start-timeout that means
+     * "no timer, wait indefinitely", for restart-limit-interval "no limit" and for
+     * restart-delay "restart at once". This port used to refuse it to keep a truncated line
+     * from silently disabling throttling; the refusal was a divergence in what the language
+     * accepts, so the value is read the way upstream reads it and the settings are simply
+     * taken as written. */
+    if (*p == '\0') return;
 
     /* Digit by digit rather than strtoull, because the accepted inputs differ:
      * upstream also takes ',' as the decimal separator, rejects a leading '+'
@@ -1937,7 +1936,6 @@ typedef struct daemon_settings {
     auto_restart_mode_t auto_restart;
     failure_conditions_t failure_conditions;
     bool smooth_recovery;
-    bool run_once;
 
     char *socket_path;
     int socket_perms;
@@ -2808,22 +2806,6 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
             report_parse_error(position, service_name,
                     "restart must be one of: \"yes\", \"true\", \"no\", \"false\" or \"on-failure\"");
     } break;
-    case SETTING_RUN_ONCE: {
-        /* Exact words only, same rule as smooth-recovery below. The prefix test that used to
-         * be here accepted "yellow"/"1abc" as true and silently read "TRUE" as false while
-         * "Yes"/"YES" came out true -- the spelling decided the value, not the word. */
-        const char *v = ha_string_cstr(&val);
-        if (strcmp(v, "yes") == 0 || strcmp(v, "true") == 0) {
-            s->run_once = true;
-        }
-        else if (strcmp(v, "no") == 0 || strcmp(v, "false") == 0) {
-            s->run_once = false;
-        }
-        else {
-            report_parse_error(position, service_name,
-                    "run-once must be one of: \"yes\", \"true\", \"no\" or \"false\"");
-        }
-    } break;
     case SETTING_SMOOTH_RECOVERY: {
         /* Exact words only. The previous prefix test accepted "yellow"/"1abc", which is a
          * silent behaviour change rather than a rejected typo. */
@@ -2859,23 +2841,18 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
                 "failure-conditions value can contain only: \"none\", \"process-fails\", and "
                 "\"process-stops\"");
     } break;
-    case SETTING_RESTART_LIMIT_INTERVAL:
-    case SETTING_RESTART_INTERVAL: {
-        /* Refuse an empty value via parse_timespec, just like stop-timeout and start-timeout.
-         * Upstream parses "" as 0s (for restart-limit-interval that disables the restart
-         * limit altogether); a line truncated by an editor must not silently turn into
-         * unlimited restarts, and neither may it silently leave the 10s default in place. */
+    case SETTING_RESTART_LIMIT_INTERVAL: {
+        /* "" is 0s here, as upstream reads it: the restart limit is then disabled (0 = no
+         * limit) rather than left at the 10s default. */
         parse_timespec(position, ha_string_cstr(&val), service_name,
                 details->setting_str, &s->restart_interval);
     } break;
     case SETTING_RESTART_DELAY: {
-        /* As above: upstream turns an empty restart-delay into 0s (restart with no delay).
-         * Refuse it rather than either an unthrottled restart loop or the 0.2s default. */
+        /* "" is 0s: restart with no delay, as upstream reads it. */
         parse_timespec(position, ha_string_cstr(&val), service_name, "restart-delay",
                 &s->restart_delay);
     } break;
-    case SETTING_RESTART_LIMIT_COUNT:
-    case SETTING_MAX_RESTARTS: {
+    case SETTING_RESTART_LIMIT_COUNT: {
         s->max_restarts = (int)parse_snum_param(position, ha_string_cstr(&val), service_name, 0,
                 INT_MAX);
     } break;
@@ -2890,10 +2867,6 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
     case SETTING_RUN_AS: {
         s->run_as_uid = parse_uid_param(position, ha_string_cstr(&val), service_name, "run-as",
                 &s->run_as_uid_gid);
-    } break;
-    case SETTING_RUN_AS_GROUP: {
-        s->run_as_gid = parse_gid_param(position, ha_string_cstr(&val), service_name,
-                "run-as-group");
     } break;
     case SETTING_NICE: {
         /* The bound is upstream's, exactly: it passes INT_MIN/2 .. INT_MAX/2 (see
@@ -2928,14 +2901,6 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         else {
             report_parse_error(position, service_name, "unrecognised setting: %s", v);
         }
-    } break;
-    case SETTING_READY_NOTIFICATION_FD: {
-        s->readiness_fd = (int)parse_snum_param(position, ha_string_cstr(&val), service_name, 0,
-                INT_MAX);
-    } break;
-    case SETTING_READY_NOTIFICATION_VAR: {
-        if (!replace_strdup(&s->readiness_var, ha_string_cstr(&val), position, service_name))
-            return;
     } break;
 #if SUPPORT_CGROUPS
     case SETTING_RUN_IN_CGROUP: {
@@ -3475,7 +3440,6 @@ static void commit_common_record_settings(service_record_t *rval, common_record_
 
     rval->auto_restart = settings->auto_restart;
     rval->smooth_recovery = settings->smooth_recovery;
-    rval->run_once = settings->run_once;
     rval->onstart_flags = settings->onstart_flags;
     rval->term_signal = settings->term_signal;
     rval->failure_conditions = settings->failure_conditions;

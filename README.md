@@ -130,11 +130,6 @@ a report quoting an older snapshot costs a verification round and adds nothing.
   progress sends `SIGKILL` to whatever is still running, so `^C` twice ends a
   shutdown that a stuck service would otherwise hold for its full
   `stop-timeout`. Upstream lists this as an open item in its `TODO`.
-- **New setting `run-once`** (scripted services only, upstream has no
-  equivalent): once the start command has succeeded, later start requests
-  report success without running it again. Meant for operations that cannot be
-  undone, such as mounting a filesystem. Defaults to off, so service
-  descriptions that do not use it behave exactly as upstream.
 - **cgroup descendants are killed on force-stop:** when a service runs inside a
   cgroup (`run-in-cgroup`) and is force-killed, `cgroup.kill` is written first,
   so children that `setsid()`'d out of the process group die too. Upstream

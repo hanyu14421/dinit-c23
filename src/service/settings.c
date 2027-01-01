@@ -83,16 +83,10 @@ setting_details_t all_settings[] = {
 #if SUPPORT_OOM_ADJ
     { DINIT_SETTING_OOM_SCORE_ADJ,        SETTING_OOM_SCORE_ADJ,        false, true,  false, SV_NONE, false, false },
 #endif
-    /* This port's own setting, with no upstream equivalent. It is in the table rather
-     * than only in the dispatch code, so '+=' is rejected for it the same way it is for
-     * every other non-accumulating setting (upstream reports "unknown setting: 'run-once'"
-     * here, because upstream has no such setting at all). */
-    { DINIT_SETTING_RUN_ONCE,             SETTING_RUN_ONCE,             false, true,  false, SV_NONE, false, false },
-    { DINIT_SETTING_RESTART_INTERVAL,     SETTING_RESTART_INTERVAL,     false, true,  false, SV_NONE, false, false },
-    { DINIT_SETTING_MAX_RESTARTS,         SETTING_MAX_RESTARTS,         false, true,  false, SV_NONE, false, false },
-    { DINIT_SETTING_RUN_AS_GROUP,         SETTING_RUN_AS_GROUP,         false, true,  false, SV_NONE, false, false },
-    { DINIT_SETTING_READY_NOTIFICATION_FD, SETTING_READY_NOTIFICATION_FD, false, true, false, SV_NONE, false, false },
-    { DINIT_SETTING_READY_NOTIFICATION_VAR, SETTING_READY_NOTIFICATION_VAR, false, true, false, SV_NONE, false, false },
+    /* Terminator. The port used to add six settings of its own in front of it (run-once,
+     * restart-interval, max-restarts, run-as-group, ready-notification-fd/-var); they are
+     * gone so that a name an upstream description cannot contain is rejected as unknown
+     * here too. */
     { nullptr,                           SETTING_LAST,                 false, false, false, SV_NONE, false, false }
 };
 

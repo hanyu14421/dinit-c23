@@ -195,22 +195,19 @@ static void test_colon_assign_are_descriptive_only(void)
     }
 }
 
-/* The six settings this port has and upstream does not. They must be in the table,
- * otherwise they are reported as unknown, and they must be reachable through the
- * same lookup as everything else. */
-static void test_port_only_settings(void)
+/* The port used to extend the language with six settings of its own. Language parity with
+ * upstream is now the goal, so they must NOT be in the table: an unknown name is reported as
+ * "unrecognised setting" exactly as upstream reports it, and nothing here may quietly accept
+ * a name an upstream description could not contain. */
+static void test_no_port_only_settings(void)
 {
-    static const char *const port_only[] = {
+    static const char *const removed[] = {
         "run-once", "restart-interval", "max-restarts", "run-as-group",
         "ready-notification-fd", "ready-notification-var", NULL
     };
-    for (int i = 0; port_only[i] != NULL; i++) {
-        const setting_details_t *d = lookup_setting(port_only[i]);
-        CHECK_MSG(d != NULL, "port-only setting '%s' is not in all_settings[]", port_only[i]);
-        if (d != NULL) {
-            CHECK(d->setting_id != SETTING_LAST);
-            CHECK(d->supp_assign);
-        }
+    for (int i = 0; removed[i] != NULL; i++) {
+        CHECK_MSG(lookup_setting(removed[i]) == NULL,
+                "removed port-only setting '%s' is still in all_settings[]", removed[i]);
     }
 }
 
@@ -327,7 +324,7 @@ int main(void)
     test_lookup();
     test_plus_assign_whitelist();
     test_colon_assign_are_descriptive_only();
-    test_port_only_settings();
+    test_no_port_only_settings();
     test_name_kinds();
     test_env_prepass_needles();
 

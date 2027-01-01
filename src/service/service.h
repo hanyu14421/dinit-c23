@@ -154,7 +154,6 @@ struct service_record {
     service_type_t record_type;
 
     /* State. */
-    bool run_once;   /* scripted: start command succeeded once; do not run it again */
     /* Side flags: the four-state model cannot express every intermediate
      * situation (for example "stopping while a start has already been
      * requested"), so a few booleans carry that extra information. They are

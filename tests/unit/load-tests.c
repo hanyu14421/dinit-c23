@@ -166,42 +166,6 @@ static const char *arg_at(base_process_service_t *bps, size_t idx)
  * Cases
  * -------------------------------------------------------------------------- */
 
-/* run-once is this port's own setting, so there is no upstream case to port. The
- * accepted spellings must set the flag and every other spelling must fail the load:
- * the prefix test this replaced read "TRUE" as false and "yellow" as true, which is a
- * silent behaviour change rather than a rejected typo. */
-static void case_run_once_bool(void)
-{
-    current_case = "run_once_bool";
-
-    base_process_service_t *bps = NULL;
-
-    write_service("ro_yes", "type = scripted\ncommand = /bin/true\nrun-once = yes\n");
-    bps = load_proc("ro_yes");
-    CHECK(bps != NULL && bps->base.run_once);
-
-    write_service("ro_true", "type = scripted\ncommand = /bin/true\nrun-once = true\n");
-    bps = load_proc("ro_true");
-    CHECK(bps != NULL && bps->base.run_once);
-
-    write_service("ro_no", "type = scripted\ncommand = /bin/true\nrun-once = no\n");
-    bps = load_proc("ro_no");
-    CHECK(bps != NULL && !bps->base.run_once);
-
-    write_service("ro_false", "type = scripted\ncommand = /bin/true\nrun-once = false\n");
-    bps = load_proc("ro_false");
-    CHECK(bps != NULL && !bps->base.run_once);
-
-    const char *const bad[] = { "TRUE", "Yes", "YES", "yellow", "1abc", "1", "maybe", "" };
-    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
-        char desc[128];
-        snprintf(desc, sizeof desc,
-                "type = scripted\ncommand = /bin/true\nrun-once = %s\n", bad[i]);
-        write_service("ro_bad", "%s", desc);
-        CHECK(load_proc("ro_bad") == NULL);
-    }
-}
-
 /* Ported from loadtests.cc test_basic */
 static void case_basic(void)
 {
@@ -2386,12 +2350,12 @@ static void case_numeric_parse(void)
     /* Trailing space: upstream checks that the conversion consumed the whole value. Quoting is the
        way such a value reaches the parser at all (unquoted trailing spaces are trimmed when the
        setting is read). */
-    write_service("n1", "type = process\ncommand = /bin/sleep 1\nmax-restarts = \"5 \"\n");
+    write_service("n1", "type = process\ncommand = /bin/sleep 1\nrestart-limit-count = \"5 \"\n");
     CHECK(load_proc("n1") == NULL);
-    write_service("n2", "type = process\ncommand = /bin/sleep 1\nmax-restarts = 5\n");
+    write_service("n2", "type = process\ncommand = /bin/sleep 1\nrestart-limit-count = 5\n");
     CHECK(load_proc("n2") != NULL);
     /* Leading space is skipped by the standard conversion as well, so it stays accepted. */
-    write_service("n3", "type = process\ncommand = /bin/sleep 1\nmax-restarts = \" 5\"\n");
+    write_service("n3", "type = process\ncommand = /bin/sleep 1\nrestart-limit-count = \" 5\"\n");
     CHECK(load_proc("n3") != NULL);
 
     /* "-+1" and "- 1" convert nothing in std::stoll: the sign has to be followed by digits. */
@@ -2437,14 +2401,14 @@ static void case_ioprio_none(void)
 }
 #endif
 
-/* run-as and the group the child ends up with: an explicit run-as-group always wins, and
- * without one the gid is left at the sentinel so the child can resolve the account and call
- * initgroups(). The sentinel case is what #144 is about -- a numeric id used to be given the
+/* run-as and the group the child ends up with: with no group setting (upstream has no way to
+ * name one) the gid stays at the sentinel so the child resolves the account and calls
+ * initgroups(). That sentinel is what #144 is about -- a numeric id used to be given the
  * daemon's own primary gid here, which selected the explicit-group branch in the child and
  * dropped the account's supplementary groups. */
 static void case_run_as_group(void)
 {
-    current_case = "run-as-group";
+    current_case = "run-as-gid-sentinel";
 
     /* The numeric form has to name an account that exists, because the load also exports
      * USER/HOME/SHELL from the passwd entry. root is the one account every test host has,
@@ -2466,17 +2430,6 @@ static void case_run_as_group(void)
         CHECK(bps->run_as_gid == (gid_t)-1);
     }
 
-    /* A numeric id with an explicit group takes the explicit-group path. */
-    snprintf(desc, sizeof(desc), "type = process\ncommand = /bin/sleep 1\n"
-            "run-as = %s\nrun-as-group = 4242\n", uidbuf);
-    write_service("ra2", "%s", desc);
-    bps = load_proc("ra2");
-    CHECK(bps != NULL);
-    if (bps != NULL) {
-        CHECK(bps->run_as_uid == pw->pw_uid);
-        CHECK(bps->run_as_gid == (gid_t)4242);
-    }
-
     /* A named user also stays at the sentinel, which is this port's established behaviour
      * (upstream passes the account's primary group through and the child then clears the
      * supplementary ones; that divergence is tracked separately, not changed here). */
@@ -2495,12 +2448,6 @@ static void case_run_as_group(void)
 #endif
     }
 
-    /* An explicit group also wins over the account's own group. */
-    write_service("ra4", "type = process\ncommand = /bin/sleep 1\n"
-            "run-as = root\nrun-as-group = 4242\n");
-    bps = load_proc("ra4");
-    CHECK(bps != NULL);
-    if (bps != NULL) CHECK(bps->run_as_gid == (gid_t)4242);
 }
 
 /* Upstream service_settings::finalise() uid/gid fallbacks: socket_gid falls back to the primary
@@ -2586,9 +2533,10 @@ static void case_uid_gid_finalise_fallbacks(void)
     }
 }
 
-/* restart-limit-interval and restart-delay follow the same rule as stop/start-timeout: a valid
- * value is parsed, an empty (or whitespace-only) value is refused rather than silently ignored
- * or turned into upstream's 0s (unlimited / zero-delay restarts). */
+/* restart-limit-interval and restart-delay: a valid value is parsed, and an empty (or
+ * whitespace-only) value becomes 0s, which matches upstream -- its parse_duration() returns a
+ * zero duration for an empty string instead of refusing the setting. The port used to refuse
+ * these; the refusal is gone so that a description loads the same way on both implementations. */
 static void case_restart_time_values(void)
 {
     current_case = "restart-time-values";
@@ -2611,18 +2559,25 @@ static void case_restart_time_values(void)
         CHECK(bps->restart_delay.sec == 0 && bps->restart_delay.nsec == 50000000);
     }
 
-    const char *bad_values[] = { "", "   " };
-    for (size_t i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++) {
-        write_service("rt-bad-interval",
+    const char *empty_values[] = { "", "   " };
+    for (size_t i = 0; i < sizeof(empty_values) / sizeof(empty_values[0]); i++) {
+        write_service("rt-empty-interval",
                 "type = process\ncommand = /bin/true\nrestart-limit-interval = %s\n",
-                bad_values[i]);
-        CHECK_MSG(load("rt-bad-interval") == NULL,
-                "empty/blank restart-limit-interval (%s) must fail the load", bad_values[i]);
+                empty_values[i]);
+        base_process_service_t *e1 = load_proc("rt-empty-interval");
+        CHECK_MSG(e1 != NULL, "empty/blank restart-limit-interval (%s) must load",
+                empty_values[i]);
+        if (e1 != NULL) {
+            CHECK(e1->restart_interval.sec == 0 && e1->restart_interval.nsec == 0);
+        }
 
-        write_service("rt-bad-delay",
-                "type = process\ncommand = /bin/true\nrestart-delay = %s\n", bad_values[i]);
-        CHECK_MSG(load("rt-bad-delay") == NULL,
-                "empty/blank restart-delay (%s) must fail the load", bad_values[i]);
+        write_service("rt-empty-delay",
+                "type = process\ncommand = /bin/true\nrestart-delay = %s\n", empty_values[i]);
+        base_process_service_t *e2 = load_proc("rt-empty-delay");
+        CHECK_MSG(e2 != NULL, "empty/blank restart-delay (%s) must load", empty_values[i]);
+        if (e2 != NULL) {
+            CHECK(e2->restart_delay.sec == 0 && e2->restart_delay.nsec == 0);
+        }
     }
 }
 
@@ -2655,7 +2610,6 @@ int main(void)
     case_ioprio_none();
 #endif
     case_run_as_group();
-    case_run_once_bool();
     case_extra_settings();
     case_console_options();
     case_service_arg_deps();

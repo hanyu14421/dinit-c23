@@ -9,14 +9,14 @@ prep() { echo "$ROOT/$1"; }
 d=$(prep ordering); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sh -c "echo B >> %s/order.txt; sleep 300"\n' "$d" > "$d/svc/b"
 printf 'type = process\ncommand = /bin/sh -c "echo A >> %s/order.txt; sleep 300"\nafter = b\n' "$d" > "$d/svc/a"
-run2 ordering "$d" "start --no-wait a;!sleep 1;!cat $DIR/order.txt;stop a;stop b"
+run2 ordering "$d" "start --no-wait a;!sleep 1;!cat \$DIR/order.txt;stop a;stop b"
 
 # ---- 2. dinit-check: dependency cycle + missing dependency
 d=$(prep checkcycle); mkdir -p "$d/svc"
 printf 'type = internal\ndepends-on: y\n' > "$d/svc/x"
 printf 'type = internal\ndepends-on: x\n' > "$d/svc/y"
 printf 'type = internal\ndepends-on: nosuch\n' > "$d/svc/z"
-run2 checkcycle "$d" "!$BINDIR/dinit-check --services-dir=$DIR/svc 2>&1 | sed -e 's|$DIR|DIR|g';!$BINDIR/dinit-check --services-dir=$DIR/svc x 2>&1 | sed -e 's|$DIR|DIR|g';!$BINDIR/dinit-check --services-dir=$DIR/svc z 2>&1 | sed -e 's|$DIR|DIR|g'"
+run2 checkcycle "$d" "!\$BINDIR/dinit-check -d \$DIR/svc 2>&1 | sed -e 's|\$DIR|DIR|g';!\$BINDIR/dinit-check -d \$DIR/svc x 2>&1 | sed -e 's|\$DIR|DIR|g';!\$BINDIR/dinit-check -d \$DIR/svc z 2>&1 | sed -e 's|\$DIR|DIR|g'"
 
 # ---- 3. socket activation: what the child sees on fd 3
 d=$(prep sockfd); mkdir -p "$d/svc"
@@ -37,12 +37,12 @@ run2 restartlimit "$d" "start --no-wait app;!sleep 1;status app"
 d=$(prep offline); mkdir -p "$d/svc"
 printf 'type = internal\n' > "$d/svc/base"
 printf 'type = internal\ndepends-on: base\n' > "$d/svc/top"
-run2 offline "$d" "!$BINDIR/dinitctl -o -d $DIR/svc status top 2>&1 | sed -e 's|$DIR|DIR|g';!$BINDIR/dinitctl -o -d $DIR/svc list 2>&1 | sed -e 's|$DIR|DIR|g'"
+run2 offline "$d" "!\$BINDIR/dinitctl -o -d \$DIR/svc status top 2>&1 | sed -e 's|\$DIR|DIR|g';!\$BINDIR/dinitctl -o -d \$DIR/svc list 2>&1 | sed -e 's|\$DIR|DIR|g'"
 
 # ---- 6. dinit-monitor
 d=$(prep monitor); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sleep 300\n' > "$d/svc/app"
-run2 monitor "$d" "!timeout 3 $BINDIR/dinit-monitor -p $SOCK started app stopped 2>&1 | sed -e 's|$DIR|DIR|g';start app;!sleep 0.5; !timeout 1 $BINDIR/dinit-monitor -p $SOCK started app 2>&1; stop app;!sleep 0.3"
+run2 monitor "$d" "!timeout 3 \$BINDIR/dinit-monitor -p \$SOCK started app stopped 2>&1 | sed -e 's|\$DIR|DIR|g';start app;!sleep 0.5; !timeout 1 \$BINDIR/dinit-monitor -p \$SOCK started app 2>&1; stop app;!sleep 0.3"
 
 # ---- 7. reload after changing the description
 d=$(prep reload2); mkdir -p "$d/svc"

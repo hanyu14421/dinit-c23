@@ -9,7 +9,7 @@ prep() { echo "$ROOT/$1"; }
 d=$(prep envctl); mkdir -p "$d/svc"
 printf 'FOO=fromfile\nSHARED=file\n' > "$d/environ"
 printf 'type = process\ncommand = /bin/sh -c "echo E1=$FOO E2=$BAR E3=$SHARED; sleep 300"\nenv-file = %s/environ\n' "$d" > "$d/svc/app"
-run2 envctl "$d" "setenv BAR=fromctl;start app;!grep -c . $DIR/../envctl-new.out >/dev/null; stop app;unsetenv BAR;setenv;status app"
+run2 envctl "$d" "setenv BAR=fromctl;start app;!grep -c . \$DIR/../envctl-new.out >/dev/null; stop app;unsetenv BAR;setenv;status app"
 
 # ---- B. catlog
 d=$(prep catlog); mkdir -p "$d/svc"
@@ -37,12 +37,12 @@ run2 verbose "$d" "start app;status --verbose app;stop app"
 d=$(prep check); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sleep 300\n' > "$d/svc/ok"
 printf 'type = process\ncommand = /bin/sleep 300\nbogus-setting = 1\n' > "$d/svc/bad"
-run2 check "$d" "!$BINDIR/dinit-check --services-dir=$DIR/svc 2>&1 | sed -e 's|$DIR|DIR|g';!$BINDIR/dinit-check --services-dir=$DIR/svc ok 2>&1 | sed -e 's|$DIR|DIR|g';!$BINDIR/dinit-check --services-dir=$DIR/svc bad 2>&1 | sed -e 's|$DIR|DIR|g'"
+run2 check "$d" "!\$BINDIR/dinit-check --services-dir=\$DIR/svc 2>&1 | sed -e 's|\$DIR|DIR|g';!\$BINDIR/dinit-check --services-dir=\$DIR/svc ok 2>&1 | sed -e 's|\$DIR|DIR|g';!\$BINDIR/dinit-check --services-dir=\$DIR/svc bad 2>&1 | sed -e 's|\$DIR|DIR|g'"
 
 # ---- G. log-type = file
 d=$(prep logfile); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sh -c "echo tofile; sleep 300"\nlog-type = file\nlogfile = %s/app.log\n' "$d" > "$d/svc/app"
-run2 logfile "$d" "start app;!sleep 0.3; cat $DIR/../logfile-new.out >/dev/null; !cat $DIR/app.log 2>/dev/null;stop app"
+run2 logfile "$d" "start app;!sleep 0.3; cat \$DIR/../logfile-new.out >/dev/null; !cat \$DIR/app.log 2>/dev/null;stop app"
 
 # ---- H. rlimit / nice / run-as
 d=$(prep limits); mkdir -p "$d/svc"
@@ -52,7 +52,7 @@ run2 limits "$d" "start app;status --verbose app;stop app"
 # ---- I. socket activation creates the listening socket
 d=$(prep socketact); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sh -c "echo ready; sleep 300"\nsocket-listen = %s/app.sock\n' "$d" > "$d/svc/app"
-run2 socketact "$d" "start app;!test -S $DIR/app.sock && echo HAVE-SOCKET || echo NO-SOCKET;status app;stop app"
+run2 socketact "$d" "start app;!test -S \$DIR/app.sock && echo HAVE-SOCKET || echo NO-SOCKET;status app;stop app"
 
 # ---- J. auto-restart with delay
 d=$(prep restartdelay); mkdir -p "$d/svc"
@@ -65,7 +65,7 @@ run2 restartdelay "$d" "start --no-wait app;!sleep 1.5;status app;stop app"
 # ---- K. shutdown of user daemon
 d=$(prep shutdown); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sleep 300\n' > "$d/svc/app"
-run2 shutdown "$d" "start app;shutdown;!sleep 0.5; pgrep -c -f '$DIR/svc' || true"
+run2 shutdown "$d" "start app;shutdown;!sleep 0.5; pgrep -c -f '\$DIR/svc' || true"
 
 # ---- L. catlog on a service that never asked to log (default log-type = none)
 d=$(prep catlog-none); mkdir -p "$d/svc"
@@ -76,7 +76,7 @@ run2 catlog-none "$d" "start app;catlog app;stop app"
 d=$(prep late-settings); mkdir -p "$d/svc"
 printf 'type = process\ncommand = /bin/sh -c "sleep 30"\nlogfile = %s/l.log\nlogfile-permissions = 0640\nlog-buffer-size = 1024\nfailure-conditions = process-stops\nrestart = on-failure\ntermsignal = TERM\nioprio = best-effort:4\noom-score-adj = 50\n' "$d" > "$d/svc/app"
 printf 'type = internal\nprepared-by = app\n' > "$d/svc/prep"
-run2 late-settings "$d" "start app;!stat -c '%a' $DIR/l.log; !grep -c . $DIR/../late-settings-new.out >/dev/null; status app; stop app"
+run2 late-settings "$d" "start app;!stat -c '%a' \$DIR/l.log; !grep -c . \$DIR/../late-settings-new.out >/dev/null; status app; stop app"
 
 echo
 nfail=0; npass=0

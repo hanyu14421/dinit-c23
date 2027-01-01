@@ -34,11 +34,20 @@ run2() {
     [ -f "$dir/svc/boot" ] || printf 'type = internal\n' > "$dir/svc/boot"
     local out="$ROOT/$name"
     : > "$out-ref.out"; : > "$out-new.out"
+    local pre_files=" $(ls -A "$dir" | tr '\n' ' ')"
     for impl in ref new; do
         local bindir sock log dpid
         if [ $impl = ref ]; then bindir=$REF; else bindir=$NEW; fi
         sock="$dir-$impl.sock"; log="$out-$impl.log"
         rm -f "$sock"
+        # Both implementations share the service directory (descriptions are written with
+        # absolute paths into it), so files a service produced during the first run are still
+        # there for the second: order.txt, app.log, pid files. Delete whatever appeared since the
+        # case created its fixtures -- but not the fixtures themselves (env files live here too).
+        for e in "$dir"/* "$dir"/.[!.]*; do
+            [ -e "$e" ] || continue
+            case " $pre_files " in *" $(basename "$e") "*) ;; *) rm -rf "$e";; esac
+        done
         setsid "$bindir/dinit" -d "$dir/svc" -p "$sock" -u --quiet > "$log" 2>&1 < /dev/null &
         dpid=$!
         for i in $(seq 1 40); do [ -S "$sock" ] && break; sleep 0.05; done

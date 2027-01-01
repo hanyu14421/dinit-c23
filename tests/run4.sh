@@ -22,7 +22,7 @@ for s in a b c d e f2 g h; do
     echo "rc=$?"
 done
 EOSH
-run2 parse "$d" "!bash $DIR/check.sh"
+run2 parse "$d" "!bash \$DIR/check.sh"
 
 # ---- K. default permissions of log files and activation sockets (upstream: 0600 / 0666)
 d=$(prep perms); mkdir -p "$d/svc"

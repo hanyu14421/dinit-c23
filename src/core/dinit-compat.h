@@ -10,17 +10,32 @@
  * This header is force-included (-include) to supply it. Under a real C23
  * compiler the definition below is a no-op.
  *
- * Nothing else belongs here: every other C23 spelling the sources use is
- * accepted by both gcc 13 and clang 17 in their C23 modes.
+ * Three things live here, all of them for toolchains older than C23:
+ *
+ *   nullptr   C23 keyword; NULL is `void *` in C and converts implicitly to any
+ *             object pointer type, so it is a drop-in for the pointer uses.
+ *   typeof    C23 keyword; both compilers accept the GNU spelling `__typeof__` in
+ *             every language mode, which is what the generic helpers in
+ *             core/c23_ext.h need.
+ *   bool      C23 keyword; before that it comes from <stdbool.h>. Almost every
+ *             translation unit used to reach the header through c23_ext.h, but
+ *             not all of them did (tests/unit/fn-symbol.h is one), and a build
+ *             that depends on that is -Dc_std=c18 only by accident.
+ *
+ * This is what lets `-Dc_std=c18` build at all: the language-level spellings above
+ * plus the GNU attribute spelling in c23_ext.h are the whole list of things a
+ * pre-C23 compiler does not have.
  *
  * It must stay free of project headers to avoid include-order surprises.
  */
 
 #if !(defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
-/* C23 keyword `nullptr`. NULL is `void *` in C, which converts implicitly to any
- * object pointer type, so it is a drop-in for the pointer uses in the sources. */
+#  include <stdbool.h>
 #  ifndef nullptr
 #    define nullptr NULL
+#  endif
+#  ifndef typeof
+#    define typeof __typeof__
 #  endif
 #endif
 

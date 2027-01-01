@@ -41,7 +41,10 @@ if get_option('c_std') == 'none'
   if not cc.compiles('int main(void){ int x = 1; typeof(x) y = x; auto z = y; return z; }',
                      args : [c23_flag])
     error(('dinit-c23: @0@ accepts @1@ but does not implement C23 `typeof`/`auto`. '
-           + 'A real C23 compiler is required (gcc >= 13 or clang >= 16).').format(cc.get_id(), c23_flag))
+           + 'Use a C23 compiler (gcc >= 13 or clang >= 16), or configure with '
+           + '-Dc_std=c18 - the tree still builds before C23 through the shim in '
+           + 'src/core/dinit-compat.h, and that path is what the development machine uses.'
+           ).format(cc.get_id(), c23_flag))
   endif
   add_project_arguments(c23_flag, language : 'c')
 endif

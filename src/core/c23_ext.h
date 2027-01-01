@@ -18,9 +18,12 @@
 #include <errno.h>
 
 /* ---- Attributes ---------------------------------------------------------- */
-/* The GNU spelling is what both compilers implement for both of these. */
+/* The GNU spelling is what both compilers implement for both of these, in every
+ * language mode: `[[gnu::always_inline]]` is only parsed as an attribute once the
+ * compiler has C2x attribute syntax, and before that it is a warning ("attribute
+ * ignored") in -std=c18 and an error under -Werror. */
 #define c23_unused       __attribute__((unused))
-#define c23_always_inline [[gnu::always_inline]] static inline
+#define c23_always_inline __attribute__((always_inline)) static inline
 
 /* Branch hint. Both compilers support __builtin_expect identically. */
 #define c23_unlikely(x)  __builtin_expect(!!(x), 0)

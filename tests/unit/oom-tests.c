@@ -1068,6 +1068,69 @@ static void case_record_config_oom(void)
     }
 }
 
+/* dirload_service_set_init_with_paths() used to be void and ignored what
+ * service_dir_pathlist_add() returned, so an allocation failure while recording a search
+ * directory silently produced a shorter search path: a same-named service would be resolved
+ * from a later directory, or not found at all, with nothing in the log (issue #164).
+ *
+ * The daemon already turned to EXIT_FAILURE once the function could report failure; this
+ * checks the reporting itself, at every allocation the function makes. */
+static void case_dirload_paths_oom(void)
+{
+    if (shim_arm == NULL || shim_disarm == NULL || shim_count == NULL) {
+        problem("the injection shim is not usable for the service-directory test");
+        return;
+    }
+
+    /* Three entries: the loop has to be exercised more than once, and a partial list of
+     * length 1 or 2 is exactly what used to reach the loader. */
+    service_dir_opt_t opts;
+    service_dir_opt_init(&opts);
+    service_dir_opt_add_specified_service_dir(&opts, "/nonexistent/one");
+    service_dir_opt_add_specified_service_dir(&opts, "/nonexistent/two");
+    service_dir_opt_add_specified_service_dir(&opts, "/nonexistent/three");
+    service_dir_opt_build_paths(&opts, false);
+    const service_dir_pathlist_t *paths = service_dir_opt_get_paths(&opts);
+
+    /* Baseline: no injection, count the allocations one call makes. */
+    dirload_service_set_t set;
+    shim_arm(0x7fffffffL);
+    bool baseline_ok = dirload_service_set_init_with_paths(&set, paths);
+    long allocs = shim_count();
+    shim_disarm();
+    if (!baseline_ok) {
+        problem("the uninjected service-directory init failed");
+    }
+    else {
+        if (set.service_dirs.count != 3) {
+            problem("the uninjected service-directory init recorded %zu of 3 directories",
+                    set.service_dirs.count);
+        }
+        dirload_service_set_destroy(&set);
+    }
+    if (allocs <= 0) {
+        problem("the service-directory init made no measured allocation");
+        service_dir_opt_free(&opts);
+        return;
+    }
+
+    /* Every one of those allocations, failed in turn, must be reported. */
+    for (long k = 1; k <= allocs; k++) {
+        dirload_service_set_t victim;
+        shim_arm(k);
+        bool ok = dirload_service_set_init_with_paths(&victim, paths);
+        shim_disarm();
+        if (ok) {
+            problem("arm=%ld: init reported success after an allocation failed", k);
+        }
+        /* The set is documented as initialised-but-partial on failure, so the caller can and
+         * must destroy it; doing that here also covers the partial-list case. */
+        dirload_service_set_destroy(&victim);
+    }
+
+    service_dir_opt_free(&opts);
+}
+
 int main(int argc, char **argv)
 {
     long single_arm = -1;
@@ -1104,6 +1167,7 @@ int main(int argc, char **argv)
 
     case_add_service_oom();
     case_record_config_oom();
+    case_dirload_paths_oom();
 
     if (single_arm >= 0) {
         int rc = run_one(single_arm);

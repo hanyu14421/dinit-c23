@@ -44,13 +44,21 @@ norm() {
            -e 's#/tmp/dinit-pid1-[a-z0-9]+-(ref|new)#/TMP#g' \
            -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9:.]+//g' \
            -e 's/[0-9]+(\.[0-9]+)? ?(ms|s|sec|us)\b/N\1/g' \
-           -e 's#/(ref|new)\.sock#/SOCK#g'
+           -e 's#/(ref|new)\.sock#/SOCK#g' \
+           -e '/^dinit: Shutdown waiting on: .*/d'
 }
+
+# The line dropped by norm() above is a deliberate addition, not noise: the reference says
+# nothing while a shutdown waits, so a hung stop script leaves the console silent. Cases that
+# exercise a stalling shutdown therefore name it in the fourth argument of run_case, and the case
+# fails if the port ever stops printing it - otherwise filtering it out here would quietly turn
+# the addition into a removed feature.
+NEW_ONLY_EXPECT=""
 
 # run_case <name> <setup-fn> <actions-shell-snippet>
 #   $D  = case dir (sd/ inside), $S = control socket, $B = bindir, $DPID = daemon pid (host view)
 run_case() {
-    local name=$1 setup=$2 actions=$3
+    local name=$1 setup=$2 actions=$3 want_new_only=${4:-}
     local dir="$ROOT/$name"
     rm -rf "$dir"
     mkdir -p "$dir/sd"
@@ -98,11 +106,17 @@ EOF
         norm < "$dir/$impl.out" > "$dir/$impl.norm"
     done
 
-    if diff -u "$dir/ref.norm" "$dir/new.norm" > "$dir/out.diff"; then
+    local new_only_ok=1
+    if [ -n "$want_new_only" ] && ! grep -qF -- "$want_new_only" "$dir/new.out"; then
+        new_only_ok=0
+    fi
+
+    if [ $new_only_ok -eq 1 ] && diff -u "$dir/ref.norm" "$dir/new.norm" > "$dir/out.diff"; then
         pass=$((pass + 1)); echo "PASS pid1/$name"
     else
         fail=$((fail + 1)); failed_cases="$failed_cases $name"
         echo "FAIL pid1/$name"
+        [ $new_only_ok -eq 0 ] && echo "    (the port-unique line is missing: $want_new_only)"
         [ -n "$VERBOSE" ] && sed -e 's/^/    /' "$dir/out.diff"
     fi
 }
@@ -167,7 +181,7 @@ run_case ctl-halt setup_boot_p1 '
     "$B/dinitctl" -p "$S" start p1 > /dev/null 2>&1
     sleep 0.3
     "$B/dinitctl" -p "$S" shutdown > /dev/null 2>&1
-    sleep 0.5'
+    sleep 0.5' "dinit: Shutdown waiting on: p1"
 
 # 2. SIGINT (PID 1 semantics: reboot) -> exec "shutdown --system -r"
 run_case sigint setup_boot_p1 '

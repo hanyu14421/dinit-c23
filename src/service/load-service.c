@@ -249,6 +249,60 @@ static void report_service_load_exc(const char *fmt, ...)
     }
 }
 
+/* A service-level failure that upstream raises from inside the line parser and that *does*
+ * carry a position (a malformed line continuation): one exception, but the two front-ends
+ * render it differently. dinit-check prints "Unable to load service '<svc>': <text>" because
+ * its top-level catch uses the description text only; the daemon prints
+ * "Error in service description for '<svc>' (file <path>, line <n>): <text>". So the plain
+ * text goes into the service-level slot, the positioned form into load_first_error, and the
+ * report hook is not called: that hook is dinit-check's per-setting printer, and calling it
+ * would add a second, differently formatted line for the same failure.
+ */
+DINIT_PRINTF_FMT(2, 3)
+static void report_description_exc_at(file_pos_ref_t input_pos, const char *fmt, ...)
+{
+    const char *service_name = current_service_name;
+    load_description_errors++;
+    load_service_exc_seen = true;
+    load_error_was_dep = false;
+
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    if (load_service_exc_msg == nullptr) {
+        load_service_exc_msg = strdup(msg);
+    }
+    if (load_first_error == nullptr) {
+        char full[700];
+        size_t file_len = input_pos.file_name != nullptr ? strlen(input_pos.file_name) : 0;
+        /* One extra '\n' of slack for the snprintf return value. */
+        if (file_len + sizeof(msg) + 96 < sizeof(full)) {
+            snprintf(full, sizeof(full),
+                    "Error in service description for '%s' (file %s, line %u): %s",
+                    service_name != nullptr ? service_name : "<unknown>",
+                    input_pos.file_name != nullptr ? input_pos.file_name : "<unknown>",
+                    input_pos.line_num, msg);
+            load_first_error = strdup(full);
+        }
+    }
+}
+
+/* Drop the service-level failure recorded by a load that ran *inside* this one (a failed
+ * dependency). The message belongs to the dependency's own load attempt: the daemon has no
+ * caller waiting to print it (the positioned line was logged where it happened), and leaving
+ * it here made the dependent's failure print the dependency's message instead of its own
+ * ("boot: error loading: end-of-file follows backslash ..." for a failure whose real cause is
+ * "couldn't load dependency 'x'"). */
+static void clear_nested_service_exc(void)
+{
+    free(load_service_exc_msg);
+    load_service_exc_msg = nullptr;
+    load_service_exc_seen = false;
+}
+
 /* Hand the service-level failure message (if any) to the caller, transferring ownership.
  * Returns NULL when the description failed only at the setting level. */
 char *load_service_take_exc_msg(void)
@@ -1280,6 +1334,11 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
         char *c_line = line.str_data;
 
         size_t linelen = strlen(c_line);
+        /* A malformed continuation means the line that follows cannot be assembled. Upstream
+         * throws here and abandons the whole description; continuing would parse the truncated
+         * prefix as a complete setting ("command = /bin/echo \\" at EOF runs /bin/echo), so the
+         * flag stops the file, not just the continuation loop. */
+        bool abandon_description = false;
         while (linelen > 0 && c_line[linelen - 1] == '\\') {
             bool is_odd = true;
             size_t r = linelen - 1;
@@ -1302,6 +1361,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                 file_pos_ref_init(&oompos, file_input_stack_current_file_name(service_input),
                         file_input_stack_current_line(service_input));
                 report_parse_error(oompos, name, "out of memory");
+                abandon_description = true;
                 break;
             }
             c_line = line.str_data;
@@ -1310,12 +1370,15 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
             ha_string_t nextline;
             ha_string_init(&nextline);
             if (!file_input_stack_getline_same_file(service_input, &nextline)) {
+                /* Upstream throws out of the line parser here: no truncated setting is parsed,
+                 * and the service does not load at all. */
                 file_pos_ref_t fpr;
                 file_pos_ref_init(&fpr, file_input_stack_current_file_name(service_input),
                         file_input_stack_current_line(service_input));
-                report_parse_error(fpr, name,
+                report_description_exc_at(fpr,
                         "end-of-file follows backslash escape character (`\\')");
                 ha_string_free(&nextline);
+                abandon_description = true;
                 break;
             }
             char *j = nextline.str_data;
@@ -1323,12 +1386,14 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
             unsigned dummy = 0;
             j = skip_ws_ln(j, endnext, &dummy);
             if (j == ha_string_cstr(&nextline)) {
+                /* Same failure class as above. */
                 file_pos_ref_t fpr;
                 file_pos_ref_init(&fpr, file_input_stack_current_file_name(service_input),
                         file_input_stack_current_line(service_input));
-                report_parse_error(fpr, name,
+                report_description_exc_at(fpr,
                         "line following line-continuation backslash (`\\') does not begin with whitespace character");
                 ha_string_free(&nextline);
+                abandon_description = true;
                 break;
             }
             if (!ha_string_append_cstr(&line, ha_string_cstr(&nextline))) {
@@ -1339,11 +1404,16 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                         file_input_stack_current_line(service_input));
                 report_parse_error(fpr, name, "out of memory");
                 ha_string_free(&nextline);
+                abandon_description = true;
                 break;
             }
             ha_string_free(&nextline);
             c_line = line.str_data;
             linelen = strlen(c_line);
+        }
+
+        if (abandon_description) {
+            break;
         }
 
         char *i = c_line;
@@ -4172,6 +4242,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
              * no matter what the dependency's own failure was classified as. Leaving the flag
              * alone when a message already existed reported the dependent as a description
              * error instead. */
+            clear_nested_service_exc();
             load_error_was_dep = true;
             load_description_errors++;
             pd->to = nullptr;
@@ -4193,6 +4264,7 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
              * no matter what the dependency's own failure was classified as. Leaving the flag
              * alone when a message already existed reported the dependent as a description
              * error instead. */
+            clear_nested_service_exc();
             load_error_was_dep = true;
             load_description_errors++;
             pd->to = nullptr;
@@ -5282,6 +5354,18 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
     if (load_description_errors != errs_before) {
         if (load_service_exc_seen) {
+            /* A service-level failure that still carried a position (a malformed line
+             * continuation) is printed the way the daemon prints any positioned description
+             * error, which is how upstream renders the same exception; the caller then adds
+             * its own "loading failed" line. Without the position (an '@include' that cannot
+             * be opened) the message belongs to the caller alone. */
+            {
+                char *err = take_load_first_error();
+                if (err != nullptr && strncmp(err, "Error in service description for '", 34) == 0) {
+                    load_log(DLOG_ERROR, "%s", err);
+                }
+                free(err);
+            }
             /* A service-level failure (upstream service_load_exc, e.g. an '@include' that
              * cannot be opened). The message is kept in load_service_exc_msg and reported by
              * the caller, as "<svc>: error loading: <msg>" by the daemon or

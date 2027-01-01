@@ -1509,23 +1509,43 @@ static void case_continuation_err(void)
     last_error_line = 0;
     load_set_report_hook(capture_report, NULL);
 
-    /* Continuation into a comment line: line 4 is reported (the "# comment without
-     * leading space" line begins after a continued comment). */
+    /* Both cases are service-level failures that upstream raises from inside the line parser,
+     * so the report hook is not called: that hook is the checker's per-setting printer, and the
+     * failure is reported by the caller instead. The line number stays available for the daemon,
+     * whose format is "Error in service description for '<svc>' (file <path>, line <n>): ..." -
+     * see the differential cases in tests/check-online-tests.sh, which compare both front-ends
+     * against the reference.
+     *
+     * Continuation into a comment line: the "# comment without leading space" line does not
+     * begin with whitespace, so it is a malformed continuation. */
     write_service("nl-err1",
             "type = process\n"
             "command = /something/test\\\n"
             " # comment with leading space\\\n"
             "# comment without leading space\n");
     (void)load("nl-err1");
-    CHECK(last_error_line == 4);
+    CHECK(last_error_line == 0);
+    CHECK(load_service_exc_was_seen());
+    {
+        char *m = load_service_take_exc_msg();
+        CHECK(m != NULL && strstr(m, "does not begin with whitespace") != NULL);
+        free(m);
+    }
 
-    /* Continuation at end of file: line 2 is reported. */
+    /* Continuation at end of file. */
+    load_reset_report_state();
     last_error_line = 0;
     write_service("nl-err2",
             "type = process\n"
             "command = EOF\\");
     (void)load("nl-err2");
-    CHECK(last_error_line == 2);
+    CHECK(last_error_line == 0);
+    CHECK(load_service_exc_was_seen());
+    {
+        char *m = load_service_take_exc_msg();
+        CHECK(m != NULL && strstr(m, "end-of-file follows backslash") != NULL);
+        free(m);
+    }
 
     load_set_report_hook(NULL, NULL);
 }

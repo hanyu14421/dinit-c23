@@ -205,6 +205,27 @@ run_cli_with_env invalid-dep DEPNAME=.bogus -- -d "$ROOT/tree" probe
 run_cli_case no-var-warn -d "$ROOT/tree" boot
 run_cli_case svc-name-in-path -d "$ROOT/tree" expname
 
+# Malformed line continuations (#181): upstream throws out of the line parser, so nothing that
+# follows is parsed and the failure is a service-level one ("Unable to load service '<svc>': ..."
+# from the checker). Reporting the problem and then parsing the truncated prefix made
+# 'command = /bin/echo hi \' at EOF load as the command '/bin/echo hi', i.e. an invalid
+# description silently became a runnable one.
+mkdir -p "$ROOT/cont-eof"
+printf 'type = internal\nwaits-for = x\ncommand = /bin/true\n' > "$ROOT/cont-eof/boot"
+printf 'type = process\ncommand = /bin/echo hi \\' > "$ROOT/cont-eof/x"
+run_cli_case continuation-eof -d "$ROOT/cont-eof" boot
+
+mkdir -p "$ROOT/cont-noindent"
+printf 'type = internal\nwaits-for = x\ncommand = /bin/true\n' > "$ROOT/cont-noindent/boot"
+printf 'type = process\ncommand = /bin/echo hi \\\nnot-indented\n' > "$ROOT/cont-noindent/x"
+run_cli_case continuation-no-indent -d "$ROOT/cont-noindent" boot
+
+# The valid form must keep working: an indented continuation line is still one setting.
+mkdir -p "$ROOT/cont-ok"
+printf 'type = internal\nwaits-for = x\ncommand = /bin/true\n' > "$ROOT/cont-ok/boot"
+printf 'type = process\ncommand = /bin/echo hi \\\n   there\n' > "$ROOT/cont-ok/x"
+run_cli_case continuation-ok -d "$ROOT/cont-ok" boot
+
 # Syntax cases: a small tree that exercises the assignment-operator matrix (which settings
 # accept '+=' / ':' at all) and the rlimit-* names.
 mkdir -p "$ROOT/syntax"

@@ -1975,6 +1975,18 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
  * daemon_settings_t - C23 equivalent of service_settings_wrapper<prelim_dep>.
  * -------------------------------------------------------------------------- */
 
+typedef enum dep_dir_kind {
+    DEP_DIR_DEPENDS_ON,
+    DEP_DIR_DEPENDS_MS,
+    DEP_DIR_WAITS_FOR
+} dep_dir_kind_t;
+
+typedef struct dep_dir_named {
+    char *path;
+    int dir_fd;             /* -1: resolve against the working directory */
+    dep_dir_kind_t kind;
+} dep_dir_named_t;
+
 typedef struct daemon_settings {
     char *name;
     service_type_t service_type;
@@ -2056,20 +2068,16 @@ typedef struct daemon_settings {
 #endif
 
     /* Dependency directories named in the service description (upstream: waits-for.d,
-     * depends-on.d, depends-ms.d). Paths are already variable-substituted. */
-    char *waits_for_d;
-    char *depends_on_d;
-    char *depends_ms_d;
-    /* Directory descriptor of the file that named each directory above, or -1. The scan is
-     * deferred until the whole description (with its '@include' fragments) has been read, and
-     * by then the input frame is gone, so the frame's directory has to be kept alive: a
-     * relative 'x.d' resolves against the file that set it, which for a fragment is the
-     * fragment's own directory, not the top-level description's (issue #172). Upstream gets the
-     * same answer by scanning while the line is being read
-     * (input_stack.current_file_name()). */
-    int waits_for_d_dir_fd;
-    int depends_on_d_dir_fd;
-    int depends_ms_d_dir_fd;
+     * depends-on.d, depends-ms.d), one entry per occurrence and in the order the occurrences
+     * were read. Upstream resolves each occurrence while the line is being read, so repeating
+     * the setting adds dependencies from every directory named; keeping a single path per
+     * setting meant the last one silently replaced the others (issue #183). Paths are already
+     * variable-substituted. The scan itself still happens once the whole description (with its
+     * '@include' fragments) has been read, because it loads the dependencies it finds and the
+     * loader must not recurse into itself mid-parse. */
+    dep_dir_named_t *dep_dirs;
+    size_t dep_dirs_count;
+    size_t dep_dirs_cap;
 
     environment_t settings_env;  /* per-service environment from 'env-file' */
     env_map_t settings_envmap;   /* settings_env layered over the main environment */
@@ -2144,9 +2152,9 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     s->stop_timeout.tv_sec = 10;
     s->start_timeout.tv_sec = 60;
     s->env_file_dir_fd = -1;
-    s->waits_for_d_dir_fd = -1;
-    s->depends_on_d_dir_fd = -1;
-    s->depends_ms_d_dir_fd = -1;
+    s->dep_dirs = nullptr;
+    s->dep_dirs_count = 0;
+    s->dep_dirs_cap = 0;
     ha_string_init(&s->command);
     ha_string_init(&s->stop_command);
     dvec_init(&s->depends, sizeof(prelim_dep_t));
@@ -2190,12 +2198,11 @@ static void daemon_settings_free(daemon_settings_t *s)
 #if SUPPORT_CAPABILITIES
     cap_iab_wrapper_free(&s->capabilities);
 #endif
-    free(s->waits_for_d);
-    free(s->depends_on_d);
-    free(s->depends_ms_d);
-    if (s->waits_for_d_dir_fd >= 0) bp_close(s->waits_for_d_dir_fd);
-    if (s->depends_on_d_dir_fd >= 0) bp_close(s->depends_on_d_dir_fd);
-    if (s->depends_ms_d_dir_fd >= 0) bp_close(s->depends_ms_d_dir_fd);
+    for (size_t i = 0; i < s->dep_dirs_count; i++) {
+        free(s->dep_dirs[i].path);
+        if (s->dep_dirs[i].dir_fd >= 0) bp_close(s->dep_dirs[i].dir_fd);
+    }
+    free(s->dep_dirs);
 #if USE_UTMPX
     free(s->inittab_id);
     free(s->inittab_line);
@@ -2483,22 +2490,43 @@ static bool export_service_name_to(environment_t *env, const char *service_name)
  * top-level description silently changed the dependency set (issue #172).
  * With no frame directory (a synthetic stack) the caller keeps the old cwd-relative
  * resolution, which is also upstream's answer when the name has no directory part. */
-static bool dep_dir_bind_source(int *slot, file_pos_ref_t position, const char *service_name)
+/* One dependency directory named in a service description, together with the directory of the
+ * file that named it: a relative 'x.d' resolves beside that file, which inside an '@include'
+ * fragment is the fragment's directory, not the top-level description's (issue #172). Deferring
+ * the scan means the input frame is gone by then, so the descriptor is duplicated here. */
+
+static bool dep_dir_named_add(daemon_settings_t *s, const char *path, dep_dir_kind_t kind,
+        file_pos_ref_t position, const char *service_name)
 {
-    if (*slot >= 0) {
-        bp_close(*slot);
-        *slot = -1;
-    }
-    if (current_input_dir_fd < 0) return true;
-    int fd = bp_dup(current_input_dir_fd);
-    if (fd < 0) {
-        int dup_errno = errno;
-        report_parse_error(position, service_name,
-                "cannot duplicate service directory descriptor: %s", strerror(dup_errno));
-        errno = dup_errno;
+    unsigned errs_before = load_description_errors;
+    char *copy = strdup(path);
+    if (copy == nullptr) {
+        report_oom_in_description(position, service_name);
         return false;
     }
-    *slot = fd;
+    if (s->dep_dirs_count == s->dep_dirs_cap
+            && !c23_array_grow(s->dep_dirs, s->dep_dirs_cap, 4)) {
+        free(copy);
+        report_oom_in_description(position, service_name);
+        return false;
+    }
+    int fd = -1;
+    if (current_input_dir_fd >= 0) {
+        fd = bp_dup(current_input_dir_fd);
+        if (fd < 0) {
+            int dup_errno = errno;
+            free(copy);
+            report_parse_error(position, service_name,
+                    "cannot duplicate service directory descriptor: %s", strerror(dup_errno));
+            errno = dup_errno;
+            return false;
+        }
+    }
+    s->dep_dirs[s->dep_dirs_count].path = copy;
+    s->dep_dirs[s->dep_dirs_count].dir_fd = fd;
+    s->dep_dirs[s->dep_dirs_count].kind = kind;
+    s->dep_dirs_count++;
+    (void)errs_before;
     return true;
 }
 
@@ -2789,18 +2817,18 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         dn = nullptr;  /* ownership moved into s->waits_for */
     } break;
     case SETTING_WAITS_FOR_D: {
-        if (!replace_strdup(&s->waits_for_d, ha_string_cstr(&val), position, service_name)
-                || !dep_dir_bind_source(&s->waits_for_d_dir_fd, position, service_name))
+        if (!dep_dir_named_add(s, ha_string_cstr(&val), DEP_DIR_WAITS_FOR, position,
+                service_name))
             return;
     } break;
     case SETTING_DEPENDS_ON_D: {
-        if (!replace_strdup(&s->depends_on_d, ha_string_cstr(&val), position, service_name)
-                || !dep_dir_bind_source(&s->depends_on_d_dir_fd, position, service_name))
+        if (!dep_dir_named_add(s, ha_string_cstr(&val), DEP_DIR_DEPENDS_ON, position,
+                service_name))
             return;
     } break;
     case SETTING_DEPENDS_MS_D: {
-        if (!replace_strdup(&s->depends_ms_d, ha_string_cstr(&val), position, service_name)
-                || !dep_dir_bind_source(&s->depends_ms_d_dir_fd, position, service_name))
+        if (!dep_dir_named_add(s, ha_string_cstr(&val), DEP_DIR_DEPENDS_MS, position,
+                service_name))
             return;
     } break;
     case SETTING_BEFORE: {
@@ -5442,13 +5470,16 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     /* Process the dependency directories named in the description. A scanner only reports failure
      * for an allocation failure; continuing would start the service with a dependency set that
      * silently differs from the directory contents. */
-    bool dep_dirs_ok =
-            process_named_dep_dir(sset, name, settings.depends_on_d_dir_fd, full_path,
-                    settings.depends_on_d, &settings.depends, DT_REGULAR)
-            && process_named_dep_dir(sset, name, settings.depends_ms_d_dir_fd, full_path,
-                    settings.depends_ms_d, &settings.depends, DT_MILESTONE)
-            && process_named_dep_dir(sset, name, settings.waits_for_d_dir_fd, full_path,
-                    settings.waits_for_d, &settings.waits_for, DT_WAITS_FOR);
+    bool dep_dirs_ok = true;
+    for (size_t i = 0; dep_dirs_ok && i < settings.dep_dirs_count; i++) {
+        const dep_dir_named_t *dd = &settings.dep_dirs[i];
+        dinit_vector_t *list = dd->kind == DEP_DIR_WAITS_FOR
+                ? &settings.waits_for : &settings.depends;
+        dependency_type_t type = dd->kind == DEP_DIR_WAITS_FOR ? DT_WAITS_FOR
+                : dd->kind == DEP_DIR_DEPENDS_MS ? DT_MILESTONE : DT_REGULAR;
+        dep_dirs_ok = process_named_dep_dir(sset, name, dd->dir_fd, full_path, dd->path, list,
+                type);
+    }
     if (!dep_dirs_ok) {
         /* A dependency that exists but could not be loaded has already been recorded (and
          * classified) by its own load; the scanner's own failure is an allocation failure. */
@@ -6389,8 +6420,14 @@ int load_service_for_enable(const char *fullname, const char *full_path, const c
             enable_meta_cb, &line_ctx);
     file_input_stack_destroy(&stack);
 
-    if (settings.waits_for_d != nullptr) {
-        out->waits_for_d = dup_cstr(settings.waits_for_d);
+    const char *waits_for_d_last = nullptr;
+    for (size_t i = 0; i < settings.dep_dirs_count; i++) {
+        if (settings.dep_dirs[i].kind == DEP_DIR_WAITS_FOR) {
+            waits_for_d_last = settings.dep_dirs[i].path;
+        }
+    }
+    if (waits_for_d_last != nullptr) {
+        out->waits_for_d = dup_cstr(waits_for_d_last);
         if (out->waits_for_d == nullptr) {
             /* Dropping it would read as "no waits-for.d", which is what makes 'enable' create
              * the dependency elsewhere. */
@@ -6655,12 +6692,14 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
      * checker does not load those services (upstream's checker lists the names and leaves
      * resolution to the daemon), but leaving the directories unread made a misspelt path
      * look like a clean service description. */
-    check_expand_dep_dir(fullname, settings.depends_on_d_dir_fd, full_path,
-            settings.depends_on_d, &settings.depends, DT_REGULAR);
-    check_expand_dep_dir(fullname, settings.depends_ms_d_dir_fd, full_path,
-            settings.depends_ms_d, &settings.depends, DT_MILESTONE);
-    check_expand_dep_dir(fullname, settings.waits_for_d_dir_fd, full_path,
-            settings.waits_for_d, &settings.waits_for, DT_WAITS_FOR);
+    for (size_t i = 0; i < settings.dep_dirs_count; i++) {
+        const dep_dir_named_t *dd = &settings.dep_dirs[i];
+        dinit_vector_t *list = dd->kind == DEP_DIR_WAITS_FOR
+                ? &settings.waits_for : &settings.depends;
+        dependency_type_t type = dd->kind == DEP_DIR_WAITS_FOR ? DT_WAITS_FOR
+                : dd->kind == DEP_DIR_DEPENDS_MS ? DT_MILESTONE : DT_REGULAR;
+        check_expand_dep_dir(fullname, dd->dir_fd, full_path, dd->path, list, type);
+    }
 
     size_t ndeps = settings.depends.count + settings.waits_for.count;
     out->deps = ndeps ? calloc(ndeps, sizeof(check_dep_info_t)) : nullptr;

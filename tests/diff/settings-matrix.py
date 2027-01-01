@@ -112,6 +112,15 @@ SCENARIOS = [
     ("var-lone-dollar", "p1",
      {"p1": "type = process\ncommand = /bin/true\ndepends-on = $\n"}, {}),
 
+    # The same dependency-directory setting twice. Upstream resolves each occurrence while the
+    # line is read, so both directories contribute; storing one path per setting meant the second
+    # silently replaced the first, and the dependencies in "base.d" were never seen (issue #183).
+    ("depdir-repeat", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ndepends-on.d = base.d\n"
+            "depends-on.d = local.d\n",
+      "base.d/p2": "type = process\ncommand = /bin/true\n",
+      "local.d/p3": "type = process\ncommand = /bin/true\n", "deps.d/p2": ""}, {}),
+
     # A '$' in a setting the reference implementation does not substitute. Only six settings are
     # resolved (the five paths it opens or chdir's to, plus command and stop-command); everywhere
     # else the character is ordinary text. Resolving all of them turned each of these into a

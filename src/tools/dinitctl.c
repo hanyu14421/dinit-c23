@@ -718,86 +718,89 @@ int dinitctl_main(int argc, char **argv)
     }
 
     dinit_conn->fd = socknum;
-        cpbuffer_init(&dinit_conn->buffer, CPBUFFER_SIZE);
+    if (!cpbuffer_init(&dinit_conn->buffer, CPBUFFER_SIZE)) {
+        fputs(DINITCTL_APPNAME ": out of memory\n", stderr);
+        return 1;
+    }
 
-        /* Start by querying protocol version. DINITCTL_CP_VERSION_MAX lowers our ceiling so the
-         * daemon negotiates an older protocol; it exists so the tests can exercise the pre-v7
-         * code paths against a current daemon (they are otherwise unreachable). */
-        int max_cp_version = MAX_CP_VERSION;
-        const char *forced_max = getenv("DINITCTL_CP_VERSION_MAX");
-        if (forced_max != nullptr) {
-            char *endp = nullptr;
-            long v = strtol(forced_max, &endp, 10);
-            if (endp != forced_max && *endp == '\0' && v >= MIN_CP_VERSION && v <= MAX_CP_VERSION) {
-                max_cp_version = (int)v;
-            }
+    /* Start by querying protocol version. DINITCTL_CP_VERSION_MAX lowers our ceiling so the
+     * daemon negotiates an older protocol; it exists so the tests can exercise the pre-v7
+     * code paths against a current daemon (they are otherwise unreachable). */
+    int max_cp_version = MAX_CP_VERSION;
+    const char *forced_max = getenv("DINITCTL_CP_VERSION_MAX");
+    if (forced_max != nullptr) {
+        char *endp = nullptr;
+        long v = strtol(forced_max, &endp, 10);
+        if (endp != forced_max && *endp == '\0' && v >= MIN_CP_VERSION && v <= MAX_CP_VERSION) {
+            max_cp_version = (int)v;
         }
-        uint16_t daemon_protocol_ver = check_protocol_version(MIN_CP_VERSION, max_cp_version,
-                &dinit_conn->buffer, dinit_conn->fd);
-        if (daemon_protocol_ver > max_cp_version) {
-            /* The client cannot negotiate *down* (the protocol only reports the daemon's
-             * version), so this is a pretence: talk to the daemon with older commands. Our
-             * daemon still accepts them; this is only how the pre-v7 branches get tested. */
-            daemon_protocol_ver = (uint16_t)max_cp_version;
-        }
-        dinit_conn->protocol_version = daemon_protocol_ver;
+    }
+    uint16_t daemon_protocol_ver = check_protocol_version(MIN_CP_VERSION, max_cp_version,
+            &dinit_conn->buffer, dinit_conn->fd);
+    if (daemon_protocol_ver > max_cp_version) {
+        /* The client cannot negotiate *down* (the protocol only reports the daemon's
+         * version), so this is a pretence: talk to the daemon with older commands. Our
+         * daemon still accepts them; this is only how the pre-v7 branches get tested. */
+        daemon_protocol_ver = (uint16_t)max_cp_version;
+    }
+    dinit_conn->protocol_version = daemon_protocol_ver;
 
-        if (command == CTL_CMD_UNPIN_SERVICE) {
-            return unpin_service(dinit_conn, service_name, verbose);
+    if (command == CTL_CMD_UNPIN_SERVICE) {
+        return unpin_service(dinit_conn, service_name, verbose);
+    }
+    else if (command == CTL_CMD_UNLOAD_SERVICE) {
+        return unload_service(dinit_conn, service_name, verbose);
+    }
+    else if (command == CTL_CMD_RELOAD_SERVICE) {
+        return reload_service(dinit_conn, service_name, verbose);
+    }
+    else if (command == CTL_CMD_LIST_SERVICES) {
+        return list_services(dinit_conn, daemon_protocol_ver);
+    }
+    else if (command == CTL_CMD_SERVICE_STATUS || command == CTL_CMD_IS_STARTED
+            || command == CTL_CMD_IS_FAILED) {
+        return service_status(dinit_conn, service_name, command, daemon_protocol_ver, verbose);
+    }
+    else if (command == CTL_CMD_SHUTDOWN) {
+        return shutdown_dinit(dinit_conn, verbose);
+    }
+    else if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
+        return add_remove_dependency(dinit_conn, command == CTL_CMD_ADD_DEPENDENCY,
+                service_name, to_service_name, dep_type, verbose);
+    }
+    else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
+        if (daemon_protocol_ver < 3) {
+            /* We need QUERYSERVICEDSCDIR */
+            return 1;
         }
-        else if (command == CTL_CMD_UNLOAD_SERVICE) {
-            return unload_service(dinit_conn, service_name, verbose);
+        return enable_disable_service(dinit_conn, &service_dir_opts, service_name, to_service_name,
+                command == CTL_CMD_ENABLE_SERVICE, env_file, verbose);
+    }
+    else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
+        return do_setenv(dinit_conn, &cmd_args, command == CTL_CMD_UNSETENV);
+    }
+    else if (command == CTL_CMD_SET_TRIGGER || command == CTL_CMD_UNSET_TRIGGER) {
+        if (daemon_protocol_ver < 2) {
+            return 1;
         }
-        else if (command == CTL_CMD_RELOAD_SERVICE) {
-            return reload_service(dinit_conn, service_name, verbose);
+        return trigger_service(dinit_conn, service_name, (command == CTL_CMD_SET_TRIGGER));
+    }
+    else if (command == CTL_CMD_CAT_LOG) {
+        if (daemon_protocol_ver < 2) {
+            return 1;
         }
-        else if (command == CTL_CMD_LIST_SERVICES) {
-            return list_services(dinit_conn, daemon_protocol_ver);
+        return cat_service_log(dinit_conn, service_name, catlog_clear);
+    }
+    else if (command == CTL_CMD_SIG_SEND) {
+        if (daemon_protocol_ver < 2) {
+            return 1;
         }
-        else if (command == CTL_CMD_SERVICE_STATUS || command == CTL_CMD_IS_STARTED
-                || command == CTL_CMD_IS_FAILED) {
-            return service_status(dinit_conn, service_name, command, daemon_protocol_ver, verbose);
-        }
-        else if (command == CTL_CMD_SHUTDOWN) {
-            return shutdown_dinit(dinit_conn, verbose);
-        }
-        else if (command == CTL_CMD_ADD_DEPENDENCY || command == CTL_CMD_RM_DEPENDENCY) {
-            return add_remove_dependency(dinit_conn, command == CTL_CMD_ADD_DEPENDENCY,
-                    service_name, to_service_name, dep_type, verbose);
-        }
-        else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
-            if (daemon_protocol_ver < 3) {
-                /* We need QUERYSERVICEDSCDIR */
-                return 1;
-            }
-            return enable_disable_service(dinit_conn, &service_dir_opts, service_name, to_service_name,
-                    command == CTL_CMD_ENABLE_SERVICE, env_file, verbose);
-        }
-        else if (command == CTL_CMD_SETENV || command == CTL_CMD_UNSETENV) {
-            return do_setenv(dinit_conn, &cmd_args, command == CTL_CMD_UNSETENV);
-        }
-        else if (command == CTL_CMD_SET_TRIGGER || command == CTL_CMD_UNSET_TRIGGER) {
-            if (daemon_protocol_ver < 2) {
-                return 1;
-            }
-            return trigger_service(dinit_conn, service_name, (command == CTL_CMD_SET_TRIGGER));
-        }
-        else if (command == CTL_CMD_CAT_LOG) {
-            if (daemon_protocol_ver < 2) {
-                return 1;
-            }
-            return cat_service_log(dinit_conn, service_name, catlog_clear);
-        }
-        else if (command == CTL_CMD_SIG_SEND) {
-            if (daemon_protocol_ver < 2) {
-                return 1;
-            }
-            return signal_send(dinit_conn, service_name, sig_num);
-        }
-        else {
-            return start_stop_service(dinit_conn, service_name, command, do_pin, do_force,
-                    wait_for_service, ignore_unstarted, verbose);
-        }
+        return signal_send(dinit_conn, service_name, sig_num);
+    }
+    else {
+        return start_stop_service(dinit_conn, service_name, command, do_pin, do_force,
+                wait_for_service, ignore_unstarted, verbose);
+    }
     
     return 1;
 }
@@ -820,8 +823,8 @@ static const char *describe_verb(bool stop)
 static const char *get_exec_stage_descr(unsigned launch_stage)
 {
     if (launch_stage >= ARRAY_SIZE(exec_stage_descriptions)
-            || exec_stage_descriptions[launch_stage] == nullptr) {
-        return "Unknown";
+        || exec_stage_descriptions[launch_stage] == nullptr) {
+    return "Unknown";
     }
     else {
         return exec_stage_descriptions[launch_stage];

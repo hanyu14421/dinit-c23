@@ -3204,12 +3204,18 @@ static bool apply_common_proc_settings(base_process_service_t *bps, daemon_setti
     if (settings->nice_is_set) {
         base_process_service_set_nice(bps, settings->nice, true);
     }
-    if (settings->readiness_fd >= 0) {
-        base_process_service_set_notification_fd(bps, settings->readiness_fd);
-    }
-    if (settings->readiness_var != nullptr) {
-        base_process_service_set_notification_var(bps, settings->readiness_var);
-        settings->readiness_var = nullptr;
+    /* Readiness notification is a process-service concept: upstream transfers the fd and the
+     * variable to the record only in the PROCESS construction branch. A scripted service has no
+     * long-running child to notify from, so the setting stays unset here and the caller warns
+     * about it (issue #154). bgprocess is refused during validation instead. */
+    if (bps->base.record_type == ST_PROCESS) {
+        if (settings->readiness_fd >= 0) {
+            base_process_service_set_notification_fd(bps, settings->readiness_fd);
+        }
+        if (settings->readiness_var != nullptr) {
+            base_process_service_set_notification_var(bps, settings->readiness_var);
+            settings->readiness_var = nullptr;
+        }
     }
     if (settings->rlimits.count > 0) {
         base_process_service_set_rlimits(bps, &settings->rlimits);
@@ -3474,6 +3480,13 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             rval = &bs->base.base.base;
         }
         else if (settings->service_type == ST_SCRIPTED) {
+            if (settings->readiness_fd != -1
+                    || (settings->readiness_var != nullptr && settings->readiness_var[0] != '\0')) {
+                /* Not an error: upstream accepts the description and simply does not wire the
+                 * notification up. Say so instead of accepting it silently (#154). */
+                load_log(DLOG_WARN, "Service '%s': 'ready-notification' has no effect for"
+                        " scripted services and is ignored.", settings->name);
+            }
             scripted_service_t *ss = (scripted_service_t *)alloc_service_record(sizeof(scripted_service_t));
             if (ss == nullptr) return nullptr;
             if (!scripted_service_init(ss, &sset->base, settings->name, &settings->command,

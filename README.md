@@ -220,6 +220,16 @@ a report quoting an older snapshot costs a verification round and adds nothing.
   outright) is adopted rather than refused: the name is the service's, so its processes are the
   service's, and a force-stop kills them together with the current ones. That is the same property
   systemd relies on when a unit's cgroup is found populated from a previous run.
+
+  Because adoption is a decision and not an accident, it is reported. Nothing in a cgroup directory
+  can record an owner - the kernel provides the files and nothing else - so the check says only
+  what it can: when the daemon first puts a group under a parent it has not used yet, and that
+  parent already holds `dinit-*` groups, it warns once, naming the first one, and states both
+  readings - a leftover from a killed daemon (adopted, harmless) or a second dinit sharing the
+  parent (its services are within reach of a force-stop; give each daemon its own parent cgroup).
+  A group that already exists with processes in it is likewise announced when the service starts,
+  rather than being taken over silently. This is the one property systemd gets for free by owning
+  the whole hierarchy and that a run-in-cgroup design has to check for instead.
   `run-in-cgroup` is therefore launch-time, not reloadable: a running service
   keeps the group its process tree was placed in, and a reload that changes or
   removes the setting is refused until the service is stopped. A `..` component

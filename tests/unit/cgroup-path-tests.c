@@ -222,7 +222,7 @@ static void test_group_lifecycle()
 
     char target[512];
     target[0] = '\0';
-    CHECK(cgroup_service_group_enter(root, "parent", "svc", target, sizeof target),
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", target, sizeof target, NULL),
             "creating the group below an existing parent succeeds");
     CHECK(strcmp(target, expect) == 0, "target is the per-service group (%s)", target);
 
@@ -233,13 +233,13 @@ static void test_group_lifecycle()
 
     /* A second start (restart) finds the group already there: still ours, no change. */
     char again[512];
-    CHECK(cgroup_service_group_enter(root, "parent", "svc", again, sizeof again),
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", again, sizeof again, NULL),
             "an existing group of the same service is reused, still owned");
     CHECK(strcmp(again, expect) == 0, "and resolves to the same path (%s)", again);
 
     /* A different service gets a different group. */
     char other[512];
-    CHECK(cgroup_service_group_enter(root, "parent", "svc2", other, sizeof other), "second service");
+    CHECK(cgroup_service_group_enter(root, "parent", "svc2", other, sizeof other, NULL), "second service");
     CHECK(strcmp(other, "parent/dinit-svc2") == 0, "distinct groups (%s)", other);
     cgroup_service_group_leave(root, "parent", "svc2");
 
@@ -273,9 +273,9 @@ static void test_group_lifecycle()
     snprintf(ro_root, sizeof ro_root, "%s/ro", root);
     CHECK(mkdir(ro_root, 0555) == 0, "mkdir read-only root: %s", strerror(errno));
     char ro_target[512];
-    CHECK(!cgroup_service_group_enter(ro_root, "", "svc", ro_target, sizeof ro_target),
+    CHECK(!cgroup_service_group_enter(ro_root, "", "svc", ro_target, sizeof ro_target, NULL),
             "an empty relative path is refused");
-    CHECK(!cgroup_service_group_enter(ro_root, "parent", "svc", ro_target, sizeof ro_target),
+    CHECK(!cgroup_service_group_enter(ro_root, "parent", "svc", ro_target, sizeof ro_target, NULL),
             "creation refused by the parent is reported as not owned");
     CHECK(strcmp(ro_target, "parent") == 0,
             "and the fallback is the configured group, never a per-service path (%s)", ro_target);
@@ -285,7 +285,7 @@ static void test_group_lifecycle()
     char missing_root[512];
     snprintf(missing_root, sizeof missing_root, "%s/absent", root);
     char miss_target[512];
-    CHECK(!cgroup_service_group_enter(missing_root, "parent", "svc", miss_target, sizeof miss_target),
+    CHECK(!cgroup_service_group_enter(missing_root, "parent", "svc", miss_target, sizeof miss_target, NULL),
             "a missing cgroup root is not owned");
     CHECK(strcmp(miss_target, "parent") == 0, "fallback path (%s)", miss_target);
 
@@ -312,7 +312,7 @@ static void test_group_trim()
     CHECK(mkdir(parent, 0755) == 0, "mkdir parent: %s", strerror(errno));
 
     char group[512];
-    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group), "create group");
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group, NULL), "create group");
 
     /* Two subgroups below the service's own group, one of them two levels down. */
     snprintf(path, sizeof path, "%s/%s/sub", root, group);
@@ -328,7 +328,7 @@ static void test_group_trim()
 
     /* A subgroup that still holds something has to keep the whole chain: a rmdir that "succeeds"
      * by making a live cgroup unreachable is worse than one that leaves it in place. */
-    CHECK(cgroup_service_group_enter(root, "parent", "svc2", group, sizeof group), "create svc2 group");
+    CHECK(cgroup_service_group_enter(root, "parent", "svc2", group, sizeof group, NULL), "create svc2 group");
     snprintf(path, sizeof path, "%s/%s/sub", root, group);
     CHECK(mkdir(path, 0755) == 0, "svc2 subgroup: %s", strerror(errno));
     char marker[1024];
@@ -377,7 +377,7 @@ static void test_group_pids()
             "a missing group yields -1");
 
     char group[512];
-    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group), "create group");
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group, NULL), "create group");
     snprintf(path, sizeof path, "%s/%s/cgroup.procs", root, group);
     FILE *f = fopen(path, "w");
     CHECK(f != NULL, "write cgroup.procs: %s", strerror(errno));
@@ -467,7 +467,7 @@ static void test_group_populated()
     CHECK(mkdir(path, 0755) == 0, "mkdir parent: %s", strerror(errno));
 
     char group[512];
-    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group), "create group");
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group, NULL), "create group");
 
     /* No cgroup.events file: no answer, the caller decides on its own. */
     CHECK(cgroup_service_group_populated(root, "parent", "svc") == -1,
@@ -529,6 +529,58 @@ static void test_group_populated()
     rmdir(root);
 }
 
+
+/* Two questions the daemon asks before it puts anything in a parent group it has not used yet:
+ * "was this parent used by a dinit before?" (a leftover from a killed daemon, or a second daemon
+ * sharing the parent - the configuration mistake systemd cannot make) and "did this service's own
+ * group already exist, and is something running in it?". Nothing inside a cgroup directory can
+ * record an owner - the kernel provides the files and nothing else - so these two counts are as far
+ * as the check can honestly go, and the tests pin exactly that much. */
+static void test_parent_scan()
+{
+    char tmpl[] = "/tmp/dinit-cgroup-parent-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL, "mkdtemp failed: %s", strerror(errno));
+    if (root == NULL) return;
+
+    char path[1024];
+    snprintf(path, sizeof path, "%s/parent", root);
+    CHECK(mkdir(path, 0755) == 0, "mkdir parent: %s", strerror(errno));
+
+    char first[128];
+    CHECK(cgroup_parent_dinit_groups(root, "parent", first, sizeof first) == 0,
+            "an untouched parent holds no dinit groups");
+    CHECK(first[0] == '\0', "and no name is reported");
+
+    bool preexisting = true;
+    char group[512];
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group, &preexisting),
+            "create group");
+    CHECK(!preexisting, "a group this call created is not pre-existing");
+
+    int count = cgroup_parent_dinit_groups(root, "parent", first, sizeof first);
+    CHECK(count == 1, "the group just created is found by the scan (%d)", count);
+    CHECK(strncmp(first, "dinit-", 6) == 0, "and reported by name (%s)", first);
+
+    preexisting = false;
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group, &preexisting),
+            "second start finds its own group");
+    CHECK(preexisting, "and this one is reported as pre-existing");
+
+    /* A parent that does not exist reads as zero rather than as an error: the start will fail on
+     * its own terms, and a warning about ownership would only add noise. */
+    CHECK(cgroup_parent_dinit_groups(root, "absent", first, sizeof first) == 0,
+            "an unreadable parent yields 0");
+
+    cgroup_service_group_leave(root, "parent", "svc");
+    CHECK(cgroup_parent_dinit_groups(root, "parent", first, sizeof first) == 0,
+            "after removal the parent is clean again (%s)", first);
+
+    snprintf(path, sizeof path, "%s/parent", root);
+    rmdir(path);
+    rmdir(root);
+}
+
 static void test_base_state()
 {
     /* cgroup_base() decides whether a relative value can be resolved at all. */
@@ -557,6 +609,7 @@ int main()
     test_group_trim();
     test_group_pids();
     test_group_populated();
+    test_parent_scan();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

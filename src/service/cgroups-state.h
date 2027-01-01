@@ -48,7 +48,18 @@ bool cgroup_service_subpath(const char *rel, const char *service_name, char *out
  * Called from the daemon side, before the fork, so the answer is recorded before anything runs:
  * a group made in the child could not be told apart from a leftover somebody else owns. */
 bool cgroup_service_group_enter(const char *root, const char *rel, const char *service_name,
-        char *out, size_t out_size);
+        char *out, size_t out_size, bool *ret_preexisting);
+
+/* How many "dinit-*" groups already sit in the configured parent group, with one of the names in
+ * `first_name` for the caller to log. Nothing in a cgroup tells one manager's groups from
+ * another's: a cgroup directory holds only kernel-provided files, so there is nowhere to write an
+ * owner marker. What the count can say is "this parent was used by a dinit before" - which is
+ * either a stale leftover from a daemon that was killed outright, or a second daemon sharing the
+ * parent. The first case is harmless (the group is adopted), the second is the configuration
+ * mistake systemd avoids by owning the whole hierarchy; the caller warns once and lets the user
+ * decide. Returns 0 when the parent cannot be read. */
+int cgroup_parent_dinit_groups(const char *root, const char *rel, char *first_name,
+        size_t first_name_size);
 
 /* Remove the per-service group again once the service's own processes are gone, including any
  * subgroups the service itself created inside it (a nested container runtime, another service

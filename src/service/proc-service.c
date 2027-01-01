@@ -1280,6 +1280,63 @@ bool base_process_service_open_socket(base_process_service_t *bps)
  * this returns without touching anything - which is the safe outcome, not a silent failure: the
  * process-group signal below still applies. */
 #if SUPPORT_CGROUPS
+/* Parents whose "was this used by another dinit?" question has already been asked once in this
+ * daemon's lifetime. Asking per service would repeat the same warning for every service that
+ * shares a parent, and the answer only changes if a second daemon appears, which no amount of
+ * asking would catch anyway. */
+static char cgroup_checked_parents[16][128];
+
+static bool cgroup_parent_already_checked(const char *rel)
+{
+    for (size_t i = 0; i < sizeof cgroup_checked_parents / sizeof cgroup_checked_parents[0]; i++) {
+        if (cgroup_checked_parents[i][0] == '\0') return false;
+        if (strcmp(cgroup_checked_parents[i], rel) == 0) return true;
+    }
+    /* Table full: stop recording, and stop warning. A repeated warning is worse than a missed one. */
+    return true;
+}
+
+static void cgroup_parent_mark_checked(const char *rel)
+{
+    for (size_t i = 0; i < sizeof cgroup_checked_parents / sizeof cgroup_checked_parents[0]; i++) {
+        if (cgroup_checked_parents[i][0] == '\0') {
+            size_t len = strlen(rel);
+            if (len >= sizeof cgroup_checked_parents[i]) len = sizeof cgroup_checked_parents[i] - 1;
+            memcpy(cgroup_checked_parents[i], rel, len);
+            cgroup_checked_parents[i][len] = '\0';
+            return;
+        }
+    }
+}
+
+/* Warn once per parent group when it already holds dinit-created groups before this daemon put
+ * any there. Two readings, and the message says both: a leftover from a daemon that was killed
+ * outright (the groups are adopted and killed with the service, which is what we want), or a
+ * second dinit sharing the parent - the configuration mistake systemd cannot make, because it
+ * owns the whole hierarchy. Nothing in a cgroup directory can record an owner, so this is as far
+ * as the check can go. */
+static void cgroup_warn_if_parent_shared(const char *cg_rel, const char *service_name)
+{
+    if (cgroup_parent_already_checked(cg_rel)) return;
+    cgroup_parent_mark_checked(cg_rel);
+
+    char first[128];
+    int count = cgroup_parent_dinit_groups(CGROUP_FS_ROOT, cg_rel, first, sizeof first);
+    if (count <= 0) return;
+
+    log_msg_begin(DLOG_WARN, service_name);
+    log_msg_part(": the cgroup parent '");
+    log_msg_part(cg_rel);
+    log_msg_part("' already holds ");
+    log_msg_part_int(count);
+    log_msg_part(" group(s) created by a dinit, first '");
+    log_msg_part(first);
+    log_msg_part("'. If this is a leftover from a daemon that was killed it is adopted and removed "
+            "with the service; if another dinit shares this parent group, force-stops may reach "
+            "its services. Give each daemon its own parent cgroup.");
+    log_msg_end(nullptr);
+}
+
 /* Resolve where this service's children attach: the per-service group when it is ours, the
  * configured group otherwise. `buf` has to outlive the params it is put in. Returns NULL when
  * the service has no cgroup setting or the value cannot be resolved, which is also what the
@@ -1643,9 +1700,29 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
                     ": unusable run-in-cgroup value '", bps->run_in_cgroup, "'", nullptr);
             return false;
         }
+        bool preexisting = false;
         bps->cgroup_group_owned = cgroup_service_group_enter(CGROUP_FS_ROOT, cg_rel_buf,
-                service_record_get_name(&bps->base), cg_target_buf, sizeof cg_target_buf);
+                service_record_get_name(&bps->base), cg_target_buf, sizeof cg_target_buf,
+                &preexisting);
         if (cg_target_buf[0] != '\0') cg_target = cg_target_buf;
+
+        /* Before we put anything of ours in this parent, ask what is already in it. Only when the
+         * group had to be created (nothing of this service was there) does the question make
+         * sense: on a restart of the same service the group is ours and populated by definition. */
+        if (!preexisting) cgroup_warn_if_parent_shared(cg_rel_buf, service_record_get_name(&bps->base));
+
+        /* A group with this service's name that already has processes in it: either an orphaned
+         * service from a daemon that was killed, or another dinit's service with the same name.
+         * The processes are killed together with this launch on force-stop, which is the intended
+         * behaviour for the first case and the documented hazard for the second. */
+        if (preexisting && bps->cgroup_group_owned
+                && cgroup_service_group_populated(CGROUP_FS_ROOT, cg_rel_buf,
+                        service_record_get_name(&bps->base)) == 1) {
+            log_parts(DLOG_WARN, service_record_get_name(&bps->base),
+                    ": cgroup group '", cg_target_buf,
+                    "' already exists with processes in it; they are treated as this service's",
+                    nullptr);
+        }
     }
 #endif
 

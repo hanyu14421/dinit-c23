@@ -176,8 +176,9 @@ bool cgroup_service_subpath(const char *rel, const char *service_name, char *out
 }
 
 bool cgroup_service_group_enter(const char *root, const char *rel, const char *service_name,
-        char *out, size_t out_size)
+        char *out, size_t out_size, bool *ret_preexisting)
 {
+    if (ret_preexisting != NULL) *ret_preexisting = false;
     if (root == NULL || rel == NULL || rel[0] == '\0' || service_name == NULL) return false;
     if (out == NULL || out_size < 2) return false;
     out[0] = '\0';
@@ -201,10 +202,19 @@ bool cgroup_service_group_enter(const char *root, const char *rel, const char *s
     }
 
     bool owned = false;
-    if (mkdirat(root_fd, sub, 0755) == 0 || errno == EEXIST) {
+    bool preexisting = false;
+    if (mkdirat(root_fd, sub, 0755) == 0) {
         owned = true;
     }
+    else if (errno == EEXIST) {
+        /* Already there: either a leftover from an earlier run of this very service, or another
+         * manager's group with the same derived name. Told apart only by what the caller does with
+         * the answer - the name is the service's either way, so the group is usable. */
+        owned = true;
+        preexisting = true;
+    }
     close(root_fd);
+    if (ret_preexisting != NULL) *ret_preexisting = preexisting;
 
     const char *chosen = owned ? sub : rel;
     size_t len = strlen(chosen);
@@ -461,4 +471,35 @@ int cgroup_service_group_pids(const char *root, const char *rel, const char *ser
     size_t count = collect_pids_at(group_fd, pids, 0, max);
     close(group_fd);
     return (int)count;
+}
+
+int cgroup_parent_dinit_groups(const char *root, const char *rel, char *first_name,
+        size_t first_name_size)
+{
+    if (first_name != NULL && first_name_size > 0) first_name[0] = '\0';
+    if (root == NULL || rel == NULL || rel[0] == '\0') return 0;
+
+    char path[2 * CGROUP_SUB_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s", root, rel);
+    if (n < 0 || (size_t)n >= sizeof path) return 0;
+
+    int dir_fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd == -1) return 0;
+    DIR *d = fdopendir(dir_fd);
+    if (d == NULL) {
+        close(dir_fd);
+        return 0;
+    }
+
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "dinit-", 6) != 0) continue;
+        if (count == 0 && first_name != NULL && first_name_size > 6) {
+            snprintf(first_name, first_name_size, "%s", de->d_name);
+        }
+        count++;
+    }
+    closedir(d);
+    return count;
 }

@@ -661,6 +661,11 @@ struct service_set {
     service_record_t **records;
     size_t records_count;
     size_t records_capacity;
+    /* Lazily built name -> record hash index. NULL while the set is small enough for the
+     * linear scan; once built, service_set_find_service() probes this instead. */
+    service_record_t **name_index;
+    size_t name_index_cap;
+    size_t name_index_used;
     bool restart_enabled;
     shutdown_type_t shutdown_type;
 

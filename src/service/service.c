@@ -2180,15 +2180,121 @@ static void service_record_release_console(service_record_t *svc)
  * service_set
  * -------------------------------------------------------------------------- */
 
-static service_record_t *find_service_internal(service_record_t **records, size_t count,
-        const char *name)
+/* Tombstone in the name index. A real record pointer is never 1 (and never NULL, which is the
+ * empty-slot marker). */
+#define SERVICE_INDEX_TOMBSTONE ((service_record_t *)(uintptr_t)1)
+
+/* The name index is built once a set holds enough records for the linear scan to hurt
+ * control-command latency (measured ~65 us for a tail service at 4000 records). Smaller sets
+ * keep the plain scan and never allocate it. */
+#define SERVICE_INDEX_THRESHOLD 32
+
+static size_t service_name_hash(const char *name)
 {
-    for (size_t i = 0; i < count; i++) {
+    size_t h = (size_t)1469598103934665603ULL;
+    while (*name != '\0') {
+        h ^= (unsigned char)*name++;
+        h *= (size_t)1099511628211ULL;
+    }
+    return h;
+}
+
+static bool service_index_rebuild(service_set_t *sset, size_t min_cap)
+{
+    /* Always leave room for every record plus a half-empty remainder; a table rebuilt at the
+     * same size it was crowded at would probe without ever finding an empty slot. */
+    size_t need = sset->records_count * 2 + 8;
+    if (min_cap < need) min_cap = need;
+    size_t cap = SERVICE_INDEX_THRESHOLD * 2;
+    while (cap < min_cap) cap <<= 1;
+    service_record_t **idx = calloc(cap, sizeof(*idx));
+    if (idx == nullptr) return false;
+    free(sset->name_index);
+    sset->name_index = idx;
+    sset->name_index_cap = cap;
+    sset->name_index_used = 0;
+    for (size_t i = 0; i < sset->records_count; i++) {
+        service_record_t *svc = sset->records[i];
+        const char *name = service_record_get_name(svc);
+        if (name == nullptr) continue;
+        size_t slot = service_name_hash(name) & (cap - 1);
+        while (idx[slot] != nullptr) slot = (slot + 1) & (cap - 1);
+        idx[slot] = svc;
+        sset->name_index_used++;
+    }
+    return true;
+}
+
+static void service_index_insert(service_set_t *sset, service_record_t *svc)
+{
+    const char *name = service_record_get_name(svc);
+    if (name == nullptr) return;
+    if (sset->name_index == nullptr) {
+        if (sset->records_count < SERVICE_INDEX_THRESHOLD) return;
+        if (!service_index_rebuild(sset, sset->records_count * 2)) return;
+        return;   /* the rebuild included svc */
+    }
+    /* Grow before the table gets crowded (tombstones count toward the limit). */
+    if ((sset->name_index_used + 1) * 4 >= sset->name_index_cap * 2) {
+        if (!service_index_rebuild(sset, sset->name_index_cap * 2)) {
+            /* Out of memory: drop the index and fall back to the linear scan. */
+            free(sset->name_index);
+            sset->name_index = nullptr;
+            sset->name_index_cap = 0;
+            sset->name_index_used = 0;
+            return;
+        }
+        return;
+    }
+    size_t mask = sset->name_index_cap - 1;
+    size_t slot = service_name_hash(name) & mask;
+    while (sset->name_index[slot] != nullptr
+            && sset->name_index[slot] != SERVICE_INDEX_TOMBSTONE) {
+        slot = (slot + 1) & mask;
+    }
+    sset->name_index[slot] = svc;
+    sset->name_index_used++;
+}
+
+static void service_index_remove(service_set_t *sset, service_record_t *svc)
+{
+    if (sset->name_index == nullptr) return;
+    const char *name = service_record_get_name(svc);
+    if (name == nullptr) return;
+    size_t mask = sset->name_index_cap - 1;
+    size_t slot = service_name_hash(name) & mask;
+    while (sset->name_index[slot] != nullptr) {
+        if (sset->name_index[slot] == svc) {
+            sset->name_index[slot] = SERVICE_INDEX_TOMBSTONE;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+static service_record_t *find_service_internal(service_set_t *sset, const char *name)
+{
+    if (sset->name_index != nullptr) {
+        size_t mask = sset->name_index_cap - 1;
+        size_t slot = service_name_hash(name) & mask;
+        while (sset->name_index[slot] != nullptr) {
+            service_record_t *svc = sset->name_index[slot];
+            if (svc != SERVICE_INDEX_TOMBSTONE) {
+                const char *rname = service_record_get_name(svc);
+                if (rname != nullptr && strcmp(rname, name) == 0) {
+                    return svc;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+        return nullptr;
+    }
+    for (size_t i = 0; i < sset->records_count; i++) {
         /* A record can only be nameless if an allocation failed while it was being built; it
          * is skipped here rather than crashing the lookup, and callers never add one. */
-        const char *rname = service_record_get_name(records[i]);
+        const char *rname = service_record_get_name(sset->records[i]);
         if (rname != nullptr && strcmp(rname, name) == 0) {
-            return records[i];
+            return sset->records[i];
         }
     }
     return nullptr;
@@ -2226,6 +2332,7 @@ void service_set_destroy(service_set_t *sset)
         service_record_destroy_record(svc);
     }
     free(sset->records);
+    free(sset->name_index);
     memset(sset, 0, sizeof(*sset));
 }
 
@@ -2244,8 +2351,7 @@ void service_set_stop_service(service_set_t *sset, service_record_t *svc)
 service_record_t *service_set_find_service(service_set_t *sset, const char *name,
         bool find_placeholders)
 {
-    service_record_t *r = find_service_internal(
-            sset->records, sset->records_count, name);
+    service_record_t *r = find_service_internal(sset, name);
     if (r != nullptr && !find_placeholders && service_record_get_type(r) == ST_PLACEHOLDER) {
         return nullptr;
     }
@@ -2283,6 +2389,7 @@ bool service_set_add_service(service_set_t *sset, service_record_t *svc)
         return false;
     }
     sset->records[sset->records_count++] = svc;
+    service_index_insert(sset, svc);
     return true;
 }
 
@@ -2293,6 +2400,7 @@ void service_set_remove_service(service_set_t *sset, service_record_t *svc)
             memmove(&sset->records[i], &sset->records[i + 1],
                     (sset->records_count - i - 1) * sizeof(service_record_t *));
             sset->records_count--;
+            service_index_remove(sset, svc);
             return;
         }
     }

@@ -57,6 +57,12 @@ typedef struct timer_queue {
      * cap. Without it, a daemon whose timerfd stopped working would still fire every timer --
      * just up to a second late, which for a 100 ms start timeout is a different program. */
     bool degraded;
+    /* Whether the timerfd is currently armed, and for which deadline. timer_queue_arm() runs
+     * after every dispatch and every loop pass; with this cached, re-arming for the same
+     * earliest deadline is free (no timerfd_settime). The flag is cleared when the one-shot
+     * timerfd fires and is read. */
+    bool armed;
+    dinit_timeval_t armed_deadline;
 } timer_queue_t;
 
 struct dinit_event_loop {
@@ -299,46 +305,26 @@ static bool timer_queue_reserve(timer_queue_t *q)
 static void timer_queue_arm(timer_queue_t *q)
 {
     struct itimerspec its = {0};
-    int flags = 0;
+
+    /* Already disarmed and nothing to arm: skip the syscall. */
+    if (q->count == 0 && !q->armed) return;
+
     if (q->count > 0) {
         const dinit_timeval_t *deadline = &q->entries[0].deadline;
-        if (q->clock == CLOCK_REALTIME) {
-            /* Absolute on the wall-clock queue: the kernel then follows the clock itself, so a
-             * step forward makes the timerfd readable at once instead of leaving the loop to
-             * notice on its next periodic wakeup. A deadline already in the past is expressed as
-             * an absolute time too - timerfd reports that as readable immediately. */
-            its.it_value.tv_sec = (time_t)deadline->sec;
-            its.it_value.tv_nsec = deadline->nsec;
-            flags = TFD_TIMER_ABSTIME;
+        if (q->armed && dinit_timeval_compare(deadline, &q->armed_deadline) == 0) {
+            return;   /* already set for this exact deadline */
         }
-        else {
-            /* CLOCK_MONOTONIC cannot be stepped, so a relative countdown and an absolute
-             * deadline are the same thing here. */
-            struct timespec now_ts;
-            clock_gettime(q->clock, &now_ts);
-            dinit_timeval_t now;
-            dinit_timeval_from_timespec(&now, &now_ts);
-
-            if (dinit_timeval_compare(deadline, &now) > 0) {
-                dinit_timeval_t diff;
-                diff.sec = deadline->sec - now.sec;
-                diff.nsec = deadline->nsec - now.nsec;
-                if (diff.nsec < 0) {
-                    diff.nsec += 1000000000;
-                    diff.sec -= 1;
-                }
-                its.it_value.tv_sec = (time_t)diff.sec;
-                its.it_value.tv_nsec = diff.nsec;
-            } else {
-                /* already expired */
-                its.it_value.tv_sec = 0;
-                its.it_value.tv_nsec = 1;
-            }
-        }
+        /* Absolute on both queues: CLOCK_MONOTONIC cannot be stepped, so an absolute deadline
+         * and the relative countdown used before denote the same instant, and the absolute
+         * form does not have to read the clock first. A deadline already in the past is
+         * expressed as an absolute time too - timerfd reports that as readable immediately. */
+        its.it_value.tv_sec = (time_t)deadline->sec;
+        its.it_value.tv_nsec = deadline->nsec;
     }
-    if (timerfd_settime(q->fd, flags, &its, nullptr) < 0) {
+    if (timerfd_settime(q->fd, TFD_TIMER_ABSTIME, &its, nullptr) < 0) {
         /* Report the transition, not every re-arm: the queue is re-armed after each dispatch,
          * so a permanently failing fd would otherwise write one log line per timer per round. */
+        q->armed = false;
         if (!q->degraded) {
             q->degraded = true;
             log_msg_begin(DLOG_ERROR, "timerfd_settime failed (falling back to deadline-based "
@@ -354,12 +340,30 @@ static void timer_queue_arm(timer_queue_t *q)
         log_msg_begin(DLOG_NOTICE, "timerfd_settime works again (restoring timerfd wakeups)");
         log_msg_end(nullptr);
     }
+    if (q->count > 0) {
+        q->armed = true;
+        q->armed_deadline = q->entries[0].deadline;
+    }
+    else {
+        q->armed = false;
+    }
 }
 
-static void timer_queue_dispatch(timer_queue_t *q)
+/* Drain the timerfd when its watcher fired (fd_ready), then fire every expired deadline.
+ * The end-of-pass check passes fd_ready=false: the log-flush watch keeps a timer armed almost
+ * all the time, and reading the timerfd on every pass would add a syscall to every loop
+ * iteration while there is nothing to read. */
+static void timer_queue_dispatch(timer_queue_t *q, bool fd_ready)
 {
     uint64_t exp;
-    ssize_t r = read(q->fd, &exp, sizeof(exp));
+    ssize_t r = 0;
+    if (fd_ready) {
+        r = read(q->fd, &exp, sizeof(exp));
+        if (r >= 0) {
+            /* The timerfd is one-shot: once read, the kernel timer is disarmed until set again. */
+            q->armed = false;
+        }
+    }
     if (r < 0 && errno != EAGAIN && errno != EINTR) {
         /* The fd is gone (EBADF) or otherwise unusable. Stop trusting it: waking up on the
          * deadline below still works, and the loop will compute a precise timeout from now on.
@@ -394,7 +398,7 @@ static dinit_rearm_t timer_fd_callback([[maybe_unused]] int fd,
         [[maybe_unused]] unsigned revents, void *user)
 {
     dinit_event_loop_t *loop = (dinit_event_loop_t *)user;
-    timer_queue_dispatch(&loop->timers_mono);
+    timer_queue_dispatch(&loop->timers_mono, true);
     return DINIT_REARM_REARM;
 }
 
@@ -402,7 +406,7 @@ static dinit_rearm_t sys_timer_fd_callback([[maybe_unused]] int fd,
         [[maybe_unused]] unsigned revents, void *user)
 {
     dinit_event_loop_t *loop = (dinit_event_loop_t *)user;
-    timer_queue_dispatch(&loop->timers_sys);
+    timer_queue_dispatch(&loop->timers_sys, true);
     return DINIT_REARM_REARM;
 }
 
@@ -786,10 +790,10 @@ int dinit_event_loop_run(dinit_event_loop_t *loop)
     /* Fire any expired timers even if epoll returned early. */
     if (!loop->exit_requested) {
         if (loop->timers_mono.count > 0) {
-            timer_queue_dispatch(&loop->timers_mono);
+            timer_queue_dispatch(&loop->timers_mono, false);
         }
         if (loop->timers_sys.count > 0) {
-            timer_queue_dispatch(&loop->timers_sys);
+            timer_queue_dispatch(&loop->timers_sys, false);
         }
     }
 
@@ -903,6 +907,13 @@ void dinit_event_loop_enable_fd(dinit_event_loop_t *loop, dinit_fd_watcher_t wat
     if (e->emulated) {
         e->active = true;
         e->events = events;
+        return;
+    }
+
+    /* Callers re-assert their watch mask after every packet and every callback. If the
+     * watcher is already active with this exact mask, the kernel registration is unchanged:
+     * skip the syscall (the control path alone re-asserted it ~9 times per dinitctl call). */
+    if (e->active && e->events == events) {
         return;
     }
 

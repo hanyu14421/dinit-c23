@@ -5021,6 +5021,24 @@ const size_t load_env_prepass_needle_count =
  * same file a second time for no effect: the environment during parsing is the daemon
  * environment either way. Scan the raw bytes once (pread leaves the stream offset untouched)
  * to decide; anything unusual, oversized or unreadable takes the conservative two-pass path. */
+/* Second descriptor for the real pass after the env-only pre-pass: a duplicate of the file the
+ * pre-pass is about to read, rewound only when the real pass starts (a duplicate shares the file
+ * offset with the original, so seeking now would not survive the pre-pass). Both passes then see
+ * the same inode and the same bytes; reopening the description by path put whatever the path names
+ * at that later moment into the record (a file replaced between the passes, a retargeted symlink),
+ * while upstream reads a description once. */
+static int replay_description_fd(int fd)
+{
+    return bp_dup(fd);
+}
+
+/* Rewind a duplicated description for the real pass. Returns false when the source cannot be
+ * seeked (a pipe, say); the caller then falls back to reopening it by path. */
+static bool rewind_description(int fd)
+{
+    return lseek(fd, 0, SEEK_SET) != (off_t)-1;
+}
+
 static bool service_file_has_subst_env_settings(int fd)
 {
     struct stat st;
@@ -5415,6 +5433,20 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     bool needs_env_prepass = service_file_has_subst_env_settings(fd);
 
     if (needs_env_prepass) {
+        /* Duplicate the description (and its directory, for relative '@include' paths) before
+         * the pre-pass consumes and closes the originals: the real pass must read this very file,
+         * not whatever the path resolves to at that later moment. Both descriptors are rewound
+         * above their own copies, so the pre-pass' position does not matter. */
+        int replay_fd = replay_description_fd(fd);
+        int replay_dir_fd = -1;
+        if (replay_fd >= 0 && svc_dir_fd >= 0) {
+            replay_dir_fd = bp_dup(svc_dir_fd);
+            if (replay_dir_fd < 0) {
+                bp_close(replay_fd);
+                replay_fd = -1;
+            }
+        }
+
         settings.env_only_pass = true;
         process_service_file(name, &input_stack, process_service_line, &settings, argval,
                 resolve_env_var, &settings.settings_envmap, null_process_meta, nullptr);
@@ -5436,8 +5468,20 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         dio_istream_init(&stream2);
         int fd2 = -1;
         int svc_dir_fd2 = -1;
-        int found2 = find_service_file(&sset->service_dirs, name, full_path, sizeof(full_path),
-                &fd2, &svc_dir_fd2);
+        int found2 = 0;
+        if (replay_fd >= 0 && rewind_description(replay_fd)) {
+            fd2 = replay_fd;
+            svc_dir_fd2 = replay_dir_fd;
+            replay_fd = -1;
+            replay_dir_fd = -1;
+        }
+        else {
+            /* Unseekable source (or no descriptor to duplicate): fall back to reopening it. */
+            if (replay_fd >= 0) bp_close(replay_fd);
+            if (replay_dir_fd >= 0) bp_close(replay_dir_fd);
+            found2 = find_service_file(&sset->service_dirs, name, full_path, sizeof(full_path),
+                    &fd2, &svc_dir_fd2);
+        }
         /* Skipping the real pass is not a harmless degradation: everything the pre-pass
          * deliberately ignores (every setting except env-file and load-options) would never
          * be applied, and the service would be loaded with no dependencies, no command and
@@ -6631,6 +6675,21 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         return CHECK_LOAD_READ_ERROR;
     }
     needs_env_prepass = service_file_has_subst_env_settings(file_fd);
+    /* Duplicate the description before the pre-pass consumes and closes it, so the real pass
+     * reads the same file the pre-pass read rather than whatever the path names later (same
+     * reasoning as the loader; see replay_description_fd()). */
+    int replay_fd = -1;
+    int replay_dir_fd = -1;
+    if (needs_env_prepass) {
+        replay_fd = replay_description_fd(file_fd);
+        if (replay_fd >= 0 && svc_dir_fd >= 0) {
+            replay_dir_fd = bp_dup(svc_dir_fd);
+            if (replay_dir_fd < 0) {
+                bp_close(replay_fd);
+                replay_fd = -1;
+            }
+        }
+    }
     {
         file_input_stack_t stack;
         file_input_stack_init(&stack);
@@ -6677,13 +6736,25 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         }
 
         /* Second pass: the real parse, reporting every problem as it is found. */
-        int fd2 = -1;
-        int svc_dir_fd2 = -1;
-        int found2 = find_service_file(dirs, base, full_path, sizeof(full_path),
-                &fd2, &svc_dir_fd2);
-        if (found2 != 0) {
-            return CHECK_LOAD_READ_ERROR;
+        int fd2 = replay_fd;
+        int svc_dir_fd2 = replay_dir_fd;
+        int found2 = 0;
+        if (fd2 >= 0 && !rewind_description(fd2)) {
+            bp_close(fd2);
+            if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
+            fd2 = -1;
+            svc_dir_fd2 = -1;
         }
+        if (fd2 < 0) {
+            /* Unseekable source (or no descriptor to duplicate): reopen it by path. */
+            found2 = find_service_file(dirs, base, full_path, sizeof(full_path),
+                    &fd2, &svc_dir_fd2);
+            if (found2 != 0) {
+                return CHECK_LOAD_READ_ERROR;
+            }
+        }
+        replay_fd = -1;
+        replay_dir_fd = -1;
         dio_istream_t stream2;
         dio_istream_init(&stream2);
         if (!dio_istream_init_fd(&stream2, fd2)) {

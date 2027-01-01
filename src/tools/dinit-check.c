@@ -469,7 +469,10 @@ static check_svc_t *load_service(const char *name)
     int r = load_service_for_check_res(&service_dirs, name, nullptr, nullptr,
             check_resolve_env_var, &info);
     if (r != CHECK_LOAD_OK) {
-        if (r == CHECK_LOAD_READ_ERROR) {
+        if (r == CHECK_LOAD_REPORTED) {
+            /* A specific diagnostic has already been reported via the report hook. */
+        }
+        else if (r == CHECK_LOAD_READ_ERROR) {
             fprintf(stderr, "Unable to load service '%s': error reading service description\n", name);
         }
         else if (r == CHECK_LOAD_EXC) {
@@ -1004,23 +1007,23 @@ int main(int argc, char **argv)
 
     if (chain_len > 0) {
         errors_found = true;
-        printf("Found dependency cycle:\n");
+        fprintf(stderr, "Found dependency cycle:\n");
         for (size_t i = 0; i < chain_len; i++) {
             check_svc_t *svc = chain[i];
             size_t dep_index = chain_index[i];
-            printf("    %s ->", svc->name);
+            fprintf(stderr, "    %s ->", svc->name);
             if (dep_index < svc->deps_count) {
                 dependency_type_t t = svc->deps[dep_index].dep_type;
                 if (t == DT_BEFORE) {
-                    printf(" (via 'before')");
+                    fprintf(stderr, " (via 'before')");
                 }
                 if (t == DT_AFTER) {
-                    printf(" (via 'after')");
+                    fprintf(stderr, " (via 'after')");
                 }
             }
-            printf("\n");
+            fprintf(stderr, "\n");
         }
-        printf("    %s.\n", chain[0]->name);
+        fprintf(stderr, "    %s.\n", chain[0]->name);
     }
 
     fprintf(stderr, "Secondary checks complete.\n");

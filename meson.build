@@ -681,6 +681,14 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe],
       timeout : 300)
 
+  # dinitctl client-side parsing of FAILEDSTART status info and protocol-too-old diagnostics:
+  # drives the real dinitctl against a scripted control socket (no daemon needed).
+  test('dinitctl-event-tests', find_program('python3'),
+    args : [files('tests/dinitctl-event-tests.py'),
+            '--candidate', dinitctl_exe.full_path()],
+    depends : [dinitctl_exe],
+    timeout : 120)
+
   # Orphans of a double-forking service: dinit is a subreaper, so the grandchild reparents to it
   # with no watcher registered; the reap loop must take it anyway, or it stays a zombie for the
   # life of the daemon. Drives the real daemon and reads /proc to tell "reaped" from "not looked

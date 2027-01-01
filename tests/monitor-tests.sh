@@ -134,6 +134,16 @@ run_body() {
         "$ctl" -p "$dir/sock" stop svc1 >/dev/null 2>&1; sleep 0.5
         kill $m 2>/dev/null; wait $m 2>/dev/null
         ;;
+    whitespace)
+        # Newline and carriage return outside quotes separate arguments just like space/tab
+        # (upstream splits with std::isspace in the classic locale), while spaces inside quotes
+        # are still preserved.
+        "$mon" -u -p "$dir/sock" -c "$(printf 'sh\r\n-c\t"echo [%%n:%%s][two words] >> %s"')" svc1 > "$dir/mon.out" 2>&1 &
+        local m=$!; sleep 0.3
+        "$ctl" -p "$dir/sock" start svc1 >/dev/null 2>&1; sleep 0.5
+        "$ctl" -p "$dir/sock" stop svc1 >/dev/null 2>&1; sleep 0.5
+        kill $m 2>/dev/null; wait $m 2>/dev/null
+        ;;
     env)
         "$mon" -u -E -i -p "$dir/sock" -c "sh -c \"echo %n=%v:%s >> $ev\"" FOO > "$dir/mon.out" 2>&1 &
         local m=$!; sleep 0.4
@@ -224,7 +234,7 @@ run_cli_case strarg2 foo -c true --str-started
 run_cli_case badsocket foo -c true -p /nonexistent/sock
 
 printf '== monitor runtime ==\n'
-for c in basic failed initial exit_after strings subst env env_long cmd_fail conn_closed; do
+for c in basic failed initial exit_after strings subst whitespace env env_long cmd_fail conn_closed; do
     run_case "$c"
 done
 

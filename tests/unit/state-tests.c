@@ -17,6 +17,7 @@
 #include "core/dinit-ll.h"
 #include "core/dinit-log.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include "core/dinit-util.h"
@@ -1657,6 +1658,82 @@ static void test_log2(void)
     close_log();
 }
 
+static int mock_cons_arm_calls;
+static int mock_cons_disarm_calls;
+static void mock_cons_arm(int fd) { (void)fd; mock_cons_arm_calls++; }
+static void mock_cons_disarm(void) { mock_cons_disarm_calls++; }
+
+/* Handing the terminal to a service must disarm the async writer and restore blocking stdout;
+ * returning it within a second must not discard a console line that could not be written yet. */
+static void test_log_console_handoff(void)
+{
+    current_case = "console-handoff";
+    fflush(NULL);
+    int saved_stdout = dup(STDOUT_FILENO);
+    int saved_flags = fcntl(STDOUT_FILENO, F_GETFL, 0);
+    int pfd[2];
+    CHECK(saved_stdout >= 0 && pipe(pfd) == 0);
+    if (saved_stdout < 0 || pfd[0] < 0) return;
+
+    dup2(pfd[1], STDOUT_FILENO);
+    close(pfd[1]);
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);   /* test-side reads never block */
+    fcntl(STDOUT_FILENO, F_SETFL, O_NONBLOCK);   /* daemon's normal nonblocking stdout */
+
+    loglevel_t saved_lvl = log_level[DLOG_CONS];
+    mock_cons_arm_calls = mock_cons_disarm_calls = 0;
+    init_log(true);
+    log_set_write_hooks(mock_cons_arm, mock_cons_disarm);
+
+    dinit_log(DLOG_ERROR, "queued-before-handoff");
+    CHECK(mock_cons_arm_calls == 1);
+
+    /* Fill the pipe so the flush attempt in enable_console_log(false) hits EAGAIN and has to
+     * leave the line buffered. */
+    char fill[4096];
+    memset(fill, 'x', sizeof(fill));
+    while (write(STDOUT_FILENO, fill, sizeof(fill)) > 0) {
+        /* keep filling until EAGAIN */
+    }
+    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+
+    enable_console_log(false);
+    CHECK(mock_cons_disarm_calls == 1);
+    CHECK((fcntl(STDOUT_FILENO, F_GETFL, 0) & O_NONBLOCK) == 0);
+    CHECK(!is_log_flushed());   /* line is retained, not lost */
+
+    /* Service releases console almost immediately: empty the tty pipe and pull console queue. */
+    char sink[4096];
+    while (read(pfd[0], sink, sizeof(sink)) > 0) {
+        /* drain */
+    }
+    discard_console_log_buffer();
+    enable_console_log(true);
+    CHECK((fcntl(STDOUT_FILENO, F_GETFL, 0) & O_NONBLOCK) != 0);
+    CHECK(mock_cons_arm_calls >= 2);   /* flush re-armed for the retained tail */
+
+    CHECK(log_console_drain());
+    char out[256];
+    ssize_t n = read(pfd[0], out, sizeof(out) - 1);
+    CHECK(n > 0);
+    if (n > 0) {
+        out[n] = '\0';
+        CHECK(strcmp(out, "dinit: queued-before-handoff\n") == 0);
+    }
+
+    log_set_write_hooks(nullptr, nullptr);
+    log_flush_all();
+    fflush(NULL);
+    dup2(saved_stdout, STDOUT_FILENO);
+    fcntl(STDOUT_FILENO, F_SETFL, saved_flags);
+    close(saved_stdout);
+    close(pfd[0]);
+
+    init_log(true);
+    log_level[DLOG_CONS] = saved_lvl;
+    enable_console_log(false);   /* keep the rest of the test run quiet, as after test_log2 */
+}
+
 /* --------------------------------------------------------------------------
  * order1..4
  * -------------------------------------------------------------------------- */
@@ -2387,6 +2464,7 @@ int main(void)
 
     test_log1();
     test_log2();
+    test_log_console_handoff();
 
     test_order1();
     test_order2();

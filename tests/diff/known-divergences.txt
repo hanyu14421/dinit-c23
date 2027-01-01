@@ -54,6 +54,17 @@ both  waits-for.d             <empty>  empty directory setting is a no-op here
 # before it is looked at), so the same reasoning applies.
 both  stop-timeout            <space>  whitespace-only timeout refused like empty
 both  start-timeout           <space>  whitespace-only timeout refused like empty
+# Same truncated-line guard for restart limiting/delay: upstream reads "" as 0s, which for
+# restart-limit-interval disables the restart limit and for restart-delay restarts with no
+# pause. An editor-truncated line must not silently remove restart throttling.
+both  restart-limit-interval  <empty>  empty interval refused; upstream reads it as 0 = unlimited restarts
+both  restart-limit-interval  <space>  whitespace-only interval refused like empty
+both  restart-delay           <empty>  empty delay refused; upstream reads it as 0 = no restart delay
+both  restart-delay           <space>  whitespace-only delay refused like empty
+# Per-service cgroups are created below the configured parent cgroup; an empty parent would
+# resolve to the cgroup root, where a cgroup.kill cleanup could target unrelated processes.
+both  run-in-cgroup           <empty>  empty parent cgroup refused rather than resolving to cgroup root
+both  run-in-cgroup           <space>  whitespace-only cgroup path refused like empty
 both  depends-on.d            <space>  whitespace-only directory setting is a no-op here
 both  depends-ms.d            <space>  whitespace-only directory setting is a no-op here
 both  waits-for.d             <space>  whitespace-only directory setting is a no-op here

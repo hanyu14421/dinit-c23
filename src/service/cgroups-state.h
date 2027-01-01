@@ -30,7 +30,9 @@ bool cgroup_rel_path_resolve(const char *configured, const char *base, char *out
 
 /* "<rel>/dinit-<service name>": the per-service cgroup created below the configured one. The
  * name is sanitised so that the entry side and the kill side derive the same string from the
- * same service name; characters that are not portable in a cgroup name become '_'. */
+ * same service name; portable short names keep their exact spelling, while names containing
+ * non-portable characters (replaced by '_') or longer than 76 characters carry a 64-bit hash suffix of
+ * the original name so distinct services do not collide on one cgroup. */
 bool cgroup_service_subpath(const char *rel, const char *service_name, char *out, size_t out_size);
 
 #endif

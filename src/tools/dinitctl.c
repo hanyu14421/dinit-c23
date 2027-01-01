@@ -60,12 +60,14 @@ typedef dinit_sig_num_t sig_num_t;
 typedef struct observed_states {
     bool started, stopped, failed_start;
     stopped_reason_t stop_reason;
+    uint16_t launch_stage;
     int exit_status, exit_si_code, exit_si_status;
 } observed_states_t;
 static inline void observed_states_init(observed_states_t *o)
 {
     o->started = o->stopped = o->failed_start = false;
     o->stop_reason = SRD_NORMAL;
+    o->launch_stage = 0;
     o->exit_status = o->exit_si_code = o->exit_si_status = 0;
 }
 
@@ -776,6 +778,7 @@ int dinitctl_main(int argc, char **argv)
     else if (command == CTL_CMD_ENABLE_SERVICE || command == CTL_CMD_DISABLE_SERVICE) {
         if (daemon_protocol_ver < 3) {
             /* We need QUERYSERVICEDSCDIR */
+            fputs(DINITCTL_APPNAME ": daemon too old or protocol error\n", stderr);
             return 1;
         }
         return enable_disable_service(dinit_conn, &service_dir_opts, service_name, to_service_name,
@@ -786,18 +789,21 @@ int dinitctl_main(int argc, char **argv)
     }
     else if (command == CTL_CMD_SET_TRIGGER || command == CTL_CMD_UNSET_TRIGGER) {
         if (daemon_protocol_ver < 2) {
+            fputs(DINITCTL_APPNAME ": daemon too old or protocol error\n", stderr);
             return 1;
         }
         return trigger_service(dinit_conn, service_name, (command == CTL_CMD_SET_TRIGGER));
     }
     else if (command == CTL_CMD_CAT_LOG) {
         if (daemon_protocol_ver < 2) {
+            fputs(DINITCTL_APPNAME ": daemon too old or protocol error\n", stderr);
             return 1;
         }
         return cat_service_log(dinit_conn, service_name, catlog_clear);
     }
     else if (command == CTL_CMD_SIG_SEND) {
         if (daemon_protocol_ver < 2) {
+            fputs(DINITCTL_APPNAME ": daemon too old or protocol error\n", stderr);
             return 1;
         }
         return signal_send(dinit_conn, service_name, sig_num);
@@ -1459,7 +1465,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             fputs(service_name, stdout);
             fputs("' failed to start.\n", stdout);
 
-            print_failure_details(seen_states.stop_reason, 0 /* not applicable */,
+            print_failure_details(seen_states.stop_reason, seen_states.launch_stage,
                     seen_states.exit_status, seen_states.exit_si_code, seen_states.exit_si_status);
         }
     }
@@ -3238,21 +3244,35 @@ static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t han
                 if (event == SEVT_STOPPED) seen_states->stopped = true;
                 if (event == SEVT_STARTED) seen_states->started = true;
                 if (event == SEVT_FAILEDSTART) {
-                    stopped_reason_t stop_reason = (stopped_reason_t)rbuf_char(rbuffer, base_pkt_size + 2);
+                    /* The type byte was consumed above, so rbuffer[0] is the length byte and the
+                     * status buffer starts at base_pkt_size (= 2 + sizeof(handle_t)). Inside it:
+                     * [2] flags, [3] stop_reason, [4..5] launch stage, [6..] pid or exit info.
+                     * Same offsets as process_service_event(); the earlier +2/+5 here read the
+                     * flags byte as the stop reason and shifted exit_status by a byte.
+                     * pktlen includes the already-consumed type byte, hence avail = pktlen - 1. */
+                    unsigned avail = (pktlen > 0) ? (pktlen - 1) : 0;
+                    if (avail < base_pkt_size + STATUS_BUFFER_SIZE) return false;
+                    stopped_reason_t stop_reason =
+                            (stopped_reason_t)rbuf_char(rbuffer, base_pkt_size + 3);
+                    uint16_t launch_stage = 0;
+                    cpbuffer_extract(rbuffer, &launch_stage, base_pkt_size + 4,
+                            sizeof(launch_stage));
+                    int exit_status;
+                    int exit_si_code = 0;
+                    int exit_si_status = 0;
+                    cpbuffer_extract(rbuffer, &exit_status, base_pkt_size + 6, sizeof(exit_status));
+                    if (pkt_type == CP_INFO_SERVICEEVENT5) {
+                        if (avail < base_pkt_size + STATUS_BUFFER5_SIZE) return false;
+                        exit_si_code = exit_status;
+                        cpbuffer_extract(rbuffer, &exit_si_status,
+                                base_pkt_size + 6 + sizeof(exit_si_code), sizeof(exit_si_status));
+                    }
                     seen_states->failed_start = true;
                     seen_states->stop_reason = stop_reason;
-                    int exit_status;
-                    cpbuffer_extract(rbuffer, &exit_status, base_pkt_size + 5, sizeof(exit_status));
-                    if (pkt_type == CP_INFO_SERVICEEVENT5) {
-                        if (pktlen < base_pkt_size + STATUS_BUFFER5_SIZE) return false;
-                        int exit_si_code = exit_status;
-                        int exit_si_status;
-                        cpbuffer_extract(rbuffer, &exit_si_status,
-                                base_pkt_size + 5 + sizeof(exit_si_code), sizeof(exit_si_status));
-                        seen_states->exit_si_code = exit_si_code;
-                        seen_states->exit_si_status = exit_si_status;
-                    }
+                    seen_states->launch_stage = launch_stage;
                     seen_states->exit_status = exit_status;
+                    seen_states->exit_si_code = exit_si_code;
+                    seen_states->exit_si_status = exit_si_status;
                 }
             }
         }

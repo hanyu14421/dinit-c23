@@ -119,21 +119,48 @@ static void test_service_subpath()
     char sub[256];
     CHECK(cgroup_service_subpath("parent/dinit", "svc", sub, sizeof sub)
             && strcmp(sub, "parent/dinit/dinit-svc") == 0, "sub path for 'svc': %s", sub);
+    /* Portable names of any length up to 76 keep their exact spelling. */
+    char name76[77];
+    memset(name76, 'a', 76);
+    name76[76] = '\0';
+    CHECK(cgroup_service_subpath("g", name76, sub, sizeof sub)
+            && strcmp(sub, "g/dinit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == 0,
+            "a 76-character plain name is not suffixed: %s", sub);
+
     /* A service name may contain a slash (parameterised instances); it must not become
-     * another level of cgroup nesting, because the kill path derives the name the same way. */
-    CHECK(cgroup_service_subpath("g", "inst/1", sub, sizeof sub)
-            && strcmp(sub, "g/dinit-inst_1") == 0, "sub path for 'inst/1': %s", sub);
-    CHECK(cgroup_service_subpath("g", "a b", sub, sizeof sub)
-            && strcmp(sub, "g/dinit-a_b") == 0, "sub path for 'a b': %s", sub);
-    /* Deterministic truncation: the entry side and the kill side must agree on long names. */
+     * another level of cgroup nesting, and must be distinguished from literal '_' names. */
+    char slash_path[256], under_path[256], space_path[256], colon_path[256];
+    CHECK(cgroup_service_subpath("g", "inst/1", slash_path, sizeof slash_path)
+            && strncmp(slash_path, "g/dinit-inst_1-", 15) == 0
+            && strlen(slash_path) == strlen("g/dinit-inst_1-") + 16,
+            "sub path for 'inst/1' has sanitised stem and hash: %s", slash_path);
+    CHECK(cgroup_service_subpath("g", "inst_1", under_path, sizeof under_path)
+            && strcmp(slash_path, under_path) != 0,
+            "'inst/1' and 'inst_1' must not share a cgroup (%s vs %s)", slash_path, under_path);
+    CHECK(cgroup_service_subpath("g", "a b", space_path, sizeof space_path)
+            && cgroup_service_subpath("g", "a:b", colon_path, sizeof colon_path)
+            && strcmp(space_path, colon_path) != 0,
+            "'a b' and 'a:b' must not share a cgroup (%s vs %s)", space_path, colon_path);
+
+    /* Long names are bounded and disambiguated by the hash of the full original name, not
+     * just by their common prefix. */
     char name[200];
     memset(name, 'n', sizeof name - 1);
     name[sizeof name - 1] = '\0';
     char sub2[256];
     CHECK(cgroup_service_subpath("g", name, sub2, sizeof sub2),
             "a long service name still yields a path");
-    CHECK(strlen(sub2) == strlen("g/dinit-") + 99,
-            "the name is truncated to 99 characters, got %zu", strlen(sub2) - strlen("g/dinit-"));
+    CHECK(strlen(sub2) <= strlen("g/dinit-") + 99,
+            "cgroup name must never exceed 99 characters, got %zu", strlen(sub2) - strlen("g/dinit-"));
+
+    char long2[200];
+    memcpy(long2, name, sizeof(long2));
+    long2[150] = 'X';   /* differs only past the stem prefix */
+    char sub3[256];
+    CHECK(cgroup_service_subpath("g", long2, sub3, sizeof sub3)
+            && strcmp(sub2, sub3) != 0,
+            "long names differing after character 76 must get different cgroups");
+
     /* The same inputs give the same string every time (nothing depends on state). */
     CHECK(cgroup_service_subpath("g", name, buf, sizeof buf)
             && strcmp(buf, sub2) == 0, "the sub path must be a pure function of its inputs");

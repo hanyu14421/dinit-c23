@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/syslog.h>
@@ -33,6 +34,9 @@ bool console_service_status = true;
 static bool log_format_syslog[DLOG_NUM] = { true, false };
 static bool log_current_line[DLOG_NUM];
 static bool console_enabled = true;
+/* Monotonic time when the console was last handed off (CLOCK_MONOTONIC, zero at startup).
+ * Used to give stale console log lines a 1-second grace window before discarding them. */
+static struct timespec console_release_time;
 
 bool external_log_open = false;  /* default until external log is configured */
 
@@ -239,6 +243,8 @@ void init_log(bool syslog_format)
     log_console_armed = false;
     log_main_armed = false;
     console_enabled = true;
+    console_release_time.tv_sec = 0;
+    console_release_time.tv_nsec = 0;
 }
 
 void close_log(void)
@@ -284,15 +290,45 @@ void enable_console_log(bool do_enable)
         }
         log_stream[DLOG_CONS].fd = STDOUT_FILENO;
         console_enabled = true;
+        /* Flush anything retained from before handoff (e.g. kept by the 1-second grace rule). */
+        log_stream_flush(&log_stream[DLOG_CONS]);
     }
     else if (!do_enable && console_enabled) {
-        log_stream_flush(&log_stream[DLOG_CONS]);
+        /* Preparing the terminal for a service (upstream release_console / flush_for_release):
+         * 1. Disarm the writable watcher first so nothing writes to fd 1 asynchronously while
+         *    the service owns the terminal.
+         * 2. Try once more while O_NONBLOCK is still set so pending lines reach the tty if it
+         *    can take them; an EAGAIN tail stays buffered for the 1-second grace rule.
+         * 3. Restore blocking mode on stdout: a service that writes a full line to a blocking
+         *    terminal must not inherit dinit's O_NONBLOCK flag and fail with EAGAIN. */
+        if (log_disarm_hook != nullptr && log_console_armed) {
+            log_disarm_hook();
+            log_console_armed = false;
+        }
+        log_stream_write_now(&log_stream[DLOG_CONS]);
+        clock_gettime(CLOCK_MONOTONIC, &console_release_time);
+
+        int flags = fcntl(STDOUT_FILENO, F_GETFL, 0);
+        if (flags != -1) {
+            fcntl(STDOUT_FILENO, F_SETFL, flags & ~O_NONBLOCK);
+        }
         console_enabled = false;
     }
 }
 
 void discard_console_log_buffer(void)
 {
+    /* Upstream's 1-second rule: only discard when console output was held for at least a second
+     * (so the buffer really is stale). Discarding unconditionally on every handoff return threw
+     * away lines that had just been queued and not yet written. */
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        time_t sec = now.tv_sec - console_release_time.tv_sec;
+        long nsec = now.tv_nsec - console_release_time.tv_nsec;
+        if (sec < 1 || (sec == 1 && nsec < 0)) {
+            return;
+        }
+    }
     log_stream_discard(&log_stream[DLOG_CONS]);
 }
 

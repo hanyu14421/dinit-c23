@@ -1233,7 +1233,8 @@ void file_input_stack_destroy(file_input_stack_t *s)
  * -------------------------------------------------------------------------- */
 
 static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *end,
-        const char *argval, resolve_var_fn resolve_var, void *resolve_var_ctx)
+        const char *directive_name, const char *argval,
+        resolve_var_fn resolve_var, void *resolve_var_ctx)
 {
     ha_string_t rval;
     ha_string_init(&rval);
@@ -1245,7 +1246,7 @@ static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *e
     }
 
     if (parts == nullptr || parts->next != nullptr) {
-        report_parse_error(input_pos, nullptr, "'@include' requires a single argument");
+        report_parse_error(input_pos, nullptr, "'@%s' requires a single argument", directive_name);
         ha_string_free(&rval);
         part_positions_clear(&parts);
         return nullptr;
@@ -1257,7 +1258,7 @@ static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *e
      * whatever setting was expanded last, or against an unset position if the @include comes
      * first. */
     load_set_value_pos(input_pos);
-    value_var_subst("include", &rval, &offsets, resolve_var, resolve_var_ctx, argval);
+    value_var_subst(directive_name, &rval, &offsets, resolve_var, resolve_var_ctx, argval);
 
     char *result = strdup(ha_string_cstr(&rval));
     if (result == nullptr) {
@@ -1383,7 +1384,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                  * daemon environment while reading, before any env-file is read, so a
                  * variable defined only by the service env file cannot redirect the include. */
                 subst_pre_load_phase = true;
-                char *include_name = read_include_path(input_pos, &i, end, argval,
+                char *include_name = read_include_path(input_pos, &i, end, meta_cmd, argval,
                         resolve_var, resolve_var_ctx);
                 subst_pre_load_phase = false;
                 if (include_name != nullptr) {
@@ -2813,19 +2814,18 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
     } break;
     case SETTING_RESTART_LIMIT_INTERVAL:
     case SETTING_RESTART_INTERVAL: {
-        /* An empty value here means "leave it at the default", which is what upstream's
-         * parser does with it and what a truncated line most likely meant; there is no
-         * waiting behaviour to get wrong. */
-        if (ha_string_cstr(&val)[0] != '\0') {
-            parse_timespec(position, ha_string_cstr(&val), service_name,
-                    details->setting_str, &s->restart_interval);
-        }
+        /* Refuse an empty value via parse_timespec, just like stop-timeout and start-timeout.
+         * Upstream parses "" as 0s (for restart-limit-interval that disables the restart
+         * limit altogether); a line truncated by an editor must not silently turn into
+         * unlimited restarts, and neither may it silently leave the 10s default in place. */
+        parse_timespec(position, ha_string_cstr(&val), service_name,
+                details->setting_str, &s->restart_interval);
     } break;
     case SETTING_RESTART_DELAY: {
-        if (ha_string_cstr(&val)[0] != '\0') {
-            parse_timespec(position, ha_string_cstr(&val), service_name, "restart-delay",
-                    &s->restart_delay);
-        }
+        /* As above: upstream turns an empty restart-delay into 0s (restart with no delay).
+         * Refuse it rather than either an unthrottled restart loop or the 0.2s default. */
+        parse_timespec(position, ha_string_cstr(&val), service_name, "restart-delay",
+                &s->restart_delay);
     } break;
     case SETTING_RESTART_LIMIT_COUNT:
     case SETTING_MAX_RESTARTS: {
@@ -2897,6 +2897,10 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
          * description that reaches the child with one would fail to start anyway - every start,
          * with the reason visible only in the child's exit status. A ".." names a cgroup outside
          * the tree the rest of the code assumes, so the description is rejected as a whole. */
+        if (ha_string_cstr(&val)[0] == '\0') {
+            report_parse_error(position, service_name, "run-in-cgroup cannot be empty");
+            return;
+        }
         if (!cgroup_path_valid(ha_string_cstr(&val))) {
             report_parse_error(position, service_name,
                     "invalid path '%s' (a '..' component is not allowed)", ha_string_cstr(&val));
@@ -3176,6 +3180,20 @@ static void reset_optional_proc_settings(base_process_service_t *bps)
     /* A description that dropped `stop-command` must stop using the old one; the empty argv is
      * how this layer spells "stop with the termination signal alone". */
     base_process_service_set_stop_command(bps, nullptr, nullptr);
+}
+
+/* Mirror the uid/gid defaults from upstream service_settings::finalise() that only take
+ * effect once parsing has succeeded. `socket-uid` and `logfile-uid` given by name record the
+ * account's primary group in *_uid_gid; `logfile_uid`/`logfile_gid` otherwise default to the
+ * daemon's own ids so log files are created with an owner dinit can hand over. Without these
+ * the *_uid_gid fields were written and never read, and socket_gid/logfile_uid/logfile_gid
+ * reached chown() as -1. */
+static void finalise_uid_gid_fallbacks(daemon_settings_t *s)
+{
+    if (s->socket_gid == (gid_t)-1) s->socket_gid = s->socket_uid_gid;
+    if (s->logfile_uid == (uid_t)-1) s->logfile_uid = getuid();
+    if (s->logfile_gid == (gid_t)-1) s->logfile_gid = s->logfile_uid_gid;
+    if (s->logfile_gid == (gid_t)-1) s->logfile_gid = getgid();
 }
 
 static bool apply_common_proc_settings(base_process_service_t *bps, daemon_settings_t *settings)
@@ -5216,6 +5234,8 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     }
     free(take_load_first_error());
 
+    finalise_uid_gid_fallbacks(&settings);
+
     /* Process the dependency directories named in the description. A scanner only reports failure
      * for an allocation failure; continuing would start the service with a dependency set that
      * silently differs from the directory contents. */
@@ -6308,7 +6328,10 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         /* Same environment and same ordering as the loader, or the checker audits values the
          * daemon would never use. */
         if (!build_subst_environment(&settings, fullname)) {
-            return CHECK_LOAD_OUT_OF_MEMORY;
+            /* build_subst_environment() already reported the exact cause (missing env-file
+             * or an allocation failure); returning OUT_OF_MEMORY here made dinit-check print
+             * a second, misleading "out of memory loading service" line. */
+            return CHECK_LOAD_REPORTED;
         }
 
         /* Second pass: the real parse, reporting every problem as it is found. */

@@ -2503,6 +2503,129 @@ static void case_run_as_group(void)
     if (bps != NULL) CHECK(bps->run_as_gid == (gid_t)4242);
 }
 
+/* Upstream service_settings::finalise() uid/gid fallbacks: socket_gid falls back to the primary
+ * group recovered for a named socket-uid, and logfile ownership falls back to the named owner's
+ * primary group or the daemon's own uid/gid. The *_uid_gid staging fields used to be write-only. */
+static void case_uid_gid_finalise_fallbacks(void)
+{
+    current_case = "uid-gid-finalise-fallbacks";
+
+    struct passwd *root_pw = getpwnam("root");
+    CHECK(root_pw != NULL);
+    if (root_pw == NULL) return;
+    uid_t root_uid = root_pw->pw_uid;
+    gid_t root_gid = root_pw->pw_gid;
+
+    /* Named socket-uid, no socket-gid: primary group is used. */
+    write_service("sg-name",
+            "type = process\ncommand = /bin/true\n"
+            "socket-listen = /tmp/dinit-test-sg1.sock\nsocket-uid = root\n");
+    service_record_t *r = load("sg-name");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        CHECK(r->socket_uid == root_uid);
+        CHECK_MSG(r->socket_gid == root_gid, "socket_gid=%d expected %d (root's primary group)",
+                (int)r->socket_gid, (int)root_gid);
+    }
+
+    /* Numeric socket-uid recovers no primary group: gid stays unset (-1) unless given. */
+    char num_uid[32];
+    snprintf(num_uid, sizeof(num_uid), "%u", (unsigned)root_uid);
+    char desc[512];
+    snprintf(desc, sizeof(desc),
+            "type = process\ncommand = /bin/true\n"
+            "socket-listen = /tmp/dinit-test-sg2.sock\nsocket-uid = %s\n", num_uid);
+    write_service("sg-num", "%s", desc);
+    r = load("sg-num");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        CHECK(r->socket_uid == root_uid);
+        CHECK(r->socket_gid == (gid_t)-1);
+    }
+
+    /* Explicit socket-gid wins over the recovered primary group. */
+    write_service("sg-explicit",
+            "type = process\ncommand = /bin/true\n"
+            "socket-listen = /tmp/dinit-test-sg3.sock\nsocket-uid = root\nsocket-gid = 54321\n");
+    r = load("sg-explicit");
+    CHECK(r != NULL);
+    if (r != NULL) CHECK(r->socket_gid == (gid_t)54321);
+
+    /* No logfile owner specified: falls back to the daemon's own uid and gid (not -1). */
+    write_service("lg-default",
+            "type = process\ncommand = /bin/true\n"
+            "logfile = /tmp/dinit-test-lg-default.log\n");
+    base_process_service_t *bps = load_proc("lg-default");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(bps->logfile_uid == getuid());
+        CHECK(bps->logfile_gid == getgid());
+    }
+
+    /* Named logfile-uid with no logfile-gid: owner's primary group. */
+    write_service("lg-owner",
+            "type = process\ncommand = /bin/true\n"
+            "logfile = /tmp/dinit-test-lg-owner.log\nlogfile-uid = root\n");
+    bps = load_proc("lg-owner");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(bps->logfile_uid == root_uid);
+        CHECK_MSG(bps->logfile_gid == root_gid, "logfile_gid=%d expected %d (owner's group)",
+                (int)bps->logfile_gid, (int)root_gid);
+    }
+
+    /* Explicit logfile-gid is preserved. */
+    write_service("lg-explicit",
+            "type = process\ncommand = /bin/true\n"
+            "logfile = /tmp/dinit-test-lg-exp.log\nlogfile-uid = root\nlogfile-gid = 12345\n");
+    bps = load_proc("lg-explicit");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(bps->logfile_uid == root_uid);
+        CHECK(bps->logfile_gid == (gid_t)12345);
+    }
+}
+
+/* restart-limit-interval and restart-delay follow the same rule as stop/start-timeout: a valid
+ * value is parsed, an empty (or whitespace-only) value is refused rather than silently ignored
+ * or turned into upstream's 0s (unlimited / zero-delay restarts). */
+static void case_restart_time_values(void)
+{
+    current_case = "restart-time-values";
+
+    write_service("rt-default", "type = process\ncommand = /bin/true\n");
+    base_process_service_t *bps = load_proc("rt-default");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(bps->restart_interval.sec == 10 && bps->restart_interval.nsec == 0);
+        CHECK(bps->restart_delay.sec == 0 && bps->restart_delay.nsec == 200000000);
+    }
+
+    write_service("rt-valid",
+            "type = process\ncommand = /bin/true\n"
+            "restart-limit-interval = 2.5\nrestart-delay = 0.05\n");
+    bps = load_proc("rt-valid");
+    CHECK(bps != NULL);
+    if (bps != NULL) {
+        CHECK(bps->restart_interval.sec == 2 && bps->restart_interval.nsec == 500000000);
+        CHECK(bps->restart_delay.sec == 0 && bps->restart_delay.nsec == 50000000);
+    }
+
+    const char *bad_values[] = { "", "   " };
+    for (size_t i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++) {
+        write_service("rt-bad-interval",
+                "type = process\ncommand = /bin/true\nrestart-limit-interval = %s\n",
+                bad_values[i]);
+        CHECK_MSG(load("rt-bad-interval") == NULL,
+                "empty/blank restart-limit-interval (%s) must fail the load", bad_values[i]);
+
+        write_service("rt-bad-delay",
+                "type = process\ncommand = /bin/true\nrestart-delay = %s\n", bad_values[i]);
+        CHECK_MSG(load("rt-bad-delay") == NULL,
+                "empty/blank restart-delay (%s) must fail the load", bad_values[i]);
+    }
+}
+
 int main(void)
 {
     const char *tmp_root = getenv("TMPDIR");
@@ -2570,6 +2693,8 @@ int main(void)
     case_ordering_reload();
     case_type_change_depth();
     case_ordering_placeholder();
+    case_uid_gid_finalise_fallbacks();
+    case_restart_time_values();
 
     /* Release the loaded service set so that an ASan run reports leaks in the loader rather than
      * the (intentional) accumulation of records in this test binary. */

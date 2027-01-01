@@ -8,8 +8,10 @@
  * implementation of "what does this run-in-cgroup value mean" in a single place is what makes the
  * two agree; tests/unit/cgroup-path-tests.c drives it directly.
  */
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -95,24 +97,56 @@ bool cgroup_rel_path_resolve(const char *configured, const char *base, char *out
     return true;
 }
 
+/* FNV-1a 64-bit over the raw service name. Pure arithmetic with no allocation, so it is safe
+ * on the fork-child side; it makes distinct names that sanitise identically unambiguous. */
+static uint64_t cgroup_name_hash(const char *s)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        h ^= (uint64_t)*p;
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
 bool cgroup_service_subpath(const char *rel, const char *service_name, char *out, size_t out_size)
 {
     if (rel == NULL || rel[0] == '\0' || service_name == NULL || out == NULL) return false;
 
-    /* Fixed-size buffer: this also runs on the child side, and the two sides only agree if they
-     * truncate identically. 100 characters is far more than a cgroup name needs. */
-    char name[100];
+    /* Pure function with no allocation: the child (after fork) and the cleanup path must derive
+     * the exact same string from the same service name.
+     * Names made only of portable characters and fitting in 76 characters keep the plain
+     * "dinit-<name>" form. Any name whose characters had to be replaced with '_' or that is
+     * longer than 76 gets a 16-hex-digit hash of the ORIGINAL name appended: without it
+     * "inst/1" and "inst_1" (or two long names sharing a prefix) mapped to the same cgroup,
+     * and cgroup.kill for one service could kill the other's processes. The total name never
+     * exceeds 99 characters (6 + 76 + 1 + 16). */
+    char stem[77];
     size_t n = 0;
-    for (const char *p = service_name; *p != '\0' && n + 1 < sizeof name; p++) {
+    bool disambiguate = false;
+    for (const char *p = service_name; *p != '\0'; p++) {
         char c = *p;
         bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
                 || c == '.' || c == '-' || c == '_';
-        name[n++] = plain ? c : '_';
+        if (n < sizeof(stem) - 1) {
+            stem[n++] = plain ? c : '_';
+            if (!plain) disambiguate = true;
+        }
+        else {
+            disambiguate = true;
+        }
     }
     if (n == 0) return false;
-    name[n] = '\0';
+    stem[n] = '\0';
 
-    int r = snprintf(out, out_size, "%s/dinit-%s", rel, name);
+    int r;
+    if (!disambiguate) {
+        r = snprintf(out, out_size, "%s/dinit-%s", rel, stem);
+    }
+    else {
+        r = snprintf(out, out_size, "%s/dinit-%s-%016" PRIx64, rel, stem,
+                cgroup_name_hash(service_name));
+    }
     if (r < 0 || (size_t)r >= out_size) {
         out[0] = '\0';
         return false;

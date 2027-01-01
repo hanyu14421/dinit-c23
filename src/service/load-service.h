@@ -339,6 +339,9 @@ typedef struct check_service_info {
  * than as a setting-level diagnostic, and must call load_service_take_exc_msg() to
  * obtain <msg> and release it. */
 #define CHECK_LOAD_EXC 4
+/* Loading failed after a specific diagnostic was already emitted through the report hook
+ * (e.g. an unreadable env-file). Callers must mark an error but print no second, generic line. */
+#define CHECK_LOAD_REPORTED 5
 
 /* Ownership of the returned string transfers to the caller, who must free() it.
  * Returns NULL when the last load did not fail at the service level, or when it did but

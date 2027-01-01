@@ -2338,6 +2338,63 @@ static void cptest_handle_invariants(void)
     CHECK(control_conn_is_only_holder(a.conn, one));
     CHECK(!control_conn_is_only_holder(b.conn, one));
 
+    /* One client holding TWO handles to the same record is valid: each handle is independently
+     * closeable (CLOSEHANDLE is per handle). It must not trip the invariants, and when no other
+     * connection holds a handle, unload is still allowed and drops both handles. */
+    dinit_handle_t h1b = find_service(&a, "one", SS_STOPPED, SS_STOPPED);
+    CHECK(h1b != 0 && h1b != h1);
+    CHECK(control_check_handle_invariants());
+    CHECK(control_conn_is_only_holder(a.conn, one));
+
+    /* Drain b's ACK for the CLOSEHANDLE above before issuing another command on b. */
+    rbuf_t r_ack_b;
+    collect(&b, &r_ack_b);
+    CHECK(r_ack_b.len == 1 && r_ack_b.buf[0] == (unsigned char)CP_RPLY_ACK);
+
+    /* ...but a second connection holding a handle still blocks unload. */
+    dinit_handle_t hb1_again = find_service(&b, "one", SS_STOPPED, SS_STOPPED);
+    CHECK(hb1_again != 0);
+    CHECK(!control_conn_is_only_holder(a.conn, one));
+    CHECK(control_check_handle_invariants());
+
+    unsigned char un2[1 + sizeof(dinit_handle_t)];
+    un2[0] = (unsigned char)CP_CMD_UNLOADSERVICE;
+    memcpy(un2 + 1, &h1, sizeof(h1));
+    feed(&a, un2, sizeof(un2));
+    pump(&a);
+    rbuf_t r2;
+    collect(&a, &r2);
+    CHECK(r2.len == 1 && r2.buf[0] == (unsigned char)CP_RPLY_NAK);
+
+    /* Close b's extra handle to "one": a is once again the only holder despite its two handles. */
+    unsigned char cl2[1 + sizeof(dinit_handle_t)];
+    cl2[0] = (unsigned char)CP_CMD_CLOSEHANDLE;
+    memcpy(cl2 + 1, &hb1_again, sizeof(hb1_again));
+    feed(&b, cl2, sizeof(cl2));
+    pump(&b);
+    collect(&b, &r2);
+    CHECK(r2.len == 1 && r2.buf[0] == (unsigned char)CP_RPLY_ACK);
+    CHECK(control_conn_is_only_holder(a.conn, one));
+
+    size_t ks_before_unload = a.conn->key_services_count;
+    feed(&a, un2, sizeof(un2));
+    pump(&a);
+    collect(&a, &r2);
+    CHECK(r2.len == 1 && r2.buf[0] == (unsigned char)CP_RPLY_ACK);
+    CHECK(service_set_find_service(&a.sset, "one", false) == NULL);
+    CHECK(a.conn->key_services_count == ks_before_unload - 2);
+    CHECK(control_check_handle_invariants());
+
+    /* Reverse direction: a listener registration with no handle behind it must also fail. */
+    service_record_t *two_rec = service_set_find_service(&a.sset, "two", false);
+    CHECK(two_rec != NULL);
+    if (two_rec != NULL) {
+        CHECK(service_record_add_listener(two_rec, &a.conn->service_listener));
+        CHECK(!control_check_handle_invariants());
+        service_record_remove_listener(two_rec, &a.conn->service_listener);
+        CHECK(control_check_handle_invariants());
+    }
+
     /* A handle whose listener registration was lost is exactly the desynchronisation the checker
      * exists to catch - and the state a reload would then be allowed to destroy under. */
     service_record_t *ghost = add_sr(&a.sset, "ghost");

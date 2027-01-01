@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <ctype.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -219,12 +220,14 @@ static size_t split_command(const char *command, stringview_t **parts_out)
 
     const char *p = command;
     while (*p != '\0') {
-        while (*p == ' ' || *p == '\t') p++;
+        /* Match upstream's std::isspace in the classic locale: all ASCII whitespace,
+         * not only space and tab (e.g. a newline separating arguments in -c). */
+        while (isspace((unsigned char)*p)) p++;
         if (*p == '\0') break;
 
         const char *start = p;
         bool in_quotes = false;
-        while (*p != '\0' && (in_quotes || (*p != ' ' && *p != '\t'))) {
+        while (*p != '\0' && (in_quotes || !isspace((unsigned char)*p))) {
             if (*p == '"') in_quotes = !in_quotes;
             p++;
         }

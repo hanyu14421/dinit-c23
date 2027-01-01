@@ -3079,41 +3079,36 @@ static inline bool dir_fd_failed(int fd)
     return fd < 0 && fd != AT_FDCWD;
 }
 
-static int find_service_file(dirload_service_set_t *sset, const char *name, char *full_path,
-        size_t full_path_len)
+/* Find and open a service description. `file_fd_out` receives an open read descriptor for
+ * the description and `parent_fd_out` the descriptor of its *real* parent directory - for a
+ * description that is a symbolic link, the directory containing the link target, exactly as
+ * upstream's open_with_dir() returns. Relative '@include' and 'env-file' paths resolve against
+ * that descriptor, so a symlinked service resolves them beside its target rather than beside
+ * the link. `full_path` receives the lexical "<dir>/<name>" form for diagnostics.
+ *
+ * The name is resolved against every configured service directory the way upstream passes it
+ * to open_with_dir(service_dir, name): a relative name containing '/' is relative to each
+ * service directory, not to the daemon's working directory (an absolute name stays absolute).
+ *
+ * The first errno other than ENOENT is remembered and reported, as upstream does: a
+ * description file that exists but cannot be opened is not "not found". */
+static int find_service_file(const service_dir_pathlist_t *dirs, const char *name,
+        char *full_path, size_t full_path_len, int *file_fd_out, int *parent_fd_out)
 {
-    if (strchr(name, '/') != nullptr) {
-        if (strlen(name) >= full_path_len) return -ENAMETOOLONG;
-        strcpy(full_path, name);
-        int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            bp_close(fd);
-            return 0;
-        }
-        return -errno;
-    }
-
-    /* Exactly "<dir>/<name>". An earlier version also probed "<name>.d" first, which is not
-     * just extra work: a service directory that contains "boot.d" (the usual place for
-     * 'waits-for.d'/'before.d' links) made 'boot' resolve to that *directory*, and the parse
-     * then failed with EISDIR. Any tree with the conventional "<service>.d" directories was
-     * therefore unloadable, including 'boot' itself. Upstream opens the name and nothing else.
-     *
-     * The first errno other than ENOENT is remembered and reported, as upstream does: a
-     * description file that exists but cannot be opened is not "not found". */
     int fail_errno = 0;
-    for (size_t d = 0; d < sset->service_dirs.count; d++) {
-        const char *dir = sset->service_dirs.entries[d].dir;
+    for (size_t d = 0; d < dirs->count; d++) {
+        const char *dir = dirs->entries[d].dir;
         int n = snprintf(full_path, full_path_len, "%s/%s", dir, name);
-        if ((size_t)n >= full_path_len) return -ENAMETOOLONG;
-        int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            bp_close(fd);
+        if (n < 0 || (size_t)n >= full_path_len) return -ENAMETOOLONG;
+
+        open_with_dir_result_t fds = open_with_dir(dir, name, AT_FDCWD);
+        if (fds.file_fd >= 0) {
+            *file_fd_out = fds.file_fd;
+            *parent_fd_out = fds.parent_fd;
             return 0;
         }
-        if (errno != ENOENT && fail_errno == 0) {
-            fail_errno = errno;
-        }
+        int err = fds.file_fd < 0 ? -fds.file_fd : EIO;
+        if (err != ENOENT && fail_errno == 0) fail_errno = err;
     }
     return fail_errno != 0 ? -fail_errno : -ENOENT;
 }
@@ -4997,9 +4992,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     load_error_was_dep = false;
 
     /* A service name given as "name@arg" carries a service argument (used for '$1' in the
-     * description); "name=arg" is accepted as an equivalent spelling. */
+     * description). Only '@' separates the argument: '=' is an ordinary character in a
+     * service name for upstream and this port's validators, and splitting on it made a
+     * literal service named "worker=blue" load "worker" instead. */
     const char *argsep = strchr(fullname, '@');
-    if (argsep == nullptr) argsep = strchr(fullname, '=');
     if (argsep != nullptr) {
         size_t nlen = (size_t)(argsep - fullname);
         if (nlen >= sizeof(name_buf)) return nullptr;
@@ -5048,7 +5044,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     }
 
     char full_path[PATH_MAX];
-    int found = find_service_file(sset, name, full_path, sizeof(full_path));
+    int file_fd = -1;
+    int parent_dir_fd = -1;
+    int found = find_service_file(&sset->service_dirs, name, full_path, sizeof(full_path),
+            &file_fd, &parent_dir_fd);
     if (found != 0) {
         load_log(DLOG_ERROR, "Service '%s': could not find service file: %s",
                 fullname, strerror(-found));
@@ -5071,22 +5070,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
     dio_istream_t stream;
     dio_istream_init(&stream);
-    int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        load_log(DLOG_ERROR, "Service '%s': cannot open '%s': %s",
-                name, full_path, strerror(errno));
-        /* The file exists but cannot be read: upstream raises service_load_error, which the
-         * control protocol reports as SERVICE_LOAD_ERR rather than as a description error. */
-        load_description_errors++;
-        load_error_was_dep = true;
-        if (load_first_error == nullptr) load_first_error = strdup("cannot read service description");
-        daemon_settings_free(&settings);
-        free(argval);
-        return nullptr;
-    }
+    int fd = file_fd;
 
     if (!dio_istream_init_fd(&stream, fd)) {
         bp_close(fd);
+        bp_close(parent_dir_fd);
         load_log(DLOG_ERROR, "Service '%s': out of memory reading description", name);
         load_description_errors++;
         load_error_was_dep = false;
@@ -5098,28 +5086,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
     file_input_stack_t input_stack;
     file_input_stack_init(&input_stack);
-    /* Push with the service directory as the resolve fd, so that relative
-     * '@include' paths are resolved against the service directory rather than
-     * the daemon's working directory. */
-    int svc_dir_fd = open_parent_dir_fd(full_path);
-    if (dir_fd_failed(svc_dir_fd)) {
-        /* The description is open, but the directory its relative includes resolve against is
-         * not reachable. Continuing would have resolved them against the working directory. */
-        int dir_errno = -svc_dir_fd;
-        dio_istream_close(&stream);
-        load_log(DLOG_ERROR, "Service '%s': cannot open service directory for '%s': %s",
-                name, full_path, strerror(dir_errno));
-        load_description_errors++;
-        load_error_was_dep = true;
-        if (load_first_error == nullptr) {
-            load_first_error = strdup("cannot read service description");
-        }
-        file_input_stack_destroy(&input_stack);
-        daemon_settings_free(&settings);
-        free(argval);
-        errno = dir_errno;
-        return nullptr;
-    }
+    /* The parent directory descriptor comes from open_with_dir(): for a symlinked description
+     * it is the target's directory, so relative '@include' paths resolve beside the target.
+     * Pushing transfers ownership of the descriptor to the stack. */
+    int svc_dir_fd = parent_dir_fd;
+    parent_dir_fd = -1;
     if (!file_input_stack_push(&input_stack, full_path, &stream, svc_dir_fd)) {
         /* Nothing could be read: without this check the loader went on with an empty
          * description and produced a service with no settings at all -- no dependency,
@@ -5169,34 +5140,30 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
         dio_istream_t stream2;
         dio_istream_init(&stream2);
-        int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
+        int fd2 = -1;
+        int svc_dir_fd2 = -1;
+        int found2 = find_service_file(&sset->service_dirs, name, full_path, sizeof(full_path),
+                &fd2, &svc_dir_fd2);
         /* Skipping the real pass is not a harmless degradation: everything the pre-pass
          * deliberately ignores (every setting except env-file and load-options) would never
          * be applied, and the service would be loaded with no dependencies, no command and
          * no error whatsoever. A second read that cannot be set up fails the load. */
-        if (fd2 < 0) {
-            report_service_error(name, "cannot read service description: %s", strerror(errno));
+        if (found2 != 0) {
+            report_service_error(name, "cannot read service description: %s", strerror(-found2));
         }
         else if (!dio_istream_init_fd(&stream2, fd2)) {
             bp_close(fd2);
+            bp_close(svc_dir_fd2);
             report_service_error(name, "out of memory reading service description");
         }
         else {
             file_input_stack_t input_stack2;
             file_input_stack_init(&input_stack2);
-            int svc_dir_fd2 = open_parent_dir_fd(full_path);
-            if (dir_fd_failed(svc_dir_fd2)) {
-                /* The real pass resolves includes too; it must not fall back to the working
-                 * directory either. */
-                dio_istream_close(&stream2);
-                report_service_error(name, "cannot open service directory: %s",
-                        strerror(-svc_dir_fd2));
-            }
-            else if (!file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2)) {
+            if (!file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2)) {
                 /* The real pass must read the whole file too; an empty second pass would
                  * silently undo the pre-pass and load a service with no settings. */
                 dio_istream_close(&stream2);
-                if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
+                bp_close(svc_dir_fd2);
                 report_service_error(name, "out of memory reading service description");
             }
             else {
@@ -5892,7 +5859,7 @@ static void dirload_install_hooks(dirload_service_set_t *sset)
     sset->base.set_type = SSET_TYPE_DIRLOAD;
 }
 
-void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
+bool dirload_service_set_init_with_paths(dirload_service_set_t *sset,
         const service_dir_pathlist_t *pathlist)
 {
     service_set_init(&sset->base);
@@ -5903,9 +5870,15 @@ void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
     if (pathlist != nullptr) {
         for (size_t i = 0; i < pathlist->count; i++) {
             const char *dir = pathlist->entries[i].dir;
-            service_dir_pathlist_add(&sset->service_dirs, dir, false);
+            if (!service_dir_pathlist_add(&sset->service_dirs, dir, false)) {
+                /* A partial search path is worse than none: a same-named service could be
+                 * resolved from a later directory, or a service would silently not be found.
+                 * The set stays consistent (and must still be destroyed by the caller). */
+                return false;
+            }
         }
     }
+    return true;
 }
 
 void dirload_service_set_destroy(dirload_service_set_t *sset)
@@ -6250,36 +6223,30 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     }
 
     char full_path[PATH_MAX];
-    bool found = false;
-    for (size_t d = 0; d < dirs->count && !found; d++) {
-        const char *dir = dirs->entries[d].dir;
-        int n = snprintf(full_path, sizeof(full_path), "%s/%s", dir, base);
-        if (n < 0 || (size_t)n >= sizeof(full_path)) continue;
-        int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            bp_close(fd);
-            found = true;
-        }
-    }
-
-    if (!found) {
+    int file_fd = -1;
+    int parent_dir_fd = -1;
+    int found = find_service_file(dirs, base, full_path, sizeof(full_path),
+            &file_fd, &parent_dir_fd);
+    if (found != 0) {
         return CHECK_LOAD_NOT_FOUND;
     }
 
     _cleanup_daemon_settings_ daemon_settings_t settings = {0};
     if (!daemon_settings_init(&settings, fullname)) {
+        bp_close(file_fd);
+        bp_close(parent_dir_fd);
         return CHECK_LOAD_NOT_FOUND;
     }
     settings.argval = argval;
     settings.res_ctx = res_ctx;
     settings.res_fn = res_fn;
 
-    _cleanup_bp_fd_ int svc_dir_fd = open_parent_dir_fd(full_path);
-    if (dir_fd_failed(svc_dir_fd)) {
-        /* Auditing relative includes or env-files against the working directory would check
-         * files the daemon never reads. */
-        return CHECK_LOAD_READ_ERROR;
-    }
+    /* parent_dir_fd is the description's real parent directory (the symlink target's parent
+     * when the description is a symlink), so relative includes and env-files are audited
+     * against the same directory the daemon uses. Passing it to file_input_stack_push()
+     * transfers ownership. */
+    int svc_dir_fd = parent_dir_fd;
+    parent_dir_fd = -1;
     /* 'env_file_dir_fd' is not preset here: SETTING_ENV_FILE anchors a relative env-file to
      * the directory of the file the directive appears in (see current_input_dir_fd), which is
      * the same rule the daemon follows. */
@@ -6295,53 +6262,46 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
 
     dio_istream_t stream;
     dio_istream_init(&stream);
-    int fd = bp_open(full_path, O_RDONLY | O_CLOEXEC);
     bool needs_env_prepass = false;
-    bool parsed_single = false;
-    if (fd >= 0) {
-        needs_env_prepass = service_file_has_subst_env_settings(fd);
-        if (dio_istream_init_fd(&stream, fd)) {
-            file_input_stack_t stack;
-            file_input_stack_init(&stack);
-            if (!file_input_stack_push(&stack, full_path, &stream, svc_dir_fd)) {
-                /* Nothing would be read, so the environment the second pass substitutes from
-                 * would be the parent's instead of the one the description sets up. */
-                dio_istream_close(&stream);
-                file_input_stack_destroy(&stack);
-                return CHECK_LOAD_OUT_OF_MEMORY;
-            }
-            if (needs_env_prepass) {
-                report_hook = nullptr;
-                report_hook_ctx = nullptr;
-                settings.env_only_pass = true;
-                process_service_file(fullname, &stack, process_service_line, &settings, argval,
-                        res_fn ? res_fn : resolve_var_service,
-                        res_fn ? res_ctx : (void *)&settings, null_process_meta,
-                        nullptr);
-                settings.env_only_pass = false;
-                report_hook = saved_hook;
-                report_hook_ctx = saved_ctx;
-            }
-            else {
-                /* No setting in the description can alter the substitution environment: this
-                 * single pass is the real parse, so diagnostics are reported here. */
-                process_service_file(fullname, &stack, process_service_line, &settings, argval,
-                        res_fn ? res_fn : resolve_var_service,
-                        res_fn ? res_ctx : (void *)&settings, null_process_meta,
-                        nullptr);
-                parsed_single = true;
-            }
+    if (!dio_istream_init_fd(&stream, file_fd)) {
+        bp_close(file_fd);
+        bp_close(svc_dir_fd);
+        return CHECK_LOAD_READ_ERROR;
+    }
+    needs_env_prepass = service_file_has_subst_env_settings(file_fd);
+    {
+        file_input_stack_t stack;
+        file_input_stack_init(&stack);
+        if (!file_input_stack_push(&stack, full_path, &stream, svc_dir_fd)) {
+            /* Nothing would be read, so the environment the second pass substitutes from
+             * would be the parent's instead of the one the description sets up. */
+            dio_istream_close(&stream);
+            bp_close(svc_dir_fd);
             file_input_stack_destroy(&stack);
+            return CHECK_LOAD_OUT_OF_MEMORY;
+        }
+        svc_dir_fd = -1;   /* owned by the stack from here on */
+        if (needs_env_prepass) {
+            report_hook = nullptr;
+            report_hook_ctx = nullptr;
+            settings.env_only_pass = true;
+            process_service_file(fullname, &stack, process_service_line, &settings, argval,
+                    res_fn ? res_fn : resolve_var_service,
+                    res_fn ? res_ctx : (void *)&settings, null_process_meta,
+                    nullptr);
+            settings.env_only_pass = false;
+            report_hook = saved_hook;
+            report_hook_ctx = saved_ctx;
         }
         else {
-            bp_close(fd);
+            /* No setting in the description can alter the substitution environment: this
+             * single pass is the real parse, so diagnostics are reported here. */
+            process_service_file(fullname, &stack, process_service_line, &settings, argval,
+                    res_fn ? res_fn : resolve_var_service,
+                    res_fn ? res_ctx : (void *)&settings, null_process_meta,
+                    nullptr);
         }
-    }
-
-    /* Without the pre-pass the only remaining reason no pass has run is that the description
-     * could not be opened or read at all, which is the same error the second pass reported. */
-    if (!needs_env_prepass && !parsed_single) {
-        return CHECK_LOAD_READ_ERROR;
+        file_input_stack_destroy(&stack);
     }
 
     if (needs_env_prepass) {
@@ -6352,28 +6312,29 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         }
 
         /* Second pass: the real parse, reporting every problem as it is found. */
+        int fd2 = -1;
+        int svc_dir_fd2 = -1;
+        int found2 = find_service_file(dirs, base, full_path, sizeof(full_path),
+                &fd2, &svc_dir_fd2);
+        if (found2 != 0) {
+            return CHECK_LOAD_READ_ERROR;
+        }
         dio_istream_t stream2;
         dio_istream_init(&stream2);
-        int fd2 = bp_open(full_path, O_RDONLY | O_CLOEXEC);
-        if (fd2 < 0 || !dio_istream_init_fd(&stream2, fd2)) {
-            if (fd2 >= 0) bp_close(fd2);
+        if (!dio_istream_init_fd(&stream2, fd2)) {
+            bp_close(fd2);
+            bp_close(svc_dir_fd2);
             return CHECK_LOAD_READ_ERROR;
         }
 
         file_input_stack_t stack2;
         file_input_stack_init(&stack2);
-        int svc_dir_fd2 = open_parent_dir_fd(full_path);
-        if (dir_fd_failed(svc_dir_fd2)) {
-            dio_istream_close(&stream2);
-            file_input_stack_destroy(&stack2);
-            return CHECK_LOAD_READ_ERROR;
-        }
         if (!file_input_stack_push(&stack2, full_path, &stream2, svc_dir_fd2)) {
             /* An unpushed file means the parse below sees an empty description, and the export then
              * hands back the defaults as if they were the service's settings: a service with no
              * command, no dependencies and no diagnostic. Report the failure instead. */
             dio_istream_close(&stream2);
-            if (svc_dir_fd2 >= 0) bp_close(svc_dir_fd2);
+            bp_close(svc_dir_fd2);
             file_input_stack_destroy(&stack2);
             return CHECK_LOAD_OUT_OF_MEMORY;
         }

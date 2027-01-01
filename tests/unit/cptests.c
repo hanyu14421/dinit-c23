@@ -538,9 +538,9 @@ static void cptest_loadservice(void)
  * The daemon-side name check used to allow only [A-Za-z0-9._-], so every request for an instance
  * name was answered with CP_RPLY_BADREQ and the connection was dropped; dinitctl had no BADREQ
  * branch either, so `dinitctl start svc@arg` exited 1 without printing anything at all, while the
- * reference implementation started the service. Both halves are covered here: '@' must reach
- * load_fn (NOSERVICE when unknown, never BADREQ), and names that cannot be service description
- * files ('/', control characters, leading '.'/'@') must still be refused. */
+ * reference implementation started the service. Both halves are covered here: '@' and names with
+ * '/', '=' or spaces must reach load_fn (NOSERVICE when unknown, never BADREQ), while empty names
+ * and names with a leading '.'/'@' must still be refused. */
 static void cptest_instance_names(void)
 {
     cpt_t c;
@@ -577,10 +577,29 @@ static void cptest_instance_names(void)
     CHECK(r.buf[0] == (unsigned char)CP_RPLY_NOSERVICE); /* test_load_fn matches the base only */
     ctx_free(&c);
 
+    /* Upstream's validate_service_name() only rejects an empty name or a leading '.'/'@'; its
+     * charset loop is dead code. Names with '/' (relative description path), '=' (literal name)
+     * or spaces must therefore reach the loader rather than be refused with BADREQ here. */
+    static const char *const loader_names[] = {
+        "t/e", "worker=blue", "with space",
+    };
+    for (size_t i = 0; i < sizeof(loader_names) / sizeof(loader_names[0]); i++) {
+        ctx_init(&c);
+        c.sset.load_fn = test_load_fn;
+        pkt_name(&p, CP_CMD_LOADSERVICE, loader_names[i]);
+        feed(&c, p.buf, p.len);
+        pump(&c);
+        collect(&c, &r);
+        CHECK(r.len == 1);
+        CHECK(r.buf[0] == (unsigned char)CP_RPLY_NOSERVICE);
+        CHECK(!c.conn->bad_conn_close);
+        ctx_free(&c);
+    }
+
     /* Names that cannot name a description file are still refused, and the connection is marked
-     * bad: a path separator would otherwise be pasted straight into the description path. */
+     * bad. */
     static const char *const bad_names[] = {
-        "t/e", "..", ".hidden", "@inst", "with space",
+        "..", ".hidden", "@inst",
     };
     for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
         ctx_init(&c);

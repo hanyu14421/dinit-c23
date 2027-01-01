@@ -866,7 +866,12 @@ int dinit_main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     services = svc_set;
-    dirload_service_set_init_with_paths(services, service_dir_opt_get_paths(&opts.service_dir_opts));
+    if (!dirload_service_set_init_with_paths(services,
+            service_dir_opt_get_paths(&opts.service_dir_opts))) {
+        dinit_log(DLOG_ERROR, "Out of memory building the service directory list.");
+        flush_log();
+        return EXIT_FAILURE;
+    }
 
     if (am_system_mgr) {
         dinit_log(DLOG_NOTICE, "Starting system");

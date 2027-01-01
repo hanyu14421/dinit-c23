@@ -735,7 +735,9 @@ typedef struct dirload_service_set {
     service_dir_pathlist_t service_dirs;
 } dirload_service_set_t;
 
-void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
+/* Builds the service-directory search path. Returns false if a path entry could not be
+ * recorded (out of memory); the set is still initialised and must be destroyed by the caller. */
+bool dirload_service_set_init_with_paths(dirload_service_set_t *sset,
         const service_dir_pathlist_t *pathlist);
 void dirload_service_set_destroy(dirload_service_set_t *sset);
 

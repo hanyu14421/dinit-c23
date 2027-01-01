@@ -228,7 +228,9 @@ static bool loader_init(void)
 
     sset = (dirload_service_set_t *)malloc(sizeof(dirload_service_set_t));
     if (sset == NULL) return false;
-    dirload_service_set_init_with_paths(sset, service_dir_opt_get_paths(&dir_opts));
+    if (!dirload_service_set_init_with_paths(sset, service_dir_opt_get_paths(&dir_opts))) {
+        return false;
+    }
     return true;
 }
 

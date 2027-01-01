@@ -129,7 +129,10 @@ static void loader_init(void)
         printf("FATAL: out of memory\n");
         exit(2);
     }
-    dirload_service_set_init_with_paths(sset, service_dir_opt_get_paths(&dir_opts));
+    if (!dirload_service_set_init_with_paths(sset, service_dir_opt_get_paths(&dir_opts))) {
+        printf("FATAL: out of memory\n");
+        exit(2);
+    }
 }
 
 static service_record_t *load(const char *name)

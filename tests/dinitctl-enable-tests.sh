@@ -182,6 +182,51 @@ case_disable() {
 }
 
 # ---------------------------------------------------------------------------
+# 3c. The lines enable/disable prints are upstream's, word for word
+# ---------------------------------------------------------------------------
+# Exit statuses are compared in case_ref_parity; this one is about the text, which is what a
+# script greps and what a user reads. Needs the reference bindir to compare against.
+case_output_wording() {
+    if [ -z "$REF" ]; then skip output-wording "no DINIT_REF bindir"; return; fi
+    local side label out_ref out_new rc_ref rc_new d
+    # One fixture per binary: they must not see each other's dependency entry, or the second
+    # one reports "already enabled" instead of the line under test.
+    for side in ref new; do
+        for label in enable disable disable-missing; do
+            d="$ROOT/w-$side-$label"
+            rm -rf "$d"; mkdir -p "$d/svc/wf.d"
+            printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
+            printf 'type = internal\n' > "$d/svc/foo"
+        done
+    done
+
+    out_ref=$("$REF/dinitctl" -d "$ROOT/w-ref-enable/svc" --offline enable foo 2>&1); rc_ref=$?
+    out_new=$("$NEW/dinitctl" -d "$ROOT/w-new-enable/svc" --offline enable foo 2>&1); rc_new=$?
+    if [ "$out_ref" != "$out_new" ] || [ $rc_ref -ne $rc_new ]; then
+        bad output-wording "enable: ref=[$out_ref] rc=$rc_ref new=[$out_new] rc=$rc_new"; return
+    fi
+
+    # disable needs an entry to remove; create it with the matching binary, then disable it.
+    "$REF/dinitctl" -d "$ROOT/w-ref-disable/svc" --offline enable foo > /dev/null 2>&1
+    "$NEW/dinitctl" -d "$ROOT/w-new-disable/svc" --offline enable foo > /dev/null 2>&1
+    out_ref=$("$REF/dinitctl" -d "$ROOT/w-ref-disable/svc" --offline disable foo 2>&1); rc_ref=$?
+    out_new=$("$NEW/dinitctl" -d "$ROOT/w-new-disable/svc" --offline disable foo 2>&1); rc_new=$?
+    if [ "$out_ref" != "$out_new" ] || [ $rc_ref -ne $rc_new ]; then
+        bad output-wording "disable: ref=[$out_ref] rc=$rc_ref new=[$out_new] rc=$rc_new"; return
+    fi
+
+    # Nothing to disable: the message names the path, so normalise the fixture root first.
+    out_ref=$("$REF/dinitctl" -d "$ROOT/w-ref-disable-missing/svc" --offline disable foo 2>&1); rc_ref=$?
+    out_new=$("$NEW/dinitctl" -d "$ROOT/w-new-disable-missing/svc" --offline disable foo 2>&1); rc_new=$?
+    out_ref=$(printf '%s\n' "$out_ref" | sed -e "s|$ROOT/w-ref-disable-missing/|D/|g")
+    out_new=$(printf '%s\n' "$out_new" | sed -e "s|$ROOT/w-new-disable-missing/|D/|g")
+    if [ "$out_ref" != "$out_new" ] || [ $rc_ref -ne $rc_new ]; then
+        bad output-wording "disable-missing: ref=[$out_ref] rc=$rc_ref new=[$out_new] rc=$rc_new"; return
+    fi
+    ok output-wording
+}
+
+# ---------------------------------------------------------------------------
 # 4. "name@arg": the entry carries the argument, the target must not
 # ---------------------------------------------------------------------------
 case_service_arg() {
@@ -495,20 +540,32 @@ case_disable_fs_failure() {
     if [ ! -e "$d/svc/wf.d/foo" ]; then
         bad disable-fs-failure "the dependency entry is gone after a failed disable"; stop_daemon "$d" "$NEW"; return
     fi
-    if [ $started -ne 0 ]; then
-        bad disable-fs-failure "the daemon lost the dependency although the entry could not be removed"; stop_daemon "$d" "$NEW"; return
+    # Upstream order: the daemon was told first, so the dependency is gone for this boot and foo
+    # may stop; the entry that survives is only what the next boot would read.
+    if [ $started -eq 0 ]; then
+        bad disable-fs-failure "the daemon kept the dependency although it was told to drop it" \
+                <<< "$out"
+        stop_daemon "$d" "$NEW"; return
     fi
+    case $out in
+        *"note: service was disabled for now; persistent disable failed."*) ;;
+        *)  bad disable-fs-failure "the note about the persistent half is missing" <<< "$out"
+            stop_daemon "$d" "$NEW"; return ;;
+    esac
 
-    # Once the directory is writable again the same command must work.
+    # Once the directory is writable again the same command must finish the job.
     out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" disable foo 2>&1); rc=$?
+    local gone=0
+    [ -e "$d/svc/wf.d/foo" ] || [ -L "$d/svc/wf.d/foo" ] || gone=1
     stop_daemon "$d" "$NEW"
     if [ $rc -ne 0 ]; then bad disable-fs-failure "retry failed: $out"; return; fi
+    if [ $gone -ne 1 ]; then bad disable-fs-failure "retried disable left the entry behind"; return; fi
     ok disable-fs-failure
 }
 
 case_enable_fs_failure() {
     local d="$ROOT/enable-fail"
-    local rc out
+    local rc out st
 
     rm -rf "$d"; mkdir -p "$d/svc/wf.d"
     printf 'type = internal\nwaits-for.d = wf.d\n' > "$d/svc/boot"
@@ -523,21 +580,42 @@ case_enable_fs_failure() {
     fi
     out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" enable foo 2>&1); rc=$?
     restore_writable "$d/svc/wf.d"
-    local st=1
-    "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
-    sleep 0.2
-    "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1 && st=0
-    stop_daemon "$d" "$NEW"
 
-    if [ $rc -eq 0 ]; then bad enable-fs-failure "enable succeeded on an unwritable directory"; return; fi
+    st=1
+    "$NEW/dinitctl" -p "$d/sock" start boot > /dev/null 2>&1
+    for _ in $(seq 1 40); do
+        "$NEW/dinitctl" -p "$d/sock" is-started foo > /dev/null 2>&1 && { st=0; break; }
+        sleep 0.05
+    done
+
+    if [ $rc -eq 0 ]; then bad enable-fs-failure "enable succeeded on an unwritable directory"; stop_daemon "$d" "$NEW"; return; fi
     if [ -e "$d/svc/wf.d/foo" ] || [ -L "$d/svc/wf.d/foo" ]; then
-        bad enable-fs-failure "an entry was created although the link could not be"; return
+        bad enable-fs-failure "an entry was created although the link could not be"; stop_daemon "$d" "$NEW"; return
     fi
-    if [ $st -eq 0 ]; then
-        bad enable-fs-failure "the daemon started the service for an enable that failed"; return
+    # Upstream order: the running daemon is told first, so the dependency is in effect for this
+    # boot even though the link -- what the *next* boot reads -- could not be written. The note
+    # line is the only place that tells the user which half of the change landed.
+    if [ $st -ne 0 ]; then
+        bad enable-fs-failure "the daemon did not get the dependency although the link failed" \
+                <<< "$out"
+        stop_daemon "$d" "$NEW"; return
     fi
+    case $out in
+        *"note: service was enabled for now; persistent enable failed."*) ;;
+        *)  bad enable-fs-failure "the note about the persistent half is missing" <<< "$out"
+            stop_daemon "$d" "$NEW"; return ;;
+    esac
+
+    # With the directory writable again the same command must complete the persistent half.
+    out=$("$NEW/dinitctl" -p "$d/sock" -d "$d/svc" enable foo 2>&1); rc=$?
+    local linked=0
+    [ -L "$d/svc/wf.d/foo" ] && linked=1
+    stop_daemon "$d" "$NEW"
+    if [ $rc -ne 0 ]; then bad enable-fs-failure "retry failed: $out"; return; fi
+    if [ $linked -ne 1 ]; then bad enable-fs-failure "retried enable did not create the entry"; return; fi
     ok enable-fs-failure
 }
+
 
 # ---------------------------------------------------------------------------
 # 12. online, the daemon's service directory wins over dinitctl's -d
@@ -812,6 +890,7 @@ case_disable_stop_semantics 6   # pre-v7 path: legacy command + separate status 
 case_disable_reports_not_stopping
 case_disable_fs_failure
 case_enable_fs_failure
+case_output_wording
 case_online_uses_daemon_dir
 case_online_instance_name
 case_loader_error_no_crash

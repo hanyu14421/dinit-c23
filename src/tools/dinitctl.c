@@ -2462,9 +2462,15 @@ static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
 
     char reply = rbuf_char(rbuffer, 0);
     if (reply == (char)CP_RPLY_NAK) {
-        fputs(DINITCTL_APPNAME ": could not ", stderr);
-        fputs(enable ? "enable" : "disable", stderr);
-        fputs(" service: circular dependency or wrong service state\n", stderr);
+        /* Upstream tells the two cases apart: an enable that cannot be honoured is a cycle,
+         * a disable that cannot be is an entry the daemon does not have. */
+        if (enable) {
+            fputs(DINITCTL_APPNAME ": could not enable service: possible circular dependency\n",
+                    stderr);
+        }
+        else {
+            fputs(DINITCTL_APPNAME ": service not currently enabled\n", stderr);
+        }
         return 1;
     }
     if (reply == (char)CP_RPLY_SERVICESTATUS && proto_version >= 7) {
@@ -2512,6 +2518,22 @@ static int query_service_state(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
     *target = (service_state_t)rbuf_char(rbuffer, 3);
     rbuf_consume(rbuffer, 2 + status_buf_size);
     return 0;
+}
+
+/* Terminate a failed enable/disable after the running daemon has already been told about it:
+ * the change is in effect for this boot whatever the dependency directory says, and upstream
+ * says exactly that. Offline there is no running graph to be "for now" about, so the error line
+ * just ends. */
+static void enable_persistent_note(bool online, bool enable)
+{
+    if (online) {
+        fputs("\n" DINITCTL_APPNAME ": note: service was ", stderr);
+        fputs(enable ? "enabled" : "disabled", stderr);
+        fputs(" for now; persistent ", stderr);
+        fputs(enable ? "enable" : "disable", stderr);
+        fputs(" failed.", stderr);
+    }
+    fputs("\n", stderr);
 }
 
 static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *service_dir_opts,
@@ -2810,82 +2832,50 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         result = EXIT_FAILURE;
     }
 
-    if (result == EXIT_SUCCESS && enable) {
-        if (exists) {
-            fputs(DINITCTL_APPNAME ": service already enabled.\n", stderr);
-            result = EXIT_FAILURE;
-        }
-        else if (symlink(target, link_path) != 0) {
-            /* Do the file system side first: if it fails nothing has been changed anywhere, and
-             * no service has been started on behalf of an enable that did not happen. */
-            fputs(DINITCTL_APPNAME ": could not create symlink at ", stderr);
-            fputs(link_path, stderr);
-            fputs(": ", stderr);
-            fputs(strerror(errno), stderr);
-            fputs("\n", stderr);
-            result = EXIT_FAILURE;
-        }
-        else if (socknum >= 0
-                && send_dependency_cmd(socknum, &dinit_conn->buffer,
-                        dinit_conn->protocol_version, true, from_handle, to_handle,
-                        &have_status, &to_current, &to_target) != 0) {
-            /* The daemon refused (circular dependency / wrong state). Take the entry back:
-             * leaving it would describe a dependency the daemon rejected, and it would be picked
-             * up again at the next start. */
-            if (unlink(link_path) != 0) {
-                fputs(DINITCTL_APPNAME ": note: the dependency entry could not be removed "
-                        "again; the next start will still enable this service.\n", stderr);
-            }
-            result = EXIT_FAILURE;
-        }
-        else if (verbose) {
-            /* Upstream's wording, and it names only the service that was enabled: the source
-             * of the dependency is visible in the link path and does not belong in the line. */
-            fputs("Service '", stdout);
-            fputs(to, stdout);
-            fputs("' has been enabled.\n", stdout);
-        }
+    /* An enable of an entry that is already there changes nothing, online or not: upstream
+     * stops here, before the daemon is touched. */
+    if (result == EXIT_SUCCESS && enable && exists) {
+        fputs(DINITCTL_APPNAME ": service already enabled.\n", stderr);
+        result = EXIT_FAILURE;
     }
-    else if (result == EXIT_SUCCESS) {
-        if (!exists) {
-            /* Upstream goes straight to unlink() and reports the errno, which for a missing
-             * entry is ENOENT; the same words here, with the inspection's errno standing in.
-             * Same verdict as before - only the wording moved to upstream's. */
-            fputs(DINITCTL_APPNAME ": could not unlink dependency entry ", stderr);
-            fputs(link_path, stderr);
-            fputs(": ", stderr);
-            fputs(strerror(link_err), stderr);
-            fputs("\n", stderr);
-            result = EXIT_FAILURE;
+
+    /* The running daemon first, the dependency directory second -- upstream's order, and the
+     * note below exists because of it: what this boot uses is the running graph, so a link that
+     * cannot be written does not revoke a change the daemon has already accepted. */
+    if (result == EXIT_SUCCESS && socknum >= 0
+            && send_dependency_cmd(socknum, &dinit_conn->buffer,
+                    dinit_conn->protocol_version, enable, from_handle, to_handle,
+                    &have_status, &to_current, &to_target) != 0) {
+        /* The daemon refused; nothing has been written to disk and nothing needs taking back. */
+        result = EXIT_FAILURE;
+    }
+
+    if (result == EXIT_SUCCESS) {
+        if (enable) {
+            if (symlink(target, link_path) != 0) {
+                fputs(DINITCTL_APPNAME ": could not create symlink at ", stderr);
+                fputs(link_path, stderr);
+                fputs(": ", stderr);
+                fputs(strerror(errno), stderr);
+                enable_persistent_note(socknum >= 0, true);
+                result = EXIT_FAILURE;
+            }
         }
         else if (unlink(link_path) != 0) {
-            /* Same order as enable: the file system side first, so a failure here leaves the
-             * runtime graph and the disk in agreement (nothing changed). */
             fputs(DINITCTL_APPNAME ": could not unlink dependency entry ", stderr);
             fputs(link_path, stderr);
             fputs(": ", stderr);
             fputs(strerror(errno), stderr);
-            fputs("\n", stderr);
+            enable_persistent_note(socknum >= 0, false);
             result = EXIT_FAILURE;
         }
-        else if (socknum >= 0
-                && send_dependency_cmd(socknum, &dinit_conn->buffer,
-                        dinit_conn->protocol_version, false, from_handle, to_handle,
-                        &have_status, &to_current, &to_target) != 0) {
-            /* Put the entry back, otherwise the daemon has forgotten a dependency that the next
-             * start will still create. */
-            if (symlink(target, link_path) != 0) {
-                fputs(DINITCTL_APPNAME ": note: the service is disabled at runtime, but the "
-                        "dependency entry could not be restored; the next start will still "
-                        "enable it.\n", stderr);
-            }
-            result = EXIT_FAILURE;
-        }
-        else if (verbose) {
-            fputs("Service '", stdout);
-            fputs(to, stdout);
-            fputs("' has been disabled.\n", stdout);
-        }
+    }
+
+    if (result == EXIT_SUCCESS && verbose) {
+        /* Upstream's wording: only the service whose state changed is named. */
+        fputs("Service '", stdout);
+        fputs(to, stdout);
+        fputs(enable ? "' has been enabled.\n" : "' has been disabled.\n", stdout);
     }
 
     /* enable/disable changes the target service's target state; report what actually happens

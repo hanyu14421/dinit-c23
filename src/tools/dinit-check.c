@@ -341,6 +341,11 @@ static void finalise_settings(check_service_info_t *info)
         report_lint(info->name, "option 'logfile' not set, but selected log type is 'file'");
     }
 
+    /* Kept open (O_PATH, so nothing is read through it) because the checks below resolve paths
+     * the way the daemon will: relative to the service's working directory, or AT_FDCWD when
+     * there is none. Absolute paths are unaffected. */
+    int dirfd = AT_FDCWD;
+
     if (info->working_dir != nullptr && info->working_dir[0] != '\0') {
         /* Upstream opens the working directory while loading the description and treats
          * failure as an error for the whole file, so a typo'd path is caught here instead
@@ -351,15 +356,13 @@ static void finalise_settings(check_service_info_t *info)
 #else
         oflags |= O_RDONLY;
 #endif
-        int dirfd = open(info->working_dir, oflags);
+        dirfd = open(info->working_dir, oflags);
         if (dirfd < 0) {
             char wdmsg[420];
             snprintf(wdmsg, sizeof(wdmsg),
                     "warning: could not open service working directory: %s", strerror(errno));
             report_err(info->name, wdmsg);
-        }
-        else {
-            close(dirfd);
+            dirfd = AT_FDCWD;
         }
     }
 
@@ -385,6 +388,45 @@ static void finalise_settings(check_service_info_t *info)
     }
     if (info->has_stop_command) {
         check_command_path(info->name, "stop command", info->stop_command);
+    }
+
+    if (info->log_type == LT_LOGFILE && info->logfile != nullptr && info->logfile[0] != '\0') {
+        /* A logfile in a directory that does not exist, or that is not a directory, is only
+         * found when the service starts - and by then the failure arrives as "could not open
+         * log" from a process that has already forked. Checking it with the description costs
+         * one fstatat. Resolved relative to the working directory, as upstream does. */
+        const char *slash = strrchr(info->logfile, '/');
+        if (slash != nullptr && slash != info->logfile) {
+            size_t dirlen = (size_t)(slash - info->logfile);
+            char *logdir = (char *)malloc(dirlen + 1);
+            if (logdir == nullptr) {
+                report_err(info->name, "out of memory");
+            }
+            else {
+                memcpy(logdir, info->logfile, dirlen);
+                logdir[dirlen] = '\0';
+                struct stat logdir_stat;
+                if (fstatat(dirfd, logdir, &logdir_stat, 0) == -1) {
+                    char msg[420];
+                    snprintf(msg, sizeof(msg),
+                            "warning: could not access logfile directory '%s': %s", logdir,
+                            strerror(errno));
+                    report_err(info->name, msg);
+                }
+                else if ((logdir_stat.st_mode & S_IFDIR) == 0) {
+                    char msg[420];
+                    snprintf(msg, sizeof(msg),
+                            "warning: logfile directory '%s' exists but is not a directory.",
+                            logdir);
+                    report_err(info->name, msg);
+                }
+                free(logdir);
+            }
+        }
+    }
+
+    if (dirfd != AT_FDCWD) {
+        close(dirfd);
     }
 }
 

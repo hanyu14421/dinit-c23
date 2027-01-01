@@ -157,6 +157,8 @@ static bool fill_buffer_to(cpbuffer_t *buf, int fd, size_t rlength);
 static bool fill_some(cpbuffer_t *buf, int fd);
 static bool wait_for_reply(cpbuffer_t *rbuffer, int fd);
 static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle, observed_states_t *seen);
+static void require_reply(cpbuffer_t *rbuffer, int fd);
+static void require_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle, observed_states_t *seen);
 static bool wait_for_info(cpbuffer_t *rbuffer, int fd);
 static uint16_t check_protocol_version(int minversion, int maxversion, cpbuffer_t *rbuffer, int fd);
 static char *get_daemon_cwd(int socknum, cpbuffer_t *rbuffer);
@@ -909,7 +911,7 @@ static char * get_service_name(dinit_conn_t *dinit_conn, handle_t handle)
 
     write_all_x(socknum, m.data, m.len);
 
-    wait_for_reply(rbuffer, socknum);
+    require_reply(rbuffer, socknum);
 
     if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICENAME) {
         return nullptr;
@@ -1237,7 +1239,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
 
             write_all_x(socknum, m.data, m.len);
 
-            wait_for_reply(rbuffer, socknum);
+            require_reply(rbuffer, socknum);
             if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
                 fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
@@ -1289,7 +1291,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
 
         write_all_x(socknum, m.data, m.len);
 
-        wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
+        require_reply_with_states(rbuffer, socknum, handle, &seen_states);
         cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
         rbuf_consume(rbuffer, 1);   /* consume the header */
 
@@ -1299,7 +1301,7 @@ static int start_stop_service(dinit_conn_t *dinit_conn, const char *service_name
             seen_states.stopped = false;
             seen_states.failed_start = false;
 
-            wait_for_reply_with_states(rbuffer, socknum, handle, &seen_states);
+            require_reply_with_states(rbuffer, socknum, handle, &seen_states);
             reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
             rbuf_consume(rbuffer, 1);
         }
@@ -1482,7 +1484,7 @@ static int unpin_service(dinit_conn_t *dinit_conn, const char *service_name, boo
 
         write_all_x(socknum, m.data, m.len);
         
-        wait_for_reply(rbuffer, socknum);
+        require_reply(rbuffer, socknum);
         if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
             fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
@@ -1529,7 +1531,7 @@ static int unload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
 
         write_all_x(socknum, m.data, m.len);
 
-        wait_for_reply(rbuffer, socknum);
+        require_reply(rbuffer, socknum);
         if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             fputs(DINITCTL_APPNAME ": could not unload service; service not stopped, or is a"
                     " dependency of another service.\n", stderr);
@@ -1591,7 +1593,7 @@ static int reload_service(dinit_conn_t *dinit_conn, const char *service_name, bo
 
         write_all_x(socknum, m.data, m.len);
 
-        wait_for_reply(rbuffer, socknum);
+        require_reply(rbuffer, socknum);
         if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             fputs(DINITCTL_APPNAME ": could not reload service; service in wrong state,"
                     " incompatible change, or bad service description.\n", stderr);
@@ -1629,7 +1631,7 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
 
     unsigned status_buffer_size = proto_version < 5 ? STATUS_BUFFER_SIZE : STATUS_BUFFER5_SIZE;
 
-    wait_for_reply(rbuffer, socknum);
+    require_reply(rbuffer, socknum);
     while (rbuf_char(rbuffer, 0) == (char)CP_RPLY_SVCINFO) {
         unsigned hdrsize = 2 + status_buffer_size;
         fill_buffer_to(rbuffer, socknum, hdrsize);
@@ -1799,7 +1801,7 @@ static int list_services(dinit_conn_t *dinit_conn, uint16_t proto_version)
 
 
         rbuf_consume(rbuffer, hdrsize + name_len);
-        wait_for_reply(rbuffer, socknum);
+        require_reply(rbuffer, socknum);
     }
 
     if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_LISTDONE) {
@@ -1866,7 +1868,7 @@ static int service_status(dinit_conn_t *dinit_conn, const char *service_name, ct
 
         write_all_x(socknum, m.data, m.len);
 
-        wait_for_reply(rbuffer, socknum);
+        require_reply(rbuffer, socknum);
         if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
             fputs(DINITCTL_APPNAME ": protocol error.\n", stderr);
 
@@ -2168,7 +2170,7 @@ static int add_remove_dependency(dinit_conn_t *dinit_conn, bool add,
 
     write_all_x(socknum, m.data, m.len);
 
-    wait_for_reply(rbuffer, socknum);
+    require_reply(rbuffer, socknum);
 
     /* check reply */
     if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
@@ -2216,7 +2218,7 @@ static int shutdown_dinit(dinit_conn_t *dinit_conn, bool verbose)
 
     write_all_x(socknum, m.data, m.len);
 
-    wait_for_reply(rbuffer, socknum);
+    require_reply(rbuffer, socknum);
 
     if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_ACK) {
         fputs(DINITCTL_APPNAME ": control socket protocol error\n", stderr);
@@ -2447,7 +2449,7 @@ static int send_dependency_cmd(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
     mb_append_handle(&m, to_handle);
 
     write_all_x(socknum, m.data, m.len);
-    wait_for_reply(rbuffer, socknum);
+    require_reply(rbuffer, socknum);
 
     char reply = rbuf_char(rbuffer, 0);
     if (reply == (char)CP_RPLY_NAK) {
@@ -2489,7 +2491,7 @@ static int query_service_state(int socknum, cpbuffer_t *rbuffer, uint16_t proto_
     mb_append_handle(&m, handle);
     write_all_x(socknum, m.data, m.len);
 
-    wait_for_reply(rbuffer, socknum);
+    require_reply(rbuffer, socknum);
     if (rbuf_char(rbuffer, 0) != (char)CP_RPLY_SERVICESTATUS) {
         fputs(DINITCTL_APPNAME ": control socket protocol error\n", stderr);
         return 1;
@@ -2958,7 +2960,7 @@ static int do_setenv(dinit_conn_t *dinit_conn, dinit_vector_t *env_names, bool u
         memcpy(&buf[1], &envvar_len, sizeof(envvar_len));
 
         write_all_x(socknum, buf, pos);
-        wait_for_reply(rbuffer, socknum);
+        require_reply(rbuffer, socknum);
         if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_BADREQ) {
             fputs(DINITCTL_APPNAME ": failed to export environment.\n", stderr);
             return 1;
@@ -2993,7 +2995,7 @@ static int trigger_service(dinit_conn_t *dinit_conn, const char *service_name, b
 
         write_all_x(socknum, m.data, m.len);
 
-        wait_for_reply(rbuffer, socknum);
+        require_reply(rbuffer, socknum);
         if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
             fputs(DINITCTL_APPNAME ": cannot trigger a service that is not of 'triggered' type.\n", stderr);
 
@@ -3034,7 +3036,7 @@ static int signal_send(dinit_conn_t *dinit_conn, const char *service_name, sig_n
 
     write_all_x(socknum, m.data, m.len);
 
-    wait_for_reply(rbuffer, socknum);
+    require_reply(rbuffer, socknum);
     cp_rply_t reply_pkt_h = (cp_rply_t)rbuf_char(rbuffer, 0);
     if (reply_pkt_h == CP_RPLY_SIGNAL_NOPID) {
         fputs(DINITCTL_APPNAME ": could not get valid PID of service; service is not "
@@ -3107,7 +3109,7 @@ static int cat_service_log(dinit_conn_t *dinit_conn, const char *service_name, b
 
     write_all_x(socknum, m.data, m.len);
 
-    wait_for_reply(rbuffer, socknum);
+    require_reply(rbuffer, socknum);
     if (rbuf_char(rbuffer, 0) == (char)CP_RPLY_NAK) {
         fputs(DINITCTL_APPNAME ": cannot cat log for service not configured to buffer output.\n", stderr);
 
@@ -3254,6 +3256,30 @@ static bool wait_for_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t han
         rbuf_consume(rbuffer, pktlen - 1);
     }
     return true;
+}
+
+/* The two wait functions above report a failed or closed reply through their return value, and
+ * most commands have nothing useful to do with it: once the reply has started failing there is
+ * no packet to parse, so carrying on means acting on whatever bytes happened to be in the
+ * buffer - a partial status, a stale handle, or the length byte of a packet the daemon never
+ * finished sending. Those commands use these instead: report the failure and stop. */
+static void require_reply(cpbuffer_t *rbuffer, int fd)
+{
+    if (!wait_for_reply(rbuffer, fd)) {
+        fputs(DINITCTL_APPNAME ": connection to the daemon failed while waiting for a reply\n",
+                stderr);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void require_reply_with_states(cpbuffer_t *rbuffer, int fd, handle_t handle,
+        observed_states_t *seen_states)
+{
+    if (!wait_for_reply_with_states(rbuffer, fd, handle, seen_states)) {
+        fputs(DINITCTL_APPNAME ": connection to the daemon failed while waiting for a reply\n",
+                stderr);
+        exit(EXIT_FAILURE);
+    }
 }
 
 static bool wait_for_info(cpbuffer_t *rbuffer, int fd)

@@ -145,19 +145,30 @@ dinit_client_result_t dinit_client_get_remote_env(int csfd, cpbuffer_t *rbuffer,
 
 /* Read exactly n bytes into a newly allocated NUL-terminated string (the receive buffer can be
  * smaller than a path, so this loops). */
-static char *read_exact_string(int fd, cpbuffer_t *rbuffer, uint32_t n)
+/* Read exactly n bytes into a NUL-terminated string. The two ways this can fail are reported
+ * apart: a read error or a short stream is a broken connection (DINIT_CLIENT_ERR_READ), while a
+ * failed allocation is exhaustion (DINIT_CLIENT_ERR_NOMEM). Returning NULL for both made every
+ * call site report NOMEM, so a daemon that closed mid-reply looked like memory pressure. */
+typedef enum {
+    EXACT_STRING_OK,
+    EXACT_STRING_READ_ERROR,
+    EXACT_STRING_NOMEM
+} exact_string_result_t;
+
+static exact_string_result_t read_exact_string(int fd, cpbuffer_t *rbuffer, uint32_t n,
+        char **out_p)
 {
     size_t alloc_size;
-    if (ckd_add(&alloc_size, (size_t)n, 1)) return nullptr;
+    if (ckd_add(&alloc_size, (size_t)n, 1)) return EXACT_STRING_NOMEM;
     _cleanup_free_ char *out = (char *)malloc(alloc_size);
-    if (out == nullptr) return nullptr;
+    if (out == nullptr) return EXACT_STRING_NOMEM;
 
     uint32_t got = 0;
     while (got < n) {
         unsigned avail = rbuffer->length;
         if (avail == 0) {
             if (dinit_client_read_some(rbuffer, fd) != DINIT_CLIENT_READ_OK) {
-                return nullptr;
+                return EXACT_STRING_READ_ERROR;
             }
             avail = rbuffer->length;
         }
@@ -167,9 +178,9 @@ static char *read_exact_string(int fd, cpbuffer_t *rbuffer, uint32_t n)
         got += take;
     }
     out[n] = '\0';
-    char *result = out;
+    *out_p = out;
     out = nullptr;   /* ownership transferred */
-    return result;
+    return EXACT_STRING_OK;
 }
 
 /* Ask the daemon which service description directories it uses.  On success *out_paths holds
@@ -231,8 +242,12 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
         return DINIT_CLIENT_ERR_PROTOCOL;
     }
 
-    _cleanup_free_ char *cwd = read_exact_string(socknum, rbuffer, cwd_len);
-    if (cwd == nullptr) return DINIT_CLIENT_ERR_NOMEM;
+    _cleanup_free_ char *cwd = nullptr;
+    switch (read_exact_string(socknum, rbuffer, cwd_len, &cwd)) {
+    case EXACT_STRING_OK: break;
+    case EXACT_STRING_READ_ERROR: return DINIT_CLIENT_ERR_READ;
+    case EXACT_STRING_NOMEM: return DINIT_CLIENT_ERR_NOMEM;
+    }
 
     _cleanup_strv_ strv_owned_t owned = {0};
     if (path_entries > 0) {
@@ -256,8 +271,12 @@ dinit_client_result_t dinit_client_get_service_description_dirs(int socknum, cpb
         if ((size_t)plen > (size_t)pktsize - accounted) return DINIT_CLIENT_ERR_PROTOCOL;
         accounted += plen;
 
-        _cleanup_free_ char *rel = read_exact_string(socknum, rbuffer, plen);
-        if (rel == nullptr) return DINIT_CLIENT_ERR_NOMEM;
+        _cleanup_free_ char *rel = nullptr;
+        switch (read_exact_string(socknum, rbuffer, plen, &rel)) {
+        case EXACT_STRING_OK: break;
+        case EXACT_STRING_READ_ERROR: return DINIT_CLIENT_ERR_READ;
+        case EXACT_STRING_NOMEM: return DINIT_CLIENT_ERR_NOMEM;
+        }
         if (rel[0] == '\0') return DINIT_CLIENT_ERR_PROTOCOL;
         if (rel[0] != '/' && cwd[0] == '\0') return DINIT_CLIENT_ERR_UNKNOWN_SD_CONF;
 

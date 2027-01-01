@@ -121,6 +121,16 @@ SCENARIOS = [
       "base.d/p2": "type = process\ncommand = /bin/true\n",
       "local.d/p3": "type = process\ncommand = /bin/true\n", "deps.d/p2": ""}, {}),
 
+    # A dependency directory named between two inline dependencies: the directory's entries must be
+    # listed at the position of the .d setting, not after every inline name (#183 follow-up). The
+    # order of the "Checking service:" lines is what this compares.
+    ("depdir-inline-order", "p1",
+     {"p1": "type = process\ncommand = /bin/true\ndepends-on.d = d1\ndepends-on = mid\n"
+            "depends-on.d = d2\n",
+      "d1/alpha": "type = process\ncommand = /bin/true\n",
+      "d2/beta": "type = process\ncommand = /bin/true\n",
+      "mid": "type = process\ncommand = /bin/true\n"}, {}),
+
     # A '$' in a setting the reference implementation does not substitute. Only six settings are
     # resolved (the five paths it opens or chdir's to, plus command and stop-command); everywhere
     # else the character is ordinary text. Resolving all of them turned each of these into a

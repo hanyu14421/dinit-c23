@@ -1985,6 +1985,11 @@ typedef struct dep_dir_named {
     char *path;
     int dir_fd;             /* -1: resolve against the working directory */
     dep_dir_kind_t kind;
+    /* Position among the inline dependencies of the same kind at the moment this occurrence was
+     * read. Upstream resolves the directory as the line is read, so its dependencies sit exactly
+     * there in the list; the deferred scan uses this index to put them back in that place instead
+     * of after every inline name (which would change the start order). */
+    size_t insert_at;
 } dep_dir_named_t;
 
 typedef struct daemon_settings {
@@ -2525,6 +2530,8 @@ static bool dep_dir_named_add(daemon_settings_t *s, const char *path, dep_dir_ki
     s->dep_dirs[s->dep_dirs_count].path = copy;
     s->dep_dirs[s->dep_dirs_count].dir_fd = fd;
     s->dep_dirs[s->dep_dirs_count].kind = kind;
+    s->dep_dirs[s->dep_dirs_count].insert_at = kind == DEP_DIR_WAITS_FOR
+            ? s->waits_for.count : s->depends.count;
     s->dep_dirs_count++;
     (void)errs_before;
     return true;
@@ -3811,6 +3818,59 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
     }
 
     return rval;
+}
+
+/* Put the dependency-directory blocks back at the positions their occurrences had among the
+ * inline names of the same kind. `dest` holds the inline dependencies (counted by `inline_count`)
+ * plus whatever the blocks are merged in; the block contents are copied and the blocks may be
+ * freed afterwards. */
+typedef struct dep_dir_block {
+    size_t at;
+    dinit_vector_t deps;
+} dep_dir_block_t;
+
+static bool dvec_merge_dep_blocks(dinit_vector_t *dest, size_t inline_count,
+        dep_dir_block_t *blocks, size_t nblocks)
+{
+    dinit_vector_t out;
+    dvec_init(&out, dest->elem_size);
+    if (!dvec_resize(&out, inline_count)) return false;
+    memcpy(out.data, dest->data, inline_count * dest->elem_size);
+
+    /* Rebuild in position order: everything the occurrence at position `at` contributed, then the
+     * inline entry that was already there at `at`. */
+    dinit_vector_t rebuilt;
+    dvec_init(&rebuilt, dest->elem_size);
+    size_t k = 0;
+    for (size_t at = 0; at <= inline_count; at++) {
+        for (size_t b = 0; b < nblocks; b++) {
+            if (blocks[b].at != at) continue;
+            for (size_t j = 0; j < blocks[b].deps.count; j++) {
+                void *slot = dvec_push_back(&rebuilt);
+                if (slot == nullptr) {
+                    dvec_free(&rebuilt);
+                    dvec_free(&out);
+                    return false;
+                }
+                memcpy(slot, dvec_get(&blocks[b].deps, j), dest->elem_size);
+            }
+        }
+        if (at < inline_count) {
+            void *slot = dvec_push_back(&rebuilt);
+            if (slot == nullptr) {
+                dvec_free(&rebuilt);
+                dvec_free(&out);
+                return false;
+            }
+            memcpy(slot, dvec_get(&out, at), dest->elem_size);
+            k++;
+        }
+    }
+    (void)k;
+    dvec_free(&out);
+    dvec_free(dest);
+    *dest = rebuilt;
+    return true;
 }
 
 /* Scan a dependency directory named explicitly in the service description
@@ -5471,14 +5531,56 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * for an allocation failure; continuing would start the service with a dependency set that
      * silently differs from the directory contents. */
     bool dep_dirs_ok = true;
-    for (size_t i = 0; dep_dirs_ok && i < settings.dep_dirs_count; i++) {
-        const dep_dir_named_t *dd = &settings.dep_dirs[i];
-        dinit_vector_t *list = dd->kind == DEP_DIR_WAITS_FOR
-                ? &settings.waits_for : &settings.depends;
-        dependency_type_t type = dd->kind == DEP_DIR_WAITS_FOR ? DT_WAITS_FOR
-                : dd->kind == DEP_DIR_DEPENDS_MS ? DT_MILESTONE : DT_REGULAR;
-        dep_dirs_ok = process_named_dep_dir(sset, name, dd->dir_fd, full_path, dd->path, list,
-                type);
+    if (settings.dep_dirs_count != 0) {
+        const size_t inline_depends = settings.depends.count;
+        const size_t inline_waits = settings.waits_for.count;
+        /* One block per occurrence: the scan appends into its own block, and the blocks are then
+         * merged back at the positions the occurrences had among the inline names (see
+         * dvec_merge_dep_blocks()). Every block is initialised up front, so the cleanup below is
+         * valid even when the loop stops early. */
+        dep_dir_block_t *blocks = calloc(settings.dep_dirs_count, sizeof(*blocks));
+        dep_dir_block_t *dep_blocks = calloc(settings.dep_dirs_count, sizeof(*dep_blocks));
+        dep_dir_block_t *wait_blocks = calloc(settings.dep_dirs_count, sizeof(*wait_blocks));
+        if (blocks == nullptr || dep_blocks == nullptr || wait_blocks == nullptr) {
+            dep_dirs_ok = false;
+        }
+        size_t ndep = 0, nwait = 0;
+        for (size_t i = 0; dep_dirs_ok && i < settings.dep_dirs_count; i++) {
+            const dep_dir_named_t *dd = &settings.dep_dirs[i];
+            dinit_vector_t *inline_list = dd->kind == DEP_DIR_WAITS_FOR
+                    ? &settings.waits_for : &settings.depends;
+            dependency_type_t type = dd->kind == DEP_DIR_WAITS_FOR ? DT_WAITS_FOR
+                    : dd->kind == DEP_DIR_DEPENDS_MS ? DT_MILESTONE : DT_REGULAR;
+            dvec_init(&blocks[i].deps, inline_list->elem_size);
+            blocks[i].at = dd->insert_at;
+            if (!process_named_dep_dir(sset, name, dd->dir_fd, full_path, dd->path,
+                    &blocks[i].deps, type)) {
+                dep_dirs_ok = false;
+                break;
+            }
+        }
+        if (dep_dirs_ok) {
+            /* 'depends' carries both the regular and the milestone dependencies, 'waits_for' only
+             * its own, so the blocks are split by target vector before merging. */
+            for (size_t i = 0; i < settings.dep_dirs_count; i++) {
+                if (settings.dep_dirs[i].kind == DEP_DIR_WAITS_FOR) {
+                    wait_blocks[nwait++] = blocks[i];
+                }
+                else {
+                    dep_blocks[ndep++] = blocks[i];
+                }
+            }
+            dep_dirs_ok = dvec_merge_dep_blocks(&settings.depends, inline_depends, dep_blocks,
+                    ndep)
+                    && dvec_merge_dep_blocks(&settings.waits_for, inline_waits, wait_blocks,
+                            nwait);
+        }
+        if (blocks != nullptr) {
+            for (size_t i = 0; i < settings.dep_dirs_count; i++) dvec_free(&blocks[i].deps);
+        }
+        free(dep_blocks);
+        free(wait_blocks);
+        free(blocks);
     }
     if (!dep_dirs_ok) {
         /* A dependency that exists but could not be loaded has already been recorded (and
@@ -6692,13 +6794,45 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
      * checker does not load those services (upstream's checker lists the names and leaves
      * resolution to the daemon), but leaving the directories unread made a misspelt path
      * look like a clean service description. */
-    for (size_t i = 0; i < settings.dep_dirs_count; i++) {
-        const dep_dir_named_t *dd = &settings.dep_dirs[i];
-        dinit_vector_t *list = dd->kind == DEP_DIR_WAITS_FOR
-                ? &settings.waits_for : &settings.depends;
-        dependency_type_t type = dd->kind == DEP_DIR_WAITS_FOR ? DT_WAITS_FOR
-                : dd->kind == DEP_DIR_DEPENDS_MS ? DT_MILESTONE : DT_REGULAR;
-        check_expand_dep_dir(fullname, dd->dir_fd, full_path, dd->path, list, type);
+    if (settings.dep_dirs_count != 0) {
+        size_t inline_depends = settings.depends.count;
+        size_t inline_waits = settings.waits_for.count;
+        dep_dir_block_t *blocks = calloc(settings.dep_dirs_count, sizeof(*blocks));
+        dep_dir_block_t *dep_blocks = calloc(settings.dep_dirs_count, sizeof(*dep_blocks));
+        dep_dir_block_t *wait_blocks = calloc(settings.dep_dirs_count, sizeof(*wait_blocks));
+        if (blocks == nullptr || dep_blocks == nullptr || wait_blocks == nullptr) {
+            free(blocks);
+            free(dep_blocks);
+            free(wait_blocks);
+            daemon_settings_free(&settings);
+            return CHECK_LOAD_OUT_OF_MEMORY;
+        }
+        size_t ndep = 0, nwait = 0;
+        for (size_t i = 0; i < settings.dep_dirs_count; i++) {
+            const dep_dir_named_t *dd = &settings.dep_dirs[i];
+            dinit_vector_t *list = dd->kind == DEP_DIR_WAITS_FOR
+                    ? &settings.waits_for : &settings.depends;
+            dependency_type_t type = dd->kind == DEP_DIR_WAITS_FOR ? DT_WAITS_FOR
+                    : dd->kind == DEP_DIR_DEPENDS_MS ? DT_MILESTONE : DT_REGULAR;
+            dvec_init(&blocks[i].deps, list->elem_size);
+            blocks[i].at = dd->insert_at;
+            check_expand_dep_dir(fullname, dd->dir_fd, full_path, dd->path, &blocks[i].deps, type);
+            if (dd->kind == DEP_DIR_WAITS_FOR) {
+                wait_blocks[nwait++] = blocks[i];
+            }
+            else {
+                dep_blocks[ndep++] = blocks[i];
+            }
+        }
+        bool merged = dvec_merge_dep_blocks(&settings.depends, inline_depends, dep_blocks, ndep)
+                && dvec_merge_dep_blocks(&settings.waits_for, inline_waits, wait_blocks, nwait);
+        free(dep_blocks);
+        free(wait_blocks);
+        free(blocks);
+        if (!merged) {
+            daemon_settings_free(&settings);
+            return CHECK_LOAD_OUT_OF_MEMORY;
+        }
     }
 
     size_t ndeps = settings.depends.count + settings.waits_for.count;

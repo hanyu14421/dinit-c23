@@ -255,14 +255,17 @@ static void test_group_lifecycle()
     FILE *busyf = fopen(busy, "w");
     CHECK(busyf != NULL, "create an undeletable entry: %s", strerror(errno));
     if (busyf != NULL) fclose(busyf);
-    cgroup_service_group_leave(root, "parent", "svc");
+    int left = cgroup_service_group_leave(root, "parent", "svc");
     snprintf(path, sizeof path, "%s/%s", root, expect);
     CHECK(stat(path, &st) == 0, "a group that is still in use survives the removal");
+    CHECK(left == ENOTEMPTY || left == EBUSY,
+            "and the caller is told which errno kept it (%d)", left);
 
     unlink(busy);
     snprintf(path, sizeof path, "%s/%s/leftover", root, expect);
     rmdir(path);
-    cgroup_service_group_leave(root, "parent", "svc");
+    CHECK(cgroup_service_group_leave(root, "parent", "svc") == 0,
+            "a removal that does finish reports 0, not ENOTEMPTY");
     snprintf(path, sizeof path, "%s/%s", root, expect);
     CHECK(stat(path, &st) != 0, "an empty group is removed once the service is done with it");
     CHECK(errno == ENOENT, "removed, not merely unreadable (%s)", strerror(errno));
@@ -337,13 +340,14 @@ static void test_group_trim()
     CHECK(f != NULL, "create a file inside the subgroup: %s", strerror(errno));
     if (f != NULL) fclose(f);
 
-    cgroup_service_group_leave(root, "parent", "svc2");
+    int kept = cgroup_service_group_leave(root, "parent", "svc2");
     snprintf(path, sizeof path, "%s/%s/sub/keep", root, group);
     CHECK(stat(path, &st) == 0, "an entry that cannot be deleted keeps its subgroup");
     snprintf(path, sizeof path, "%s/%s/sub", root, group);
     CHECK(stat(path, &st) == 0, "and the subgroup keeps the group");
     snprintf(path, sizeof path, "%s/%s", root, group);
     CHECK(stat(path, &st) == 0, "which therefore survives too");
+    CHECK(kept > 0, "and that survives as an answer, not as silence (%d)", kept);
 
     /* Once the entry is gone the same call finishes the job: this is the "stop command has finally
      * exited" case, where the first attempt found the group still in use. */
@@ -508,10 +512,13 @@ static void test_group_populated()
         fputs("populated 1\n", f);
         fclose(f);
     }
-    cgroup_service_group_leave(root, "parent", "svc");
+    int populated_left = cgroup_service_group_leave(root, "parent", "svc");
     struct stat st;
     snprintf(path, sizeof path, "%s/%s", root, group);
     CHECK(stat(path, &st) == 0, "a group the kernel reports as populated survives removal");
+    CHECK(populated_left == EBUSY,
+            "and the answer is EBUSY from the populated field, not a silent success (%d)",
+            populated_left);
 
     /* Once the kernel says it is empty, the same call finishes the job. */
     f = fopen(events, "w");

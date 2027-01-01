@@ -654,7 +654,20 @@ static void cgroup_release_own_group(base_process_service_t *sr)
 
     char cg_rel[PATH_MAX];
     if (cgroup_rel_path_resolve(sr->run_in_cgroup, cgroup_base(), cg_rel, sizeof cg_rel)) {
-        cgroup_service_group_leave(CGROUP_FS_ROOT, cg_rel, service_record_get_name(&sr->base));
+        const char *name = service_record_get_name(&sr->base);
+        int left = cgroup_service_group_leave(CGROUP_FS_ROOT, cg_rel, name);
+        /* Leaving the group behind is allowed (something of the service is still inside it), but
+         * it is the only evidence the daemon ever gets that the group outlived the service: the
+         * next start reuses it and its processes are killed with that launch on force-stop. One
+         * line here is what makes that visible instead of inferred. */
+        if (left > 0) {
+            log_parts(DLOG_DEBUG, name, ": service cgroup kept after stop: ", strerror(left),
+                    nullptr);
+        }
+        else if (left < 0) {
+            log_parts(DLOG_DEBUG, name, ": could not remove the service cgroup: ",
+                    strerror(-left), nullptr);
+        }
     }
     sr->cgroup_group_owned = false;
 }
@@ -1709,7 +1722,16 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
         /* Before we put anything of ours in this parent, ask what is already in it. Only when the
          * group had to be created (nothing of this service was there) does the question make
          * sense: on a restart of the same service the group is ours and populated by definition. */
-        if (!preexisting) cgroup_warn_if_parent_shared(cg_rel_buf, service_record_get_name(&bps->base));
+        if (!preexisting) {
+            cgroup_warn_if_parent_shared(cg_rel_buf, service_record_get_name(&bps->base));
+        }
+        else {
+            /* Reusing the group is intended (see below), but it also means the previous run's
+             * group was never removed - the release path logged the errno that kept it. Say so
+             * here too, so the two lines bracket the same event. */
+            log_parts(DLOG_DEBUG, service_record_get_name(&bps->base),
+                    ": reusing the cgroup an earlier run left behind", nullptr);
+        }
 
         /* A group with this service's name that already has processes in it: either an orphaned
          * service from a daemon that was killed, or another dinit's service with the same name.
@@ -1731,8 +1753,12 @@ bool base_process_service_start_ps_process(base_process_service_t *bps, const ch
 #if SUPPORT_CGROUPS
         /* Nothing ran in the group; do not leave an empty one behind. */
         if (bps->cgroup_group_owned) {
-            cgroup_service_group_leave(CGROUP_FS_ROOT, cg_rel_buf,
-                    service_record_get_name(&bps->base));
+            const char *name = service_record_get_name(&bps->base);
+            int left = cgroup_service_group_leave(CGROUP_FS_ROOT, cg_rel_buf, name);
+            if (left != 0) {
+                log_parts(DLOG_DEBUG, name, ": cgroup after a failed fork: ", strerror(left < 0 ? -left : left),
+                        nullptr);
+            }
             bps->cgroup_group_owned = false;
         }
 #endif

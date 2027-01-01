@@ -66,9 +66,16 @@ int cgroup_parent_dinit_groups(const char *root, const char *rel, char *first_na
  * manager - a cgroup is a hierarchy, and leaving those behind makes the parent unremovable for
  * the rest of the daemon's life). Removal is depth first and each level tolerates ENOENT,
  * ENOTEMPTY and EBUSY, the same set systemd's cg_trim() tolerates: a directory that still has a
- * process in it, or an entry this function may not delete, stays - that is the intended outcome,
- * not an error to report. */
-void cgroup_service_group_leave(const char *root, const char *rel, const char *service_name);
+ * process in it, or an entry this function may not delete, stays.
+ *
+ * Staying is not an error, but it is not silent either. systemd's cg_trim() reports exactly that
+ * case - it skips the debug log for ENOTEMPTY/EBUSY and then gathers the errno into its return
+ * value (src/shared/cgroup-setup.c), and src/test/test-cgroup-setup.c asserts EBUSY from it.
+ * Without that, nothing above this function can tell "removed" from "still in use", and a group
+ * that outlives its service is never noticed. So: 0 when the group is gone or was removed, a
+ * positive errno when it is still in use (ENOTEMPTY/EBUSY), a negative errno when removal could
+ * not even be attempted. */
+int cgroup_service_group_leave(const char *root, const char *rel, const char *service_name);
 
 /* 1 when the group still has processes in it (including subgroups), 0 when it is empty, -1 when
  * the kernel does not say. This is cgroup v2's `cgroup.events` `populated` field - the kernel's own

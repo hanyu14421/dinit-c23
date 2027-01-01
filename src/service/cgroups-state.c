@@ -313,40 +313,52 @@ static bool trim_dir_at(int dir_fd)
     return removed_everything;
 }
 
-void cgroup_service_group_leave(const char *root, const char *rel, const char *service_name)
+int cgroup_service_group_leave(const char *root, const char *rel, const char *service_name)
 {
-    if (root == NULL || rel == NULL || rel[0] == '\0' || service_name == NULL) return;
+    if (root == NULL || rel == NULL || rel[0] == '\0' || service_name == NULL) return 0;
 
     char sub[CGROUP_SUB_MAX];
-    if (!cgroup_service_subpath(rel, service_name, sub, sizeof sub)) return;
+    if (!cgroup_service_subpath(rel, service_name, sub, sizeof sub)) return 0;
 
     int root_fd = open(root, O_RDONLY | O_DIRECTORY | O_PATH | O_CLOEXEC);
-    if (root_fd == -1) return;
+    if (root_fd == -1) return -errno;
 
     int group_fd = openat(root_fd, sub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (group_fd == -1) {
-        /* Already gone (ENOENT) is the outcome we wanted; anything else is not ours to solve. */
+        /* Already gone (ENOENT) is the outcome we wanted; anything else is not ours to solve, but
+         * it cannot be reported as a removal either. */
+        int saved = errno;
         close(root_fd);
-        return;
+        return saved == ENOENT ? 0 : -saved;
     }
 
     /* Ask the kernel first. `populated` covers the whole subtree, so it answers the same question
      * the walk below would answer, without the walk. On cgroup v1 (no cgroup.events) this stays -1
-     * and the walk decides, as before. */
+     * and the walk decides, as before. A populated group is not trimmed at all: its processes are
+     * still running, and this function does not move them. */
     if (cgroup_service_group_populated(root, rel, service_name) == 1) {
         close(group_fd);
         close(root_fd);
-        return;
+        return EBUSY;
     }
 
-    bool cleared = trim_dir_at(group_fd);
+    /* The walk's own verdict is deliberately not consulted: the rmdir below is the authority on
+     * whether anything survived. The walk can give up conservatively (an allocation it cannot make),
+     * and an entry can appear while it runs, so "cleared" and "removable" are different questions.
+     * What matters to the caller is which of the two happened, and only the errno says that. */
+    (void) trim_dir_at(group_fd);
     close(group_fd);
-    if (!cleared) {
-        /* Something inside survived, so the group is still in use: EBUSY/ENOTEMPTY from the rmdir
-         * below is the expected answer, not a failure to handle. */
+
+    if (unlinkat(root_fd, sub, AT_REMOVEDIR) == 0) {
+        close(root_fd);
+        return 0;
     }
-    (void) unlinkat(root_fd, sub, AT_REMOVEDIR);
+
+    int saved = errno;
     close(root_fd);
+    if (saved == ENOENT) return 0;   /* somebody else removed it: the outcome we wanted */
+    if (saved == ENOTEMPTY || saved == EBUSY) return saved;
+    return -saved;
 }
 
 int cgroup_service_group_populated(const char *root, const char *rel, const char *service_name)

@@ -2861,7 +2861,7 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         else if (unlink(link_path) != 0) {
             /* Same order as enable: the file system side first, so a failure here leaves the
              * runtime graph and the disk in agreement (nothing changed). */
-            fputs(DINITCTL_APPNAME ": could not remove dependency link ", stderr);
+            fputs(DINITCTL_APPNAME ": could not unlink dependency entry ", stderr);
             fputs(link_path, stderr);
             fputs(": ", stderr);
             fputs(strerror(errno), stderr);

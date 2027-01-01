@@ -5124,6 +5124,14 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         memcpy(name_buf, fullname, nlen);
         name_buf[nlen] = '\0';
         name = name_buf;
+        /* A trailing '@' ("worker@") is an EMPTY argument, not "no argument" (#173 claimed
+         * otherwise and was wrong). Upstream is
+         *   const auto *argp = strchr(fullname, '@'); if (!argp) argp = fullname + strlen(...);
+         *   auto *argval = *argp ? argp + 1 : nullptr;
+         * so the nullptr branch is taken only when there is no '@' at all: for "worker@" the
+         * pointer stands on the '@', which is non-zero, and argval becomes "". Measured, not
+         * assumed: upstream's dinit-check reports "missing value in argument substitution" for
+         * "worker", but "No problems found" for "worker@". Keep the empty string. */
         argval = strdup(argsep + 1);
         if (argval == nullptr) {
             /* The argument is part of this service's own description; a failure to keep it

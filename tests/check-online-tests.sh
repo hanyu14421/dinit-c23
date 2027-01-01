@@ -109,9 +109,9 @@ run_cli_with_env() {
     local base="$ROOT/cli-$name"
     local rc_ref rc_new ok=1
 
-    env -u DEPNAME -u REMOTE_ONLY "$assign" "$REF/dinit-check" "$@" >"$base.ref.out" 2>"$base.ref.err"
+    env -u DEPNAME -u REMOTE_ONLY -u caf "$assign" "$REF/dinit-check" "$@" >"$base.ref.out" 2>"$base.ref.err"
     rc_ref=$?
-    env -u DEPNAME -u REMOTE_ONLY "$assign" "$NEW/dinit-check" "$@" >"$base.new.out" 2>"$base.new.err"
+    env -u DEPNAME -u REMOTE_ONLY -u caf "$assign" "$NEW/dinit-check" "$@" >"$base.new.out" 2>"$base.new.err"
     rc_new=$?
 
     [ "$rc_ref" -eq "$rc_new" ] || ok=0
@@ -204,6 +204,23 @@ run_cli_with_env var-warn-cmd DIRVAR=/usr -- -d "$ROOT/tree" cmdvar
 run_cli_with_env invalid-dep DEPNAME=.bogus -- -d "$ROOT/tree" probe
 run_cli_case no-var-warn -d "$ROOT/tree" boot
 run_cli_case svc-name-in-path -d "$ROOT/tree" expname
+
+# A UTF-8 environment variable name (#178). Upstream takes name characters from the classic locale
+# ctype facet, where bytes >= 0x80 belong to no class and therefore pass; a name read with
+# isalpha()/isalnum() stops at the first non-ASCII byte, so "$caf\xc3\xa9" silently expanded the
+# variable "caf" and kept "\xc3\xa9" as literal text. 'caf' is unset here and 'caf\xc3\xa9' points at
+# the executable, so the broken parse is visible as a bad executable path.
+mkdir -p "$ROOT/envname-utf8"
+printf 'type = internal\nwaits-for = x\n' > "$ROOT/envname-utf8/boot"
+printf 'type = process\ncommand = $caf\xc3\xa9\n' > "$ROOT/envname-utf8/x"
+utf8_assign=$(printf 'caf\xc3\xa9=/bin/echo')
+run_cli_with_env envname-utf8 "$utf8_assign" -- -d "$ROOT/envname-utf8" boot
+
+# Same name in the braced form, with the default-value syntax that follows it.
+mkdir -p "$ROOT/envname-utf8-braced"
+printf 'type = internal\nwaits-for = x\n' > "$ROOT/envname-utf8-braced/boot"
+printf 'type = process\ncommand = ${caf\xc3\xa9-/bin/echo}\n' > "$ROOT/envname-utf8-braced/x"
+run_cli_case envname-utf8-braced -d "$ROOT/envname-utf8-braced" boot
 
 # A long argument list (#179): part positions are appended with a tail pointer, so one setting
 # with N parts costs O(N). The per-append tail search that preceded it made this quadratic -

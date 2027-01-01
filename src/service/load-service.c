@@ -405,45 +405,47 @@ c23_always_inline void c23_part_positions_cleanup(void *p)
  * read_config_name
  * -------------------------------------------------------------------------- */
 
+/* Character class upstream gets from the classic locale's ctype<char> facet, used to accept a name
+ * character: anything that is not control, space or punctuation. Bytes >= 0x80 belong to no class
+ * in that facet, so they count as name characters -- which is what lets a UTF-8 environment
+ * variable name be referenced from a service description. Using isalpha()/isalnum() here instead
+ * would stop the name at the first non-ASCII byte and silently turn the rest into literal text
+ * (`$café` became the variable `caf` followed by "é"). */
+static bool setting_name_char(unsigned char c)
+{
+    if (c >= 0x80) return true;                    /* no class in the classic facet */
+    if (c <= 0x20 || c == 0x7f) return false;      /* control, space */
+    const char *punct = "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~";
+    for (const char *p = punct; *p != '\0'; p++) {
+        if ((unsigned char)*p == c) return false;
+    }
+    return true;
+}
+
+static bool setting_name_digit(unsigned char c) { return c >= '0' && c <= '9'; }
+
 char *read_config_name(char **i, const char *end, bool env_name, bool *num)
 {
     char *start = *i;
     *num = false;
 
-    if (env_name) {
-        if (*i != end && isdigit((unsigned char)**i)) {
-            while (*i != end && isdigit((unsigned char)**i)) (*i)++;
-            *num = true;
-            return strndup(start, (size_t)(*i - start));
-        }
-        if (*i == end || !(isalpha((unsigned char)**i) || **i == '_')) {
-            return nullptr;
-        }
-        (*i)++;
-        while (*i != end && (isalnum((unsigned char)**i) || **i == '_')) (*i)++;
+    /* For environment lookups, integers are valid names (particularly for argument) */
+    if (env_name && *i != end && setting_name_digit((unsigned char)**i)) {
+        while (*i != end && setting_name_digit((unsigned char)**i)) (*i)++;
+        *num = true;
         return strndup(start, (size_t)(*i - start));
     }
 
-    if (*i == end) return nullptr;
-    char c = **i;
-    if (isdigit((unsigned char)c)) {
-        *num = true;
-        (*i)++;
-        while (*i != end && isdigit((unsigned char)**i)) (*i)++;
-        return strndup(start, (size_t)(*i - start));
-    }
-    if (!(isalpha((unsigned char)c) || c == '_')) {
+    /* Don't allow an empty name, nor a leading digit, '-', or '.' */
+    if (*i == end || **i == '-' || **i == '.' || setting_name_digit((unsigned char)**i)) {
         return nullptr;
     }
-    (*i)++;
-    while (*i != end) {
-        char d = **i;
-        if (isalnum((unsigned char)d) || d == '_' || d == '-' || d == '.' || d == '\\') {
-            (*i)++;
-        }
-        else {
-            break;
-        }
+
+    /* Inside a name, allow '-' and '.' (but not for an environment name, which may not contain
+     * them), '_', and any non-control, non-space, non-punctuation character. */
+    while (*i != end && (((**i == '-' || **i == '.') && !env_name) || **i == '_'
+            || setting_name_char((unsigned char)**i))) {
+        (*i)++;
     }
     return strndup(start, (size_t)(*i - start));
 }

@@ -71,6 +71,52 @@ stop_daemon() {
 }
 
 # ---------------------------------------------------------------------------
+# an absolute waits-for.d is absolute, not a path under the service directory
+#
+# The loader honours an absolute dependency directory as absolute, so a dinitctl that
+# prefixes the service directory writes the link somewhere the daemon never reads - at
+# best the enable fails, at worst it edits an unrelated tree that happens to exist.
+# ---------------------------------------------------------------------------
+case_absolute_waits_for_d() {
+    local d="$ROOT/absd"
+    rm -rf "$d"
+    mkdir -p "$d/svc" "$d/deps"
+    printf 'type = internal\nwaits-for.d = %s\n' "$d/deps" > "$d/svc/boot"
+    printf 'type = process\ncommand = /bin/sleep 30\n' > "$d/svc/network"
+
+    local out rc
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline enable --from boot network 2>&1); rc=$?
+    if [ $rc -ne 0 ]; then bad absolute-waits-for-d "enable exited $rc: $out"; return; fi
+    if [ ! -L "$d/deps/network" ]; then
+        bad absolute-waits-for-d "link not created in the absolute directory"; return
+    fi
+    # The prefixed tree the old code looked for must not have been created either.
+    if [ -e "$d/svc/$d/deps/network" ]; then
+        bad absolute-waits-for-d "link was created under the service directory"; return
+    fi
+
+    # Same link target as the reference, when one is available.
+    if [ -n "$REF" ]; then
+        local rd="$ROOT/absd-ref"
+        rm -rf "$rd"; mkdir -p "$rd/svc" "$rd/deps"
+        printf 'type = internal\nwaits-for.d = %s\n' "$rd/deps" > "$rd/svc/boot"
+        printf 'type = process\ncommand = /bin/sleep 30\n' > "$rd/svc/network"
+        "$REF/dinitctl" -d "$rd/svc" --offline enable --from boot network > /dev/null 2>&1
+        if [ "$(readlink "$d/deps/network")" != "$(readlink "$rd/deps/network")" ]; then
+            bad absolute-waits-for-d \
+                "target new=[$(readlink "$d/deps/network")] ref=[$(readlink "$rd/deps/network")]"
+            return
+        fi
+    fi
+
+    out=$("$NEW/dinitctl" -d "$d/svc" --offline disable --from boot network 2>&1); rc=$?
+    if [ $rc -ne 0 ] || [ -e "$d/deps/network" ]; then
+        bad absolute-waits-for-d "disable rc=$rc did not remove the link: $out"; return
+    fi
+    ok absolute-waits-for-d
+}
+
+# ---------------------------------------------------------------------------
 # 1. online enable must reach the running daemon, not just the directory
 # ---------------------------------------------------------------------------
 case_online_propagates() {
@@ -880,6 +926,7 @@ case_ref_parity() {
 
 case_online_propagates
 case_offline_does_not_propagate
+case_absolute_waits_for_d
 case_disable
 case_service_arg
 case_refusals

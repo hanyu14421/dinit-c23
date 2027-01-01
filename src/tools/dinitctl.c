@@ -2754,8 +2754,21 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
         snprintf(from_dir, sizeof(from_dir), ".");
     }
 
+    /* The dependency directory is configured by the description and the loader honours an
+     * absolute path as absolute, so prefixing the service directory unconditionally here would
+     * point at a different directory than the one the daemon scans (issue #175). Combine the
+     * same way upstream does: an absolute waits-for.d wins over the service directory. */
+    char dep_dir[PATH_MAX];
+    int dd_n = (waits_for_d[0] == '/')
+            ? snprintf(dep_dir, sizeof(dep_dir), "%s", waits_for_d)
+            : snprintf(dep_dir, sizeof(dep_dir), "%s/%s", from_dir, waits_for_d);
+    if (dd_n < 0 || (size_t)dd_n >= sizeof(dep_dir)) {
+        fprintf(stderr, "dinitctl: path too long\n");
+        return 1;
+    }
+
     char link_path[PATH_MAX];
-    int lp_n = snprintf(link_path, sizeof(link_path), "%s/%s/%s", from_dir, waits_for_d, to);
+    int lp_n = snprintf(link_path, sizeof(link_path), "%s/%s", dep_dir, to);
     if (lp_n < 0 || (size_t)lp_n >= sizeof(link_path)) {
         fprintf(stderr, "dinitctl: path too long\n");
         return 1;
@@ -2789,8 +2802,7 @@ static int enable_disable_service(dinit_conn_t *dinit_conn, service_dir_opt_t *s
     target[0] = '\0';
     {
         char waits_for_d_full[PATH_MAX];
-        int wf_n = snprintf(waits_for_d_full, sizeof(waits_for_d_full), "%s/%s", from_dir,
-                waits_for_d);
+        int wf_n = snprintf(waits_for_d_full, sizeof(waits_for_d_full), "%s", dep_dir);
         if (wf_n > 0 && (size_t)wf_n < sizeof(waits_for_d_full)) {
             const char *wf_slash = strrchr(waits_for_d_full, '/');
             size_t spos = (wf_slash != nullptr) ? (size_t)(wf_slash - waits_for_d_full) : 0;

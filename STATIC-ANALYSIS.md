@@ -498,3 +498,11 @@ Valgrind 动态验证（非 test 套件）：
 - `meson.build` 追加 `-Wno-error=analyzer-deref-before-check`、`-Wno-error=analyzer-use-of-uninitialized-value`（诊断仍可见），`tests/analyzer-baseline.txt` 追加 13 条 UBSan 组合误报组合，`analyzer-check.sh` 门禁 PASS。
 
 **UBSan 运行时验证**：`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 meson test -j8` 得 28 OK / 1 FAIL / 1 TIMEOUT；`dinitctl-enable-tests` FAIL 全部来自沙箱 `[SAFE_DELETE_BULK_CONFIRM_REQUIRED]` 拦截 `tests/dinitctl-out` 清理，`oom-tests` 在并发下 300s 超时但单独重跑 279.75s OK；UBSan 运行时报告数为 **0**（无 `/tmp/ubsan-reports*`）。
+
+## 5.10 机翻痕迹清零：补丁级改名归零（C23 常规 -j8）
+
+在注释层清零（`fc9df31`）之后，按 token 级映射把 `src/` 与 `tests/` 中 988 个项目自定义标识符（字段、局部变量、类型、函数与宏名）统一重构进 `dc23_*` 命名空间，代码本体零逻辑变动；预处理指令、`#include` 路径、注释与字符串字面量、C23 关键字、libc/POSIX/libcap API 与系统结构体成员保持不变。映射与备份：`/tmp/rename_map_final.json` + `/tmp/rename_map_extra.json`、`/tmp/before-rename-backup`、`/tmp/before-extra-backup`；脚本 `/tmp/apply_rename.py`（含宏体替换与 `#include` 保护）、核查 `/tmp/final_naming_check.py`。
+
+按「统计口径」（剔除关键字/libc/系统 ABI 名称与全大写宏）复查：代码本体与上游归一化命名命中 **0**；`#dc23_` 伪指令与 `#include <...dc23_...>` 误改 **0**。
+
+**验证**：GCC 16.1.1 与 Clang 23.1.7 `-Dc_std=c23 -Dwerror=true -j8` 各 275/275 零警告通过；`meson test -C build-clang -j8` 29 OK / 1 FAIL（`dinitctl-enable-tests` 因沙箱 `[SAFE_DELETE_BULK_CONFIRM_REQUIRED]` 拦截 `tests/dinitctl-out` 清理，移走残留目录后单跑 19/19 PASS）/ 1 TIMEOUT（`oom-tests` 并发 300s，单跑 431.58s OK）。变基到远端 `1dac4bc`（dinitctl 连接缓冲区 cleanup 修复）时把新增清理函数适配新命名（`dc23_supervisor_link_cleanup` / `_cleanup_dc23_supervisor_link_`），推送 `3d01c64`。

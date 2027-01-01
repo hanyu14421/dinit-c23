@@ -117,10 +117,18 @@ bool cgroup_service_subpath(const char *rel, const char *service_name, char *out
      * the exact same string from the same service name.
      * Names made only of portable characters and fitting in 76 characters keep the plain
      * "dinit-<name>" form. Any name whose characters had to be replaced with '_' or that is
-     * longer than 76 gets a 16-hex-digit hash of the ORIGINAL name appended: without it
-     * "inst/1" and "inst_1" (or two long names sharing a prefix) mapped to the same cgroup,
-     * and cgroup.kill for one service could kill the other's processes. The total name never
-     * exceeds 99 characters (6 + 76 + 1 + 16). */
+     * longer than 76 gets "+<16-hex-digit hash>" of the ORIGINAL name appended: without the
+     * hash "inst/1" and "inst_1" (or two long names sharing a prefix) mapped to the same
+     * cgroup, and cgroup.kill for one service could kill the other's processes.
+     *
+     * The '+' is a namespace marker, not decoration. A hashed name and a plain name can never
+     * be equal, because the plain form is built only from portable characters
+     * [A-Za-z0-9._-] and cannot contain '+': the '-' separator used to leave the two
+     * namespaces overlapping, so the literal service name "inst_1-<hash of inst/1>" (a legal
+     * portable name) produced exactly the cgroup component of "inst/1" (issue #169). With the
+     * marker, a literal name containing '+' is itself non-portable, so it takes the hashed
+     * branch and cannot reproduce the hashed spelling of a different name.
+     * The total name never exceeds 99 characters (6 + 76 + 1 + 16). */
     char stem[77];
     size_t n = 0;
     bool disambiguate = false;
@@ -144,7 +152,7 @@ bool cgroup_service_subpath(const char *rel, const char *service_name, char *out
         r = snprintf(out, out_size, "%s/dinit-%s", rel, stem);
     }
     else {
-        r = snprintf(out, out_size, "%s/dinit-%s-%016" PRIx64, rel, stem,
+        r = snprintf(out, out_size, "%s/dinit-%s+%016" PRIx64, rel, stem,
                 cgroup_name_hash(service_name));
     }
     if (r < 0 || (size_t)r >= out_size) {

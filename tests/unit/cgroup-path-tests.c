@@ -131,8 +131,8 @@ static void test_service_subpath()
      * another level of cgroup nesting, and must be distinguished from literal '_' names. */
     char slash_path[256], under_path[256], space_path[256], colon_path[256];
     CHECK(cgroup_service_subpath("g", "inst/1", slash_path, sizeof slash_path)
-            && strncmp(slash_path, "g/dinit-inst_1-", 15) == 0
-            && strlen(slash_path) == strlen("g/dinit-inst_1-") + 16,
+            && strncmp(slash_path, "g/dinit-inst_1+", 15) == 0
+            && strlen(slash_path) == strlen("g/dinit-inst_1+") + 16,
             "sub path for 'inst/1' has sanitised stem and hash: %s", slash_path);
     CHECK(cgroup_service_subpath("g", "inst_1", under_path, sizeof under_path)
             && strcmp(slash_path, under_path) != 0,
@@ -141,6 +141,30 @@ static void test_service_subpath()
             && cgroup_service_subpath("g", "a:b", colon_path, sizeof colon_path)
             && strcmp(space_path, colon_path) != 0,
             "'a b' and 'a:b' must not share a cgroup (%s vs %s)", space_path, colon_path);
+
+    /* issue #169: the hash suffix has to live in a namespace that a plain name cannot spell.
+     * Take the hashed component of "inst/1" and write its old-style spelling as a literal
+     * (portable) service name, "inst_1-<hash>": with the '-' separator this name produced
+     * exactly the same cgroup component as "inst/1", so both services shared one cgroup and
+     * cgroup.kill for either could hit the other's processes. The '+' marker makes the two
+     * namespaces disjoint, because a name containing '+' is not portable and therefore takes
+     * the hashed branch itself. */
+    const char *hash_hex = slash_path + strlen("g/dinit-inst_1+");
+    char literal[128];
+    char literal_path[256];
+    int lit_len = snprintf(literal, sizeof literal, "inst_1-%s", hash_hex);
+    CHECK(lit_len > 0 && (size_t)lit_len < sizeof literal,
+            "the literal collision name fits: %d", lit_len);
+    CHECK(cgroup_service_subpath("g", literal, literal_path, sizeof literal_path)
+            && strcmp(literal_path, slash_path) != 0,
+            "literal name '%s' collides with the hashed cgroup of 'inst/1' (%s vs %s)",
+            literal, literal_path, slash_path);
+    /* The marker also has to be unreachable from the plain branch, otherwise the same
+     * collision returns through a different door. */
+    CHECK(strchr(under_path, '+') == NULL,
+            "a plain cgroup name must not contain the namespace marker: %s", under_path);
+    CHECK(strchr(slash_path, '+') != NULL,
+            "a hashed cgroup name must contain the namespace marker: %s", slash_path);
 
     /* Long names are bounded and disambiguated by the hash of the full original name, not
      * just by their common prefix. */

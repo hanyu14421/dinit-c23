@@ -140,13 +140,42 @@ a report quoting an older snapshot costs a verification round and adds nothing.
   so children that `setsid()`'d out of the process group die too. Upstream
   lists this as an open item. Needs kernel 5.14+; on older kernels the write
   fails silently and the process-group signal still applies.
+- **A relative `depends-on.d` / `depends-ms.d` / `waits-for.d` resolves beside the file
+  that named it, not beside the service description.** Upstream reads the value against
+  `input_stack.current_file_name()`, which for a setting inside an `@include`d fragment is
+  the fragment's own path - and it uses that name *lexically*, so a relative `@include`
+  path resolved the directory against the working directory. This port anchors the scan to
+  the directory descriptor of the file that was actually opened, so a fragment's
+  `depends-on.d = dropins` finds `dropins` next to the fragment wherever the daemon was
+  started. The scan is still deferred until the whole description is read (the value can be
+  overridden later in the file), so the descriptor is duplicated when the setting is seen.
+- **A description is recorded against the file that was parsed, not against its path.**
+  The modification time `dinitctl status` compares against (`modified since loaded`) is
+  taken with `fstat()` from the descriptor the loader read, before parsing, as upstream
+  does. Sampling `stat(path)` after the parse recorded the timestamp of whatever the path
+  named *by then*, so an atomically replaced description suppressed exactly the warning
+  that should have appeared.
+- **A description that changes between the two parses is refused.** When the description can
+  alter its substitution environment it is parsed twice (an environment cannot be known
+  before it is read). The second pass must open the same files, in the same order, with the
+  same device/inode/size/mtime/ctime as the first; otherwise the load fails with
+  `service description changed while it was being loaded` instead of building a record from
+  two versions. Upstream parses once and has no such window; `dinit-check` reaches the same
+  verdict as the daemon.
 - **`run-in-cgroup` names a parent, and each service gets a cgroup below it.**
   The configured value is resolved once - an absolute value from the cgroup
   root, a relative one below the daemon's own cgroup, with no `..` component
   in either case - and that rule is shared by the child-side entry and by the
   force-stop cleanup, so both reach the same cgroup. The service is then placed
-  in `<resolved>/dinit-<service name>`, which is created at start; the
-  force-stop `cgroup.kill` writes only to that group. Attaching a service to a
+  in a per-service group created at start, named `dinit-<service name>` when the
+  name is portable and short (a legal cgroup component: `[A-Za-z0-9._-]`, at most
+  76 characters), and `dinit-<sanitised name>+<16-hex hash of the original name>`
+  otherwise. Sanitising alone is not enough: `inst/1` and `inst_1` would share a
+  group, as would two long names with a common prefix, so the hash keeps them
+  apart. The `+` is a namespace marker: a plain name cannot contain it, so a
+  literal service name spelled like a hashed component (issue #169) cannot
+  collide with the group of a different service. The force-stop `cgroup.kill`
+  writes only to that group. Attaching a service to a
   shared group and killing the group would terminate every other workload in
   it, so this implementation does not do that. If the per-service group cannot
   be created (permissions, read-only hierarchy) the service is attached to the

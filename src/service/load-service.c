@@ -1987,6 +1987,16 @@ typedef struct daemon_settings {
     char *waits_for_d;
     char *depends_on_d;
     char *depends_ms_d;
+    /* Directory descriptor of the file that named each directory above, or -1. The scan is
+     * deferred until the whole description (with its '@include' fragments) has been read, and
+     * by then the input frame is gone, so the frame's directory has to be kept alive: a
+     * relative 'x.d' resolves against the file that set it, which for a fragment is the
+     * fragment's own directory, not the top-level description's (issue #172). Upstream gets the
+     * same answer by scanning while the line is being read
+     * (input_stack.current_file_name()). */
+    int waits_for_d_dir_fd;
+    int depends_on_d_dir_fd;
+    int depends_ms_d_dir_fd;
 
     environment_t settings_env;  /* per-service environment from 'env-file' */
     env_map_t settings_envmap;   /* settings_env layered over the main environment */
@@ -2061,6 +2071,9 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     s->stop_timeout.tv_sec = 10;
     s->start_timeout.tv_sec = 60;
     s->env_file_dir_fd = -1;
+    s->waits_for_d_dir_fd = -1;
+    s->depends_on_d_dir_fd = -1;
+    s->depends_ms_d_dir_fd = -1;
     ha_string_init(&s->command);
     ha_string_init(&s->stop_command);
     dvec_init(&s->depends, sizeof(prelim_dep_t));
@@ -2107,6 +2120,9 @@ static void daemon_settings_free(daemon_settings_t *s)
     free(s->waits_for_d);
     free(s->depends_on_d);
     free(s->depends_ms_d);
+    if (s->waits_for_d_dir_fd >= 0) bp_close(s->waits_for_d_dir_fd);
+    if (s->depends_on_d_dir_fd >= 0) bp_close(s->depends_on_d_dir_fd);
+    if (s->depends_ms_d_dir_fd >= 0) bp_close(s->depends_ms_d_dir_fd);
 #if USE_UTMPX
     free(s->inittab_id);
     free(s->inittab_line);
@@ -2385,6 +2401,34 @@ static bool export_service_name_to(environment_t *env, const char *service_name)
     return environment_set_var(env, envname, false);
 }
 
+/* Anchor a deferred dependency-directory scan to the directory of the file that named the
+ * directory. The scan happens after the whole description has been read, when the input frame
+ * (and its directory descriptor) is already gone, so the descriptor is duplicated here. The
+ * consequence is that "depends-on.d = dropins" inside an '@include'd fragment looks for
+ * "dropins" beside the fragment, which is what upstream does - it scans while the line is
+ * being read, against input_stack.current_file_name(). Leaving the scan anchored to the
+ * top-level description silently changed the dependency set (issue #172).
+ * With no frame directory (a synthetic stack) the caller keeps the old cwd-relative
+ * resolution, which is also upstream's answer when the name has no directory part. */
+static bool dep_dir_bind_source(int *slot, file_pos_ref_t position, const char *service_name)
+{
+    if (*slot >= 0) {
+        bp_close(*slot);
+        *slot = -1;
+    }
+    if (current_input_dir_fd < 0) return true;
+    int fd = bp_dup(current_input_dir_fd);
+    if (fd < 0) {
+        int dup_errno = errno;
+        report_parse_error(position, service_name,
+                "cannot duplicate service directory descriptor: %s", strerror(dup_errno));
+        errno = dup_errno;
+        return false;
+    }
+    *slot = fd;
+    return true;
+}
+
 /* Replace *dst with a fresh copy of str. On OOM the old value stays intact
  * (no half-written state in a description we are about to abandon) and the
  * parse error is reported with the original message. */
@@ -2653,15 +2697,18 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         dn = nullptr;  /* ownership moved into s->waits_for */
     } break;
     case SETTING_WAITS_FOR_D: {
-        if (!replace_strdup(&s->waits_for_d, ha_string_cstr(&val), position, service_name))
+        if (!replace_strdup(&s->waits_for_d, ha_string_cstr(&val), position, service_name)
+                || !dep_dir_bind_source(&s->waits_for_d_dir_fd, position, service_name))
             return;
     } break;
     case SETTING_DEPENDS_ON_D: {
-        if (!replace_strdup(&s->depends_on_d, ha_string_cstr(&val), position, service_name))
+        if (!replace_strdup(&s->depends_on_d, ha_string_cstr(&val), position, service_name)
+                || !dep_dir_bind_source(&s->depends_on_d_dir_fd, position, service_name))
             return;
     } break;
     case SETTING_DEPENDS_MS_D: {
-        if (!replace_strdup(&s->depends_ms_d, ha_string_cstr(&val), position, service_name))
+        if (!replace_strdup(&s->depends_ms_d, ha_string_cstr(&val), position, service_name)
+                || !dep_dir_bind_source(&s->depends_ms_d_dir_fd, position, service_name))
             return;
     } break;
     case SETTING_BEFORE: {
@@ -3679,13 +3726,27 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
  * dependency set that differs from the one on disk. Upstream reports the allocation failure as a
  * failed load (std::list::emplace_back throws), and so does this. */
 static bool process_named_dep_dir(dirload_service_set_t *sset, const char *service_name,
-        const char *service_filename, const char *dirpath, dinit_vector_t *deplist,
-        dependency_type_t dep_type)
+        int base_dir_fd, const char *service_filename, const char *dirpath,
+        dinit_vector_t *deplist, dependency_type_t dep_type)
 {
     if (dirpath == nullptr || dirpath[0] == '\0') return true;
 
+    /* A relative directory belongs beside the file that named it - which for a setting inside an
+     * '@include' fragment is the fragment, not the top-level description (issue #172). That
+     * directory is known as a descriptor (base_dir_fd) rather than a path, so the scan opens it
+     * with openat() and never has to reconstruct a path at all. The lexical-directory fallback
+     * below is for stacks that carry no descriptor. */
     char depdir_path[PATH_MAX];
-    if (dirpath[0] == '/') {
+    int open_base_fd = -1;
+    if (dirpath[0] != '/' && base_dir_fd >= 0) {
+        if (snprintf(depdir_path, sizeof(depdir_path), "%s", dirpath) >= (int)sizeof(depdir_path)) {
+            load_log(DLOG_ERROR, "Service '%s': dependency directory path too long",
+                    service_name);
+            return true;
+        }
+        open_base_fd = base_dir_fd;
+    }
+    else if (dirpath[0] == '/') {
         if (snprintf(depdir_path, sizeof(depdir_path), "%s", dirpath) >= (int)sizeof(depdir_path)) {
             load_log(DLOG_ERROR, "Service '%s': dependency directory path too long",
                     service_name);
@@ -3717,7 +3778,21 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
     }
 
     errno = 0;
-    DIR *dir = opendir(depdir_path);
+    DIR *dir = nullptr;
+    if (open_base_fd >= 0) {
+        int dfd = openat(open_base_fd, dirpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            dir = fdopendir(dfd);
+            if (dir == nullptr) {
+                int fdopendir_errno = errno;
+                close(dfd);
+                errno = fdopendir_errno;
+            }
+        }
+    }
+    else {
+        dir = opendir(depdir_path);
+    }
     if (dir == nullptr) {
         int dir_errno = errno;
         if (dir_errno == 0 || dir_errno == ENOMEM) {
@@ -3814,13 +3889,25 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
  * entry whose name could be a service becomes a dependency name. Nothing is loaded here.
  * An unreadable directory is reported (an empty one is not an error); a setting that is
  * empty means "no directory", not "the directory this file lives in". */
-static void check_expand_dep_dir(const char *service_name, const char *service_filename,
-        const char *dirpath, dinit_vector_t *deplist, dependency_type_t dep_type)
+static void check_expand_dep_dir(const char *service_name, int base_dir_fd,
+        const char *service_filename, const char *dirpath, dinit_vector_t *deplist,
+        dependency_type_t dep_type)
 {
     if (dirpath == nullptr || dirpath[0] == '\0') return;
 
+    /* Same rule as the daemon-side scan: a relative directory sits beside the file that named
+     * it (issue #172), which is known here as a descriptor. The checker has to agree with the
+     * daemon, otherwise the audit reports a dependency set the daemon never builds. */
     char depdir_path[PATH_MAX];
-    if (dirpath[0] == '/') {
+    int open_base_fd = -1;
+    if (dirpath[0] != '/' && base_dir_fd >= 0) {
+        if (snprintf(depdir_path, sizeof(depdir_path), "%s", dirpath) >= (int)sizeof(depdir_path)) {
+            report_service_error(service_name, "dependency directory path too long: %s", dirpath);
+            return;
+        }
+        open_base_fd = base_dir_fd;
+    }
+    else if (dirpath[0] == '/') {
         if (snprintf(depdir_path, sizeof(depdir_path), "%s", dirpath) >= (int)sizeof(depdir_path)) {
             report_service_error(service_name, "dependency directory path too long: %s", dirpath);
             return;
@@ -3837,7 +3924,17 @@ static void check_expand_dep_dir(const char *service_name, const char *service_f
         snprintf(depdir_path + dlen, sizeof(depdir_path) - dlen, "%s", dirpath);
     }
 
-    DIR *dir = opendir(depdir_path);
+    DIR *dir = nullptr;
+    if (open_base_fd >= 0) {
+        int dfd = openat(open_base_fd, dirpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            dir = fdopendir(dfd);
+            if (dir == nullptr) close(dfd);
+        }
+    }
+    else {
+        dir = opendir(depdir_path);
+    }
     if (dir == nullptr) {
         report_service_error(service_name, "error reading dependencies from directory %s: %s",
                 dirpath, strerror(errno));
@@ -4724,12 +4821,19 @@ static bool check_settings_for_reload(service_record_t *service, daemon_settings
  * dirload_service_set_load_reload_service
  * -------------------------------------------------------------------------- */
 
-/* Modification time of a service description file; zero if it cannot be stat()ed. */
-static struct timespec get_file_mod_time(const char *path)
+/* Modification time of the description that was actually read; zero if the descriptor cannot
+ * be stat()ed. Taken from the descriptor itself, not from the path: the record has to describe
+ * the bytes that were parsed, and between the open and the end of parsing the path may name a
+ * different file (an editor swapping it in, a retargeted symlink). Sampling by path then stored
+ * the replacement's timestamp against content from the original, and dinitctl compared the path
+ * against that timestamp and concluded the description had not changed - so the warning about a
+ * stale load was suppressed exactly when it was needed (issue #170). Upstream fstat()s the
+ * descriptor it opened. */
+static struct timespec file_fd_mod_time(int fd)
 {
     struct timespec result = {0, 0};
     struct stat st;
-    if (stat(path, &st) == 0) {
+    if (fd >= 0 && fstat(fd, &st) == 0) {
         result = st.st_mtim;
     }
     return result;
@@ -5073,6 +5177,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         return nullptr;
     }
 
+    /* Timestamp of the description this load will parse, sampled from the descriptor while it
+     * still names the bytes that will be read (issue #170). */
+    struct timespec desc_mod_time = file_fd_mod_time(file_fd);
+
     daemon_settings_t settings;
     /* The record keeps the full name (including any "@arg" part), exactly as upstream does;
      * only the description file lookup uses the base name. */
@@ -5175,6 +5283,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             report_service_error(name, "out of memory reading service description");
         }
         else {
+            /* The real pass parses this descriptor, so this is the description the record
+             * describes; the pre-pass read a separate open and does not count. */
+            desc_mod_time = file_fd_mod_time(fd2);
             file_input_stack_t input_stack2;
             file_input_stack_init(&input_stack2);
             if (!file_input_stack_push(&input_stack2, full_path, &stream2, svc_dir_fd2)) {
@@ -5240,12 +5351,12 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * for an allocation failure; continuing would start the service with a dependency set that
      * silently differs from the directory contents. */
     bool dep_dirs_ok =
-            process_named_dep_dir(sset, name, full_path, settings.depends_on_d,
-                    &settings.depends, DT_REGULAR)
-            && process_named_dep_dir(sset, name, full_path, settings.depends_ms_d,
-                    &settings.depends, DT_MILESTONE)
-            && process_named_dep_dir(sset, name, full_path, settings.waits_for_d,
-                    &settings.waits_for, DT_WAITS_FOR);
+            process_named_dep_dir(sset, name, settings.depends_on_d_dir_fd, full_path,
+                    settings.depends_on_d, &settings.depends, DT_REGULAR)
+            && process_named_dep_dir(sset, name, settings.depends_ms_d_dir_fd, full_path,
+                    settings.depends_ms_d, &settings.depends, DT_MILESTONE)
+            && process_named_dep_dir(sset, name, settings.waits_for_d_dir_fd, full_path,
+                    settings.waits_for_d, &settings.waits_for, DT_WAITS_FOR);
     if (!dep_dirs_ok) {
         /* A dependency that exists but could not be loaded has already been recorded (and
          * classified) by its own load; the scanner's own failure is an allocation failure. */
@@ -5436,7 +5547,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
             /* The reload replaced the record's view of the description, so the timestamp that
              * clients use to spot a stale load has to move with it. */
-            reload_svc->sdf_mod_time = get_file_mod_time(full_path);
+            reload_svc->sdf_mod_time = desc_mod_time;
             rval = reload_svc;
         }
         else {
@@ -5584,7 +5695,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             }
             /* Remember the description file modification time, so that clients can
              * tell whether the on-disk description differs from the loaded one. */
-            rval->sdf_mod_time = get_file_mod_time(full_path);
+            rval->sdf_mod_time = desc_mod_time;
             /* Connect the "consumer-of" relationship (a process service reads its stdin from
              * the output pipe of the service it consumes). This is not a dependency: the
              * consumed service can be started and stopped independently. */
@@ -6452,12 +6563,12 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
      * checker does not load those services (upstream's checker lists the names and leaves
      * resolution to the daemon), but leaving the directories unread made a misspelt path
      * look like a clean service description. */
-    check_expand_dep_dir(fullname, full_path, settings.depends_on_d, &settings.depends,
-            DT_REGULAR);
-    check_expand_dep_dir(fullname, full_path, settings.depends_ms_d, &settings.depends,
-            DT_MILESTONE);
-    check_expand_dep_dir(fullname, full_path, settings.waits_for_d, &settings.waits_for,
-            DT_WAITS_FOR);
+    check_expand_dep_dir(fullname, settings.depends_on_d_dir_fd, full_path,
+            settings.depends_on_d, &settings.depends, DT_REGULAR);
+    check_expand_dep_dir(fullname, settings.depends_ms_d_dir_fd, full_path,
+            settings.depends_ms_d, &settings.depends, DT_MILESTONE);
+    check_expand_dep_dir(fullname, settings.waits_for_d_dir_fd, full_path,
+            settings.waits_for_d, &settings.waits_for, DT_WAITS_FOR);
 
     size_t ndeps = settings.depends.count + settings.waits_for.count;
     out->deps = ndeps ? calloc(ndeps, sizeof(check_dep_info_t)) : nullptr;

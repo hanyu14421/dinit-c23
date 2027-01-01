@@ -209,6 +209,13 @@ a report quoting an older snapshot costs a verification round and adds nothing.
     because a single pass loses a process that forks between the read and the kill. The loop is
     bounded; the process-group signal that follows is the backstop.
 
+  Emptiness is not guessed from a failed `rmdir` where the kernel can be asked: on cgroup v2 the
+  `populated` field of `cgroup.events` covers the whole subtree, so a group the kernel reports as
+  populated is left alone without walking it (and a garbage or missing `cgroup.events` leaves the
+  answer unknown rather than reading as "empty" - guessing here would delete a live cgroup). This
+  is the same check systemd's `cg_is_empty()` makes. cgroup v1 has no such file, and there the
+  depth-first walk alone decides.
+
   A stale group with the service's own name (a leftover of a previous daemon that was killed
   outright) is adopted rather than refused: the name is the service's, so its processes are the
   service's, and a force-stop kills them together with the current ones. That is the same property

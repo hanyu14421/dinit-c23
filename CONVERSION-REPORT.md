@@ -4080,3 +4080,19 @@ $ new/dinit-check -d svc x        # No problems found
 都读到、`max` 上界、`0`/负数条目被跳过而不变成信号）。真 cgroup 路径在本机仍无法跑
 （`/sys/fs/cgroup` 只读），见 README 的说明。
 
+### `cgroup.events` 的 `populated`：空不空让内核说
+
+补上这一条是把"推断"换成"询问"。systemd 的 `cg_is_empty()`
+（`src/basic/cgroup-util.c:598`）读的是 `cgroup.events` 里的 `populated`，而不是从 `rmdir`
+失败反推空不空；理由很实在：`populated` 覆盖整棵子树，而目录项只反映目录。这里现在同样先读它：
+
+- `populated 1` → 直接不删、也不遍历（里面必然有东西，遍历是白跑）；
+- `populated 0` → 照常往下走（v2 上空了，直接删）；
+- 文件不存在（cgroup v1，或组已消失）→ 返回"不知道"，退回深度优先遍历自己判断；
+- 内容读不出 `populated`（文档格式变了、被截断）→ 同样返回"不知道"，**不当作空** —— 猜"空"等于
+  删掉一个还有进程的 cgroup，这个方向上的错误不可接受。
+
+单测用假目录造 `cgroup.events` 覆盖率四种情形（含"目录看着是空的但内核说 populated 1"必须留住），
+这就是为什么 `test_group_populated` 里有一条专门断言"kernel says populated 1，目录里没有子项，
+删除必须放弃"。
+

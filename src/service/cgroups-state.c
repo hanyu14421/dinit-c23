@@ -320,6 +320,15 @@ void cgroup_service_group_leave(const char *root, const char *rel, const char *s
         return;
     }
 
+    /* Ask the kernel first. `populated` covers the whole subtree, so it answers the same question
+     * the walk below would answer, without the walk. On cgroup v1 (no cgroup.events) this stays -1
+     * and the walk decides, as before. */
+    if (cgroup_service_group_populated(root, rel, service_name) == 1) {
+        close(group_fd);
+        close(root_fd);
+        return;
+    }
+
     bool cleared = trim_dir_at(group_fd);
     close(group_fd);
     if (!cleared) {
@@ -328,6 +337,34 @@ void cgroup_service_group_leave(const char *root, const char *rel, const char *s
     }
     (void) unlinkat(root_fd, sub, AT_REMOVEDIR);
     close(root_fd);
+}
+
+int cgroup_service_group_populated(const char *root, const char *rel, const char *service_name)
+{
+    if (root == NULL || rel == NULL || rel[0] == '\0' || service_name == NULL) return -1;
+
+    char sub[CGROUP_SUB_MAX];
+    if (!cgroup_service_subpath(rel, service_name, sub, sizeof sub)) return -1;
+
+    char path[2 * CGROUP_SUB_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s/cgroup.events", root, sub);
+    if (n < 0 || (size_t)n >= sizeof path) return -1;
+
+    FILE *f = fopen(path, "re");
+    /* No cgroup.events (cgroup v1, or the group is already gone) is not an answer. */
+    if (f == NULL) return -1;
+
+    int populated = -1;
+    char key[32];
+    long value;
+    while (fscanf(f, "%31s %ld", key, &value) == 2) {
+        if (strcmp(key, "populated") == 0) {
+            populated = value != 0 ? 1 : 0;
+            break;
+        }
+    }
+    fclose(f);
+    return populated;
 }
 
 /* Every pid attached to this group and to the groups below it, in walk order. Kernel threads are

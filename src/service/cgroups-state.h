@@ -59,6 +59,12 @@ bool cgroup_service_group_enter(const char *root, const char *rel, const char *s
  * not an error to report. */
 void cgroup_service_group_leave(const char *root, const char *rel, const char *service_name);
 
+/* 1 when the group still has processes in it (including subgroups), 0 when it is empty, -1 when
+ * the kernel does not say. This is cgroup v2's `cgroup.events` `populated` field - the kernel's own
+ * answer, which systemd uses in cg_is_empty() rather than inferring emptiness from a failed rmdir.
+ * cgroup v1 has no such file, and the -1 answer keeps the caller on the older path. */
+int cgroup_service_group_populated(const char *root, const char *rel, const char *service_name);
+
 /* The pids attached to the per-service group's `cgroup.procs`, written into `pids` (at most `max`).
  * Returns the number written, or -1 when the group cannot be read. Used as the SIGKILL fallback on
  * kernels without cgroup.kill (before 5.14): cgroup.kill is one atomic write, but a plain pid list

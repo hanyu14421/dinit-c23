@@ -449,6 +449,86 @@ static void test_group_pids()
     rmdir(root);
 }
 
+
+/* cgroup v2 exposes "populated" in cgroup.events: the kernel's own answer to "is there anything
+ * left in this group and everything below it". systemd's cg_is_empty() reads exactly this rather
+ * than inferring emptiness from a failed rmdir, and so does the removal here now: a group the
+ * kernel reports as populated is not worth walking, and on cgroup v1 (no cgroup.events) the walk
+ * stays the decider. */
+static void test_group_populated()
+{
+    char tmpl[] = "/tmp/dinit-cgroup-populated-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    CHECK(root != NULL, "mkdtemp failed: %s", strerror(errno));
+    if (root == NULL) return;
+
+    char path[1024];
+    snprintf(path, sizeof path, "%s/parent", root);
+    CHECK(mkdir(path, 0755) == 0, "mkdir parent: %s", strerror(errno));
+
+    char group[512];
+    CHECK(cgroup_service_group_enter(root, "parent", "svc", group, sizeof group), "create group");
+
+    /* No cgroup.events file: no answer, the caller decides on its own. */
+    CHECK(cgroup_service_group_populated(root, "parent", "svc") == -1,
+            "a group without cgroup.events yields -1");
+
+    char events[1024];
+    snprintf(events, sizeof events, "%s/%s/cgroup.events", root, group);
+
+    FILE *f = fopen(events, "w");
+    if (f != NULL) {
+        fputs("populated 0\nfrozen 0\n", f);
+        fclose(f);
+    }
+    CHECK(cgroup_service_group_populated(root, "parent", "svc") == 0, "populated 0 reads as empty");
+
+    f = fopen(events, "w");
+    if (f != NULL) {
+        fputs("populated 1\nfrozen 0\n", f);
+        fclose(f);
+    }
+    CHECK(cgroup_service_group_populated(root, "parent", "svc") == 1, "populated 1 reads as in use");
+
+    /* Garbage must not be read as "empty": a key that is not there leaves the answer unknown, and
+     * the walk then decides. Guessing "empty" here would delete a live cgroup. */
+    f = fopen(events, "w");
+    if (f != NULL) {
+        fputs("garbage\n", f);
+        fclose(f);
+    }
+    CHECK(cgroup_service_group_populated(root, "parent", "svc") == -1,
+            "unparseable cgroup.events yields -1, not 'empty'");
+
+    /* A populated group is left alone even though its directory looks empty: the kernel counts
+     * processes, not directory entries, and a deleted cgroup with a live process in it is exactly
+     * the state this must not create. */
+    f = fopen(events, "w");
+    if (f != NULL) {
+        fputs("populated 1\n", f);
+        fclose(f);
+    }
+    cgroup_service_group_leave(root, "parent", "svc");
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", root, group);
+    CHECK(stat(path, &st) == 0, "a group the kernel reports as populated survives removal");
+
+    /* Once the kernel says it is empty, the same call finishes the job. */
+    f = fopen(events, "w");
+    if (f != NULL) {
+        fputs("populated 0\n", f);
+        fclose(f);
+    }
+    unlink(events);
+    cgroup_service_group_leave(root, "parent", "svc");
+    snprintf(path, sizeof path, "%s/%s", root, group);
+    CHECK(stat(path, &st) != 0, "an empty group is removed");
+
+    snprintf(path, sizeof path, "%s/parent", root);
+    rmdir(path);
+    rmdir(root);
+}
+
 static void test_base_state()
 {
     /* cgroup_base() decides whether a relative value can be resolved at all. */
@@ -476,6 +556,7 @@ int main()
     test_group_lifecycle();
     test_group_trim();
     test_group_pids();
+    test_group_populated();
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

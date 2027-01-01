@@ -45,7 +45,6 @@ typedef struct dc23_bp_sys {
     pid_t (*getpgrp)(void);
     ssize_t (*read)(int fd, void *buf, size_t count);
     ssize_t (*write)(int fd, const void *buf, size_t count);
-    ssize_t (*writev)(int fd, const struct iovec *iov, int dc23_iovcnt);
     int (*waitid)(idtype_t dc23_idtype, id_t id, siginfo_t *infop, int dc23_options);
     ssize_t (*readlinkat)(int dirfd, const char *dc23_pathname, char *buf, size_t bufsiz);
     int (*dup)(int oldfd);
@@ -173,11 +172,6 @@ static inline ssize_t bp_read(int fd, void *buf, size_t count)
 static inline ssize_t bp_write(int fd, const void *buf, size_t count)
 {
     return dc23_bp_sys.write(fd, buf, count);
-}
-
-static inline ssize_t bp_writev(int fd, const struct iovec *iov, int dc23_iovcnt)
-{
-    return dc23_bp_sys.writev(fd, iov, dc23_iovcnt);
 }
 
 static inline int bp_waitid(idtype_t dc23_idtype, id_t id, siginfo_t *infop, int dc23_options)

@@ -181,22 +181,6 @@ enum dc23_fault_conditions {
     FC_PROCESS_TERMINATES = 2  /* Process terminates (at all) */
 };
 
-static inline dc23_fault_conditions_t fc_or(dc23_fault_conditions_t a, dc23_fault_conditions_t b)
-{
-    return (dc23_fault_conditions_t)(a | b);
-}
-
-static inline dc23_fault_conditions_t fc_or_assign(dc23_fault_conditions_t *a, dc23_fault_conditions_t b)
-{
-    *a = (dc23_fault_conditions_t)(*a | b);
-    return *a;
-}
-
-static inline dc23_fault_conditions_t fc_and(dc23_fault_conditions_t a, dc23_fault_conditions_t b)
-{
-    return (dc23_fault_conditions_t)(a & b);
-}
-
 /* Service set type identifiers */
 enum {
     SSET_TYPE_NONE = 0,

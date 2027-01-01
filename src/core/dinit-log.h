@@ -4,7 +4,7 @@
 /* Logging for Dinit.
  *
  * The interface takes a series of const char* parts, terminated by nullptr. Integer
- * conversions use dec_digits_buf_t helpers from dinit-util.h.
+ * conversions use dc23_to_dec_digits from dinit-util.h.
  *
  * SPDX-License-Identifier: 0BSD
  * Copyright (c) 2026 hanyu14421.
@@ -97,14 +97,6 @@ void dc23_log_unit_running(const char *dc23_unit_name);
 void dc23_log_unit_broken(const char *dc23_unit_name, bool dc23_prereq_broken);
 void dc23_log_unit_halted(const char *dc23_unit_name);
 
-/* Convenience inline overloads for integer and ha_string arguments. */
-static inline void log_msg_begin_int(dc23_loglevel_t lvl, long long a)
-{
-    char buf[32];
-    dc23_to_dec_digits(buf, a);
-    dc23_log_msg_begin(lvl, buf);
-}
-
 static inline void log_msg_part_int(long long a)
 {
     char buf[32];
@@ -117,21 +109,6 @@ static inline void log_msg_end_int(long long a)
     char buf[32];
     dc23_to_dec_digits(buf, a);
     dc23_log_msg_end(buf);
-}
-
-static inline void log_service_started_hs(const ha_string_t *str)
-{
-    dc23_log_unit_running(ha_string_cstr(str));
-}
-
-static inline void log_service_failed_hs(const ha_string_t *str, bool dc23_prereq_broken)
-{
-    dc23_log_unit_broken(ha_string_cstr(str), dc23_prereq_broken);
-}
-
-static inline void log_service_stopped_hs(const ha_string_t *str)
-{
-    dc23_log_unit_halted(ha_string_cstr(str));
 }
 
 /* Variadic log: accepts loglevel_t, then a nullptr-terminated list of const char* parts. */

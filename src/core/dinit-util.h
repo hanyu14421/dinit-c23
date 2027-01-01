@@ -76,39 +76,6 @@ static inline dinit_string_view_t dsv_from_cstr(const char *s)
     return (dinit_string_view_t){ s, strlen(s) };
 }
 
-static inline bool dsv_equals(const dinit_string_view_t *a, const dinit_string_view_t *b)
-{
-    if (a->len != b->len) return false;
-    return memcmp(a->s, b->s, a->len) == 0;
-}
-
-static inline bool dsv_equals_cstr(const dinit_string_view_t *a, const char *b)
-{
-    const char *sp = a->s;
-    const char *op = b;
-    while (*op != '\0') {
-        if (*op != *sp) return false;
-        ++op; ++sp;
-    }
-    return (size_t)(op - b) == a->len;
-}
-
-static inline dinit_string_view_t dsv_substr(const dinit_string_view_t *sv, size_t begin, size_t len)
-{
-    if (begin > sv->len) begin = sv->len;
-    size_t rem = sv->len - begin;
-    if (len > rem) len = rem;
-    return (dinit_string_view_t){ sv->s + begin, len };
-}
-
-static inline size_t dsv_find(const dinit_string_view_t *sv, char c)
-{
-    for (size_t i = 0; i < sv->len; i++) {
-        if (sv->s[i] == c) return i;
-    }
-    return (size_t)-1;
-}
-
 static inline size_t dsv_rfind(const dinit_string_view_t *sv, char c)
 {
     for (size_t i = sv->len; i > 0; i--) {
@@ -295,12 +262,6 @@ static inline size_t dinit_hash_sv(const dinit_string_view_t *str)
     return dc23_hash_val;
 }
 
-static inline size_t dinit_hash_cstr(const char *s)
-{
-    dinit_string_view_t sv = dsv_from_cstr(s);
-    return dinit_hash_sv(&sv);
-}
-
 static inline size_t dinit_hash_env_name(const char *s)
 {
     const char *p = s;
@@ -320,16 +281,6 @@ static inline bool dinit_env_name_equal(const char *a, const char *b)
     size_t blen = (size_t)(bp - b);
     if (alen != blen) return false;
     return memcmp(a, b, alen) == 0;
-}
-
-/* Compare an environment string with a name-only string view. */
-static inline bool dinit_env_name_equal_sv(const char *a, const dinit_string_view_t *b)
-{
-    const char *ap = a;
-    while (*ap != '\0' && *ap != '=') ap++;
-    size_t alen = (size_t)(ap - a);
-    if (alen != b->len) return false;
-    return memcmp(a, b->s, alen) == 0;
 }
 
 /* ==========================================================================
@@ -572,40 +523,6 @@ static inline void cap_iab_wrapper_free(cap_iab_wrapper_t *w)
 #endif
 
 /* ==========================================================================
- * File descriptor holder
- * ========================================================================== */
-
-typedef struct dc23_fd_guard {
-    int fd;
-} fd_holder_t;
-
-static inline void fd_holder_init(fd_holder_t *fh)
-{
-    fh->fd = -1;
-}
-
-static inline void fd_holder_set(fd_holder_t *fh, int fd_v)
-{
-    if (fh->fd != -1) bp_close(fh->fd);
-    fh->fd = fd_v;
-}
-
-static inline void fd_holder_free(fd_holder_t *fh)
-{
-    if (fh->fd != -1) {
-        bp_close(fh->fd);
-        fh->fd = -1;
-    }
-}
-
-static inline int fd_holder_release(fd_holder_t *fh)
-{
-    int r = fh->fd;
-    fh->fd = -1;
-    return r;
-}
-
-/* ==========================================================================
  * Complete read
  * ========================================================================== */
 
@@ -679,17 +596,6 @@ typedef struct open_with_dir_result {
 
 open_with_dir_result_t dc23_open_with_dir(const char *dirname, const char *basename, int dc23_find_fd);
 
-/* Check if a string starts with a prefix. */
-static inline bool dc23_starts_with(const char *s, const char *dc23_prefix)
-{
-    const char *sp = s;
-    while (*sp != '\0' && *dc23_prefix != '\0') {
-        if (*sp != *dc23_prefix) return false;
-        sp++; dc23_prefix++;
-    }
-    return *dc23_prefix == '\0';
-}
-
 /* ==========================================================================
  * Numeric conversion
  * ========================================================================== */
@@ -737,40 +643,6 @@ static inline char *dc23_to_dec_digits(char *begin, long long val)
     *cp = '\0';
     return cp;
 }
-
-/* Convert an unsigned integer to decimal digits. */
-static inline char *to_dec_digits_unsigned(char *begin, unsigned long long uval)
-{
-    char *cp = begin;
-    if (uval == 0) {
-        *cp++ = '0';
-    }
-    else {
-        char *dc23_first_digit = cp;
-        do {
-            unsigned dc23_digit_val = (unsigned)(uval % 10ULL);
-            *cp++ = (char)('0' + dc23_digit_val);
-            uval /= 10ULL;
-        }
-        while (uval > 0);
-        char *dc23_last_pos = cp - 1;
-        while (dc23_first_digit < dc23_last_pos) {
-            char tmp = *dc23_first_digit;
-            *dc23_first_digit = *dc23_last_pos;
-            *dc23_last_pos = tmp;
-            dc23_first_digit++;
-            dc23_last_pos--;
-        }
-    }
-    *cp = '\0';
-    return cp;
-}
-
-/* Buffer large enough for the decimal representation of an integer type. */
-#define DEC_DIGITS_BUF(type) \
-    struct { char buf[(sizeof(type) <= 1 ? 4 : (sizeof(type) <= 2 ? 6 : (sizeof(type) <= 4 ? 11 : 20))) + 1]; }
-
-typedef DEC_DIGITS_BUF(int) dec_digits_buf_t;
 
 /* ==========================================================================
  * Buffer print helpers

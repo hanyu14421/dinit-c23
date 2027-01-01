@@ -506,3 +506,35 @@ Valgrind 动态验证（非 test 套件）：
 按「统计口径」（剔除关键字/libc/系统 ABI 名称与全大写宏）复查：代码本体与上游归一化命名命中 **0**；`#dc23_` 伪指令与 `#include <...dc23_...>` 误改 **0**。
 
 **验证**：GCC 16.1.1 与 Clang 23.1.7 `-Dc_std=c23 -Dwerror=true -j8` 各 275/275 零警告通过；`meson test -C build-clang -j8` 29 OK / 1 FAIL（`dinitctl-enable-tests` 因沙箱 `[SAFE_DELETE_BULK_CONFIRM_REQUIRED]` 拦截 `tests/dinitctl-out` 清理，移走残留目录后单跑 19/19 PASS）/ 1 TIMEOUT（`oom-tests` 并发 300s，单跑 431.58s OK）。变基到远端 `1dac4bc`（dinitctl 连接缓冲区 cleanup 修复）时把新增清理函数适配新命名（`dc23_supervisor_link_cleanup` / `_cleanup_dc23_supervisor_link_`），推送 `3d01c64`。
+
+## 5.11 C++ 结构残留与死代码清除
+
+按 `/tmp/scan_dead.py`（token 引用计数，剔除注释与字符串）全仓盘点 `src/` 与 `tests/` 的
+未使用 `static`/`static inline` 函数、宏、typedef、struct 标签与字段，确认并清除：
+
+- **39 个无调用者的 `static inline` 函数**（多为照搬上游 C++ 类接口但 C 侧从未使用的
+  API 面）：`dsv_equals` / `dsv_equals_cstr` / `dsv_substr` / `dsv_find`、
+  `dinit_hash_cstr`、`dinit_env_name_equal_sv`、`fd_holder_{init,set,free,release}`、
+  `dc23_starts_with`、`to_dec_digits_unsigned`、`dlist_prepend`、`slist_append`、
+  `cpbuffer_get_free`、`dc23_sock_pair`、`bp_writev`、四个 `log_*_hs` /
+  `log_msg_begin_int`、`securebits_{init,set,clear}`、`file_pos_ref_get_line_num_ref`、
+  `dc23_skip_ws` / `skip_ws_cstr` / `dc23_find_ws` / `dc23_null_find_env_var`、
+  `fc_{or,or_assign,and}`、`service_dir_pathlist_get`、`prelim_dep_init`、
+  三个 `dc23_take_*_queue`、`add_signal_listener` / `notify_signal`。
+- **连锁死结构**：`fd_holder_t`、`DEC_DIGITS_BUF` / `dec_digits_buf_t`、
+  `dc23_securebits_t`、`control-datatypes.h` 的 4 个未使用 typedef、
+  `bp_sys_t.writev` 成员与 `baseproc-sys.c` 的 `.writev` 表项、`proctests.c` 的
+  `signal_listener_t` / `signal_listeners[]` 及 `setup_loop()` 中的残留复位。
+- **保留项**：`service_record_vtable_t` 承担真实的多态分派与测试注入（`fake_vtable`），
+  10 个槽中 9 个在不同具体类型间有差异，`dc23_becoming_idle` 也有 3 种实现，属地道 C
+  函数指针表而非可去死的 C++ 残留；`oom_init` 带 `__attribute__((constructor))` 自动调用；
+  `dinit-check-stubs.c` 为链接必需桩。
+
+复查：未使用 static 函数 0（仅 `g` 与 `oom_init` 两个扫描器误报）、未使用宏 0、
+未使用 typedef 0、无访问结构体字段 0（仅 `state-tests.c` 经 container-of 访问的 `dnode` / `snode`）。
+代码净减 358 行，逻辑零变动。
+
+**验证**：GCC 16.1.1 / Clang 23.1.7 `-Dc_std=c23 -Dwerror=true -j8` 各 166/166 与
+97/97 零警告通过；`meson test -C build-clang -j8 --timeout-multiplier 3` 30 OK /
+1 FAIL（`dinitctl-enable-tests` 因沙箱 `[SAFE_DELETE_BULK_CONFIRM_REQUIRED]` 拦截
+`tests/dinitctl-out` 清理，移走残留目录后单跑 19/19 PASS）。

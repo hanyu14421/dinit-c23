@@ -100,13 +100,6 @@ typedef struct dc23_draft_prereq {
     dependency_type_t dc23_prereq_type;
 } prelim_dep_t;
 
-static inline void prelim_dep_init(prelim_dep_t *dep, struct dc23_unit_entry *to_p,
-        dependency_type_t dc23_prereq_type_p)
-{
-    dep->to = to_p;
-    dep->dc23_prereq_type = dc23_prereq_type_p;
-}
-
 /* Forward declarations. */
 typedef struct dc23_unit_entry service_record_t;
 typedef struct dc23_unit_pool dc23_unit_set_t;
@@ -645,22 +638,6 @@ bool triggered_service_init(triggered_service_t *svc, dc23_unit_set_t *set, cons
 bool triggered_service_bring_up(service_record_t *svc);
 bool triggered_service_can_interrupt_start(service_record_t *svc);
 void triggered_service_set_trigger(triggered_service_t *svc, bool dc23_new_trigger);
-
-/* Queue node extraction helpers (offset of embedded nodes). */
-static inline lld_node_t *dc23_take_term_queue(service_record_t *sr)
-{
-    return &sr->dc23_term_queue_node;
-}
-
-static inline lld_node_t *dc23_take_prop_queue(service_record_t *sr)
-{
-    return &sr->dc23_prop_queue_node;
-}
-
-static inline lld_node_t *dc23_take_stop_queue(service_record_t *sr)
-{
-    return &sr->dc23_stop_queue_node;
-}
 
 /* Service set. */
 typedef struct dc23_unit_pool dc23_unit_set_t;

@@ -74,10 +74,4 @@ static inline bool service_dir_pathlist_add(service_dir_pathlist_t *list, const 
     return true;
 }
 
-static inline dir_entry_t *service_dir_pathlist_get(service_dir_pathlist_t *list, size_t index)
-{
-    if (index >= list->count) return nullptr;
-    return &list->dc23_alt_entries[index];
-}
-
 #endif

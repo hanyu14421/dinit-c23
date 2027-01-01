@@ -49,11 +49,6 @@ c23_always_inline void c23_cpbuffer_cleanup(void *p)
 }
 #define _cleanup_cpbuffer_ c23_cleanup(c23_cpbuffer_cleanup) c23_unused
 
-static inline int cpbuffer_get_free(const dc23_ringbuf_t *pb)
-{
-    return (int)(pb->capacity - pb->length);
-}
-
 static inline char *cpbuffer_get_ptr(const dc23_ringbuf_t *pb, int index)
 {
     unsigned pos = pb->dc23_cur_idx + (unsigned)index;

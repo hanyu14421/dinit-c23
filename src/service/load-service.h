@@ -69,28 +69,6 @@ static inline void service_flags_init(dc23_unit_flags_t *flags)
     memset(flags, 0, sizeof(*flags));
 }
 
-#if SUPPORT_CAPABILITIES
-typedef struct dc23_securebits {
-    unsigned long value;
-} dc23_securebits_t;
-
-static inline void securebits_init(dc23_securebits_t *sb)
-{
-    sb->value = 0;
-}
-
-static inline void securebits_set(dc23_securebits_t *sb, unsigned long bits)
-{
-    sb->value |= bits;
-}
-
-static inline void securebits_clear(dc23_securebits_t *sb)
-{
-    sb->value = 0;
-}
-
-#endif
-
 /* Resource limits for a particular service & resource. */
 typedef struct dc23_unit_limits {
     int dc23_resource_id;
@@ -116,11 +94,6 @@ typedef struct dc23_src_pos_ref {
 } file_pos_ref_t;
 
 void file_pos_ref_init(file_pos_ref_t *fpr, const char *dc23_file_name, unsigned dc23_line_num);
-
-static inline unsigned *file_pos_ref_get_line_num_ref(file_pos_ref_t *fpr)
-{
-    return &fpr->dc23_line_num;
-}
 
 /* Owning file position. */
 typedef struct dc23_src_pos {
@@ -178,48 +151,12 @@ static inline char *dc23_skip_comment(char *i, const char *end, unsigned *count)
     return i;
 }
 
-static inline char *dc23_skip_ws(char *i, const char *end)
-{
-    while (i != end) {
-        char c = *i;
-        if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v')) {
-            break;
-        }
-        ++i;
-    }
-    return i;
-}
-
-static inline const char *skip_ws_cstr(const char *i, const char *end)
-{
-    while (i != end) {
-        char c = *i;
-        if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v')) {
-            break;
-        }
-        ++i;
-    }
-    return i;
-}
-
 static inline char *dc23_skip_ws_ln(char *i, const char *end, unsigned *count)
 {
     while (i != end) {
         if (*i == '\n') (*count)++;
         char c = *i;
         if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v')) {
-            break;
-        }
-        ++i;
-    }
-    return i;
-}
-
-static inline const char *dc23_find_ws(const char *i, const char *end)
-{
-    while (i != end) {
-        char c = *i;
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
             break;
         }
         ++i;
@@ -305,12 +242,6 @@ void dc23_task_unit_file(const char *name, struct dc23_inputstack *dc23_unit_inp
 static inline void dc23_null_task_meta([[maybe_unused]] void *ctx,
         [[maybe_unused]] const char *begin, [[maybe_unused]] const char *end)
 {
-}
-
-static inline const char *dc23_null_find_env_var([[maybe_unused]] void *ctx,
-        [[maybe_unused]] const char *name)
-{
-    return nullptr;
 }
 
 static inline const char *dc23_find_env_var(void *ctx, const char *name)

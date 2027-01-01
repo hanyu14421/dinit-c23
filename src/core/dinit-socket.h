@@ -18,9 +18,4 @@ static inline int dc23_sock_open(int dc23_domain, int type, int dc23_protocol, i
     return socket(dc23_domain, type | flags, dc23_protocol);
 }
 
-static inline int dc23_sock_pair(int dc23_domain, int type, int dc23_protocol, int dc23_sock_vector[2], int flags)
-{
-    return socketpair(dc23_domain, type | flags, dc23_protocol, dc23_sock_vector);
-}
-
 #endif

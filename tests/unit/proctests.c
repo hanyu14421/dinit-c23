@@ -285,30 +285,6 @@ static int test_kill(pid_t pid, int sig)
     return 0;
 }
 
-/* Signal listeners, as bp_sys::signal_listener provides (not used yet). */
-typedef struct signal_listener {
-    void (*signal_sent)(pid_t pid, int signo, void *user);
-    void *user;
-} signal_listener_t;
-
-#define MAX_SIGNAL_LISTENERS 8
-static signal_listener_t signal_listeners[MAX_SIGNAL_LISTENERS];
-static size_t signal_listener_count;
-
-__attribute__((unused)) static void add_signal_listener(signal_listener_t *l)
-{
-    if (signal_listener_count < MAX_SIGNAL_LISTENERS) {
-        signal_listeners[signal_listener_count++] = *l;
-    }
-}
-
-__attribute__((unused)) static void notify_signal(pid_t pid, int signo)
-{
-    for (size_t i = 0; i < signal_listener_count; i++) {
-        signal_listeners[i].signal_sent(pid, signo, signal_listeners[i].user);
-    }
-}
-
 /* --------------------------------------------------------------------------
  * Service construction helpers
  * -------------------------------------------------------------------------- */
@@ -358,7 +334,6 @@ static void setup_loop(void)
 {
     dinit_event_loop_new();
     test_loop_reset();
-    signal_listener_count = 0;
     last_forked_pid = next_fake_pid;
     last_sig_sent = 0;
     last_sig_pid = 0;

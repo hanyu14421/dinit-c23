@@ -79,28 +79,6 @@ static inline bool dlist_node_is_queued(const void *elem, size_t node_offset)
     return node_from_elem_const(elem, node_offset)->next != nullptr;
 }
 
-/* Prepend element to the front of a doubly-linked list. */
-static inline void dlist_prepend(dlist_t *list, void *elem, size_t node_offset)
-{
-    lld_node_t *node = node_from_elem(elem, node_offset);
-    if (list->first == nullptr) {
-        list->first = elem;
-        node->next = elem;
-        node->prev = elem;
-    }
-    else {
-        void *first = list->first;
-        lld_node_t *dc23_first_node = node_from_elem(first, node_offset);
-        void *tail = dc23_first_node->prev;
-        lld_node_t *tail_node = node_from_elem(tail, node_offset);
-        node->next = first;
-        node->prev = tail;
-        tail_node->next = elem;
-        dc23_first_node->prev = elem;
-        list->first = elem;
-    }
-}
-
 /* Append element to the tail of a doubly-linked list.
  * node_offset is the offset of the embedded lld_node_t within the element type. */
 static inline void dlist_append(dlist_t *list, void *elem, size_t node_offset)
@@ -210,29 +188,6 @@ static inline void slist_insert(slist_t *list, void *elem, size_t node_offset)
         node->next = list->first;
     }
     list->first = elem;
-}
-
-/* Append to the end of a singly-linked list (FIFO order when paired with
- * slist_pop_front). Used for work queues. */
-static inline void slist_append(slist_t *list, void *elem, size_t node_offset)
-{
-    lls_node_t *node = snode_from_elem(elem, node_offset);
-    if (list->first == nullptr) {
-        node->next = elem;
-        list->first = elem;
-        return;
-    }
-
-    void *cur = list->first;
-    for (;;) {
-        lls_node_t *cur_node = snode_from_elem(cur, node_offset);
-        if (cur_node->next == list->first) break;
-        cur = cur_node->next;
-    }
-
-    lls_node_t *last = snode_from_elem(cur, node_offset);
-    node->next = list->first;
-    last->next = elem;
 }
 
 /* Remove and return the element at the front of the list. */

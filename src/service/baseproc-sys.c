@@ -28,7 +28,6 @@ bp_sys_t dc23_bp_sys = {
     .getpgrp = getpgrp,
     .read = read,
     .write = write,
-    .writev = writev,
     .waitid = waitid,
     .readlinkat = readlinkat,
     .dup = dup,

@@ -146,6 +146,14 @@ typedef struct setting_details {
      *                   this for dependency names, '@include' paths and the env-file path. */
     bool env_pre_pass : 1;
     bool pre_load_subst : 1;
+    /*   value_subst:    the value is run through $VAR substitution at all. Upstream resolves
+     *                   variables in exactly six settings -- the five paths it opens or chdir's
+     *                   to (socket-listen, logfile, working-dir, pid-file) plus the two commands
+     *                   (command, stop-command) -- and nowhere else. A '$' in any other value is
+     *                   an ordinary character: `term-signal = $` must be diagnosed as an unknown
+     *                   signal, not as a substitution error, and a description that stores a
+     *                   shell fragment in such a setting must survive being loaded. */
+    bool value_subst : 1;
 } setting_details_t;
 
 extern setting_details_t all_settings[];

@@ -2621,9 +2621,16 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
      * env-file path while reading (main environment only) and everything else in finalise()
      * (service environment). See resolve_var_service(), which also chains to the caller's
      * resolver when one was given. */
-    s->subst_pre_load = (details != nullptr) && details->pre_load_subst;
-    value_var_subst(setting, &val, &parts, resolve_var_service, s, s->argval);
-    s->subst_pre_load = false;
+    /* Only the settings the reference implementation resolves are resolved. A '$' anywhere else
+     * is an ordinary character there: `term-signal = $` is an unknown signal, `restart-limit-count
+     * = $` is "invalid numeric characters", and a value that happens to contain a shell fragment
+     * stays intact. Substituting every setting turned all three into substitution errors, and
+     * made descriptions that upstream loads fail here. */
+    if (details != nullptr && (details->value_subst || details->pre_load_subst)) {
+        s->subst_pre_load = details->pre_load_subst;
+        value_var_subst(setting, &val, &parts, resolve_var_service, s, s->argval);
+        s->subst_pre_load = false;
+    }
     if (load_description_errors != errs_before_subst) {
         /* Upstream throws out of the line at this point, so nothing from a value whose
          * substitution failed is stored. Continuing anyway was storing the literal "$"

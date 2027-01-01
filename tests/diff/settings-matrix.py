@@ -112,6 +112,15 @@ SCENARIOS = [
     ("var-lone-dollar", "p1",
      {"p1": "type = process\ncommand = /bin/true\ndepends-on = $\n"}, {}),
 
+    # A '$' in a setting the reference implementation does not substitute. Only six settings are
+    # resolved (the five paths it opens or chdir's to, plus command and stop-command); everywhere
+    # else the character is ordinary text. Resolving all of them turned each of these into a
+    # substitution error and hid the real diagnostic.
+    ("dollar-in-non-subst", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nterm-signal = $\n"
+            "restart-limit-count = $(nproc)\nrlimit-nofile = $HOME/x\nnice = ${X:-y}\n"
+            "options = $x\nstart-timeout = 5$\n"}, {}),
+
     # A dependency directory that exists, one that is empty, one that is missing.
     ("depdir-real", "p1",
      {"p1": "type = process\ncommand = /bin/true\ndepends-on.d = deps.d\n",

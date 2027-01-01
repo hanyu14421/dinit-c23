@@ -452,21 +452,34 @@ char *read_config_name(char **i, const char *end, bool env_name, bool *num)
  * read_setting_value
  * -------------------------------------------------------------------------- */
 
-/* Append a [start,end) part range to the tail of the list, preserving order. */
-/* A dropped part position silently drops an argument from the built command, so the failure
+/* Append a [start,end) part range to the end of the list, preserving order. `*tail` must point
+ * at the last node of `*head` (or be NULL when the list is empty); it is advanced to the new last
+ * node. Passing the tail in makes one value with N parts O(N): searching for the tail on every
+ * append made it O(N^2), which a long command line pays for at load time (and in dinit-check).
+ *
+ * A dropped part position silently drops an argument from the built command, so the failure
  * has to reach the parser instead of being swallowed here. */
-static bool part_positions_append(setting_part_position_t **head, unsigned start, unsigned end)
+static bool part_positions_append(setting_part_position_t **head,
+        setting_part_position_t **tail, unsigned start, unsigned end)
 {
     setting_part_position_t *p = part_position_new(start, end);
     if (p == nullptr) return false;
-    if (*head == nullptr) {
-        *head = p;
-        return true;
+    if (*tail != nullptr) {
+        (*tail)->next = p;
     }
-    setting_part_position_t *tail = *head;
-    while (tail->next != nullptr) tail = tail->next;
-    tail->next = p;
+    else {
+        *head = p;
+    }
+    *tail = p;
     return true;
+}
+
+/* Last node of a part-position list (NULL when empty), for handing to part_positions_append(). */
+static setting_part_position_t *part_positions_tail(setting_part_position_t *head)
+{
+    if (head == nullptr) return nullptr;
+    while (head->next != nullptr) head = head->next;
+    return head;
 }
 
 /* Append one line's part positions to an existing list, shifted by `offset`.
@@ -479,8 +492,11 @@ static bool part_positions_append(setting_part_position_t **head, unsigned start
 static bool part_positions_append_shifted(setting_part_position_t **head,
         const setting_part_position_t *src, unsigned offset)
 {
+    /* The destination tail is found once, not once per appended node: appending a line's
+     * positions to a long existing list is then linear in both lists together. */
+    setting_part_position_t *tail = (head != nullptr) ? part_positions_tail(*head) : nullptr;
     for (const setting_part_position_t *p = src; p != nullptr; p = p->next) {
-        if (!part_positions_append(head, p->start + offset, p->end + offset)) return false;
+        if (!part_positions_append(head, &tail, p->start + offset, p->end + offset)) return false;
     }
     return true;
 }
@@ -526,6 +542,10 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
 
     bool new_part = true;
     unsigned part_start = 0;
+    /* Tail of the list being built. On '+=' the caller's list may already hold parts (upstream
+     * appends without clearing), so start from its real last node. */
+    setting_part_position_t *parts_tail = (part_positions != nullptr)
+            ? part_positions_tail(*part_positions) : nullptr;
 
     while (*i != end) {
         char c = **i;
@@ -564,7 +584,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
         }
         else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
             if (!new_part && part_positions != nullptr) {
-                if (!part_positions_append(part_positions, part_start,
+                if (!part_positions_append(part_positions, &parts_tail, part_start,
                             (unsigned)setting_val->str_len)) {
                     return read_setting_value_oom(input_pos);
                 }
@@ -593,7 +613,7 @@ bool read_setting_value(ha_string_t *setting_val, setting_op_t operation, file_p
     }
 
     if (!new_part && part_positions != nullptr) {
-        if (!part_positions_append(part_positions, part_start,
+        if (!part_positions_append(part_positions, &parts_tail, part_start,
                     (unsigned)setting_val->str_len)) {
             return read_setting_value_oom(input_pos);
         }

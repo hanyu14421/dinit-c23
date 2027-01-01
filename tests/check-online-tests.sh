@@ -205,6 +205,14 @@ run_cli_with_env invalid-dep DEPNAME=.bogus -- -d "$ROOT/tree" probe
 run_cli_case no-var-warn -d "$ROOT/tree" boot
 run_cli_case svc-name-in-path -d "$ROOT/tree" expname
 
+# A long argument list (#179): part positions are appended with a tail pointer, so one setting
+# with N parts costs O(N). The per-append tail search that preceded it made this quadratic -
+# 20000 arguments took 243 ms instead of 4 ms, all of it inside the parser.
+mkdir -p "$ROOT/long-args"
+printf 'type = internal\nwaits-for = x\ncommand = /bin/true\n' > "$ROOT/long-args/boot"
+{ printf 'type = process\ncommand = /bin/echo'; for _ in $(seq 1 20000); do printf ' a'; done; printf '\n'; } > "$ROOT/long-args/x"
+run_cli_case long-arg-list -d "$ROOT/long-args" boot
+
 # 'command += ...' keeps an existing empty argument (#180): after 'command = ""' the empty
 # string is still argument 0, so the checker warns about an empty executable. The port used the
 # length of the accumulated command to decide between append and replace, dropped the argument and

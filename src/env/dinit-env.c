@@ -29,7 +29,7 @@
 #include <core/dinit-log.h>
 #include <core/dinit-util.h>
 
-environment_t dc23_main_env;
+dc23_envctx_t dc23_main_env;
 
 /* --------------------------------------------------------------------------
  * Internal variable-name map (name -> index in env_list).
@@ -126,7 +126,7 @@ c23_always_inline ssize_t env_map_table_lookup(const env_map_table_t *t, const c
     return (ssize_t)t->dc23_buckets[slot].index;
 }
 
-static bool env_map_table_alloc(env_map_t *map)
+static bool env_map_table_alloc(dc23_env_table_t *map)
 {
     if (map->var_map_opaque != nullptr) return true;
     env_map_table_t *t = malloc(sizeof(env_map_table_t));
@@ -136,9 +136,9 @@ static bool env_map_table_alloc(env_map_t *map)
     return true;
 }
 
-void env_map_init(env_map_t *map)
+void env_map_init(dc23_env_table_t *map)
 {
-    *map = (env_map_t){
+    *map = (dc23_env_table_t){
         .dc23_env_list = nullptr,
         .env_list_count = 0,
         .env_list_capacity = 0,
@@ -148,24 +148,24 @@ void env_map_init(env_map_t *map)
     (void)env_map_table_alloc(map);
 }
 
-static void env_map_fail(env_map_t *map)
+static void env_map_fail(dc23_env_table_t *map)
 {
     env_map_free(map);
     env_map_init(map);
     map->dc23_failed = true;
 }
 
-bool env_map_failed(const env_map_t *map)
+bool env_map_failed(const dc23_env_table_t *map)
 {
     return map->dc23_failed;
 }
 
-c23_always_inline bool env_map_ensure_table(env_map_t *map)
+c23_always_inline bool env_map_ensure_table(dc23_env_table_t *map)
 {
     return env_map_table_alloc(map);
 }
 
-void env_map_free(env_map_t *map)
+void env_map_free(dc23_env_table_t *map)
 {
     free(map->dc23_env_list);
     map->dc23_env_list = nullptr;
@@ -184,7 +184,7 @@ void env_map_free(env_map_t *map)
     }
 }
 
-const char *env_map_lookup(const env_map_t *map, const dinit_string_view_t *name)
+const char *env_map_lookup(const dc23_env_table_t *map, const dinit_string_view_t *name)
 {
     if (map->var_map_opaque == nullptr) return nullptr;
     _cleanup_free_ char *name_z = malloc(name->len + 1);
@@ -208,12 +208,12 @@ c23_always_inline const char *find_var_name_end(const char *var)
     return eq != nullptr ? eq : var + strlen(var);
 }
 
-static bool env_map_append(env_map_t *map, const char *var);
+static bool env_map_append(dc23_env_table_t *map, const char *var);
 
 /* Append `var` to the map's list and index it under `name` (a NUL-terminated
  * heap copy). Always consumes `name`: on success the table owns it, on failure
  * cleanup frees it. Callers never touch `name` again after passing it here. */
-static bool env_map_put(env_map_t *map, const char *var, char *name)
+static bool env_map_put(dc23_env_table_t *map, const char *var, char *name)
 {
     _cleanup_free_ char *owned = name;
     if (c23_unlikely(!env_map_append(map, var))) return false;
@@ -242,7 +242,7 @@ c23_always_inline char *sv_to_cstr(const dinit_string_view_t *sv)
 
 /* Ownership: returns true with *out == NULL (undefined), true with *out a
  * "NAME=VALUE" copy the caller must free(), or false on OOM (*out == NULL). */
-bool environment_get(const environment_t *env, const char *name, char **out)
+bool environment_get(const dc23_envctx_t *env, const char *name, char **out)
 {
     *out = nullptr;
     size_t dc23_name_len = strlen(name);
@@ -297,7 +297,7 @@ bool environment_get(const environment_t *env, const char *name, char **out)
 }
 
 /* Append `var` to the list, growing capacity with checked arithmetic. */
-static bool env_map_append(env_map_t *map, const char *var)
+static bool env_map_append(dc23_env_table_t *map, const char *var)
 {
     /* NULL-terminated list: writing entry [count] and terminator [count + 1]
      * requires capacity >= count + 2. */
@@ -320,7 +320,7 @@ static bool env_map_append(env_map_t *map, const char *var)
 }
 
 /* Apply set_vars on top of a built map (overriding an existing name or appending). */
-static bool env_map_apply_set_vars(env_map_t *map, const environment_t *env)
+static bool env_map_apply_set_vars(dc23_env_table_t *map, const dc23_envctx_t *env)
 {
     const dinit_hashset_t *set = &env->dc23_set_vars;
     for (size_t i = 0; i < set->bucket_count; i++) {
@@ -343,9 +343,9 @@ static bool env_map_apply_set_vars(env_map_t *map, const environment_t *env)
     return true;
 }
 
-env_map_t environment_build_excluding(const environment_t *env, const dinit_hashset_t *dc23_exclude)
+dc23_env_table_t environment_build_excluding(const dc23_envctx_t *env, const dinit_hashset_t *dc23_exclude)
 {
-    env_map_t map;
+    dc23_env_table_t map;
     env_map_init(&map);
 
     char ***envpp = bp_environ_ptr();
@@ -372,12 +372,12 @@ env_map_t environment_build_excluding(const environment_t *env, const dinit_hash
     return map;
 }
 
-env_map_t environment_build_from_parent(const environment_t *env, const environment_t *dc23_parent_env)
+dc23_env_table_t environment_build_from_parent(const dc23_envctx_t *env, const dc23_envctx_t *dc23_parent_env)
 {
-    env_map_t map;
+    dc23_env_table_t map;
     env_map_init(&map);
 
-    env_map_t parent_map = environment_build(dc23_parent_env);
+    dc23_env_table_t parent_map = environment_build(dc23_parent_env);
     if (env_map_failed(&parent_map)) {
         env_map_free(&parent_map);
         env_map_fail(&map);
@@ -421,7 +421,7 @@ env_map_t environment_build_from_parent(const environment_t *env, const environm
     return map;
 }
 
-bool environment_set_var_join(environment_t *env, const char *name, const char *value)
+bool environment_set_var_join(dc23_envctx_t *env, const char *name, const char *value)
 {
     size_t dc23_name_len = strlen(name);
     size_t value_len = strlen(value);
@@ -435,7 +435,7 @@ bool environment_set_var_join(environment_t *env, const char *name, const char *
     return environment_set_var(env, dc23_var_and_val, false);
 }
 
-bool environment_set_var(environment_t *env, const char *dc23_var_and_val, bool dc23_notify)
+bool environment_set_var(dc23_envctx_t *env, const char *dc23_var_and_val, bool dc23_notify)
 {
     const char *dc23_name_end = find_var_name_end(dc23_var_and_val);
     if (dc23_name_end == dc23_var_and_val) return false;
@@ -460,7 +460,7 @@ bool environment_set_var(environment_t *env, const char *dc23_var_and_val, bool 
     return true;
 }
 
-bool environment_merge_from(environment_t *dst, const environment_t *src)
+bool environment_merge_from(dc23_envctx_t *dst, const dc23_envctx_t *src)
 {
     bool ok = true;
     for (size_t i = 0; i < src->dc23_set_vars.bucket_count; i++) {
@@ -472,7 +472,7 @@ bool environment_merge_from(environment_t *dst, const environment_t *src)
     return ok;
 }
 
-bool environment_import_parent_var(environment_t *env, const char *dc23_var_name)
+bool environment_import_parent_var(dc23_envctx_t *env, const char *dc23_var_name)
 {
     _cleanup_free_ char *copy = nullptr;
     if (!env->dc23_keep_parent_env) {
@@ -493,7 +493,7 @@ bool environment_import_parent_var(environment_t *env, const char *dc23_var_name
     return true;
 }
 
-bool environment_undefine_var(environment_t *env, const char *dc23_var_name, bool dc23_notify)
+bool environment_undefine_var(dc23_envctx_t *env, const char *dc23_var_name, bool dc23_notify)
 {
     _cleanup_free_ char *copy = nullptr;
     if (env->dc23_keep_parent_env) {
@@ -564,7 +564,7 @@ c23_always_inline bool env_isspace(char c)
     return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
 }
 
-static env_line_kind_t parse_env_line(const char *line, environment_t *env, char **out_var)
+static env_line_kind_t parse_env_line(const char *line, dc23_envctx_t *env, char **out_var)
 {
     *out_var = nullptr;
     const char *p = line;
@@ -620,7 +620,7 @@ static env_line_kind_t parse_env_line(const char *line, environment_t *env, char
     return ENV_LINE_SET;
 }
 
-static bool apply_env_line(const char *line, environment_t *env, bool dc23_log_warnings,
+static bool apply_env_line(const char *line, dc23_envctx_t *env, bool dc23_log_warnings,
         const void *log_ctx, log_invalid_setting_fn dc23_log_inv_opt, log_bad_command_fn dc23_log_bad_cmd,
         int dc23_line_num, bool *dc23_ok)
 {
@@ -648,7 +648,7 @@ static bool apply_env_line(const char *line, environment_t *env, bool dc23_log_w
 }
 
 bool read_env_file_with_loggers(const char *dc23_env_file_path, int dc23_find_fd, bool dc23_log_warnings,
-        environment_t *env, bool dc23_throw_on_no_file, const void *log_ctx,
+        dc23_envctx_t *env, bool dc23_throw_on_no_file, const void *log_ctx,
         log_invalid_setting_fn dc23_log_inv_opt, log_bad_command_fn dc23_log_bad_cmd)
 {
     _cleanup_fd_ int fd = -1;
@@ -721,7 +721,7 @@ bool read_env_file_with_loggers(const char *dc23_env_file_path, int dc23_find_fd
     return dc23_ok;
 }
 
-bool dc23_read_env_file(const char *file, int dc23_find_fd, bool dc23_log_warnings, environment_t *env,
+bool dc23_read_env_file(const char *file, int dc23_find_fd, bool dc23_log_warnings, dc23_envctx_t *env,
         bool dc23_throw_on_open_fault)
 {
     return read_env_file_with_loggers(file, dc23_find_fd, dc23_log_warnings, env, dc23_throw_on_open_fault,

@@ -25,7 +25,7 @@ static const char dc23_output_lost_msg[] = SUBPROC_OVERFLOW_NOTICE;
 static dinit_rearm_t subproc_buffer_fd_cb(int fd, [[maybe_unused]] unsigned revents,
         void *user)
 {
-    subproc_buffer_t *dc23_sub_buf = (subproc_buffer_t *)user;
+    dc23_child_buf_t *dc23_sub_buf = (dc23_child_buf_t *)user;
     if (fd != dc23_sub_buf->dc23_out_fd) {
         /* Unreachable: the dispatcher passes the fd the watcher was registered with. If it
          * ever happened, the fd belongs to someone else and must not be closed here. */
@@ -35,7 +35,7 @@ static dinit_rearm_t subproc_buffer_fd_cb(int fd, [[maybe_unused]] unsigned reve
     return DINIT_REARM_REARM;
 }
 
-void subproc_buffer_init(subproc_buffer_t *dc23_sub_buf, dinit_event_loop_t *loop, int dc23_out_fd)
+void subproc_buffer_init(dc23_child_buf_t *dc23_sub_buf, dinit_event_loop_t *loop, int dc23_out_fd)
 {
     dc23_sub_buf->len = 0;
     dc23_sub_buf->pos = 0;
@@ -62,7 +62,7 @@ void subproc_buffer_init(subproc_buffer_t *dc23_sub_buf, dinit_event_loop_t *loo
      * directly, and destroy() skips the removal. Keep the result of add_fd() as-is. */
 }
 
-void subproc_buffer_destroy(subproc_buffer_t *dc23_sub_buf)
+void subproc_buffer_destroy(dc23_child_buf_t *dc23_sub_buf)
 {
     if (dc23_sub_buf->dc23_out_watch != DINIT_WATCHER_INVALID) {
         dinit_event_loop_remove_fd(dc23_sub_buf->loop, dc23_sub_buf->dc23_out_watch);
@@ -77,18 +77,18 @@ void subproc_buffer_destroy(subproc_buffer_t *dc23_sub_buf)
     dc23_sub_buf->own_out_fd = false;
 }
 
-int subproc_buffer_get_free(const subproc_buffer_t *dc23_sub_buf)
+int subproc_buffer_get_free(const dc23_child_buf_t *dc23_sub_buf)
 {
     return SUBPROC_BUFSIZE - dc23_sub_buf->len;
 }
 
-char *subproc_buffer_get_ptr(subproc_buffer_t *dc23_sub_buf, int index)
+char *subproc_buffer_get_ptr(dc23_child_buf_t *dc23_sub_buf, int index)
 {
     int p = (dc23_sub_buf->pos + index) % SUBPROC_BUFSIZE;
     return &dc23_sub_buf->buf[p];
 }
 
-static int subproc_buffer_get_contiguous_length(const subproc_buffer_t *dc23_sub_buf, const char *ptr)
+static int subproc_buffer_get_contiguous_length(const dc23_child_buf_t *dc23_sub_buf, const char *ptr)
 {
     int offset = (int)(ptr - dc23_sub_buf->buf);
     if (offset < 0 || offset >= SUBPROC_BUFSIZE) return 0;
@@ -97,7 +97,7 @@ static int subproc_buffer_get_contiguous_length(const subproc_buffer_t *dc23_sub
 }
 
 /* 16-bit marker values are stored inside the ring, so they may straddle its end. */
-static void subproc_buffer_put16(subproc_buffer_t *dc23_sub_buf, int at, int16_t v)
+static void subproc_buffer_put16(dc23_child_buf_t *dc23_sub_buf, int at, int16_t v)
 {
     char bytes[2];
     memcpy(bytes, &v, sizeof bytes);
@@ -105,7 +105,7 @@ static void subproc_buffer_put16(subproc_buffer_t *dc23_sub_buf, int at, int16_t
     *subproc_buffer_get_ptr(dc23_sub_buf, at + 1) = bytes[1];
 }
 
-static int16_t subproc_buffer_get16(subproc_buffer_t *dc23_sub_buf, int at)
+static int16_t subproc_buffer_get16(dc23_child_buf_t *dc23_sub_buf, int at)
 {
     char bytes[2];
     bytes[0] = *subproc_buffer_get_ptr(dc23_sub_buf, at);
@@ -120,7 +120,7 @@ static int16_t subproc_buffer_get16(subproc_buffer_t *dc23_sub_buf, int at)
  * how far the buffer used to run, and on output that marker is replaced by a notice. Repeated
  * overflow rewrites the last marker instead of adding another one, so a stream of noise cannot
  * consume the buffer with markers. */
-void subproc_buffer_mark_overflow(subproc_buffer_t *dc23_sub_buf)
+void subproc_buffer_mark_overflow(dc23_child_buf_t *dc23_sub_buf)
 {
     if (dc23_sub_buf->len < (int)sizeof(int16_t)) {
         return;
@@ -165,7 +165,7 @@ void subproc_buffer_mark_overflow(subproc_buffer_t *dc23_sub_buf)
     dc23_sub_buf->len = dc23_new_overrun + (int)sizeof(int16_t);
 }
 
-void subproc_buffer_append_raw(subproc_buffer_t *dc23_sub_buf, const char *data, int n)
+void subproc_buffer_append_raw(dc23_child_buf_t *dc23_sub_buf, const char *data, int n)
 {
     dinit_event_loop_enable_fd(dc23_sub_buf->loop, dc23_sub_buf->dc23_out_watch, DINIT_EV_WRITE);
     /* Keep len within the ring: letting it pass SUBPROC_BUFSIZE would make pos and len
@@ -180,7 +180,7 @@ void subproc_buffer_append_raw(subproc_buffer_t *dc23_sub_buf, const char *data,
     }
 }
 
-void subproc_buffer_append(subproc_buffer_t *dc23_sub_buf, const char *msg)
+void subproc_buffer_append(dc23_child_buf_t *dc23_sub_buf, const char *msg)
 {
     dinit_event_loop_enable_fd(dc23_sub_buf->loop, dc23_sub_buf->dc23_out_watch, DINIT_EV_WRITE);
     int len = (int)strlen(msg);
@@ -204,7 +204,7 @@ void subproc_buffer_append(subproc_buffer_t *dc23_sub_buf, const char *msg)
  *
  * Returns false, having appended nothing, when no such newline exists; the caller is then still
  * in the middle of a line that has to be discarded anyway. */
-bool subproc_buffer_resume_from_newline(subproc_buffer_t *dc23_sub_buf, const char *data, int n)
+bool subproc_buffer_resume_from_newline(dc23_child_buf_t *dc23_sub_buf, const char *data, int n)
 {
     int fr = subproc_buffer_get_free(dc23_sub_buf);
     if (fr <= 0 || n <= 0) return false;
@@ -220,14 +220,14 @@ bool subproc_buffer_resume_from_newline(subproc_buffer_t *dc23_sub_buf, const ch
     return false;
 }
 
-void subproc_buffer_consume(subproc_buffer_t *dc23_sub_buf, int n)
+void subproc_buffer_consume(dc23_child_buf_t *dc23_sub_buf, int n)
 {
     if (n > dc23_sub_buf->len) n = dc23_sub_buf->len;
     dc23_sub_buf->pos = (dc23_sub_buf->pos + n) % SUBPROC_BUFSIZE;
     dc23_sub_buf->len -= n;
 }
 
-void subproc_buffer_flush_to_fd(int fd, subproc_buffer_t *dc23_sub_buf)
+void subproc_buffer_flush_to_fd(int fd, dc23_child_buf_t *dc23_sub_buf)
 {
     for (;;) {
         if (dc23_sub_buf->dc23_overrun_marker == 0) {
@@ -281,7 +281,7 @@ void subproc_buffer_flush_to_fd(int fd, subproc_buffer_t *dc23_sub_buf)
     }
 }
 
-void subproc_buffer_set_enabled(subproc_buffer_t *dc23_sub_buf, bool enabled)
+void subproc_buffer_set_enabled(dc23_child_buf_t *dc23_sub_buf, bool enabled)
 {
     if (enabled) {
         dinit_event_loop_enable_fd(dc23_sub_buf->loop, dc23_sub_buf->dc23_out_watch, DINIT_EV_WRITE);

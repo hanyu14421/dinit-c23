@@ -105,7 +105,7 @@ static void test_lookup(void)
     size_t n = entry_count();
 
     for (size_t i = 0; i < n; i++) {
-        const setting_details_t *d = lookup_setting(dc23_all_opts[i].dc23_opt_str);
+        const dc23_opt_spec_t *d = lookup_setting(dc23_all_opts[i].dc23_opt_str);
         CHECK_MSG(d == &dc23_all_opts[i], "lookup('%s') returned %p, expected %p",
                 dc23_all_opts[i].dc23_opt_str, (const void *)d, (const void *)&dc23_all_opts[i]);
     }
@@ -170,11 +170,11 @@ static void test_plus_assign_whitelist(void)
  * and quietly change what service files are accepted. */
 static void test_colon_assign_are_descriptive_only(void)
 {
-    const setting_details_t *dep = lookup_setting("depends-on");
+    const dc23_opt_spec_t *dep = lookup_setting("depends-on");
     CHECK(dep->dc23_supp_colon);
     CHECK(!dep->dc23_supp_assign);
 
-    const setting_details_t *cmd = lookup_setting("command");
+    const dc23_opt_spec_t *cmd = lookup_setting("command");
     CHECK(!cmd->dc23_supp_colon);
     CHECK(cmd->dc23_supp_assign);
 
@@ -184,7 +184,7 @@ static void test_colon_assign_are_descriptive_only(void)
         "depends-on.d", "depends-ms.d", "after", "before", "prepared-by", NULL
     };
     for (int i = 0; dep_like[i] != NULL; i++) {
-        const setting_details_t *d = lookup_setting(dep_like[i]);
+        const dc23_opt_spec_t *d = lookup_setting(dep_like[i]);
         CHECK_MSG(d != NULL, "%s missing from the table", dep_like[i]);
         if (d != NULL) {
             CHECK_MSG(d->dc23_supp_colon && !d->dc23_supp_assign,
@@ -204,7 +204,7 @@ static void test_port_only_settings(void)
         "ready-notification-fd", "ready-notification-var", NULL
     };
     for (int i = 0; port_only[i] != NULL; i++) {
-        const setting_details_t *d = lookup_setting(port_only[i]);
+        const dc23_opt_spec_t *d = lookup_setting(port_only[i]);
         CHECK_MSG(d != NULL, "port-only setting '%s' is not in all_settings[]", port_only[i]);
         if (d != NULL) {
             CHECK(d->dc23_opt_id != SETTING_LAST);
@@ -232,7 +232,7 @@ static void test_name_kinds(void)
     };
 
     for (int i = 0; expected[i].name != NULL; i++) {
-        const setting_details_t *d = lookup_setting(expected[i].name);
+        const dc23_opt_spec_t *d = lookup_setting(expected[i].name);
         CHECK_MSG(d != NULL, "'%s' missing from all_settings[]", expected[i].name);
         if (d != NULL) {
             CHECK_MSG(d->name_kind == (unsigned)expected[i].kind,
@@ -245,7 +245,7 @@ static void test_name_kinds(void)
      * name ("command = /bin/true" reported as an invalid service name). */
     size_t n = 0;
     while (dc23_all_opts[n].dc23_opt_str != NULL) {
-        const setting_details_t *d = &dc23_all_opts[n];
+        const dc23_opt_spec_t *d = &dc23_all_opts[n];
         int matched = 0;
         for (int i = 0; expected[i].name != NULL; i++) {
             if (strcmp(d->dc23_opt_str, expected[i].name) == 0) {
@@ -263,7 +263,7 @@ static void test_name_kinds(void)
     /* The directory settings describe a path, never a name. */
     static const char *const dirs[] = { "depends-on.d", "depends-ms.d", "waits-for.d", NULL };
     for (int i = 0; dirs[i] != NULL; i++) {
-        const setting_details_t *d = lookup_setting(dirs[i]);
+        const dc23_opt_spec_t *d = lookup_setting(dirs[i]);
         CHECK_MSG(d != NULL, "'%s' missing", dirs[i]);
         if (d != NULL) CHECK(d->name_kind == SV_NONE);
     }

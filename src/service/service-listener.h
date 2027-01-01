@@ -20,6 +20,6 @@ struct dc23_unit_entry;
 typedef struct dc23_unit_watcher {
     void (*dc23_unit_note)(struct dc23_unit_watcher *dc23_observer, struct dc23_unit_entry *dc23_service,
             dc23_unit_note_t event);
-} service_listener_t;
+} dc23_unit_watcher_t;
 
 #endif

@@ -60,7 +60,7 @@ typedef struct run_process_state {
     dinit_proc_status_t status;
     dinit_child_watcher_t dc23_watcher;
     dinit_fd_watcher_t out_watcher;
-    subproc_buffer_t *dc23_sub_buf;
+    dc23_child_buf_t *dc23_sub_buf;
     bool dc23_in_overrun;
     int pipe_read_fd;
     bool dc23_have_pipe;
@@ -69,7 +69,7 @@ typedef struct run_process_state {
 static dinit_rearm_t run_process_out_cb(int fd, [[maybe_unused]] unsigned revents, void *user)
 {
     run_process_state_t *st = (run_process_state_t *)user;
-    subproc_buffer_t *dc23_sub_buf = st->dc23_sub_buf;
+    dc23_child_buf_t *dc23_sub_buf = st->dc23_sub_buf;
 
     if (st->dc23_in_overrun) {
         char buf[128];
@@ -124,7 +124,7 @@ static void run_process_child_cb([[maybe_unused]] pid_t pid,
  * only reader was the event loop watcher that just failed to register, so a script that
  * writes more than the pipe holds would block in write() while we block in waitid() -- a
  * deadlock with each side waiting for the other. */
-static bool wait_child_status_blocking(pid_t pid, int read_fd, subproc_buffer_t *dc23_sub_buf,
+static bool wait_child_status_blocking(pid_t pid, int read_fd, dc23_child_buf_t *dc23_sub_buf,
         dinit_proc_status_t *out)
 {
     siginfo_t info;
@@ -200,7 +200,7 @@ static bool wait_child_status_blocking(pid_t pid, int read_fd, subproc_buffer_t 
 }
 
 static dinit_proc_status_t dc23_run_task(const char *dc23_prog_args[], dinit_event_loop_t *loop,
-        subproc_buffer_t *dc23_sub_buf)
+        dc23_child_buf_t *dc23_sub_buf)
 {
     run_process_state_t st = {0};
     st.dc23_sub_buf = dc23_sub_buf;
@@ -341,13 +341,13 @@ static dinit_proc_status_t dc23_run_task(const char *dc23_prog_args[], dinit_eve
     return st.status;
 }
 
-static void dc23_unmount_disks(dinit_event_loop_t *loop, subproc_buffer_t *dc23_sub_buf)
+static void dc23_unmount_disks(dinit_event_loop_t *loop, dc23_child_buf_t *dc23_sub_buf)
 {
     const char *dc23_unmount_args[] = { "/bin/umount", "-a", "-r", nullptr };
     dc23_run_task(dc23_unmount_args, loop, dc23_sub_buf);
 }
 
-static void dc23_swap_off(dinit_event_loop_t *loop, subproc_buffer_t *dc23_sub_buf)
+static void dc23_swap_off(dinit_event_loop_t *loop, dc23_child_buf_t *dc23_sub_buf)
 {
     const char *dc23_swapoff_args[] = { "/sbin/swapoff", "-a", nullptr };
     dc23_run_task(dc23_swapoff_args, loop, dc23_sub_buf);
@@ -490,7 +490,7 @@ static void dc23_do_sys_halt(dc23_halt_type_t dc23_halt_type)
         reboot(dc23_reboot_type);   /* If this fails there is nothing left to try. */
         for (;;) pause();
     }
-    subproc_buffer_t dc23_sub_buf;
+    dc23_child_buf_t dc23_sub_buf;
     subproc_buffer_init(&dc23_sub_buf, loop, STDOUT_FILENO);
 
     subproc_buffer_append(&dc23_sub_buf, "Sending TERM/KILL to all processes...\n");

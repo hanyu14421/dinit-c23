@@ -8,7 +8,7 @@
 #include <string.h>
 #include "service/dinit-settings.h"
 
-setting_details_t dc23_all_opts[] = {
+dc23_opt_spec_t dc23_all_opts[] = {
     { DINIT_SETTING_TYPE,                 SETTING_TYPE,                 false, true,  false, SV_NONE },
     { DINIT_SETTING_COMMAND,              SETTING_COMMAND,              false, true,  true, SV_NONE },
     { DINIT_SETTING_WORKING_DIR,          SETTING_WORKING_DIR,          false, true,  false, SV_NONE },
@@ -89,7 +89,7 @@ _Static_assert((sizeof(dc23_all_opts) / sizeof(dc23_all_opts[0])) == (size_t)SET
 /* Linear scan: the table is ~60 entries and a service description is parsed once at
  * load time, so this is not worth a hash. It is the only place a setting name is
  * turned into an id. */
-const setting_details_t *lookup_setting(const char *name)
+const dc23_opt_spec_t *lookup_setting(const char *name)
 {
     if (name == nullptr) return nullptr;
     for (size_t i = 0; dc23_all_opts[i].dc23_opt_str != nullptr; i++) {

@@ -197,9 +197,9 @@ static void collect(cpt_t *c, rbuf_t *r)
 
 /* Plain internal service: the default vtable reports "started"/"stopped" immediately, which is
  * exactly what a `service_record(..., INTERNAL, {})` gives for these tests. */
-static service_record_t *add_sr(dc23_unit_set_t *sset, const char *name)
+static dc23_unit_entry_t *add_sr(dc23_unit_set_t *sset, const char *name)
 {
-    service_record_t *svc = (service_record_t *)calloc(1, sizeof(service_record_t));
+    dc23_unit_entry_t *svc = (dc23_unit_entry_t *)calloc(1, sizeof(dc23_unit_entry_t));
     if (svc == NULL) abort();
     service_record_init(svc, sset, name);
     svc->dc23_entry_type = ST_INTERNAL;
@@ -209,54 +209,54 @@ static service_record_t *add_sr(dc23_unit_set_t *sset, const char *name)
 
 /* test_service: bring_up()/bring_down() only record that they were called. */
 typedef struct tsvc {
-    service_record_t base;
+    dc23_unit_entry_t base;
     bool bring_up_reqd;
     bool bring_down_reqd;
 } tsvc_t;
 
-static bool tsvc_bring_up(service_record_t *svc)
+static bool tsvc_bring_up(dc23_unit_entry_t *svc)
 {
     ((tsvc_t *)svc)->bring_up_reqd = true;
     return true;
 }
 
-static void tsvc_bring_down(service_record_t *svc)
+static void tsvc_bring_down(dc23_unit_entry_t *svc)
 {
     ((tsvc_t *)svc)->bring_down_reqd = true;
     service_record_stopped(svc);
 }
 
-static bool tsvc_can_interrupt_start(service_record_t *svc)
+static bool tsvc_can_interrupt_start(dc23_unit_entry_t *svc)
 {
     (void)svc;
     return false;
 }
 
-static bool tsvc_issue_start_interrupt(service_record_t *svc)
+static bool tsvc_issue_start_interrupt(dc23_unit_entry_t *svc)
 {
     (void)svc;
     return true;
 }
 
-static pid_t tsvc_get_pid(service_record_t *svc)
+static pid_t tsvc_get_pid(dc23_unit_entry_t *svc)
 {
     (void)svc;
     return -1;
 }
 
-static void tsvc_destroy(service_record_t *svc)
+static void tsvc_destroy(dc23_unit_entry_t *svc)
 {
     (void)svc;
 }
 
 /* An internal service never terminates on its own, so it never exits cleanly. */
-static bool tsvc_did_exit_clean(service_record_t *svc)
+static bool tsvc_did_exit_clean(dc23_unit_entry_t *svc)
 {
     (void)svc;
     return false;
 }
 
-static const service_record_vtable_t tsvc_vtable = {
+static const dc23_unit_vtable_t tsvc_vtable = {
     .dc23_bring_up = tsvc_bring_up,
     .dc23_bring_down = tsvc_bring_down,
     .dc23_can_interrupt_start = tsvc_can_interrupt_start,
@@ -345,7 +345,7 @@ static dinit_handle_t find_service(cpt_t *c, const char *name, dc23_unit_state_t
     return h;
 }
 
-static service_record_t *service_from_handle(dc23_cmd_link_t *conn, dinit_handle_t h)
+static dc23_unit_entry_t *service_from_handle(dc23_cmd_link_t *conn, dinit_handle_t h)
 {
     for (size_t i = 0; i < conn->key_services_count; i++) {
         if (conn->key_services[i].dc23_handle == h) return conn->key_services[i].dc23_service;
@@ -442,7 +442,7 @@ static void cptest_findservice2(void)
     cpt_t c;
     ctx_init(&c);
     add_sr(&c.sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    dc23_unit_entry_t *s2 = add_sr(&c.sset, "test-service-2");
     add_sr(&c.sset, "test-service-3");
 
     service_set_start_service(&c.sset, s2);
@@ -458,7 +458,7 @@ static void cptest_findservice3(void)
     cpt_t c;
     ctx_init(&c);
     add_sr(&c.sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    dc23_unit_entry_t *s2 = add_sr(&c.sset, "test-service-2");
     add_sr(&c.sset, "test-service-3");
 
     service_set_start_service(&c.sset, s2);
@@ -478,14 +478,14 @@ static void cptest_findservice3(void)
 }
 
 /* test_service_set: load_service() creates records for two known names. */
-static service_record_t *loaded1;
-static service_record_t *loaded2;
+static dc23_unit_entry_t *loaded1;
+static dc23_unit_entry_t *loaded2;
 
-static service_record_t *test_load_fn(dc23_unit_set_t *sset, const char *name,
+static dc23_unit_entry_t *test_load_fn(dc23_unit_set_t *sset, const char *name,
         const char *dc23_unit_arg)
 {
     (void)dc23_unit_arg;
-    service_record_t *r = service_set_find_service(sset, name, false);
+    dc23_unit_entry_t *r = service_set_find_service(sset, name, false);
     if (r != NULL) return r;
     if (strcmp(name, "test-service-1") == 0) {
         loaded1 = add_sr(sset, name);
@@ -599,7 +599,7 @@ static void cptest_startstop(void)
 {
     cpt_t c;
     ctx_init(&c);
-    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+    dc23_unit_entry_t *s1 = add_sr(&c.sset, "test-service-1");
 
     dinit_handle_t h = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
 
@@ -668,7 +668,7 @@ static void cptest_start_pinned(void)
 {
     cpt_t c;
     ctx_init(&c);
-    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
+    dc23_unit_entry_t *s1 = add_sr(&c.sset, "test-service-1");
     service_record_pin_stop(s1);
 
     dinit_handle_t h = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
@@ -692,8 +692,8 @@ static void cptest_gentlestop(void)
 {
     cpt_t c;
     ctx_init(&c);
-    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    dc23_unit_entry_t *s1 = add_sr(&c.sset, "test-service-1");
+    dc23_unit_entry_t *s2 = add_sr(&c.sset, "test-service-2");
     service_record_add_dep(s2, s1, DT_REGULAR);
 
     service_set_start_service(&c.sset, s2);
@@ -728,10 +728,10 @@ static void cptest_gentlestop(void)
 
 /* Two services, one holding the other: s2 has s1 as a regular dependency, so a gentle stop of s1
  * must never proceed. */
-static void gentle_stop_graph(cpt_t *c, service_record_t **s1_out, service_record_t **s2_out)
+static void gentle_stop_graph(cpt_t *c, dc23_unit_entry_t **s1_out, dc23_unit_entry_t **s2_out)
 {
-    service_record_t *s1 = add_sr(&c->sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c->sset, "test-service-2");
+    dc23_unit_entry_t *s1 = add_sr(&c->sset, "test-service-1");
+    dc23_unit_entry_t *s2 = add_sr(&c->sset, "test-service-2");
     service_record_add_dep(s2, s1, DT_REGULAR);
     service_set_start_service(&c->sset, s2);
     service_set_process_queues(&c->sset);
@@ -762,7 +762,7 @@ static void cptest_gentlestop_oom(void)
     {
         cpt_t c;
         ctx_init(&c);
-        service_record_t *s1, *s2;
+        dc23_unit_entry_t *s1, *s2;
         gentle_stop_graph(&c, &s1, &s2);
         pkt_t p;
         gentle_stop_request(&c, &p);
@@ -779,7 +779,7 @@ static void cptest_gentlestop_oom(void)
     for (long arm = 1; arm <= allocations; arm++) {
         cpt_t c;
         ctx_init(&c);
-        service_record_t *s1, *s2;
+        dc23_unit_entry_t *s1, *s2;
         gentle_stop_graph(&c, &s1, &s2);
         pkt_t p;
         gentle_stop_request(&c, &p);
@@ -860,7 +860,7 @@ static int count_open_fds(void)
 
 static int reload_calls;
 
-static service_record_t *test_reload_fn(dc23_unit_set_t *sset, service_record_t *dc23_service)
+static dc23_unit_entry_t *test_reload_fn(dc23_unit_set_t *sset, dc23_unit_entry_t *dc23_service)
 {
     (void)sset;
     reload_calls++;
@@ -948,8 +948,8 @@ static void cptest_unload(void)
 {
     cpt_t c;
     ctx_init(&c);
-    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    dc23_unit_entry_t *s1 = add_sr(&c.sset, "test-service-1");
+    dc23_unit_entry_t *s2 = add_sr(&c.sset, "test-service-2");
     service_record_add_dep(s2, s1, DT_WAITS_FOR);
 
     dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
@@ -998,8 +998,8 @@ static void cptest_addrmdeps(void)
 {
     cpt_t c;
     ctx_init(&c);
-    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    dc23_unit_entry_t *s1 = add_sr(&c.sset, "test-service-1");
+    dc23_unit_entry_t *s2 = add_sr(&c.sset, "test-service-2");
 
     dinit_handle_t h1 = find_service(&c, "test-service-1", SS_STOPPED, SS_STOPPED);
     dinit_handle_t h2 = find_service(&c, "test-service-2", SS_STOPPED, SS_STOPPED);
@@ -1051,7 +1051,7 @@ static void cptest_dep_depth_limit(void)
     cpt_t c;
     ctx_init(&c);
 
-    service_record_t *svc[CHAIN + 2];
+    dc23_unit_entry_t *svc[CHAIN + 2];
     dinit_handle_t h[CHAIN + 2];
     char name[32];
 
@@ -1091,7 +1091,7 @@ static void cptest_dep_depth_limit(void)
     CHECK(r.len == 1);
     CHECK(r.buf[0] == (unsigned char)CP_RPLY_NAK);
 
-    service_dep_t **deps = NULL;
+    dc23_unit_edge_t **deps = NULL;
     size_t dep_count = 1;
     service_record_get_dependencies(svc[CHAIN + 1], &deps, &dep_count);
     CHECK(dep_count == 0);
@@ -1119,8 +1119,8 @@ static void cptest_enableservice(void)
 {
     cpt_t c;
     ctx_init(&c);
-    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    dc23_unit_entry_t *s1 = add_sr(&c.sset, "test-service-1");
+    dc23_unit_entry_t *s2 = add_sr(&c.sset, "test-service-2");
 
     service_set_start_service(&c.sset, s1);
     service_set_process_queues(&c.sset);
@@ -1180,8 +1180,8 @@ static void cptest_enable_v7(void)
 {
     cpt_t c;
     ctx_init(&c);
-    service_record_t *from = add_sr(&c.sset, "v7-from");
-    service_record_t *to = add_sr(&c.sset, "v7-to");
+    dc23_unit_entry_t *from = add_sr(&c.sset, "v7-from");
+    dc23_unit_entry_t *to = add_sr(&c.sset, "v7-to");
 
     /* 'to' is already started, 'from' stays stopped: adding the dependency must not start
      * anything, so the reply arrives on its own and the length can be asserted exactly. */
@@ -1366,8 +1366,8 @@ static void cptest_wake(void)
 {
     cpt_t c;
     ctx_init(&c);
-    service_record_t *s1 = add_sr(&c.sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    dc23_unit_entry_t *s1 = add_sr(&c.sset, "test-service-1");
+    dc23_unit_entry_t *s2 = add_sr(&c.sset, "test-service-2");
     service_record_add_dep(s2, s1, DT_WAITS_FOR);
 
     service_set_start_service(&c.sset, s2);
@@ -1432,7 +1432,7 @@ static void cptest_servicestatus(void)
     cpt_t c;
     ctx_init(&c);
     add_sr(&c.sset, "test-service-1");
-    service_record_t *s2 = add_sr(&c.sset, "test-service-2");
+    dc23_unit_entry_t *s2 = add_sr(&c.sset, "test-service-2");
     add_sr(&c.sset, "test-service-3");
 
     service_set_start_service(&c.sset, s2);
@@ -1497,9 +1497,9 @@ static int test_kill(pid_t pid, int sig)
     return 0;
 }
 
-static ha_string_t make_command(const char *cmd)
+static dc23_dynstr_t make_command(const char *cmd)
 {
-    ha_string_t s;
+    dc23_dynstr_t s;
     ha_string_init(&s);
     ha_string_append_cstr(&s, cmd);
     return s;
@@ -1518,7 +1518,7 @@ static setting_part_position_t *make_offsets(size_t len)
     return p;
 }
 
-static void init_service_defaults_bp(base_process_service_t *base)
+static void init_service_defaults_bp(dc23_task_base_t *base)
 {
     struct timespec interval = { .tv_sec = 10, .tv_nsec = 0 };
     struct timespec delay = { .tv_sec = 0, .tv_nsec = 200000000 };
@@ -1530,17 +1530,17 @@ static void init_service_defaults_bp(base_process_service_t *base)
     service_record_set_failure_conditions(&base->base, FC_PROCESS_ERR);
 }
 
-static void make_process_service(process_service_t *ps, dc23_unit_set_t *sset, const char *name,
+static void make_process_service(dc23_task_unit_t *ps, dc23_unit_set_t *sset, const char *name,
         const char *cmd)
 {
-    ha_string_t dc23_command = make_command(cmd);
+    dc23_dynstr_t dc23_command = make_command(cmd);
     setting_part_position_t *dc23_offsets = make_offsets(strlen(cmd));
     CHECK(process_service_init_default(ps, sset, name, &dc23_command, dc23_offsets, NULL, 0));
     init_service_defaults_bp(&ps->base);
     free(dc23_offsets);
 }
 
-static void exec_succeeded(process_service_t *ps)
+static void exec_succeeded(dc23_task_unit_t *ps)
 {
     int fd = test_loop_watcher_fd(ps->base.dc23_child_phase_watcher.id);
     CHECK(fd >= 0);
@@ -1549,7 +1549,7 @@ static void exec_succeeded(process_service_t *ps)
     }
 }
 
-static void handle_exit(process_service_t *ps, int dc23_exit_phase)
+static void handle_exit(dc23_task_unit_t *ps, int dc23_exit_phase)
 {
     dinit_proc_status_t st;
     memset(&st, 0, sizeof(st));
@@ -1563,7 +1563,7 @@ static void cptest_sendsignal(void)
     cpt_t c;
     ctx_init(&c);
 
-    process_service_t p;
+    dc23_task_unit_t p;
     make_process_service(&p, &c.sset, "test-service", "test-command");
     if (!service_set_add_service(&c.sset, &p.base.base)) abort();
 
@@ -1940,7 +1940,7 @@ static void cptest_reload_replace(void)
     cpt_t a;
     ctx_init(&a);
 
-    service_record_t *old_rec = add_sr(&a.sset, "replaced");
+    dc23_unit_entry_t *old_rec = add_sr(&a.sset, "replaced");
 
     /* Second connection with a handle for the same service: handles are per connection, so this
        is the case the reloading connection cannot see. */
@@ -1974,7 +1974,7 @@ static void cptest_reload_replace(void)
        (Simulating the post-guard state: the reloading connection has closed its handle, the other
        one still has its own, which is what the announcer defends against.) */
     service_set_remove_service(&a.sset, old_rec);
-    service_record_t *new_rec = add_sr(&a.sset, "replaced");
+    dc23_unit_entry_t *new_rec = add_sr(&a.sset, "replaced");
     CHECK(new_rec != old_rec);
 
     control_conn_replace_service(old_rec, new_rec);
@@ -2005,7 +2005,7 @@ static void cptest_reload_replace(void)
  * pipe at all (a stopped process service reloaded as internal). The consumer must not be told it
  * still has a producer in that case: the pipe is gone, so the back reference would name a record
  * that can never write to it. */
-static void fake_transfer_output_pipe(service_record_t *svc, int *read_fd, int *write_fd)
+static void fake_transfer_output_pipe(dc23_unit_entry_t *svc, int *read_fd, int *write_fd)
 {
     (void)svc;
     *read_fd = -1;
@@ -2018,22 +2018,22 @@ static void cptest_absorb_consumer(void)
     dc23_unit_set_t sset;
     service_set_init(&sset);
 
-    service_record_vtable_t fake_vtable;
+    dc23_unit_vtable_t fake_vtable;
     memset(&fake_vtable, 0, sizeof(fake_vtable));
     fake_vtable.dc23_transfer_output_pipe = fake_transfer_output_pipe;
 
-    service_record_t *ph = (service_record_t *)calloc(1, sizeof(service_record_t));
+    dc23_unit_entry_t *ph = (dc23_unit_entry_t *)calloc(1, sizeof(dc23_unit_entry_t));
     if (ph == NULL) abort();
     service_record_init(ph, &sset, "placeholder");
     ph->dc23_entry_type = ST_INTERNAL;
     ph->vtable = &fake_vtable;
 
-    process_service_t *dc23_consumer = (process_service_t *)calloc(1, sizeof(process_service_t));
+    dc23_task_unit_t *dc23_consumer = (dc23_task_unit_t *)calloc(1, sizeof(dc23_task_unit_t));
     if (dc23_consumer == NULL) abort();
     process_service_set_consumer_for(dc23_consumer, ph);
     service_record_set_log_consumer(ph, dc23_consumer);
 
-    service_record_t *internal_svc = add_sr(&sset, "replacement");
+    dc23_unit_entry_t *internal_svc = add_sr(&sset, "replacement");
     CHECK(service_record_absorb_placeholder(ph, internal_svc));
     CHECK(service_record_get_log_consumer(internal_svc) == NULL);
     CHECK(dc23_consumer->dc23_consumer_for == NULL);
@@ -2053,13 +2053,13 @@ static void cptest_detach_consumer_links(void)
     dc23_unit_set_t sset;
     service_set_init(&sset);
 
-    service_record_t *producer = add_sr(&sset, "producer");
+    dc23_unit_entry_t *producer = add_sr(&sset, "producer");
     /* The consumer is a process record (that is the only kind that can consume), but only the
      * fields the link needs are set. */
-    service_record_t *consumer_sr = (service_record_t *)calloc(1, sizeof(process_service_t));
+    dc23_unit_entry_t *consumer_sr = (dc23_unit_entry_t *)calloc(1, sizeof(dc23_task_unit_t));
     if (consumer_sr == NULL) abort();
     consumer_sr->dc23_entry_type = ST_PROCESS;
-    process_service_t *dc23_consumer = (process_service_t *)consumer_sr;
+    dc23_task_unit_t *dc23_consumer = (dc23_task_unit_t *)consumer_sr;
 
     /* As a producer: the consumer's back pointer goes, or it would read a pipe that no longer
      * exists, and the record stops claiming a consumer. */
@@ -2079,7 +2079,7 @@ static void cptest_detach_consumer_links(void)
 
     /* A producer whose owner has meanwhile been pointed elsewhere must be left alone: clearing it
      * would drop a link that now belongs to a different record. */
-    service_record_t *other = add_sr(&sset, "other-producer");
+    dc23_unit_entry_t *other = add_sr(&sset, "other-producer");
     process_service_set_consumer_for(dc23_consumer, other);
     service_record_set_log_consumer(producer, dc23_consumer);
     service_record_set_log_consumer(other, dc23_consumer);
@@ -2104,11 +2104,11 @@ static void cptest_absorb_state(void)
     dc23_unit_set_t sset;
     service_set_init(&sset);
 
-    service_record_vtable_t fake_vtable;
+    dc23_unit_vtable_t fake_vtable;
     memset(&fake_vtable, 0, sizeof(fake_vtable));
     fake_vtable.dc23_transfer_output_pipe = fake_transfer_output_pipe;
 
-    service_record_t *ph = (service_record_t *)calloc(1, sizeof(service_record_t));
+    dc23_unit_entry_t *ph = (dc23_unit_entry_t *)calloc(1, sizeof(dc23_unit_entry_t));
     if (ph == NULL) abort();
     service_record_init(ph, &sset, "placeholder");
     ph->dc23_entry_type = ST_INTERNAL;
@@ -2118,9 +2118,9 @@ static void cptest_absorb_state(void)
     ph->dc23_want_state = SS_STARTED;
     ph->dc23_prop_start = true;
     service_set_add_prop_queue(&sset, ph);
-    CHECK(dlist_node_is_queued(ph, offsetof(service_record_t, dc23_prop_queue_node)));
+    CHECK(dlist_node_is_queued(ph, offsetof(dc23_unit_entry_t, dc23_prop_queue_node)));
 
-    service_record_t *svc = add_sr(&sset, "replacement");
+    dc23_unit_entry_t *svc = add_sr(&sset, "replacement");
     CHECK(svc->dc23_required_by == 0);
 
     CHECK(service_record_absorb_placeholder(ph, svc));
@@ -2134,24 +2134,24 @@ static void cptest_absorb_state(void)
     CHECK(!ph->dc23_prop_start);
 
     /* The work item moved, it did not disappear and it does not still name the placeholder. */
-    CHECK(!dlist_node_is_queued(ph, offsetof(service_record_t, dc23_prop_queue_node)));
-    CHECK(dlist_node_is_queued(svc, offsetof(service_record_t, dc23_prop_queue_node)));
-    service_record_t *queued = dlist_pop_front(&sset.dc23_prop_queue,
-            offsetof(service_record_t, dc23_prop_queue_node));
+    CHECK(!dlist_node_is_queued(ph, offsetof(dc23_unit_entry_t, dc23_prop_queue_node)));
+    CHECK(dlist_node_is_queued(svc, offsetof(dc23_unit_entry_t, dc23_prop_queue_node)));
+    dc23_unit_entry_t *queued = dlist_pop_front(&sset.dc23_prop_queue,
+            offsetof(dc23_unit_entry_t, dc23_prop_queue_node));
     CHECK(queued == svc);
     CHECK(dlist_is_empty(&sset.dc23_prop_queue));
 
     /* Pins travel with the service, including the computed transitive one: nothing recomputes it
      * until the next propagation, so a dependent that releases in between would unpin a service
      * that the graph still pins. */
-    service_record_t *pinned_ph = (service_record_t *)calloc(1, sizeof(service_record_t));
+    dc23_unit_entry_t *pinned_ph = (dc23_unit_entry_t *)calloc(1, sizeof(dc23_unit_entry_t));
     if (pinned_ph == NULL) abort();
     service_record_init(pinned_ph, &sset, "pinned-placeholder");
     pinned_ph->dc23_entry_type = ST_INTERNAL;
     pinned_ph->vtable = &fake_vtable;
     pinned_ph->dc23_dept_pinned_running = true;
     pinned_ph->dc23_pinned_running = true;
-    service_record_t *pinned_svc = add_sr(&sset, "pinned-replacement");
+    dc23_unit_entry_t *pinned_svc = add_sr(&sset, "pinned-replacement");
     CHECK(service_record_absorb_placeholder(pinned_ph, pinned_svc));
     CHECK(pinned_svc->dc23_dept_pinned_running);
     CHECK(pinned_svc->dc23_pinned_running);
@@ -2162,14 +2162,14 @@ static void cptest_absorb_state(void)
      * path where a replacement record is fresh (no listener capacity) and the old one is already
      * being taken apart. */
     static int dummy_listener_storage;
-    service_listener_t *dc23_observer = (service_listener_t *)&dummy_listener_storage;
-    service_record_t *reg_ph = (service_record_t *)calloc(1, sizeof(service_record_t));
+    dc23_unit_watcher_t *dc23_observer = (dc23_unit_watcher_t *)&dummy_listener_storage;
+    dc23_unit_entry_t *reg_ph = (dc23_unit_entry_t *)calloc(1, sizeof(dc23_unit_entry_t));
     if (reg_ph == NULL) abort();
     service_record_init(reg_ph, &sset, "registered-placeholder");
     reg_ph->dc23_entry_type = ST_INTERNAL;
     reg_ph->vtable = &fake_vtable;
     CHECK(service_record_add_listener(reg_ph, dc23_observer));
-    service_record_t *reg_svc = add_sr(&sset, "registered-replacement");
+    dc23_unit_entry_t *reg_svc = add_sr(&sset, "registered-replacement");
     CHECK(service_record_absorb_placeholder(reg_ph, reg_svc));
     CHECK(reg_svc->listener_count == 1);
     if (reg_svc->listener_count == 1) {
@@ -2181,7 +2181,7 @@ static void cptest_absorb_state(void)
 
     /* A record destroyed while queued must not leave its node in the queue. */
     service_set_add_prop_queue(&sset, svc);
-    CHECK(dlist_node_is_queued(svc, offsetof(service_record_t, dc23_prop_queue_node)));
+    CHECK(dlist_node_is_queued(svc, offsetof(dc23_unit_entry_t, dc23_prop_queue_node)));
     service_record_destroy(ph);
     service_record_destroy(svc);
     CHECK(dlist_is_empty(&sset.dc23_prop_queue));
@@ -2199,16 +2199,16 @@ static void cptest_take_over_replaced(void)
     dc23_unit_set_t sset;
     service_set_init(&sset);
 
-    service_record_t *x = add_sr(&sset, "x");
-    service_record_t *y = add_sr(&sset, "y");
-    service_record_t *z = add_sr(&sset, "z");
-    service_record_t *w = add_sr(&sset, "w");
+    dc23_unit_entry_t *x = add_sr(&sset, "x");
+    dc23_unit_entry_t *y = add_sr(&sset, "y");
+    dc23_unit_entry_t *z = add_sr(&sset, "z");
+    dc23_unit_entry_t *w = add_sr(&sset, "w");
 
-    service_record_vtable_t fake_vtable;
+    dc23_unit_vtable_t fake_vtable;
     memset(&fake_vtable, 0, sizeof(fake_vtable));
     fake_vtable.dc23_transfer_output_pipe = fake_transfer_output_pipe;
 
-    service_record_t *old = (service_record_t *)calloc(1, sizeof(service_record_t));
+    dc23_unit_entry_t *old = (dc23_unit_entry_t *)calloc(1, sizeof(dc23_unit_entry_t));
     if (old == NULL) abort();
     service_record_init(old, &sset, "svc");
     old->dc23_entry_type = ST_INTERNAL;
@@ -2224,7 +2224,7 @@ static void cptest_take_over_replaced(void)
     CHECK(old->dependents_count == 2);
 
     /* The replacement, built from the new description: the same "depends-on = x". */
-    service_record_t *fresh = add_sr(&sset, "svc-replacement");
+    dc23_unit_entry_t *fresh = add_sr(&sset, "svc-replacement");
     service_record_add_dep(fresh, x, DT_REGULAR);
 
     CHECK(service_record_take_over_replaced(old, fresh));
@@ -2233,7 +2233,7 @@ static void cptest_take_over_replaced(void)
     size_t y_after = 0;
     size_t y_before = 0;
     for (size_t i = 0; i < fresh->depends_on_count; i++) {
-        service_dep_t *dep = fresh->dc23_depends_on[i];
+        dc23_unit_edge_t *dep = fresh->dc23_depends_on[i];
         if (dep->to == x && dep->dc23_prereq_type == DT_REGULAR) x_regular++;
         if (dep->to == y && dep->dc23_prereq_type == DT_AFTER) y_after++;
         if (dep->to == y && dep->dc23_prereq_type == DT_BEFORE) y_before++;
@@ -2281,7 +2281,7 @@ static void cptest_handle_invariants(void)
     cpt_t a;
     ctx_init(&a);
 
-    service_record_t *one = add_sr(&a.sset, "one");
+    dc23_unit_entry_t *one = add_sr(&a.sset, "one");
     add_sr(&a.sset, "two");
     dinit_handle_t h1 = find_service(&a, "one", SS_STOPPED, SS_STOPPED);
     CHECK(h1 != 0);
@@ -2321,7 +2321,7 @@ static void cptest_handle_invariants(void)
 
     /* A handle whose listener registration was lost is exactly the desynchronisation the checker
      * exists to catch - and the state a reload would then be allowed to destroy under. */
-    service_record_t *ghost = add_sr(&a.sset, "ghost");
+    dc23_unit_entry_t *ghost = add_sr(&a.sset, "ghost");
     size_t keys_before = a.conn->service_keys_count;
     size_t ks_before = a.conn->key_services_count;
     dinit_handle_t ghost_handle = 1000;

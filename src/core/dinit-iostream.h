@@ -78,7 +78,7 @@ bool dio_istream_eof(const dio_istream_t *is);
 bool dio_istream_buffer_failure(const dio_istream_t *is);
 bool dio_istream_input_failure(const dio_istream_t *is);
 
-bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim);
-bool dio_istream_get_line_until_eof(dio_istream_t *is, ha_string_t *dest, char delim);
+bool dio_istream_get_line(dio_istream_t *is, dc23_dynstr_t *dest, char delim);
+bool dio_istream_get_line_until_eof(dio_istream_t *is, dc23_dynstr_t *dest, char delim);
 
 #endif /* DINIT_IOSTREAM_H_INCLUDED */

@@ -155,7 +155,7 @@ bool dio_istream_input_failure(const dio_istream_t *is)
 }
 
 
-bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
+bool dio_istream_get_line(dio_istream_t *is, dc23_dynstr_t *dest, char delim)
 {
     if (!dio_istream_good(is) || is->buf == nullptr) {
         return false;
@@ -221,7 +221,7 @@ bool dio_istream_get_line(dio_istream_t *is, ha_string_t *dest, char delim)
     return true;
 }
 
-bool dio_istream_get_line_until_eof(dio_istream_t *is, ha_string_t *dest, char delim)
+bool dio_istream_get_line_until_eof(dio_istream_t *is, dc23_dynstr_t *dest, char delim)
 {
     if (!dio_istream_good(is)) return false;
 

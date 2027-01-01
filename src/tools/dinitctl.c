@@ -73,22 +73,22 @@ static inline void observed_states_init(dc23_observed_states_t *o)
  * handles: six bytes. The buffer has room for more than twice that, so appending cannot fail,
  * and the assertion (compiled out under NDEBUG, like the other invariant checks in this file)
  * says so instead of handing every caller a bool nobody can use. */
-typedef struct dc23_bytebuf { char data[16]; size_t len; } membuf_t;
-static inline void mb_init(membuf_t *m) { m->len = 0; }
-static inline void mb_append_data(membuf_t *m, const void *src, size_t n)
+typedef struct dc23_bytebuf { char data[16]; size_t len; } dc23_bytebuf_t;
+static inline void mb_init(dc23_bytebuf_t *m) { m->len = 0; }
+static inline void mb_append_data(dc23_bytebuf_t *m, const void *src, size_t n)
 {
     assert(m->len + n <= sizeof(m->data));
     memcpy(m->data + m->len, src, n);
     m->len += n;
 }
-static inline void mb_append_char(membuf_t *m, char c) { mb_append_data(m, &c, 1); }
-static inline void mb_append_handle(membuf_t *m, dc23_handle_t v) { mb_append_data(m, &v, sizeof(v)); }
+static inline void mb_append_char(dc23_bytebuf_t *m, char c) { mb_append_data(m, &c, 1); }
+static inline void mb_append_handle(dc23_bytebuf_t *m, dc23_handle_t v) { mb_append_data(m, &v, sizeof(v)); }
 
 
 /* The status buffer sizes are protocol constants shared with the daemon; they are defined once
  * in control/control.h (which this file includes) so the two sides cannot drift apart. */
 
-static inline void stream_ha_string(FILE *s, ha_string_t *hs)
+static inline void stream_ha_string(FILE *s, dc23_dynstr_t *hs)
 {
     if (hs->dc23_str_len != 0) fwrite(hs->dc23_str_data, 1, hs->dc23_str_len, s);
 }
@@ -161,7 +161,7 @@ static bool dc23_wait_for_info(dc23_ringbuf_t *dc23_rbuffer, int fd);
 static uint16_t dc23_check_protocol_version(int dc23_minversion, int maxversion, dc23_ringbuf_t *dc23_rbuffer, int fd);
 static char *dc23_get_supervisor_cwd(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer);
 static char *dc23_get_unit_spec_dir(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, dc23_handle_t dc23_unit_handle);
-static bool dc23_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, environment_t *menv);
+static bool dc23_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, dc23_envctx_t *menv);
 
 /* Protocol versions this client accepts from the daemon. */
 #define MIN_CP_VERSION 1
@@ -177,8 +177,8 @@ static int dc23_unit_phase(dc23_supervisor_link_t *, const char *dc23_unit_name,
         uint16_t dc23_proto_version, bool dc23_verbose);
 static int dc23_halt_dinit(dc23_supervisor_link_t *, bool dc23_verbose);
 static int dc23_add_remove_prereq(dc23_supervisor_link_t *, bool add, const char *dc23_unit_from,
-        const char *dc23_unit_to, dependency_type_t dc23_prereq_type, bool dc23_verbose);
-static int dc23_allow_forbid_unit(dc23_supervisor_link_t *, service_dir_opt_t *dc23_unit_dir_opts,
+        const char *dc23_unit_to, dc23_prereq_kind_t dc23_prereq_type, bool dc23_verbose);
+static int dc23_allow_forbid_unit(dc23_supervisor_link_t *, dc23_dir_opts_t *dc23_unit_dir_opts,
         const char *from, const char *to, bool dc23_enable, const char *dc23_envctx_file, bool dc23_verbose);
 static int dc23_do_setenv(dc23_supervisor_link_t *, dinit_vector_t *dc23_env_names, bool unset);
 static int dc23_trigger_unit(dc23_supervisor_link_t *, const char *dc23_unit_name, bool dc23_trigger_value);
@@ -208,7 +208,7 @@ int dc23_dinitctl_main(int argc, char **argv)
     _cleanup_free_ char *owned_socket_path = nullptr;
     bool dc23_verbose = true;
     bool dc23_user_dinit = (getuid() != 0);   /* talk to the user daemon */
-    _cleanup_service_dir_opt_ service_dir_opt_t dc23_unit_dir_opts;
+    _cleanup_service_dir_opt_ dc23_dir_opts_t dc23_unit_dir_opts;
     service_dir_opt_init(&dc23_unit_dir_opts);
     bool dc23_offline = false;
     const char *dc23_env_file = nullptr;
@@ -222,7 +222,7 @@ int dc23_dinitctl_main(int argc, char **argv)
     /* specific command options */
     const char *dc23_unit_name = nullptr;
     const char *dc23_to_unit_name = nullptr;
-    dependency_type_t dc23_prereq_type = DT_AFTER;   /* set on every path that uses it */
+    dc23_prereq_kind_t dc23_prereq_type = DT_AFTER;   /* set on every path that uses it */
     bool dc23_prereq_type_set = false;
     bool dc23_catlog_clear = false;
     bool dc23_wait_for_unit = true;
@@ -898,7 +898,7 @@ static char * dc23_get_unit_name(dc23_supervisor_link_t *dc23_dinit_link, dc23_h
     int dc23_socknum = dc23_dinit_link->fd;
     dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
 
-    membuf_t m;
+    dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char) CP_CMD_QUERYSERVICENAME);
     mb_append_char(&m, (char) 0);
@@ -918,7 +918,7 @@ static char * dc23_get_unit_name(dc23_supervisor_link_t *dc23_dinit_link, dc23_h
     cpbuffer_extract(dc23_rbuffer, &dc23_namesize, 2, sizeof(uint16_t));
     rbuf_consume(dc23_rbuffer, 2 + sizeof(uint16_t));
 
-    ha_string_t name;
+    dc23_dynstr_t name;
     ha_string_init(&name);
 
     size_t remaining = dc23_namesize;
@@ -1210,7 +1210,7 @@ static int dc23_start_stop_unit(dc23_supervisor_link_t *dc23_dinit_link, const c
 
         struct stat dc23_sdf_statbuf;
 
-        _cleanup_ha_string_ ha_string_t dc23_sd_dir;
+        _cleanup_ha_string_ dc23_dynstr_t dc23_sd_dir;
         ha_string_init(&dc23_sd_dir);
         _cleanup_free_ char *desc_dir = dc23_get_unit_spec_dir(dc23_socknum, dc23_rbuffer, dc23_handle);
         const char *dc23_end_name_ptr = dc23_strip_unit_arg(dc23_unit_name);
@@ -1227,7 +1227,7 @@ static int dc23_start_stop_unit(dc23_supervisor_link_t *dc23_dinit_link, const c
             char dc23_phase_req_id = (char)CP_CMD_SERVICESTATUS6;
             unsigned dc23_phase_buf_size = STATUS_BUFFER6_SIZE;
 
-            membuf_t m;
+            dc23_bytebuf_t m;
     mb_init(&m);
         mb_append_char(&m, dc23_phase_req_id);
     mb_append_handle(&m, dc23_handle);
@@ -1278,7 +1278,7 @@ static int dc23_start_stop_unit(dc23_supervisor_link_t *dc23_dinit_link, const c
             flags = (char)(flags | 4 | 128);   /* restart, pre-ack (bit 7 is a flag) */
         }
 
-        membuf_t m;
+        dc23_bytebuf_t m;
         mb_init(&m);
         mb_append_char(&m, (char) dc23_pcommand);
         mb_append_char(&m, flags);
@@ -1472,7 +1472,7 @@ static int dc23_unpin_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *
     
     /* Issue UNPIN command. */
     {
-        membuf_t m;
+        dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_UNPINSERVICE);
     mb_append_handle(&m, dc23_handle);
@@ -1519,7 +1519,7 @@ static int dc23_evict_unit(dc23_supervisor_link_t *dc23_dinit_link, const char *
 
     /* Issue UNLOAD command. */
     {
-        membuf_t m;
+        dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_UNLOADSERVICE);
     mb_append_handle(&m, dc23_handle);
@@ -1581,7 +1581,7 @@ static int dc23_reparse_unit(dc23_supervisor_link_t *dc23_dinit_link, const char
 
     /* Issue RELOAD command. */
     {
-        membuf_t m;
+        dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_RELOADSERVICE);
     mb_append_handle(&m, dc23_handle);
@@ -1670,7 +1670,7 @@ static int dc23_list_units(dc23_supervisor_link_t *dc23_dinit_link, uint16_t dc2
         char *dc23_name_ptr = cpbuffer_get_ptr(dc23_rbuffer, (int)dc23_hdrsize);
         unsigned dc23_clength = ((cpbuffer_get_contiguous_length(dc23_rbuffer, dc23_name_ptr)) < (dc23_name_len) ? (cpbuffer_get_contiguous_length(dc23_rbuffer, dc23_name_ptr)) : (dc23_name_len));
 
-        ha_string_t name;
+        dc23_dynstr_t name;
         ha_string_init(&name);
         if (!ha_string_assign_parts(&name, dc23_name_ptr, dc23_clength)
                 || !ha_string_append_parts(&name, dc23_rbuffer->buf,
@@ -1835,7 +1835,7 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
 
     {
         /* Determine the service description path */
-        _cleanup_ha_string_ ha_string_t dc23_sdf_path;
+        _cleanup_ha_string_ dc23_dynstr_t dc23_sdf_path;
         ha_string_init(&dc23_sdf_path);
         _cleanup_free_ char *desc_dir2 = dc23_get_unit_spec_dir(dc23_socknum, dc23_rbuffer, dc23_handle);
         if (desc_dir2 == nullptr
@@ -1856,7 +1856,7 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
         unsigned dc23_phase_buf_size = dc23_proto_version >= 6 ? STATUS_BUFFER6_SIZE
                 : (dc23_proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
 
-        membuf_t m;
+        dc23_bytebuf_t m;
     mb_init(&m);
         mb_append_char(&m, dc23_phase_req_id);
     mb_append_handle(&m, dc23_handle);
@@ -2136,7 +2136,7 @@ static int dc23_unit_phase(dc23_supervisor_link_t *dc23_dinit_link, const char *
 }
 
 static int dc23_add_remove_prereq(dc23_supervisor_link_t *dc23_dinit_link, bool add,
-        const char *dc23_unit_from, const char *dc23_unit_to, dependency_type_t dc23_prereq_type, bool dc23_verbose)
+        const char *dc23_unit_from, const char *dc23_unit_to, dc23_prereq_kind_t dc23_prereq_type, bool dc23_verbose)
 {
         
     int dc23_socknum = dc23_dinit_link->fd;
@@ -2156,7 +2156,7 @@ static int dc23_add_remove_prereq(dc23_supervisor_link_t *dc23_dinit_link, bool 
         return 1;
     }
 
-    membuf_t m;
+    dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, add ? (char)CP_CMD_ADD_DEP : (char)CP_CMD_REM_DEP);
     mb_append_char(&m, (char)(dc23_prereq_type));
@@ -2206,7 +2206,7 @@ static int dc23_halt_dinit(dc23_supervisor_link_t *dc23_dinit_link, bool dc23_ve
     int dc23_socknum = dc23_dinit_link->fd;
     dc23_ringbuf_t *dc23_rbuffer = &dc23_dinit_link->dc23_buffer;
 
-    membuf_t m;
+    dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SHUTDOWN);
     mb_append_char(&m, (char)(SDT_HALT));
@@ -2363,7 +2363,7 @@ static void join_path_trunc(char *out, size_t out_size, const char *dir, const c
  * negative errno. Only -ENOENT means "no directory has it": any other error refers to a
  * directory that does contain the name but could not be opened, and continuing with the next
  * directory would silently operate on a different service of the same name. */
-static int locate_service_desc(service_dir_opt_t *dc23_unit_dir_opts, const char *name,
+static int locate_service_desc(dc23_dir_opts_t *dc23_unit_dir_opts, const char *name,
         char *out_path, size_t out_size)
 {
     /* A service argument ("name@arg") is not part of the description file name. */
@@ -2377,7 +2377,7 @@ static int locate_service_desc(service_dir_opt_t *dc23_unit_dir_opts, const char
         name = dc23_base_name;
     }
 
-    service_dir_pathlist_t *paths = service_dir_opt_get_paths(dc23_unit_dir_opts);
+    dc23_unit_dir_pathlist_t *paths = service_dir_opt_get_paths(dc23_unit_dir_opts);
     for (size_t i = 0; i < paths->count; i++) {
         const char *dir = paths->dc23_alt_entries[i].dir;
         open_with_dir_result_t fds = dc23_open_with_dir(dir, name, AT_FDCWD);
@@ -2431,7 +2431,7 @@ static int send_dependency_cmd(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, u
 {
     *have_status = false;
 
-    membuf_t m;
+    dc23_bytebuf_t m;
     mb_init(&m);
     if (dc23_proto_version >= 7) {
         mb_append_char(&m, dc23_enable ? (char)CP_CMD_ENABLE_SERVICE_V7 : (char)CP_CMD_REM_DEP_V7);
@@ -2480,7 +2480,7 @@ static int query_service_state(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, u
     unsigned dc23_phase_buf_size = dc23_proto_version >= 6 ? STATUS_BUFFER6_SIZE
             : (dc23_proto_version == 5 ? STATUS_BUFFER5_SIZE : STATUS_BUFFER_SIZE);
 
-    membuf_t m;
+    dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, cmd);
     mb_append_handle(&m, dc23_handle);
@@ -2500,7 +2500,7 @@ static int query_service_state(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, u
     return 0;
 }
 
-static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, service_dir_opt_t *dc23_unit_dir_opts,
+static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, dc23_dir_opts_t *dc23_unit_dir_opts,
         const char *from, const char *to, bool dc23_enable, const char *dc23_envctx_file, bool dc23_verbose)
 {
     /* dinit_conn is nullptr in --offline mode: only the waits-for.d directory is touched and the
@@ -2518,7 +2518,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, servi
     /* Variable references in the descriptions are resolved against dinit's environment, not
      * against dinitctl's: online that is whatever the daemon reports, offline it is the
      * environment file (defaulted to /etc/dinit/environment in system mode by the caller). */
-    environment_t ctl_env;
+    dc23_envctx_t ctl_env;
     environment_init(&ctl_env);
     if (dc23_dinit_link != nullptr) {
         environment_clear_no_inherit(&ctl_env);
@@ -2540,7 +2540,7 @@ static int dc23_allow_forbid_unit(dc23_supervisor_link_t *dc23_dinit_link, servi
             return EXIT_FAILURE;
         }
     }
-    env_map_t ctl_envmap = environment_build(&ctl_env);
+    dc23_env_table_t ctl_envmap = environment_build(&ctl_env);
     if (env_map_failed(&ctl_envmap)) {
         fputs("dinitctl: out of memory building the environment\n", stderr);
         return EXIT_FAILURE;
@@ -2982,7 +2982,7 @@ static int dc23_trigger_unit(dc23_supervisor_link_t *dc23_dinit_link, const char
 
     /* Issue SET_TRIGGER command. */
     {
-        membuf_t m;
+        dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SETTRIGGER);
     mb_append_handle(&m, dc23_handle);
@@ -3020,7 +3020,7 @@ static int dc23_signal_send(dc23_supervisor_link_t *dc23_dinit_link, const char 
     }
 
     /* Issue SIGNAL command. */
-    membuf_t m;
+    dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_SIGNAL);
     /* The protocol carries the signal as dinit_sig_num_t / sig_num_t, an int: the daemon
@@ -3096,7 +3096,7 @@ static int dc23_cat_unit_log(dc23_supervisor_link_t *dc23_dinit_link, const char
     char flags = dc23_do_clear ? 1 : 0;
 
     /* Issue CATLOG */
-    membuf_t m;
+    dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_CATLOG);
     mb_append_char(&m, flags);
@@ -3273,7 +3273,7 @@ static uint16_t dc23_check_protocol_version(int dc23_minversion, int maxversion,
 
 static char *read_string_from_buffer(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, uint32_t length)
 {
-    ha_string_t r;
+    dc23_dynstr_t r;
     ha_string_init(&r);
     size_t dc23_rb_len = dc23_rbuffer->length;
     if (dc23_rb_len >= length) {
@@ -3340,7 +3340,7 @@ static char *dc23_get_supervisor_cwd(int dc23_socknum, dc23_ringbuf_t *dc23_rbuf
 
 static char *dc23_get_unit_spec_dir(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, dc23_handle_t dc23_unit_handle)
 {
-    membuf_t m;
+    dc23_bytebuf_t m;
     mb_init(&m);
     mb_append_char(&m, (char)CP_CMD_QUERYSERVICEDSCDIR);
     mb_append_char(&m, 0);
@@ -3353,7 +3353,7 @@ static char *dc23_get_unit_spec_dir(int dc23_socknum, dc23_ringbuf_t *dc23_rbuff
     uint32_t dc23_sdir_len;
     cpbuffer_extract(dc23_rbuffer, &dc23_sdir_len, 0, sizeof(uint32_t));
     rbuf_consume(dc23_rbuffer, sizeof(uint32_t));
-    _cleanup_ha_string_ ha_string_t result;
+    _cleanup_ha_string_ dc23_dynstr_t result;
     ha_string_init(&result);
     size_t dc23_needed = dc23_sdir_len;
     while (dc23_needed > 0) {
@@ -3385,7 +3385,7 @@ static char *dc23_get_unit_spec_dir(int dc23_socknum, dc23_ringbuf_t *dc23_rbuff
  * resolves description variables against it exactly as the daemon would, so a partial or
  * malformed reply must fail rather than substitute wrongly -- which is what the shared
  * routine enforces. */
-static bool dc23_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, environment_t *menv)
+static bool dc23_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, dc23_envctx_t *menv)
 {
     dinit_client_result_t r = dinit_client_get_remote_env(csfd, dc23_rbuffer, menv);
     if (r == DINIT_CLIENT_OK) {

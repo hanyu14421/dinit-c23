@@ -14,7 +14,7 @@
 #include <errno.h>
 
 /* Default bp_sys table: real system calls. */
-bp_sys_t dc23_bp_sys = {
+dc23_bp_sys_t dc23_bp_sys = {
     .pipe2 = pipe2,
     .fork = fork,
     .fcntl = fcntl,

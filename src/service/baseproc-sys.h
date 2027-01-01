@@ -49,9 +49,9 @@ typedef struct dc23_bp_sys {
     ssize_t (*readlinkat)(int dirfd, const char *dc23_pathname, char *buf, size_t bufsiz);
     int (*dup)(int oldfd);
     char *(*getenv)(const char *name);
-} bp_sys_t;
+} dc23_bp_sys_t;
 
-extern bp_sys_t dc23_bp_sys;
+extern dc23_bp_sys_t dc23_bp_sys;
 
 /* Inline wrappers that delegate to the current bp_sys table. */
 static inline int bp_sys_pipe2(int dc23_pipefd[2], int flags)

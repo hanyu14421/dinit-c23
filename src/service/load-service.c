@@ -132,7 +132,7 @@ void load_reset_report_state(void)
 }
 
 DINIT_PRINTF_FMT(3, 4)
-static void report_parse_error(file_pos_ref_t dc23_input_pos, const char *dc23_unit_name,
+static void report_parse_error(dc23_src_pos_ref_t dc23_input_pos, const char *dc23_unit_name,
         const char *fmt, ...)
 {
     if (dc23_unit_name == nullptr) {
@@ -171,7 +171,7 @@ static void report_parse_error(file_pos_ref_t dc23_input_pos, const char *dc23_u
  * dropped the setting, so a `depends-on` that could not be copied turned into a
  * service that starts without its dependency -- no error, no log line, a silently
  * different service. Failing the load is the only safe answer. */
-static void report_oom_in_description(file_pos_ref_t position, const char *dc23_unit_name)
+static void report_oom_in_description(dc23_src_pos_ref_t position, const char *dc23_unit_name)
 {
     report_parse_error(position, dc23_unit_name, "out of memory");
 }
@@ -274,7 +274,7 @@ bool load_service_last_error_was_dependency(void)
  * File position references
  * -------------------------------------------------------------------------- */
 
-void file_pos_ref_init(file_pos_ref_t *fpr, const char *dc23_file_name, unsigned dc23_line_num)
+void file_pos_ref_init(dc23_src_pos_ref_t *fpr, const char *dc23_file_name, unsigned dc23_line_num)
 {
     fpr->dc23_file_name = dc23_file_name;
     fpr->dc23_line_num = dc23_line_num;
@@ -285,7 +285,7 @@ void file_pos_ref_init(file_pos_ref_t *fpr, const char *dc23_file_name, unsigned
  * Service load error
  * -------------------------------------------------------------------------- */
 
-void service_load_error_init(service_load_error_t *err, const char *dc23_unit_name,
+void service_load_error_init(dc23_load_fault_t *err, const char *dc23_unit_name,
         const char *source, int line, service_load_error_type_t type)
 {
     err->dc23_unit_name = dc23_unit_name ? strdup(dc23_unit_name) : nullptr;
@@ -294,7 +294,7 @@ void service_load_error_init(service_load_error_t *err, const char *dc23_unit_na
     err->type = type;
 }
 
-void service_load_error_free(service_load_error_t *err)
+void service_load_error_free(dc23_load_fault_t *err)
 {
     free(err->dc23_unit_name);
     err->dc23_unit_name = nullptr;
@@ -434,13 +434,13 @@ static bool part_positions_append_shifted(setting_part_position_t **head,
  */
 /* Report an allocation failure and produce the false return value in one
  * expression, so each OOM site is a plain `return` rather than a `goto oom`. */
-static bool read_setting_value_oom(file_pos_ref_t dc23_input_pos)
+static bool read_setting_value_oom(dc23_src_pos_ref_t dc23_input_pos)
 {
     report_parse_error(dc23_input_pos, nullptr, "out of memory");
     return false;
 }
 
-bool dc23_read_opt_value(ha_string_t *dc23_opt_val, dc23_opt_op_t dc23_operation, file_pos_ref_t dc23_input_pos,
+bool dc23_read_opt_value(dc23_dynstr_t *dc23_opt_val, dc23_opt_op_t dc23_operation, dc23_src_pos_ref_t dc23_input_pos,
         char **i, const char *end, setting_part_position_t **dc23_part_positions, char delimiter)
 {
     unsigned dc23_line_num = dc23_input_pos.dc23_line_num;
@@ -580,7 +580,7 @@ const char *passwd_lookup_error_reason(int lookup_errno)
             : "error accessing user database";
 }
 
-bool dc23_fill_envctx_userinfo(uid_t uid, const char *dc23_unit_name, environment_t *env)
+bool dc23_fill_envctx_userinfo(uid_t uid, const char *dc23_unit_name, dc23_envctx_t *env)
 {
     if (uid == (uid_t)-1) {
         uid = geteuid();
@@ -702,7 +702,7 @@ static unsigned long long parse_uint_internal(const char *s, const char *end, bo
     return v;
 }
 
-uid_t dc23_parse_uid_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
+uid_t dc23_parse_uid_param(dc23_src_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
         const char *dc23_opt_name, gid_t *dc23_group_p)
 {
     if (dc23_group_p != nullptr) *dc23_group_p = (gid_t)-1;
@@ -764,7 +764,7 @@ uid_t dc23_parse_uid_param(file_pos_ref_t dc23_input_pos, const char *param, con
     return pw->pw_uid;
 }
 
-gid_t dc23_parse_gid_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
+gid_t dc23_parse_gid_param(dc23_src_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
         const char *dc23_opt_name)
 {
     if (dc23_opt_name == nullptr) dc23_opt_name = "run-as";
@@ -805,7 +805,7 @@ gid_t dc23_parse_gid_param(file_pos_ref_t dc23_input_pos, const char *param, con
     return gr->gr_gid;
 }
 
-int dc23_parse_perms(file_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_unit_name,
+int dc23_parse_perms(dc23_src_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_unit_name,
         const char *dc23_opt_name)
 {
     if (dc23_opt_name == nullptr) dc23_opt_name = "permissions";
@@ -849,7 +849,7 @@ static long long timespec_sec_max(void)
     return (long long)(((unsigned long long)1 << (bits - 1u)) - 1u);
 }
 
-void dc23_parse_timespec(file_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_servicename,
+void dc23_parse_timespec(dc23_src_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_servicename,
         const char *dc23_paramname, struct timespec *ts)
 {
     ts->tv_sec = 0;
@@ -919,7 +919,7 @@ void dc23_parse_timespec(file_pos_ref_t dc23_input_pos, const char *dc23_paramva
     ts->tv_nsec = insec;
 }
 
-unsigned long long dc23_parse_unum_param(file_pos_ref_t dc23_input_pos, const char *param,
+unsigned long long dc23_parse_unum_param(dc23_src_pos_ref_t dc23_input_pos, const char *param,
         const char *dc23_unit_name, unsigned long long max)
 {
     bool ok = false;
@@ -935,7 +935,7 @@ unsigned long long dc23_parse_unum_param(file_pos_ref_t dc23_input_pos, const ch
     return v;
 }
 
-long long dc23_parse_snum_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
+long long dc23_parse_snum_param(dc23_src_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
         long long min, long long max)
 {
     bool neg = false;
@@ -997,13 +997,13 @@ long long dc23_parse_snum_param(file_pos_ref_t dc23_input_pos, const char *param
  * Resource limits
  * -------------------------------------------------------------------------- */
 
-service_rlimits_t *dc23_find_rlimits(dinit_vector_t *dc23_all_rlimits, int dc23_resource_id)
+dc23_unit_limits_t *dc23_find_rlimits(dinit_vector_t *dc23_all_rlimits, int dc23_resource_id)
 {
     for (size_t i = 0; i < dc23_all_rlimits->count; i++) {
-        service_rlimits_t *rl = (service_rlimits_t *)dvec_get(dc23_all_rlimits, i);
+        dc23_unit_limits_t *rl = (dc23_unit_limits_t *)dvec_get(dc23_all_rlimits, i);
         if (rl->dc23_resource_id == dc23_resource_id) return rl;
     }
-    service_rlimits_t *new_rl = (service_rlimits_t *)dvec_push_back(dc23_all_rlimits);
+    dc23_unit_limits_t *new_rl = (dc23_unit_limits_t *)dvec_push_back(dc23_all_rlimits);
     if (new_rl == nullptr) return nullptr;
     service_rlimits_init(new_rl, dc23_resource_id);
     return new_rl;
@@ -1029,8 +1029,8 @@ static unsigned long long rlimit_max_value(void)
     return ((unsigned long long)1 << (bits - 1u)) - 1u;
 }
 
-void dc23_parse_rlimit(const char *line, file_pos_ref_t dc23_input_pos, const char *dc23_unit_name,
-        const char *dc23_param_name, service_rlimits_t *rlimit)
+void dc23_parse_rlimit(const char *line, dc23_src_pos_ref_t dc23_input_pos, const char *dc23_unit_name,
+        const char *dc23_param_name, dc23_unit_limits_t *rlimit)
 {
     if (line == nullptr || line[0] == '\0') {
         report_parse_error(dc23_input_pos, dc23_unit_name, "%s: bad value.", dc23_param_name);
@@ -1114,7 +1114,7 @@ void dc23_parse_rlimit(const char *line, file_pos_ref_t dc23_input_pos, const ch
  * file_input_stack implementation
  * -------------------------------------------------------------------------- */
 
-void file_input_stack_init(file_input_stack_t *s)
+void file_input_stack_init(dc23_inputstack_t *s)
 {
     s->top = nullptr;
     ha_string_init(&s->line);
@@ -1125,7 +1125,7 @@ void file_input_stack_init(file_input_stack_t *s)
 
 /* Record why a frame stopped: allocation failure in the line buffer, or a read error.
  * The first cause wins; the frame is about to be freed, so nothing else can report it. */
-static void file_input_note_stop(file_input_stack_t *s, const dio_istream_t *dc23_stream)
+static void file_input_note_stop(dc23_inputstack_t *s, const dio_istream_t *dc23_stream)
 {
     if (s->stopped_early) return;
     s->stopped_early = true;
@@ -1137,7 +1137,7 @@ static void file_input_note_stop(file_input_stack_t *s, const dio_istream_t *dc2
     }
 }
 
-bool file_input_stack_push(file_input_stack_t *s, const char *dc23_file_name,
+bool file_input_stack_push(dc23_inputstack_t *s, const char *dc23_file_name,
         dio_istream_t *dc23_stream, int dc23_find_dir_fd)
 {
     file_input_frame_t *f = (file_input_frame_t *)malloc(sizeof(file_input_frame_t));
@@ -1156,22 +1156,22 @@ bool file_input_stack_push(file_input_stack_t *s, const char *dc23_file_name,
     return true;
 }
 
-const char *file_input_stack_current_file_name(const file_input_stack_t *s)
+const char *file_input_stack_current_file_name(const dc23_inputstack_t *s)
 {
     return s->top ? s->top->dc23_file_name : nullptr;
 }
 
-unsigned file_input_stack_current_line(const file_input_stack_t *s)
+unsigned file_input_stack_current_line(const dc23_inputstack_t *s)
 {
     return s->top ? s->top->dc23_line_num : 0;
 }
 
-int file_input_stack_current_resolve_dir(const file_input_stack_t *s)
+int file_input_stack_current_resolve_dir(const dc23_inputstack_t *s)
 {
     return s->top ? s->top->dc23_find_dir_fd : -1;
 }
 
-bool file_input_stack_getline(file_input_stack_t *s, ha_string_t *rline)
+bool file_input_stack_getline(dc23_inputstack_t *s, dc23_dynstr_t *rline)
 {
     while (s->top != nullptr) {
         file_input_frame_t *f = s->top;
@@ -1193,7 +1193,7 @@ bool file_input_stack_getline(file_input_stack_t *s, ha_string_t *rline)
     return false;
 }
 
-bool file_input_stack_getline_same_file(file_input_stack_t *s, ha_string_t *rline)
+bool file_input_stack_getline_same_file(dc23_inputstack_t *s, dc23_dynstr_t *rline)
 {
     if (s->top == nullptr) return false;
     file_input_frame_t *f = s->top;
@@ -1202,7 +1202,7 @@ bool file_input_stack_getline_same_file(file_input_stack_t *s, ha_string_t *rlin
     return true;
 }
 
-void file_input_stack_destroy(file_input_stack_t *s)
+void file_input_stack_destroy(dc23_inputstack_t *s)
 {
     if (s == nullptr) return;
     file_input_frame_t *f = s->top;
@@ -1222,10 +1222,10 @@ void file_input_stack_destroy(file_input_stack_t *s)
  * process_service_file
  * -------------------------------------------------------------------------- */
 
-static char *dc23_read_include_path(file_pos_ref_t dc23_input_pos, char **i, const char *end,
+static char *dc23_read_include_path(dc23_src_pos_ref_t dc23_input_pos, char **i, const char *end,
         const char *dc23_argval, resolve_var_fn dc23_find_var, void *resolve_var_ctx)
 {
-    ha_string_t rval;
+    dc23_dynstr_t rval;
     ha_string_init(&rval);
     setting_part_position_t *parts = nullptr;
     if (!dc23_read_opt_value(&rval, SO_ASSIGN, dc23_input_pos, i, end, &parts, ' ')) {
@@ -1259,12 +1259,12 @@ static char *dc23_read_include_path(file_pos_ref_t dc23_input_pos, char **i, con
     return result;
 }
 
-void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
+void dc23_task_unit_file(const char *name, dc23_inputstack_t *dc23_unit_input,
         process_line_fn dc23_task_line_func, void *process_line_ctx, const char *dc23_argval,
         resolve_var_fn dc23_find_var, void *resolve_var_ctx,
         process_meta_fn dc23_task_meta, void *process_meta_ctx)
 {
-    ha_string_t line;
+    dc23_dynstr_t line;
     ha_string_init(&line);
 
     const char *saved_service_name = current_service_name;
@@ -1302,7 +1302,7 @@ void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
             if (!ha_string_append_char(&line, '\n')) {
                 /* The continuation line would be glued onto a truncated value; the rest of
                  * the description would then be parsed from the wrong text. */
-                file_pos_ref_t oompos;
+                dc23_src_pos_ref_t oompos;
                 file_pos_ref_init(&oompos, file_input_stack_current_file_name(dc23_unit_input),
                         file_input_stack_current_line(dc23_unit_input));
                 report_parse_error(oompos, name, "out of memory");
@@ -1311,10 +1311,10 @@ void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
             c_line = line.dc23_str_data;
             linelen = strlen(c_line);
 
-            ha_string_t dc23_nextline;
+            dc23_dynstr_t dc23_nextline;
             ha_string_init(&dc23_nextline);
             if (!file_input_stack_getline_same_file(dc23_unit_input, &dc23_nextline)) {
-                file_pos_ref_t fpr;
+                dc23_src_pos_ref_t fpr;
                 file_pos_ref_init(&fpr, file_input_stack_current_file_name(dc23_unit_input),
                         file_input_stack_current_line(dc23_unit_input));
                 report_parse_error(fpr, name,
@@ -1327,7 +1327,7 @@ void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
             unsigned dummy = 0;
             j = dc23_skip_ws_ln(j, dc23_endnext, &dummy);
             if (j == ha_string_cstr(&dc23_nextline)) {
-                file_pos_ref_t fpr;
+                dc23_src_pos_ref_t fpr;
                 file_pos_ref_init(&fpr, file_input_stack_current_file_name(dc23_unit_input),
                         file_input_stack_current_line(dc23_unit_input));
                 report_parse_error(fpr, name,
@@ -1338,7 +1338,7 @@ void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
             if (!ha_string_append_cstr(&line, ha_string_cstr(&dc23_nextline))) {
                 /* A half-merged continuation line would be parsed as a shorter setting with the
                  * same name -- silently a different command. */
-                file_pos_ref_t fpr;
+                dc23_src_pos_ref_t fpr;
                 file_pos_ref_init(&fpr, file_input_stack_current_file_name(dc23_unit_input),
                         file_input_stack_current_line(dc23_unit_input));
                 report_parse_error(fpr, name, "out of memory");
@@ -1363,7 +1363,7 @@ void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
             char *dc23_meta_cmd = dc23_read_config_name(&i, end, false, &num_dummy);
             bool dc23_is_include_opt = (dc23_meta_cmd != nullptr && strcmp(dc23_meta_cmd, "include-opt") == 0);
             if (dc23_meta_cmd != nullptr && (strcmp(dc23_meta_cmd, "include") == 0 || dc23_is_include_opt)) {
-                file_pos_ref_t dc23_input_pos;
+                dc23_src_pos_ref_t dc23_input_pos;
                 file_pos_ref_init(&dc23_input_pos,
                         file_input_stack_current_file_name(dc23_unit_input), dc23_line_num);
                 char *dc23_include_name = dc23_read_include_path(dc23_input_pos, &i, end, dc23_argval,
@@ -1455,7 +1455,7 @@ void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
                 free(dc23_meta_cmd);
             }
             else {
-                file_pos_ref_t fpr;
+                dc23_src_pos_ref_t fpr;
                 file_pos_ref_init(&fpr, file_input_stack_current_file_name(dc23_unit_input), dc23_line_num);
                 report_parse_error(fpr, name, "bad meta command");
                 free(dc23_meta_cmd);
@@ -1492,7 +1492,7 @@ void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
         }
 
         if (dc23_bad_line) {
-            file_pos_ref_t fpr;
+            dc23_src_pos_ref_t fpr;
             file_pos_ref_init(&fpr, file_input_stack_current_file_name(dc23_unit_input), dc23_line_num);
             report_parse_error(fpr, name, "badly formed line.");
             free(dc23_setting);
@@ -1501,7 +1501,7 @@ void dc23_task_unit_file(const char *name, file_input_stack_t *dc23_unit_input,
 
         i = dc23_skip_ws_ln(++i, end, &cur_line);
 
-        file_pos_ref_t fpr;
+        dc23_src_pos_ref_t fpr;
         file_pos_ref_init(&fpr, file_input_stack_current_file_name(dc23_unit_input), dc23_line_num);
         dc23_task_line_func(process_line_ctx, c_line, fpr, dc23_setting, dc23_opt_op, i, end);
         free(dc23_setting);
@@ -1587,9 +1587,9 @@ static const char *skip_ws_local(const char *i, const char *end)
 
 /* Position of the setting value currently being substituted, so that substitution errors are
  * reported against the right file/line (upstream carries the position in the exception). */
-static file_pos_ref_t current_value_pos;
+static dc23_src_pos_ref_t current_value_pos;
 
-void load_set_value_pos(file_pos_ref_t pos)
+void load_set_value_pos(dc23_src_pos_ref_t pos)
 {
     current_value_pos = pos;
 }
@@ -1601,7 +1601,7 @@ static void value_var_subst_oom(const char *dc23_opt_name)
     report_parse_error(current_value_pos, nullptr, "%s: out of memory", dc23_opt_name);
 }
 
-void dc23_value_var_subst(const char *dc23_opt_name, ha_string_t *line,
+void dc23_value_var_subst(const char *dc23_opt_name, dc23_dynstr_t *line,
         setting_part_position_t **dc23_offsets, resolve_var_fn dc23_var_find, void *var_resolve_ctx,
         const char *dc23_argval)
 {
@@ -1623,7 +1623,7 @@ void dc23_value_var_subst(const char *dc23_opt_name, ha_string_t *line,
         return;
     }
 
-    _cleanup_ha_string_ ha_string_t dc23_r_line;
+    _cleanup_ha_string_ dc23_dynstr_t dc23_r_line;
     ha_string_init(&dc23_r_line);
     size_t src_pos = 0;
 
@@ -1875,8 +1875,8 @@ void dc23_value_var_subst(const char *dc23_opt_name, ha_string_t *line,
  * ========================================================================== */
 
 /* Forward declarations. */
-static service_record_t *dirload_service_set_load_reload_service(dirload_service_set_t *sset,
-        const char *dc23_fullname, service_record_t *dc23_reparse_unit_call, const char *dc23_unit_arg);
+static dc23_unit_entry_t *dirload_service_set_load_reload_service(dc23_dirscan_unit_set_t *sset,
+        const char *dc23_fullname, dc23_unit_entry_t *dc23_reparse_unit_call, const char *dc23_unit_arg);
 
 /* --------------------------------------------------------------------------
  * daemon_settings_t - C23 equivalent of service_settings_wrapper<prelim_dep>.
@@ -1886,10 +1886,10 @@ typedef struct daemon_settings {
     char *name;
     dc23_unit_type_t dc23_unit_type;
 
-    ha_string_t dc23_command;
+    dc23_dynstr_t dc23_command;
     setting_part_position_t *dc23_verb_offsets;
 
-    ha_string_t dc23_stop_verb;
+    dc23_dynstr_t dc23_stop_verb;
     setting_part_position_t *dc23_stop_verb_offsets;
 
     char *dc23_working_dir;
@@ -1899,12 +1899,12 @@ typedef struct daemon_settings {
     bool dc23_export_passwd_vars;
     bool dc23_export_unit_name;
 
-    dinit_vector_t dc23_depends;      /* prelim_dep_t */
-    dinit_vector_t dc23_waits_for;    /* prelim_dep_t */
+    dinit_vector_t dc23_depends;      /* dc23_draft_prereq_t */
+    dinit_vector_t dc23_waits_for;    /* dc23_draft_prereq_t */
     dinit_vector_t dc23_before_svcs;  /* char * */
     dinit_vector_t dc23_after_svcs;   /* char * */
 
-    log_type_id_t dc23_log_type;
+    dc23_log_type_id_t dc23_log_type;
     bool log_type_set;
     char *dc23_logfile;
     int dc23_logfile_perms;
@@ -1915,7 +1915,7 @@ typedef struct daemon_settings {
 
     dc23_unit_flags_t dc23_onstart_flags;
     int dc23_term_signal;
-    auto_restart_mode_t dc23_auto_reboot;
+    dc23_auto_reboot_mode_t dc23_auto_reboot;
     dc23_fault_conditions_t dc23_fault_conditions;
     bool dc23_smooth_recovery;
     bool run_once;
@@ -1932,7 +1932,7 @@ typedef struct daemon_settings {
     struct timespec dc23_stop_deadline;
     struct timespec dc23_start_deadline;
 
-    dinit_vector_t dc23_rlimits;      /* service_rlimits_t */
+    dinit_vector_t dc23_rlimits;      /* dc23_unit_limits_t */
 
     int dc23_readiness_fd;
     char *dc23_readiness_var;
@@ -1951,7 +1951,7 @@ typedef struct daemon_settings {
     char *dc23_run_in_cgroup;         /* run-in-cgroup */
 #endif
 #if SUPPORT_CAPABILITIES
-    cap_iab_wrapper_t dc23_capabilities;
+    dc23_cap_iab_wrap_t dc23_capabilities;
     unsigned long dc23_secbits;       /* securebits */
 #endif
 #if SUPPORT_IOPRIO
@@ -1969,8 +1969,8 @@ typedef struct daemon_settings {
     char *dc23_depends_on_d;
     char *dc23_depends_ms_d;
 
-    environment_t settings_env;  /* per-service environment from 'env-file' */
-    env_map_t settings_envmap;   /* settings_env layered over the main environment */
+    dc23_envctx_t settings_env;  /* per-service environment from 'env-file' */
+    dc23_env_table_t settings_envmap;   /* settings_env layered over the main environment */
     const char *dc23_argval;          /* service argument (for '$1' substitution) */
     dc23_unit_set_t *get_service_set;
     bool env_only_pass;          /* pre-pass: only collect load-options / env-file */
@@ -2008,7 +2008,7 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     _Static_assert(DEFAULT_AUTO_RESTART == ARM_NEVER || DEFAULT_AUTO_RESTART == ARM_ALWAYS
             || DEFAULT_AUTO_RESTART == ARM_ON_FAILURE,
             "DEFAULT_AUTO_RESTART must match an auto_restart_mode_t value");
-    s->dc23_auto_reboot = (auto_restart_mode_t)DEFAULT_AUTO_RESTART;
+    s->dc23_auto_reboot = (dc23_auto_reboot_mode_t)DEFAULT_AUTO_RESTART;
     /* Upstream defaults to PROCESS_ERR: a non-zero exit or an unexpected signal
      * counts as failure, which is what `restart = on-failure` reacts to. */
     s->dc23_fault_conditions = FC_PROCESS_ERR;
@@ -2036,11 +2036,11 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     s->dc23_env_file_dir_fd = -1;
     ha_string_init(&s->dc23_command);
     ha_string_init(&s->dc23_stop_verb);
-    dvec_init(&s->dc23_depends, sizeof(prelim_dep_t));
-    dvec_init(&s->dc23_waits_for, sizeof(prelim_dep_t));
+    dvec_init(&s->dc23_depends, sizeof(dc23_draft_prereq_t));
+    dvec_init(&s->dc23_waits_for, sizeof(dc23_draft_prereq_t));
     dvec_init(&s->dc23_before_svcs, sizeof(char *));
     dvec_init(&s->dc23_after_svcs, sizeof(char *));
-    dvec_init(&s->dc23_rlimits, sizeof(service_rlimits_t));
+    dvec_init(&s->dc23_rlimits, sizeof(dc23_unit_limits_t));
     environment_init(&s->settings_env);
     s->env_file_vars = false;
     s->settings_envmap = environment_build(&dc23_main_env);
@@ -2107,12 +2107,12 @@ c23_always_inline void c23_daemon_settings_cleanup(void *p)
 }
 #define _cleanup_daemon_settings_ c23_cleanup(c23_daemon_settings_cleanup) __attribute__((unused))
 
-static bool add_prelim_dep(dinit_vector_t *vec, char *name, dependency_type_t type)
+static bool add_prelim_dep(dinit_vector_t *vec, char *name, dc23_prereq_kind_t type)
 {
-    prelim_dep_t dep;
-    dep.to = (service_record_t *)name; /* initially holds the name string */
+    dc23_draft_prereq_t dep;
+    dep.to = (dc23_unit_entry_t *)name; /* initially holds the name string */
     dep.dc23_prereq_type = type;
-    prelim_dep_t *p = (prelim_dep_t *)dvec_push_back(vec);
+    dc23_draft_prereq_t *p = (dc23_draft_prereq_t *)dvec_push_back(vec);
     if (p == nullptr) return false;
     *p = dep;
     return true;
@@ -2125,7 +2125,7 @@ static bool dep_name_is_valid(const char *name)
     return dc23_verify_unit_name(&sv);
 }
 
-static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency_type_t type)
+static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dc23_prereq_kind_t type)
 {
     if (type == DT_WAITS_FOR) {
         return add_prelim_dep(&s->dc23_waits_for, name, type);
@@ -2134,15 +2134,15 @@ static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency
 }
 
 /* Validate a value that names another service. The class comes from the table
- * (setting_details_t::name_kind), so a setting cannot be added without deciding
+ * (dc23_opt_spec_t::name_kind), so a setting cannot be added without deciding
  * what kind of name it holds, and the parser enforces it in one place instead of
  * each case body remembering. Upstream has three distinct messages here and uses
  * the offending name as the report context for dependency names only; both are
  * reproduced below.
  *
  * Returns false when the value was rejected (the error has been reported). */
-static bool validate_name_setting(const setting_details_t *details, const char *value,
-        const char *dc23_unit_name, file_pos_ref_t position)
+static bool validate_name_setting(const dc23_opt_spec_t *details, const char *value,
+        const char *dc23_unit_name, dc23_src_pos_ref_t position)
 {
     if (details == nullptr) return true;
 
@@ -2185,7 +2185,7 @@ static bool validate_name_setting(const setting_details_t *details, const char *
  * silently becomes whatever the zeroed default happened to be, and the service
  * starts with the wrong lifetime model -- which is not a thing you can see from
  * the outside until a stop goes wrong. */
-static void handle_log_type(daemon_settings_t *s, const char *val, file_pos_ref_t position)
+static void handle_log_type(daemon_settings_t *s, const char *val, dc23_src_pos_ref_t position)
 {
     s->log_type_set = true;
     if (strcmp(val, "none") == 0) s->dc23_log_type = LT_NONE;
@@ -2196,7 +2196,7 @@ static void handle_log_type(daemon_settings_t *s, const char *val, file_pos_ref_
             " \"pipe\", or \"none\"");
 }
 
-static void handle_service_type(daemon_settings_t *s, const char *val, file_pos_ref_t position)
+static void handle_service_type(daemon_settings_t *s, const char *val, dc23_src_pos_ref_t position)
 {
     if (strcmp(val, "process") == 0) s->dc23_unit_type = ST_PROCESS;
     else if (strcmp(val, "bgprocess") == 0) s->dc23_unit_type = ST_BGPROCESS;
@@ -2275,7 +2275,7 @@ static bool apply_onstart_flag(dc23_unit_flags_t *flags, const char *word)
 }
 
 static void handle_onstart_flags(daemon_settings_t *s, const char *val,
-        [[maybe_unused]] dc23_opt_op_t op, const char *dc23_unit_name, file_pos_ref_t position)
+        [[maybe_unused]] dc23_opt_op_t op, const char *dc23_unit_name, dc23_src_pos_ref_t position)
 {
     /* Upstream writes each word straight into the record's flags, so 'options' accumulates
      * across lines for both '=' and '+=' and the console exclusivity is decided by the order
@@ -2311,7 +2311,7 @@ static void handle_onstart_flags(daemon_settings_t *s, const char *val,
 
 /* Publish "DINIT_SERVICE=<name>" into env. environment_set_var() copies the
  * string, so the constructed buffer is RAII-owned here. */
-static bool export_service_name_to(environment_t *env, const char *dc23_unit_name)
+static bool export_service_name_to(dc23_envctx_t *env, const char *dc23_unit_name)
 {
     size_t nlen = strlen(dc23_unit_name);
     size_t envname_sz;
@@ -2326,7 +2326,7 @@ static bool export_service_name_to(environment_t *env, const char *dc23_unit_nam
 /* Replace *dst with a fresh copy of str. On OOM the old value stays intact
  * (no half-written state in a description we are about to abandon) and the
  * parse error is reported with the original message. */
-static bool replace_strdup(char **dst, const char *str, file_pos_ref_t position,
+static bool replace_strdup(char **dst, const char *str, dc23_src_pos_ref_t position,
         const char *dc23_unit_name)
 {
     char *copy = strdup(str);
@@ -2343,8 +2343,8 @@ static bool replace_strdup(char **dst, const char *str, file_pos_ref_t position,
  * earlier part positions aligned; `=` replaces both the value and the parts.
  * Note ha_string_free() (not ha_string_clear()) before stealing val's buffer:
  * clear only NUL-terminates and would leak the previous command buffer. */
-static bool apply_command_setting(ha_string_t *dst, setting_part_position_t **dst_parts,
-        ha_string_t *val, setting_part_position_t **parts, dc23_opt_op_t op)
+static bool apply_command_setting(dc23_dynstr_t *dst, setting_part_position_t **dst_parts,
+        dc23_dynstr_t *val, setting_part_position_t **parts, dc23_opt_op_t op)
 {
     if (op == SO_PLUSASSIGN && dst->dc23_str_len != 0) {
         unsigned offset = (unsigned)dst->dc23_str_len + 1;
@@ -2370,10 +2370,10 @@ static bool apply_command_setting(ha_string_t *dst, setting_part_position_t **ds
  * service whose description asked for a limit and started with the inherited one instead would be
  * running under restrictions nobody wrote, and nothing in its state would show the difference.
  * Upstream fails the load here as well, by letting the equivalent allocation throw. */
-static void apply_rlimit_setting(daemon_settings_t *s, const ha_string_t *val,
-        file_pos_ref_t position, const char *dc23_unit_name, const char *dc23_setting, int dc23_resource_id)
+static void apply_rlimit_setting(daemon_settings_t *s, const dc23_dynstr_t *val,
+        dc23_src_pos_ref_t position, const char *dc23_unit_name, const char *dc23_setting, int dc23_resource_id)
 {
-    service_rlimits_t *rl = dc23_find_rlimits(&s->dc23_rlimits, dc23_resource_id);
+    dc23_unit_limits_t *rl = dc23_find_rlimits(&s->dc23_rlimits, dc23_resource_id);
     if (rl == nullptr) {
         report_oom_in_description(position, dc23_unit_name);
         return;
@@ -2382,12 +2382,12 @@ static void apply_rlimit_setting(daemon_settings_t *s, const ha_string_t *val,
 }
 
 static void dc23_task_unit_line(void *ctx, [[maybe_unused]] const char *line,
-        file_pos_ref_t position, const char *dc23_setting, dc23_opt_op_t op, char *i, const char *end)
+        dc23_src_pos_ref_t position, const char *dc23_setting, dc23_opt_op_t op, char *i, const char *end)
 {
     daemon_settings_t *s = (daemon_settings_t *)ctx;
     const char *dc23_unit_name = s->name;
 
-    _cleanup_ha_string_ ha_string_t val;
+    _cleanup_ha_string_ dc23_dynstr_t val;
     ha_string_init(&val);
     _cleanup_part_positions_ setting_part_position_t *parts = nullptr;
     if (!dc23_read_opt_value(&val, op, position, &i, end, &parts, ' ')) {
@@ -2401,7 +2401,7 @@ static void dc23_task_unit_line(void *ctx, [[maybe_unused]] const char *line,
      * all_settings[] (settings.c). Unknown names are still reported after the value
      * has been read and substituted, so the diagnostics for a malformed line stay
      * in the same order they have always been in. */
-    const setting_details_t *details = lookup_setting(dc23_setting);
+    const dc23_opt_spec_t *details = lookup_setting(dc23_setting);
     const dc23_opt_id_t sid = (details != nullptr) ? details->dc23_opt_id
             : SETTING_LAST; /* sentinel: no such setting in the table */
 
@@ -3047,7 +3047,7 @@ static inline bool dir_fd_failed(int fd)
     return fd < 0 && fd != AT_FDCWD;
 }
 
-static int find_service_file(dirload_service_set_t *sset, const char *name, char *dc23_full_path,
+static int find_service_file(dc23_dirscan_unit_set_t *sset, const char *name, char *dc23_full_path,
         size_t full_path_len)
 {
     if (strchr(name, '/') != nullptr) {
@@ -3103,7 +3103,7 @@ static int find_service_file(dirload_service_set_t *sset, const char *name, char
  *
  * Run-time state - pids, the log buffer, the acquisition counts, the exec argv, the recorded
  * environment - is deliberately left alone. The record may be stopped, but it is not new. */
-static void reset_optional_proc_settings(base_process_service_t *bps)
+static void reset_optional_proc_settings(dc23_task_base_t *bps)
 {
     free(bps->dc23_working_dir);
     bps->dc23_working_dir = nullptr;
@@ -3114,7 +3114,7 @@ static void reset_optional_proc_settings(base_process_service_t *bps)
     bps->dc23_force_alert_fd = -1;
 
     dvec_free(&bps->dc23_rlimits);
-    dvec_init(&bps->dc23_rlimits, sizeof(service_rlimits_t));
+    dvec_init(&bps->dc23_rlimits, sizeof(dc23_unit_limits_t));
 
 #if SUPPORT_CGROUPS
     free(bps->dc23_run_in_cgroup);
@@ -3151,7 +3151,7 @@ static void reset_optional_proc_settings(base_process_service_t *bps)
     base_process_service_set_stop_command(bps, nullptr, nullptr);
 }
 
-static bool apply_common_proc_settings(base_process_service_t *bps, daemon_settings_t *dc23_settings)
+static bool apply_common_proc_settings(dc23_task_base_t *bps, daemon_settings_t *dc23_settings)
 {
     /* 'stop-command' was previously only applied on the reload path (via
      * update_command_and_dependencies()), so a freshly loaded service silently lost its
@@ -3225,7 +3225,7 @@ static bool apply_common_proc_settings(base_process_service_t *bps, daemon_setti
         /* Hand ownership of the IAB to the service: moving it out (instead of copying the
          * pointer and then freeing the source) is what keeps bps->cap_iab from ending up as
          * a dangling pointer that cap_iab_set_proc() would later read as garbage (EINVAL). */
-        cap_iab_wrapper_t moved;
+        dc23_cap_iab_wrap_t moved;
         cap_iab_wrapper_init(&moved);
         cap_iab_wrapper_move(&moved, &dc23_settings->dc23_capabilities);
         base_process_service_set_cap(bps, moved.iab,
@@ -3283,7 +3283,7 @@ static void *alloc_service_record(size_t size)
  * Split out because both the fresh-load path and the in-place reload path need it: the reload
  * used to keep the environment of the *previous* description, so a service reloaded after its
  * environment directives (or its env-file) changed kept starting with the old variables. */
-static bool build_service_environment(const daemon_settings_t *dc23_settings, environment_t *out)
+static bool build_service_environment(const daemon_settings_t *dc23_settings, dc23_envctx_t *out)
 {
     /* 'load-options': passwd-derived variables and/or the service name, before the env file, so
      * that a value given in the env file wins (e.g. a service may override SHELL). */
@@ -3307,7 +3307,7 @@ static bool build_service_environment(const daemon_settings_t *dc23_settings, en
  * second copy left the first one already applied. Preparing the owned strings and the environment
  * up front and committing them in one non-failing step removes that window. */
 typedef struct common_record_prep {
-    environment_t env;
+    dc23_envctx_t env;
     char *dc23_sock_path;
     char *dc23_chain_to_name;
 } common_record_prep_t;
@@ -3357,7 +3357,7 @@ static bool prepare_common_record_settings(const daemon_settings_t *dc23_setting
  * Deliberately not routed through service_record_set_socket_details()/set_chain_to(): those copy
  * their argument so that a failed copy leaves the old value in place, and calling them here would
  * put a second allocation back into the commit, reintroducing the very window this split closes. */
-static void commit_common_record_settings(service_record_t *rval, common_record_prep_t *prep,
+static void commit_common_record_settings(dc23_unit_entry_t *rval, common_record_prep_t *prep,
         daemon_settings_t *dc23_settings)
 {
     free(rval->dc23_sock_path);
@@ -3388,7 +3388,7 @@ static void commit_common_record_settings(service_record_t *rval, common_record_
 
 /* The two steps together, for the fresh-load path: there is no previous record to preserve, so
  * preparing and committing back to back is all it needs. */
-static bool apply_common_record_settings(service_record_t *rval, daemon_settings_t *dc23_settings)
+static bool apply_common_record_settings(dc23_unit_entry_t *rval, daemon_settings_t *dc23_settings)
 {
     common_record_prep_t prep;
     common_record_prep_init(&prep);
@@ -3401,10 +3401,10 @@ static bool apply_common_record_settings(service_record_t *rval, daemon_settings
     return true;
 }
 
-static service_record_t *create_service_from_settings(dirload_service_set_t *sset,
+static dc23_unit_entry_t *create_service_from_settings(dc23_dirscan_unit_set_t *sset,
         daemon_settings_t *dc23_settings, [[maybe_unused]] const char *dc23_unit_arg)
 {
-    service_record_t *rval = nullptr;
+    dc23_unit_entry_t *rval = nullptr;
 
     /* Upstream validates these in service_settings::finalise(), which the port had not
      * implemented at all: a bgprocess without a pid file would load cleanly and then sit
@@ -3450,7 +3450,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             }
         }
         if (dc23_settings->dc23_unit_type == ST_BGPROCESS) {
-            bgproc_service_t *bs = (bgproc_service_t *)alloc_service_record(sizeof(bgproc_service_t));
+            dc23_bgproc_unit_t *bs = (dc23_bgproc_unit_t *)alloc_service_record(sizeof(dc23_bgproc_unit_t));
             if (bs == nullptr) return nullptr;
             if (!bgproc_service_init(bs, &sset->base, dc23_settings->name, &dc23_settings->dc23_command,
                     dc23_settings->dc23_verb_offsets,
@@ -3469,12 +3469,12 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             if (!apply_common_proc_settings(&bs->base.base, dc23_settings)) {
                 /* Reported through the record: the check below the switch refuses the
                  * load instead of letting a service start without its env-file. */
-                ((base_process_service_t *)&bs->base.base)->setup_incomplete = true;
+                ((dc23_task_base_t *)&bs->base.base)->setup_incomplete = true;
             }
             rval = &bs->base.base.base;
         }
         else if (dc23_settings->dc23_unit_type == ST_SCRIPTED) {
-            scripted_service_t *ss = (scripted_service_t *)alloc_service_record(sizeof(scripted_service_t));
+            dc23_script_unit_t *ss = (dc23_script_unit_t *)alloc_service_record(sizeof(dc23_script_unit_t));
             if (ss == nullptr) return nullptr;
             if (!scripted_service_init(ss, &sset->base, dc23_settings->name, &dc23_settings->dc23_command,
                     dc23_settings->dc23_verb_offsets,
@@ -3489,12 +3489,12 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             if (!apply_common_proc_settings(&ss->base, dc23_settings)) {
                 /* Reported through the record: the check below the switch refuses the
                  * load instead of letting a service start without its env-file. */
-                ((base_process_service_t *)&ss->base)->setup_incomplete = true;
+                ((dc23_task_base_t *)&ss->base)->setup_incomplete = true;
             }
             rval = &ss->base.base;
         }
         else {
-            process_service_t *ps = (process_service_t *)alloc_service_record(sizeof(process_service_t));
+            dc23_task_unit_t *ps = (dc23_task_unit_t *)alloc_service_record(sizeof(dc23_task_unit_t));
             if (ps == nullptr) return nullptr;
             if (!process_service_init_default(ps, &sset->base, dc23_settings->name, &dc23_settings->dc23_command,
                     dc23_settings->dc23_verb_offsets,
@@ -3509,7 +3509,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             if (!apply_common_proc_settings(&ps->base, dc23_settings)) {
                 /* Reported through the record: the check below the switch refuses the
                  * load instead of letting a service start without its env-file. */
-                ((base_process_service_t *)&ps->base)->setup_incomplete = true;
+                ((dc23_task_base_t *)&ps->base)->setup_incomplete = true;
             }
 #if USE_UTMPX
             if (dc23_settings->dc23_inittab_id != nullptr) {
@@ -3528,7 +3528,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         part_positions_clear(&dc23_settings->dc23_verb_offsets);
     }
     else if (dc23_settings->dc23_unit_type == ST_TRIGGERED) {
-        triggered_service_t *ts = (triggered_service_t *)alloc_service_record(sizeof(triggered_service_t));
+        dc23_triggered_unit_t *ts = (dc23_triggered_unit_t *)alloc_service_record(sizeof(dc23_triggered_unit_t));
         if (ts == nullptr) return nullptr;
         /* Dependencies are added by update_depenencies() once the names in
          * settings->depends have been resolved to service records; at this point
@@ -3545,7 +3545,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         rval = &ts->base;
     }
     else {
-        service_record_t *svc = (service_record_t *)alloc_service_record(sizeof(service_record_t));
+        dc23_unit_entry_t *svc = (dc23_unit_entry_t *)alloc_service_record(sizeof(dc23_unit_entry_t));
         if (svc == nullptr) return nullptr;
         if (!service_record_init(svc, &sset->base, dc23_settings->name)) {
             service_record_destroy(svc);
@@ -3568,7 +3568,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
             && rval->dc23_entry_type != ST_INTERNAL
             && rval->dc23_entry_type != ST_TRIGGERED
             && rval->dc23_entry_type != ST_PLACEHOLDER
-            && ((base_process_service_t *)rval)->setup_incomplete) {
+            && ((dc23_task_base_t *)rval)->setup_incomplete) {
         service_record_destroy_record(rval);
         load_log(DLOG_ERROR, "Service '%s': out of memory", dc23_settings->name);
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
@@ -3620,9 +3620,9 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
  * part of the service description, so silently dropping an entry would start the service with a
  * dependency set that differs from the one on disk. Upstream reports the allocation failure as a
  * failed load (std::list::emplace_back throws), and so does this. */
-static bool process_named_dep_dir(dirload_service_set_t *sset, const char *dc23_unit_name,
+static bool process_named_dep_dir(dc23_dirscan_unit_set_t *sset, const char *dc23_unit_name,
         const char *dc23_unit_filename, const char *dc23_dirpath, dinit_vector_t *dc23_deplist,
-        dependency_type_t dc23_prereq_type)
+        dc23_prereq_kind_t dc23_prereq_type)
 {
     if (dc23_dirpath == nullptr || dc23_dirpath[0] == '\0') return true;
 
@@ -3706,7 +3706,7 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *dc23_
         /* Same policy as the default "<service>.d" directory: a name that does not resolve
          * is ignored with a warning rather than failing the whole description. */
         unsigned errs_before = load_description_errors;
-        service_record_t *loaded = dirload_service_set_load_service(sset, dn, nullptr, 0);
+        dc23_unit_entry_t *loaded = dirload_service_set_load_service(sset, dn, nullptr, 0);
         if (loaded == nullptr && load_description_errors == errs_before) {
             load_log(DLOG_WARN, "Service '%s': ignoring unresolved dependency '%s' in"
                     " dependency directory '%s'", dc23_unit_name, dn, dc23_depdir_path);
@@ -3726,13 +3726,13 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *dc23_
             oom = true;
             break;
         }
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(dc23_deplist);
+        dc23_draft_prereq_t *pd = (dc23_draft_prereq_t *)dvec_push_back(dc23_deplist);
         if (pd == nullptr) {
             free(dc23_prereq_name);
             oom = true;
             break;
         }
-        pd->to = (service_record_t *)dc23_prereq_name;
+        pd->to = (dc23_unit_entry_t *)dc23_prereq_name;
         pd->dc23_prereq_type = dc23_prereq_type;
     }
     int read_errno = errno;
@@ -3757,7 +3757,7 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *dc23_
  * An unreadable directory is reported (an empty one is not an error); a setting that is
  * empty means "no directory", not "the directory this file lives in". */
 static void check_expand_dep_dir(const char *dc23_unit_name, const char *dc23_unit_filename,
-        const char *dc23_dirpath, dinit_vector_t *dc23_deplist, dependency_type_t dc23_prereq_type)
+        const char *dc23_dirpath, dinit_vector_t *dc23_deplist, dc23_prereq_kind_t dc23_prereq_type)
 {
     if (dc23_dirpath == nullptr || dc23_dirpath[0] == '\0') return;
 
@@ -3800,7 +3800,7 @@ static void check_expand_dep_dir(const char *dc23_unit_name, const char *dc23_un
             oom = true;
             break;
         }
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_push_back(dc23_deplist);
+        dc23_draft_prereq_t *pd = (dc23_draft_prereq_t *)dvec_push_back(dc23_deplist);
         if (pd == nullptr) {
             /* Same rule as the strdup above: the entry exists on disk, so the checked set must
              * not come out smaller than the directory. 'continue' dropped it silently. */
@@ -3808,7 +3808,7 @@ static void check_expand_dep_dir(const char *dc23_unit_name, const char *dc23_un
             oom = true;
             break;
         }
-        pd->to = (service_record_t *)dc23_prereq_name;
+        pd->to = (dc23_unit_entry_t *)dc23_prereq_name;
         pd->dc23_prereq_type = dc23_prereq_type;
     }
     int read_errno = errno;
@@ -3834,10 +3834,10 @@ static void check_expand_dep_dir(const char *dc23_unit_name, const char *dc23_un
  * Dependency update helpers
  * -------------------------------------------------------------------------- */
 
-static bool service_has_dependency(service_record_t *svc, service_record_t *target,
-        dependency_type_t type)
+static bool service_has_dependency(dc23_unit_entry_t *svc, dc23_unit_entry_t *target,
+        dc23_prereq_kind_t type)
 {
-    service_dep_t **deps = nullptr;
+    dc23_unit_edge_t **deps = nullptr;
     size_t n = 0;
     service_record_get_dependencies(svc, &deps, &n);
     for (size_t i = 0; i < n; i++) {
@@ -3846,11 +3846,11 @@ static bool service_has_dependency(service_record_t *svc, service_record_t *targ
     return false;
 }
 
-static bool resolve_prelim_dep(dirload_service_set_t *sset, prelim_dep_t *pd,
-        service_record_t *dc23_avoid_circular)
+static bool resolve_prelim_dep(dc23_dirscan_unit_set_t *sset, dc23_draft_prereq_t *pd,
+        dc23_unit_entry_t *dc23_avoid_circular)
 {
     const char *name = (const char *)pd->to;
-    service_record_t *svc = dirload_service_set_load_service(sset, name, dc23_avoid_circular, 0);
+    dc23_unit_entry_t *svc = dirload_service_set_load_service(sset, name, dc23_avoid_circular, 0);
     if (svc == nullptr) return false;
     if (svc == dc23_avoid_circular) return false;
     pd->to = svc;
@@ -3890,7 +3890,7 @@ static bool resolve_prelim_dep(dirload_service_set_t *sset, prelim_dep_t *pd,
  * Upstream never sees it because it turns the placeholder into the very record it is loading
  * before the dependencies are updated. Comparing names while the dep is still a placeholder
  * recovers the same answer without moving the absorption. */
-static bool dep_is_target(service_record_t *dep, service_record_t *target)
+static bool dep_is_target(dc23_unit_entry_t *dep, dc23_unit_entry_t *target)
 {
     if (dep == target) {
         return true;
@@ -3903,7 +3903,7 @@ static bool dep_is_target(service_record_t *dep, service_record_t *target)
     return dc23_prereq_name != nullptr && target_name != nullptr && strcmp(dc23_prereq_name, target_name) == 0;
 }
 
-static bool dep_graph_reaches_self(service_record_t *start, service_record_t *target,
+static bool dep_graph_reaches_self(dc23_unit_entry_t *start, dc23_unit_entry_t *target,
         unsigned gen, bool *unchecked)
 {
     if (start == nullptr) {
@@ -3918,10 +3918,10 @@ static bool dep_graph_reaches_self(service_record_t *start, service_record_t *ta
      * built one link at a time (each "start" loads only the new service), so the depth needed to
      * reach that point is not limited by the loader's own recursion limit. */
     dinit_vector_t stack;
-    dvec_init(&stack, sizeof(service_record_t *));
+    dvec_init(&stack, sizeof(dc23_unit_entry_t *));
     bool reached = false;
 
-    service_record_t **slot = (service_record_t **)dvec_push_back(&stack);
+    dc23_unit_entry_t **slot = (dc23_unit_entry_t **)dvec_push_back(&stack);
     if (slot == nullptr) {
         /* The search cannot be run. Report that instead of a cycle: the caller refuses the load
          * either way, but an allocation failure is not a property of the description. */
@@ -3931,7 +3931,7 @@ static bool dep_graph_reaches_self(service_record_t *start, service_record_t *ta
     *slot = start;
 
     while (stack.count != 0) {
-        service_record_t *node = *(service_record_t **)dvec_get(&stack, stack.count - 1);
+        dc23_unit_entry_t *node = *(dc23_unit_entry_t **)dvec_get(&stack, stack.count - 1);
         dvec_pop_back(&stack);
         if (node == nullptr) {
             continue;
@@ -3944,7 +3944,7 @@ static bool dep_graph_reaches_self(service_record_t *start, service_record_t *ta
         node->cycle_check_gen = gen;
 
         for (size_t i = 0; i < node->depends_on_count; i++) {
-            service_record_t *dep = node->dc23_depends_on[i]->to;
+            dc23_unit_entry_t *dep = node->dc23_depends_on[i]->to;
             if (dep_is_target(dep, target)) {
                 reached = true;
                 break;
@@ -3952,7 +3952,7 @@ static bool dep_graph_reaches_self(service_record_t *start, service_record_t *ta
             if (dep == nullptr) {
                 continue;
             }
-            service_record_t **child = (service_record_t **)dvec_push_back(&stack);
+            dc23_unit_entry_t **child = (dc23_unit_entry_t **)dvec_push_back(&stack);
             if (child == nullptr) {
                 /* As above: the walk cannot be completed. */
                 *unchecked = true;
@@ -3999,7 +3999,7 @@ static unsigned next_cycle_search_gen(dc23_unit_set_t *set)
 /* One complete search: advance the generation and ask whether `svc` can reach itself.
  * Returns true when it can. Sets *unchecked when the search ran out of memory before it could
  * finish; the answer is then "no cycle found", and the caller must not start the service. */
-bool dirload_cycle_check(service_record_t *svc, bool *unchecked)
+bool dirload_cycle_check(dc23_unit_entry_t *svc, bool *unchecked)
 {
     *unchecked = false;
     unsigned gen = next_cycle_search_gen(svc->dc23_services);
@@ -4013,10 +4013,10 @@ bool dirload_cycle_check(service_record_t *svc, bool *unchecked)
  * constraint on a service that is not (yet) loaded costs a record, not a full description load -
  * and it does not pull in that service's own dependencies either. Returns NULL only when the
  * placeholder could not be allocated. */
-static service_record_t *ordering_target(dirload_service_set_t *sset, const char *dc23_unit_label,
+static dc23_unit_entry_t *ordering_target(dc23_dirscan_unit_set_t *sset, const char *dc23_unit_label,
         const char *keyword, const char *target_name)
 {
-    service_record_t *rec = service_set_find_service(&sset->base, target_name, true);
+    dc23_unit_entry_t *rec = service_set_find_service(&sset->base, target_name, true);
     if (rec != nullptr) {
         return rec;
     }
@@ -4028,10 +4028,10 @@ static service_record_t *ordering_target(dirload_service_set_t *sset, const char
     return rec;
 }
 
-static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_settings_t *dc23_settings,
+static bool dc23_update_depenencies(dc23_unit_entry_t *dc23_service, daemon_settings_t *dc23_settings,
         dinit_vector_t *dc23_before_prereqs)
 {
-    dirload_service_set_t *sset = (dirload_service_set_t *)dc23_settings->get_service_set;
+    dc23_dirscan_unit_set_t *sset = (dc23_dirscan_unit_set_t *)dc23_settings->get_service_set;
     const char *dc23_unit_label = service_record_get_name(dc23_service);
 
     /* One counter for the whole update. Any failure below fails the update as a whole, and
@@ -4043,7 +4043,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
 
     /* Resolve depends-on / waits-for. */
     for (size_t i = 0; i < dc23_settings->dc23_depends.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&dc23_settings->dc23_depends, i);
+        dc23_draft_prereq_t *pd = (dc23_draft_prereq_t *)dvec_get(&dc23_settings->dc23_depends, i);
         if (pd->to == nullptr) continue;
         if (!resolve_prelim_dep(sset, pd, dc23_service)) {
             /* A missing dependency makes the whole description unloadable (upstream throws);
@@ -4064,7 +4064,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
         }
     }
     for (size_t i = 0; i < dc23_settings->dc23_waits_for.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&dc23_settings->dc23_waits_for, i);
+        dc23_draft_prereq_t *pd = (dc23_draft_prereq_t *)dvec_get(&dc23_settings->dc23_waits_for, i);
         if (pd->to == nullptr) continue;
         if (!resolve_prelim_dep(sset, pd, dc23_service)) {
             /* A missing dependency makes the whole description unloadable (upstream throws);
@@ -4092,17 +4092,17 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
 
     /* Resolve the ordering services now rather than while adding links: loading one can fail,
      * and that must not happen half-way through the update. */
-    service_record_t **before_list = nullptr;
+    dc23_unit_entry_t **before_list = nullptr;
     size_t before_n = 0;
     if (dc23_settings->dc23_before_svcs.count > 0) {
-        before_list = (service_record_t **)calloc(dc23_settings->dc23_before_svcs.count,
-                sizeof(service_record_t *));
+        before_list = (dc23_unit_entry_t **)calloc(dc23_settings->dc23_before_svcs.count,
+                sizeof(dc23_unit_entry_t *));
         if (before_list == nullptr) {
             return false;
         }
         for (size_t i = 0; i < dc23_settings->dc23_before_svcs.count; i++) {
             char **pp = (char **)dvec_get(&dc23_settings->dc23_before_svcs, i);
-            service_record_t *bs = ordering_target(sset, dc23_unit_label, "before", *pp);
+            dc23_unit_entry_t *bs = ordering_target(sset, dc23_unit_label, "before", *pp);
             if (bs == nullptr) {
                 free(before_list);
                 return false;
@@ -4111,18 +4111,18 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
         }
     }
 
-    service_record_t **after_list = nullptr;
+    dc23_unit_entry_t **after_list = nullptr;
     size_t after_n = 0;
     if (dc23_settings->dc23_after_svcs.count > 0) {
-        after_list = (service_record_t **)calloc(dc23_settings->dc23_after_svcs.count,
-                sizeof(service_record_t *));
+        after_list = (dc23_unit_entry_t **)calloc(dc23_settings->dc23_after_svcs.count,
+                sizeof(dc23_unit_entry_t *));
         if (after_list == nullptr) {
             free(before_list);
             return false;
         }
         for (size_t i = 0; i < dc23_settings->dc23_after_svcs.count; i++) {
             char **pp = (char **)dvec_get(&dc23_settings->dc23_after_svcs, i);
-            service_record_t *as = ordering_target(sset, dc23_unit_label, "after", *pp);
+            dc23_unit_entry_t *as = ordering_target(sset, dc23_unit_label, "after", *pp);
             if (as == nullptr) {
                 free(before_list);
                 free(after_list);
@@ -4134,26 +4134,26 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
 
     /* Snapshot the current dependencies: the array is the record's own storage and is
      * reallocated by the additions below. */
-    service_dep_t **old_view = nullptr;
+    dc23_unit_edge_t **old_view = nullptr;
     size_t old_n = 0;
     service_record_get_dependencies(dc23_service, &old_view, &old_n);
-    service_dep_t **old_deps = nullptr;
+    dc23_unit_edge_t **old_deps = nullptr;
     if (old_n > 0) {
-        old_deps = (service_dep_t **)malloc(old_n * sizeof(service_dep_t *));
+        old_deps = (dc23_unit_edge_t **)malloc(old_n * sizeof(dc23_unit_edge_t *));
         if (old_deps == nullptr) {
             load_log(DLOG_ERROR, "%s: out of memory updating dependencies", dc23_unit_label);
             free(after_list);
             free(before_list);
             return false;
         }
-        memcpy(old_deps, old_view, old_n * sizeof(service_dep_t *));
+        memcpy(old_deps, old_view, old_n * sizeof(dc23_unit_edge_t *));
     }
 
     /* Snapshot the dependents as well, here and not in phase 3: get_dependents() allocates,
      * and an allocation failure down there would silently skip removing the stale 'before'
      * links while the function still reported success. Taken before any link is added, which
      * is fine: the additions are all in the new before list and must survive the cleanup. */
-    service_dep_t **dc23_dependents = nullptr;
+    dc23_unit_edge_t **dc23_dependents = nullptr;
     size_t dependents_n = 0;
     if (!service_record_get_dependents(dc23_service, &dc23_dependents, &dependents_n)) {
         load_log(DLOG_ERROR, "%s: out of memory updating dependencies", dc23_unit_label);
@@ -4166,9 +4166,9 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
     /* ---- Phase 2: add the new links; each addition is remembered so it can be undone ---- */
 
     size_t max_new = dc23_settings->dc23_depends.count + dc23_settings->dc23_waits_for.count;
-    service_dep_t **added = nullptr;
+    dc23_unit_edge_t **added = nullptr;
     if (max_new > 0) {
-        added = (service_dep_t **)malloc(max_new * sizeof(service_dep_t *));
+        added = (dc23_unit_edge_t **)malloc(max_new * sizeof(dc23_unit_edge_t *));
         if (added == nullptr) {
             free(dc23_dependents);
             free(old_deps);
@@ -4182,10 +4182,10 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
     bool add_ok = true;
 
     for (size_t i = 0; add_ok && i < dc23_settings->dc23_depends.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&dc23_settings->dc23_depends, i);
+        dc23_draft_prereq_t *pd = (dc23_draft_prereq_t *)dvec_get(&dc23_settings->dc23_depends, i);
         if (pd->to == nullptr) continue;
         if (service_has_dependency(dc23_service, pd->to, pd->dc23_prereq_type)) continue;
-        service_dep_t *nd = service_record_add_dep(dc23_service, pd->to, pd->dc23_prereq_type);
+        dc23_unit_edge_t *nd = service_record_add_dep(dc23_service, pd->to, pd->dc23_prereq_type);
         if (nd == nullptr) {
             add_ok = false;
         }
@@ -4194,10 +4194,10 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
         }
     }
     for (size_t i = 0; add_ok && i < dc23_settings->dc23_waits_for.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&dc23_settings->dc23_waits_for, i);
+        dc23_draft_prereq_t *pd = (dc23_draft_prereq_t *)dvec_get(&dc23_settings->dc23_waits_for, i);
         if (pd->to == nullptr) continue;
         if (service_has_dependency(dc23_service, pd->to, DT_WAITS_FOR)) continue;
-        service_dep_t *nd = service_record_add_dep(dc23_service, pd->to, DT_WAITS_FOR);
+        dc23_unit_edge_t *nd = service_record_add_dep(dc23_service, pd->to, DT_WAITS_FOR);
         if (nd == nullptr) {
             add_ok = false;
         }
@@ -4208,9 +4208,9 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
 
     /* Ordering links, likewise remembered. */
     struct undo_link {
-        service_record_t *owner;
-        service_record_t *target;
-        dependency_type_t type;
+        dc23_unit_entry_t *owner;
+        dc23_unit_entry_t *target;
+        dc23_prereq_kind_t type;
     };
     struct undo_link *undo = nullptr;
     size_t undo_n = 0;
@@ -4222,7 +4222,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
     }
 
     for (size_t i = 0; add_ok && i < before_n; i++) {
-        service_record_t *dc23_before_unit = before_list[i];
+        dc23_unit_entry_t *dc23_before_unit = before_list[i];
         if (dc23_before_unit == nullptr) continue;
         if (!service_has_dependency(dc23_before_unit, dc23_service, DT_BEFORE)) {
             if (service_record_add_dep(dc23_before_unit, dc23_service, DT_BEFORE) == nullptr) {
@@ -4235,7 +4235,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
             undo_n++;
         }
         if (dc23_before_prereqs != nullptr) {
-            service_record_t **slot = (service_record_t **)dvec_push_back(dc23_before_prereqs);
+            dc23_unit_entry_t **slot = (dc23_unit_entry_t **)dvec_push_back(dc23_before_prereqs);
             if (slot == nullptr) {
                 add_ok = false;
                 break;
@@ -4245,7 +4245,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
     }
 
     for (size_t i = 0; add_ok && i < after_n; i++) {
-        service_record_t *dc23_after_unit = after_list[i];
+        dc23_unit_entry_t *dc23_after_unit = after_list[i];
         if (dc23_after_unit == nullptr) continue;
         if (!service_has_dependency(dc23_service, dc23_after_unit, DT_AFTER)) {
             if (service_record_add_dep(dc23_service, dc23_after_unit, DT_AFTER) == nullptr) {
@@ -4372,7 +4372,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
      * of somebody else's 'before = <this service>' link and are removed with the dependents
      * below, not here. */
     for (size_t i = old_n; i > 0; i--) {
-        service_dep_t *od = old_deps[i - 1];
+        dc23_unit_edge_t *od = old_deps[i - 1];
         if (od->dc23_prereq_type == DT_BEFORE) {
             continue;
         }
@@ -4397,7 +4397,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
             dinit_vector_t *src = (od->dc23_prereq_type == DT_WAITS_FOR)
                     ? &dc23_settings->dc23_waits_for : &dc23_settings->dc23_depends;
             for (size_t j = 0; j < src->count; j++) {
-                prelim_dep_t *pd = (prelim_dep_t *)dvec_get(src, j);
+                dc23_draft_prereq_t *pd = (dc23_draft_prereq_t *)dvec_get(src, j);
                 /* The type is part of the identity here, exactly as in the addition phase
                  * (service_has_dependency): a reload that changes the kind of dependency on an
                  * unchanged target has to replace the edge, not keep the old one next to a new
@@ -4417,7 +4417,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
      * pointing at us, so they show up as our dependents. Drop the ones no longer listed. The
      * snapshot was taken in phase 1 so that this loop cannot fail. */
     for (size_t i = 0; i < dependents_n; i++) {
-        service_dep_t *d = dc23_dependents[i];
+        dc23_unit_edge_t *d = dc23_dependents[i];
         if (d->dc23_prereq_type != DT_BEFORE) continue;
         bool found = false;
         for (size_t j = 0; j < before_n; j++) {
@@ -4433,10 +4433,10 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
      * from a wrong baseline). Failure here is not fatal: the graph is already updated and the
      * depths are a hint, so log and carry on rather than refuse a reload that succeeded. */
     {
-        dep_depth_updater_t dc23_updater;
+        dc23_depth_fixer_t dc23_updater;
         dep_depth_updater_init(&dc23_updater);
         bool ok = dep_depth_updater_add_potential_update(&dc23_updater, dc23_service);
-        service_dep_t **dept = nullptr;
+        dc23_unit_edge_t **dept = nullptr;
         size_t dept_n = 0;
         if (ok) {
             /* Committing the updates gathered without a snapshot would apply the new depth to
@@ -4475,7 +4475,7 @@ static bool dc23_update_depenencies(service_record_t *dc23_service, daemon_setti
     return true;
 }
 
-static bool dc23_update_verb_and_prereqs(base_process_service_t *dc23_service,
+static bool dc23_update_verb_and_prereqs(dc23_task_base_t *dc23_service,
         daemon_settings_t *dc23_settings, dinit_vector_t *dc23_before_prereqs)
 {
     /* Stage every fallible step before committing any of them.
@@ -4532,8 +4532,8 @@ static bool nullable_str_equal(const char *a, const char *b)
 }
 
 /* A refusal to reload is not a description syntax error; it still needs a reason in the log,
- * because the client only sees a NAK. service_load_error_t carries no message of its own. */
-static const char *load_error_reason(const service_load_error_t *err)
+ * because the client only sees a NAK. dc23_load_fault_t carries no message of its own. */
+static const char *load_error_reason(const dc23_load_fault_t *err)
 {
     switch (err->type) {
     case SERVICE_LOAD_ERROR_NOT_FOUND: return "service description not found";
@@ -4543,8 +4543,8 @@ static const char *load_error_reason(const service_load_error_t *err)
     }
 }
 
-static bool dc23_check_opts_for_reparse(service_record_t *dc23_service, daemon_settings_t *dc23_settings,
-        service_load_error_t *err)
+static bool dc23_check_opts_for_reparse(dc23_unit_entry_t *dc23_service, daemon_settings_t *dc23_settings,
+        dc23_load_fault_t *err)
 {
     const char *name = service_record_get_name(dc23_service);
 
@@ -4572,12 +4572,12 @@ static bool dc23_check_opts_for_reparse(service_record_t *dc23_service, daemon_s
     }
 
     for (size_t i = 0; i < dc23_settings->dc23_depends.count; i++) {
-        prelim_dep_t *nd = (prelim_dep_t *)dvec_get(&dc23_settings->dc23_depends, i);
+        dc23_draft_prereq_t *nd = (dc23_draft_prereq_t *)dvec_get(&dc23_settings->dc23_depends, i);
         if (nd->dc23_prereq_type == DT_REGULAR || nd->dc23_prereq_type == DT_PREPARED_BY) {
             /* Dependencies have not been resolved into records yet (that happens in
              * update_depenencies()), so 'to' still holds the dependency name. */
             const char *dc23_prereq_name = (const char *)nd->to;
-            service_record_t *dc23_prereq_unit = (dc23_prereq_name != nullptr && dc23_settings->get_service_set != nullptr)
+            dc23_unit_entry_t *dc23_prereq_unit = (dc23_prereq_name != nullptr && dc23_settings->get_service_set != nullptr)
                     ? service_set_find_service(dc23_settings->get_service_set, dc23_prereq_name, false) : nullptr;
             if (dc23_prereq_unit == nullptr || dc23_prereq_unit->dc23_unit_state != SS_STARTED) {
                 service_load_error_init(err, name, nullptr, 0,
@@ -4600,7 +4600,7 @@ static bool dc23_check_opts_for_reparse(service_record_t *dc23_service, daemon_s
     }
 
     if (dc23_service->dc23_entry_type == ST_BGPROCESS) {
-        const char *cur_pid_file = ((const bgproc_service_t *)dc23_service)->dc23_pid_file;
+        const char *cur_pid_file = ((const dc23_bgproc_unit_t *)dc23_service)->dc23_pid_file;
         if (!nullable_str_equal(cur_pid_file, dc23_settings->dc23_pid_file)) {
             service_load_error_init(err, name, nullptr, 0,
                     SERVICE_LOAD_ERROR_DESCRIPTION);
@@ -4616,7 +4616,7 @@ static bool dc23_check_opts_for_reparse(service_record_t *dc23_service, daemon_s
      * stopped service has no process tree to leave behind. */
     if (dc23_service->dc23_entry_type == ST_PROCESS || dc23_service->dc23_entry_type == ST_BGPROCESS
             || dc23_service->dc23_entry_type == ST_SCRIPTED) {
-        const base_process_service_t *bps = (const base_process_service_t *)dc23_service;
+        const dc23_task_base_t *bps = (const dc23_task_base_t *)dc23_service;
         if (!nullable_str_equal(bps->dc23_run_in_cgroup, dc23_settings->dc23_run_in_cgroup)) {
             service_load_error_init(err, name, nullptr, 0,
                     SERVICE_LOAD_ERROR_DESCRIPTION);
@@ -4627,7 +4627,7 @@ static bool dc23_check_opts_for_reparse(service_record_t *dc23_service, daemon_s
 
 #if USE_UTMPX
     if (dc23_service->dc23_entry_type == ST_PROCESS) {
-        process_service_t *ps = (process_service_t *)dc23_service;
+        dc23_task_unit_t *ps = (dc23_task_unit_t *)dc23_service;
         if (!nullable_str_equal(ps->dc23_inittab_id, dc23_settings->dc23_inittab_id)
                 || !nullable_str_equal(ps->dc23_inittab_line, dc23_settings->dc23_inittab_line)) {
             service_load_error_init(err, name, nullptr, 0,
@@ -4642,7 +4642,7 @@ static bool dc23_check_opts_for_reparse(service_record_t *dc23_service, daemon_s
      * service that is not stopped - and without the check the reload here was accepted while
      * the change was silently dropped, which reads as "the description is live" to any caller. */
     if (service_record_can_consume(dc23_service)) {
-        service_record_t *dc23_current = ((process_service_t *)dc23_service)->dc23_consumer_for;
+        dc23_unit_entry_t *dc23_current = ((dc23_task_unit_t *)dc23_service)->dc23_consumer_for;
         const char *current_name = dc23_current != nullptr ? service_record_get_name(dc23_current) : nullptr;
         if (!nullable_str_equal(current_name, dc23_settings->dc23_consumer_of_name)) {
             service_load_error_init(err, name, nullptr, 0, SERVICE_LOAD_ERROR_DESCRIPTION);
@@ -4652,7 +4652,7 @@ static bool dc23_check_opts_for_reparse(service_record_t *dc23_service, daemon_s
 
     if (dc23_service->dc23_entry_type == ST_PROCESS || dc23_service->dc23_entry_type == ST_BGPROCESS
             || dc23_service->dc23_entry_type == ST_SCRIPTED) {
-        if (base_process_service_get_log_mode((base_process_service_t *)dc23_service) != dc23_settings->dc23_log_type) {
+        if (base_process_service_get_log_mode((dc23_task_base_t *)dc23_service) != dc23_settings->dc23_log_type) {
             service_load_error_init(err, name, nullptr, 0,
                     SERVICE_LOAD_ERROR_DESCRIPTION);
             return false;
@@ -4685,11 +4685,11 @@ static struct timespec dc23_get_file_mod_time(const char *path)
 static const char *loading_names[LOAD_STACK_MAX];
 static size_t loading_depth;
 
-static service_record_t *load_reload_inner(dirload_service_set_t *sset,
-        const char *dc23_fullname, service_record_t *dc23_reparse_unit_call, const char *dc23_unit_arg);
+static dc23_unit_entry_t *load_reload_inner(dc23_dirscan_unit_set_t *sset,
+        const char *dc23_fullname, dc23_unit_entry_t *dc23_reparse_unit_call, const char *dc23_unit_arg);
 
-static service_record_t *dirload_service_set_load_reload_service(dirload_service_set_t *sset,
-        const char *dc23_fullname, service_record_t *dc23_reparse_unit_call, const char *dc23_unit_arg)
+static dc23_unit_entry_t *dirload_service_set_load_reload_service(dc23_dirscan_unit_set_t *sset,
+        const char *dc23_fullname, dc23_unit_entry_t *dc23_reparse_unit_call, const char *dc23_unit_arg)
 {
     for (size_t i = 0; i < loading_depth; i++) {
         if (strcmp(loading_names[i], dc23_fullname) == 0) {
@@ -4720,7 +4720,7 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
     }
 
     loading_names[loading_depth++] = dc23_fullname;
-    service_record_t *rval = load_reload_inner(sset, dc23_fullname, dc23_reparse_unit_call, dc23_unit_arg);
+    dc23_unit_entry_t *rval = load_reload_inner(sset, dc23_fullname, dc23_reparse_unit_call, dc23_unit_arg);
     loading_depth--;
     return rval;
 }
@@ -4747,7 +4747,7 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
  * is loaded yet, the link rides on it, and the record that absorbs it is validated at that point.
  * The "somebody else is already reading it" check is separate, because that depends on which
  * consumer is asking. */
-static bool producer_can_be_consumed(service_record_t *producer)
+static bool producer_can_be_consumed(dc23_unit_entry_t *producer)
 {
     if (producer->dc23_entry_type == ST_PLACEHOLDER) {
         return true;
@@ -4755,15 +4755,15 @@ static bool producer_can_be_consumed(service_record_t *producer)
     /* log_type lives on the base process service, which every pipe-capable record embeds. */
     return (producer->dc23_entry_type == ST_PROCESS || producer->dc23_entry_type == ST_BGPROCESS
             || producer->dc23_entry_type == ST_SCRIPTED)
-            && ((base_process_service_t *)producer)->dc23_log_type == LT_PIPE;
+            && ((dc23_task_base_t *)producer)->dc23_log_type == LT_PIPE;
 }
 
-static bool prepare_reload_consumer_of(dirload_service_set_t *sset, process_service_t *ps,
-        daemon_settings_t *dc23_settings, service_load_error_t *err, service_record_t **want_out,
-        service_record_t **created_out)
+static bool prepare_reload_consumer_of(dc23_dirscan_unit_set_t *sset, dc23_task_unit_t *ps,
+        daemon_settings_t *dc23_settings, dc23_load_fault_t *err, dc23_unit_entry_t **want_out,
+        dc23_unit_entry_t **created_out)
 {
-    service_record_t *dc23_current = ps->dc23_consumer_for;
-    service_record_t *want = nullptr;
+    dc23_unit_entry_t *dc23_current = ps->dc23_consumer_for;
+    dc23_unit_entry_t *want = nullptr;
     *created_out = nullptr;
 
     if (dc23_settings->dc23_consumer_of_name != nullptr) {
@@ -4785,9 +4785,9 @@ static bool prepare_reload_consumer_of(dirload_service_set_t *sset, process_serv
             return false;
         }
         if (want != dc23_current) {
-            service_record_t *other = (service_record_t *)
+            dc23_unit_entry_t *other = (dc23_unit_entry_t *)
                     service_record_get_log_consumer(want);
-            if (other != nullptr && (service_record_t *)ps != other) {
+            if (other != nullptr && (dc23_unit_entry_t *)ps != other) {
                 /* Some other service already reads this producer's output. */
                 service_load_error_init(err, service_record_get_name(&ps->base.base), nullptr, 0,
                         SERVICE_LOAD_ERROR_DESCRIPTION);
@@ -4802,16 +4802,16 @@ static bool prepare_reload_consumer_of(dirload_service_set_t *sset, process_serv
 
 /* Move the service onto the prepared producer. Free and assign only: nothing here can fail, which
  * is why the reload calls it after every other setting has been accepted. */
-static void commit_reload_consumer_of(process_service_t *ps, service_record_t *want)
+static void commit_reload_consumer_of(dc23_task_unit_t *ps, dc23_unit_entry_t *want)
 {
-    service_record_t *dc23_current = ps->dc23_consumer_for;
+    dc23_unit_entry_t *dc23_current = ps->dc23_consumer_for;
     if (want == dc23_current) {
         return;
     }
     /* Only clear the old producer's back reference if it still points here: a linkage left over
      * from an earlier load must not be removed from a record it no longer refers to. */
-    if (dc23_current != nullptr && (service_record_t *)service_record_get_log_consumer(dc23_current)
-            == (service_record_t *)ps) {
+    if (dc23_current != nullptr && (dc23_unit_entry_t *)service_record_get_log_consumer(dc23_current)
+            == (dc23_unit_entry_t *)ps) {
         service_record_set_log_consumer(dc23_current, nullptr);
     }
     process_service_set_consumer_for(ps, want);
@@ -4822,17 +4822,17 @@ static void commit_reload_consumer_of(process_service_t *ps, service_record_t *w
 
 /* Undo the 'consumer-of' link a failed load had already made: the consumed service keeps a
  * back pointer to the record about to be destroyed, and the record points back at it. */
-static void load_service_undo_consumer_link(service_record_t *rval, service_record_t *consumed)
+static void load_service_undo_consumer_link(dc23_unit_entry_t *rval, dc23_unit_entry_t *consumed)
 {
     if (consumed == nullptr || !service_record_can_consume(rval)) return;
-    if ((service_record_t *)service_record_get_log_consumer(consumed) == rval) {
+    if ((dc23_unit_entry_t *)service_record_get_log_consumer(consumed) == rval) {
         service_record_set_log_consumer(consumed, nullptr);
     }
-    process_service_set_consumer_for((process_service_t *)rval, nullptr);
+    process_service_set_consumer_for((dc23_task_unit_t *)rval, nullptr);
 }
 
-static service_record_t *load_reload_inner(dirload_service_set_t *sset,
-        const char *dc23_fullname, service_record_t *dc23_reparse_unit_call, const char *dc23_unit_arg)
+static dc23_unit_entry_t *load_reload_inner(dc23_dirscan_unit_set_t *sset,
+        const char *dc23_fullname, dc23_unit_entry_t *dc23_reparse_unit_call, const char *dc23_unit_arg)
 {
     const char *name = dc23_fullname;
     char name_buf[PATH_MAX];
@@ -4886,7 +4886,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * remain, holding the "before" links that other services still reference. Loading the
      * service again has to adopt those links (upstream turns the placeholder into a
      * reload). */
-    service_record_t *absorb_ph = nullptr;
+    dc23_unit_entry_t *absorb_ph = nullptr;
     if (dc23_reparse_unit_call == nullptr) {
         /* By full name: a parameterised instance's placeholder is named 'worker@blue', like
          * every other record, so looking up the bare base name 'worker' never finds it. The
@@ -4894,7 +4894,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
          * with the same name, holding the "before" links that other services still reference,
          * and the instance that was asked for gets none of them. Upstream looks up
          * string(fullname) here. */
-        service_record_t *ex = service_set_find_service(&sset->base, dc23_fullname, true);
+        dc23_unit_entry_t *ex = service_set_find_service(&sset->base, dc23_fullname, true);
         if (ex != nullptr && service_record_get_type(ex) == ST_PLACEHOLDER) {
             absorb_ph = ex;
         }
@@ -4949,7 +4949,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         return nullptr;
     }
 
-    file_input_stack_t dc23_input_stack;
+    dc23_inputstack_t dc23_input_stack;
     file_input_stack_init(&dc23_input_stack);
     /* Push with the service directory as the resolve fd, so that relative
      * '@include' paths are resolved against the service directory rather than
@@ -5053,7 +5053,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         report_service_error(name, "out of memory reading service description");
     }
     else {
-        file_input_stack_t input_stack2;
+        dc23_inputstack_t input_stack2;
         file_input_stack_init(&input_stack2);
         int svc_dir_fd2 = open_parent_dir_fd(dc23_full_path);
         if (dir_fd_failed(svc_dir_fd2)) {
@@ -5145,7 +5145,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * Only a stopped service is replaced. A running one keeps its type, because its process,
      * its output pipe and its control-protocol handle all belong to the record that is running;
      * check_settings_for_reload() refuses that case before this point. */
-    service_record_t *replaced = nullptr;
+    dc23_unit_entry_t *replaced = nullptr;
     if (dc23_reparse_unit_call != nullptr && dc23_reparse_unit_call->dc23_unit_state == SS_STOPPED
             && dc23_settings.dc23_unit_type != dc23_reparse_unit_call->dc23_entry_type) {
         replaced = dc23_reparse_unit_call;
@@ -5153,9 +5153,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         dc23_reparse_unit_call = nullptr;
     }
 
-    service_record_t *rval = nullptr;
+    dc23_unit_entry_t *rval = nullptr;
     if (dc23_reparse_unit_call != nullptr) {
-        service_load_error_t err;
+        dc23_load_fault_t err;
         service_load_error_init(&err, nullptr, nullptr, 0, SERVICE_LOAD_ERROR_GENERIC);
         if (dc23_check_opts_for_reparse(dc23_reparse_unit_call, &dc23_settings, &err)) {
             /* Two phases, and the boundary between them is strict: everything that can fail runs
@@ -5169,11 +5169,11 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * told nothing had been applied. */
             common_record_prep_t prep;
             common_record_prep_init(&prep);
-            service_record_t *want_consumer = nullptr;
-            service_record_t *created_consumer_ph = nullptr;
+            dc23_unit_entry_t *want_consumer = nullptr;
+            dc23_unit_entry_t *created_consumer_ph = nullptr;
             bool prepared = prepare_common_record_settings(&dc23_settings, &prep);
             if (prepared && service_record_can_consume(dc23_reparse_unit_call)) {
-                prepared = prepare_reload_consumer_of(sset, (process_service_t *)dc23_reparse_unit_call,
+                prepared = prepare_reload_consumer_of(sset, (dc23_task_unit_t *)dc23_reparse_unit_call,
                         &dc23_settings, &err, &want_consumer, &created_consumer_ph);
             }
 
@@ -5200,7 +5200,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                         || dc23_reparse_unit_call->dc23_entry_type == ST_BGPROCESS
                         || dc23_reparse_unit_call->dc23_entry_type == ST_SCRIPTED) {
                     updated = dc23_update_verb_and_prereqs(
-                            (base_process_service_t *)dc23_reparse_unit_call, &dc23_settings, nullptr);
+                            (dc23_task_base_t *)dc23_reparse_unit_call, &dc23_settings, nullptr);
                 }
                 else {
                     updated = dc23_update_depenencies(dc23_reparse_unit_call, &dc23_settings, nullptr);
@@ -5247,7 +5247,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
 
             if (dc23_reparse_unit_call->dc23_entry_type == ST_PROCESS || dc23_reparse_unit_call->dc23_entry_type == ST_BGPROCESS
                     || dc23_reparse_unit_call->dc23_entry_type == ST_SCRIPTED) {
-                base_process_service_t *bps = (base_process_service_t *)dc23_reparse_unit_call;
+                dc23_task_base_t *bps = (dc23_task_base_t *)dc23_reparse_unit_call;
 
                 /* Every optional process setting goes back to the value a freshly created record
                  * has, before the new description is applied, so that a directive the description
@@ -5273,18 +5273,18 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * fields. A stopped service may change both (check_settings_for_reload() only
                  * guards them for a service that is not stopped). */
                 if (dc23_reparse_unit_call->dc23_entry_type == ST_BGPROCESS && dc23_settings.dc23_pid_file != nullptr) {
-                    bgproc_service_set_pid_file((bgproc_service_t *)dc23_reparse_unit_call, dc23_settings.dc23_pid_file);
+                    bgproc_service_set_pid_file((dc23_bgproc_unit_t *)dc23_reparse_unit_call, dc23_settings.dc23_pid_file);
                     dc23_settings.dc23_pid_file = nullptr;
                 }
 #if USE_UTMPX
                 if (dc23_reparse_unit_call->dc23_entry_type == ST_PROCESS) {
                     if (dc23_settings.dc23_inittab_id != nullptr) {
-                        process_service_set_utmp_id((process_service_t *)dc23_reparse_unit_call,
+                        process_service_set_utmp_id((dc23_task_unit_t *)dc23_reparse_unit_call,
                                 dc23_settings.dc23_inittab_id);
                         dc23_settings.dc23_inittab_id = nullptr;
                     }
                     if (dc23_settings.dc23_inittab_line != nullptr) {
-                        process_service_set_utmp_line((process_service_t *)dc23_reparse_unit_call,
+                        process_service_set_utmp_line((dc23_task_unit_t *)dc23_reparse_unit_call,
                                 dc23_settings.dc23_inittab_line);
                         dc23_settings.dc23_inittab_line = nullptr;
                     }
@@ -5307,7 +5307,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * description while leaving both ends pointing at the old producer. Rejected earlier
              * for a service that is not stopped. */
             if (service_record_can_consume(dc23_reparse_unit_call)) {
-                commit_reload_consumer_of((process_service_t *)dc23_reparse_unit_call, want_consumer);
+                commit_reload_consumer_of((dc23_task_unit_t *)dc23_reparse_unit_call, want_consumer);
             }
 
             /* The reload replaced the record's view of the description, so the timestamp that
@@ -5464,7 +5464,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             /* Connect the "consumer-of" relationship (a process service reads its stdin from
              * the output pipe of the service it consumes). This is not a dependency: the
              * consumed service can be started and stopped independently. */
-            service_record_t *dc23_consumer_of_unit = nullptr;
+            dc23_unit_entry_t *dc23_consumer_of_unit = nullptr;
             if (dc23_settings.dc23_consumer_of_name != nullptr && service_record_can_consume(rval)) {
                 /* The producer is looked up as a name, not asked to load. Upstream uses
                  * find_service(name, true) and creates a placeholder when nothing is loaded
@@ -5474,7 +5474,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * not-yet-loaded producer was loaded outright, which also changed the service
                  * set as a side effect of a different service's description. The placeholder
                  * carries the relationship until the real record is loaded and absorbs it. */
-                service_record_t *consumed =
+                dc23_unit_entry_t *consumed =
                         service_set_find_service(&sset->base, dc23_settings.dc23_consumer_of_name, true);
                 if (consumed == nullptr) {
                     consumed = service_set_get_or_create_placeholder(&sset->base,
@@ -5492,13 +5492,13 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                          * the first one still points at it, leaving one of the two believing it
                          * owns a pipe it does not. */
                         && (service_record_get_log_consumer(consumed) == nullptr
-                            || (service_record_t *)service_record_get_log_consumer(consumed)
+                            || (dc23_unit_entry_t *)service_record_get_log_consumer(consumed)
                                     == rval);
                 if (consumed_ok) {
-                    process_service_set_consumer_for((process_service_t *)rval, consumed);
+                    process_service_set_consumer_for((dc23_task_unit_t *)rval, consumed);
                     /* Record the back reference, so that unloading the consumed service can
                      * hand its output pipe to a placeholder. */
-                    service_record_set_log_consumer(consumed, (process_service_t *)rval);
+                    service_record_set_log_consumer(consumed, (dc23_task_unit_t *)rval);
                     dc23_consumer_of_unit = consumed;
                 }
                 else {
@@ -5511,7 +5511,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                         const char *why =
                                 (consumed != nullptr
                                  && service_record_get_log_consumer(consumed) != nullptr
-                                 && (service_record_t *)service_record_get_log_consumer(consumed)
+                                 && (dc23_unit_entry_t *)service_record_get_log_consumer(consumed)
                                          != rval)
                                 ? "consumer-of target is already read by another service"
                                 : "consumer-of target does not provide an output pipe";
@@ -5637,9 +5637,9 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * does not. Depths are a hint: a pass that cannot settle is logged and the reload
                  * (whose links are already committed) stands. */
                 {
-                    service_dep_t **depth_deps = nullptr;
+                    dc23_unit_edge_t **depth_deps = nullptr;
                     size_t depth_deps_n = 0;
-                    dep_depth_updater_t dc23_updater;
+                    dc23_depth_fixer_t dc23_updater;
                     dep_depth_updater_init(&dc23_updater);
                     bool ok = service_record_get_dependents(rval, &depth_deps, &depth_deps_n);
                     for (size_t i = 0; ok && i < depth_deps_n; i++) {
@@ -5694,12 +5694,12 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
  * Public API
  * -------------------------------------------------------------------------- */
 
-service_record_t *dirload_service_set_load_service(dirload_service_set_t *sset, const char *name,
-        const service_record_t *dc23_avoid_circular, int dc23_recursion_depth)
+dc23_unit_entry_t *dirload_service_set_load_service(dc23_dirscan_unit_set_t *sset, const char *name,
+        const dc23_unit_entry_t *dc23_avoid_circular, int dc23_recursion_depth)
 {
     if (name == nullptr) return nullptr;
 
-    service_record_t *dc23_existing = service_set_find_service(&sset->base, name, false);
+    dc23_unit_entry_t *dc23_existing = service_set_find_service(&sset->base, name, false);
     if (dc23_existing != nullptr) {
         if (dc23_existing == dc23_avoid_circular) return nullptr;
         return dc23_existing;
@@ -5713,8 +5713,8 @@ service_record_t *dirload_service_set_load_service(dirload_service_set_t *sset, 
     return dirload_service_set_load_reload_service(sset, name, nullptr, nullptr);
 }
 
-service_record_t *dirload_service_set_reload_service(dirload_service_set_t *sset,
-        service_record_t *dc23_service)
+dc23_unit_entry_t *dirload_service_set_reload_service(dc23_dirscan_unit_set_t *sset,
+        dc23_unit_entry_t *dc23_service)
 {
     if (dc23_service == nullptr) return nullptr;
     const char *name = service_record_get_name(dc23_service);
@@ -5726,37 +5726,37 @@ service_record_t *dirload_service_set_reload_service(dirload_service_set_t *sset
  * service_set load hooks
  * -------------------------------------------------------------------------- */
 
-static service_record_t *dirload_load_fn(dc23_unit_set_t *sset, const char *name,
+static dc23_unit_entry_t *dirload_load_fn(dc23_unit_set_t *sset, const char *name,
         const char *dc23_unit_arg)
 {
     /* Mirrors dirload_service_set::load_service(): an already-known service is
      * returned as-is instead of being parsed and instantiated a second time. */
-    service_record_t *dc23_existing = service_set_find_service(sset, name, false);
+    dc23_unit_entry_t *dc23_existing = service_set_find_service(sset, name, false);
     if (dc23_existing != nullptr) {
         return dc23_existing;
     }
-    return dirload_service_set_load_reload_service((dirload_service_set_t *)sset, name,
+    return dirload_service_set_load_reload_service((dc23_dirscan_unit_set_t *)sset, name,
             nullptr, dc23_unit_arg);
 }
 
-static service_record_t *dirload_reload_fn(dc23_unit_set_t *sset, service_record_t *dc23_service)
+static dc23_unit_entry_t *dirload_reload_fn(dc23_unit_set_t *sset, dc23_unit_entry_t *dc23_service)
 {
-    dirload_service_set_t *dl = (dirload_service_set_t *)sset;
+    dc23_dirscan_unit_set_t *dl = (dc23_dirscan_unit_set_t *)sset;
     /* Propagate failure (invalid description, unsuitable state, ...) so that the control
      * protocol can answer with NAK. */
     return dirload_service_set_load_reload_service(dl, service_record_get_name(dc23_service),
             dc23_service, nullptr);
 }
 
-static void dirload_install_hooks(dirload_service_set_t *sset)
+static void dirload_install_hooks(dc23_dirscan_unit_set_t *sset)
 {
     sset->base.load_fn = dirload_load_fn;
     sset->base.reload_fn = dirload_reload_fn;
     sset->base.set_type = SSET_TYPE_DIRLOAD;
 }
 
-void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
-        const service_dir_pathlist_t *dc23_pathlist)
+void dirload_service_set_init_with_paths(dc23_dirscan_unit_set_t *sset,
+        const dc23_unit_dir_pathlist_t *dc23_pathlist)
 {
     service_set_init(&sset->base);
     dirload_install_hooks(sset);
@@ -5771,18 +5771,18 @@ void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
     }
 }
 
-void dirload_service_set_destroy(dirload_service_set_t *sset)
+void dirload_service_set_destroy(dc23_dirscan_unit_set_t *sset)
 {
     service_dir_pathlist_free(&sset->dc23_unit_dirs);
     service_set_destroy(&sset->base);
 }
 
-int dirload_service_set_get_service_dir_count(dirload_service_set_t *sset)
+int dirload_service_set_get_service_dir_count(dc23_dirscan_unit_set_t *sset)
 {
     return (int)sset->dc23_unit_dirs.count;
 }
 
-const char *dirload_service_set_get_service_dir(dirload_service_set_t *sset, int n)
+const char *dirload_service_set_get_service_dir(dc23_dirscan_unit_set_t *sset, int n)
 {
     if (n < 0 || (size_t)n >= sset->dc23_unit_dirs.count) return nullptr;
     return sset->dc23_unit_dirs.dc23_alt_entries[n].dir;
@@ -5871,11 +5871,11 @@ struct enable_line_ctx {
  * the daemon would refuse to load (bad service type, bad value, unknown setting...) is refused
  * here too - enable/disable must never take dependency information from a description that
  * cannot be loaded. On top of that it looks for the settings enable/disable acts on. */
-static void enable_line_cb(void *ctx, const char *line, file_pos_ref_t position,
+static void enable_line_cb(void *ctx, const char *line, dc23_src_pos_ref_t position,
         const char *dc23_setting, dc23_opt_op_t op, char *i, const char *end)
 {
     struct enable_line_ctx *c = (struct enable_line_ctx *)ctx;
-    const setting_details_t *details = lookup_setting(dc23_setting);
+    const dc23_opt_spec_t *details = lookup_setting(dc23_setting);
 
     if (details != nullptr) {
         bool want_value = false;
@@ -5896,7 +5896,7 @@ static void enable_line_cb(void *ctx, const char *line, file_pos_ref_t position,
             /* Work on a private copy of the iterator: process_service_line() below must see the
              * value unconsumed. */
             char *j = i;
-            ha_string_t val;
+            dc23_dynstr_t val;
             ha_string_init(&val);
             setting_part_position_t *parts = nullptr;
             bool ok = dc23_read_opt_value(&val, op, position, &j, end, &parts, ' ');
@@ -6051,7 +6051,7 @@ int load_service_for_enable(const char *dc23_fullname, const char *dc23_full_pat
         return ENABLE_LOOKUP_READ_ERROR;
     }
 
-    file_input_stack_t stack;
+    dc23_inputstack_t stack;
     file_input_stack_init(&stack);
     if (!file_input_stack_push(&stack, dc23_full_path, &dc23_stream, svc_dir_fd)) {
         /* An unpushed file means process_service_file() has nothing to read: it would return
@@ -6095,7 +6095,7 @@ void enable_lookup_info_free(enable_lookup_info_t *info)
     info->meta_error = nullptr;
 }
 
-int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *dc23_fullname,
+int load_service_for_check_res(const dc23_unit_dir_pathlist_t *dirs, const char *dc23_fullname,
         const char *dc23_unit_arg, void *res_ctx, const char *(*res_fn)(void *, const char *),
         check_service_info_t *out)
 {
@@ -6177,7 +6177,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *d
     dio_istream_init(&dc23_stream);
     int fd = bp_open(dc23_full_path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0 && dio_istream_init_fd(&dc23_stream, fd)) {
-        file_input_stack_t stack;
+        dc23_inputstack_t stack;
         file_input_stack_init(&stack);
         if (!file_input_stack_push(&stack, dc23_full_path, &dc23_stream, svc_dir_fd)) {
             /* Nothing would be read, so the environment the second pass substitutes from would
@@ -6225,7 +6225,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *d
         return CHECK_LOAD_READ_ERROR;
     }
 
-    file_input_stack_t stack2;
+    dc23_inputstack_t stack2;
     file_input_stack_init(&stack2);
     int svc_dir_fd2 = open_parent_dir_fd(dc23_full_path);
     if (dir_fd_failed(svc_dir_fd2)) {
@@ -6339,7 +6339,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *d
     for (int pass = 0; ndeps != 0 && out->deps != nullptr && pass < 2; pass++) {
         dinit_vector_t *vec = pass == 0 ? &dc23_settings.dc23_depends : &dc23_settings.dc23_waits_for;
         for (size_t i = 0; i < vec->count; i++) {
-            prelim_dep_t *pd = (prelim_dep_t *)dvec_get(vec, i);
+            dc23_draft_prereq_t *pd = (dc23_draft_prereq_t *)dvec_get(vec, i);
             const char *dc23_prereq_name = (const char *)pd->to;
             if (dc23_prereq_name == nullptr) continue;
             out->deps[k].name = strdup(dc23_prereq_name);

@@ -59,7 +59,7 @@ typedef enum dc23_halt_type {
 } dc23_halt_type_t;
 
 /* Reasons for why service stopped */
-typedef enum stopped_reason {
+typedef enum dc23_halted_reason {
     SRD_NORMAL,
     SRD_DEPRESTART, /* A hard dependency was restarted */
 
@@ -99,10 +99,10 @@ typedef enum dc23_exec_stage {
     ES_SPARE4, ES_SPARE5, ES_SPARE6, ES_SPARE7, ES_SPARE8,
     /* must be last: */
     ES_DO_EXEC
-} exec_stage_t;
+} dc23_exec_stage_t;
 
 /* Strings describing the execution stages (failure points).
- * Index must match exec_stage_t value. */
+ * Index must match dc23_exec_stage_t value. */
 static const char * const dc23_exec_stage_descriptions[] = {
     "arranging file descriptors",                    /* ARRANGE_FDS */
     "reading environment file",                      /* READ_ENV_FILE */
@@ -148,14 +148,14 @@ typedef enum dc23_prereq_kind {
     DT_BEFORE,      /* ordering only: this service runs before the named one */
     DT_AFTER,       /* ordering only: this service runs after the named one */
     DT_PREPARED_BY  /* hard dependency, and it is restarted whenever the dependent restarts */
-} dependency_type_t;
+} dc23_prereq_kind_t;
 
 typedef enum dc23_log_type_id {
     LT_NONE,    /* discard all output */
     LT_LOGFILE, /* log to a file */
     LT_BUFFER,  /* keep output in an in-memory buffer */
     LT_PIPE     /* pipe to another process (service) */
-} log_type_id_t;
+} dc23_log_type_id_t;
 
 /* Why a start is happening. This replaces the former in_auto_restart /
  * in_user_restart boolean pair: the three cases are mutually exclusive, and
@@ -172,7 +172,7 @@ typedef enum dc23_auto_reboot_mode {
     ARM_NEVER,      /* Never automatically restart */
     ARM_ALWAYS,     /* Always restart */
     ARM_ON_FAILURE  /* restart on failure only, as classified by failure-conditions */
-} auto_restart_mode_t;
+} dc23_auto_reboot_mode_t;
 
 typedef uint8_t dc23_fault_conditions_t;
 enum dc23_fault_conditions {

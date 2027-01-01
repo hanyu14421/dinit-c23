@@ -28,7 +28,7 @@ const char *service_dir_opt_get_user_home(void)
     return dc23_user_home_path;
 }
 
-void service_dir_opt_init(service_dir_opt_t *opt)
+void service_dir_opt_init(dc23_dir_opts_t *opt)
 {
     opt->dc23_unit_dirs = nullptr;
     opt->service_dirs_count = 0;
@@ -36,7 +36,7 @@ void service_dir_opt_init(service_dir_opt_t *opt)
     service_dir_pathlist_init(&opt->dc23_unit_dir_paths);
 }
 
-void service_dir_opt_free(service_dir_opt_t *opt)
+void service_dir_opt_free(dc23_dir_opts_t *opt)
 {
     free(opt->dc23_unit_dirs);
     opt->dc23_unit_dirs = nullptr;
@@ -45,7 +45,7 @@ void service_dir_opt_free(service_dir_opt_t *opt)
     service_dir_pathlist_free(&opt->dc23_unit_dir_paths);
 }
 
-bool service_dir_opt_add_specified_service_dir(service_dir_opt_t *opt, const char *dc23_specified_dir)
+bool service_dir_opt_add_specified_service_dir(dc23_dir_opts_t *opt, const char *dc23_specified_dir)
 {
     if (opt->service_dirs_count == opt->service_dirs_capacity
             && !c23_array_grow(opt->dc23_unit_dirs, opt->service_dirs_capacity, 4)) {
@@ -58,7 +58,7 @@ bool service_dir_opt_add_specified_service_dir(service_dir_opt_t *opt, const cha
 /* Build "<base><suffix>" and hand ownership to the path list. On failure the
  * caller's state is untouched: service_dir_pathlist_add() only takes ownership
  * on success, and the cleanup destructor releases the buffer otherwise. */
-static bool add_suffix_dir(service_dir_pathlist_t *list, const char *base,
+static bool add_suffix_dir(dc23_unit_dir_pathlist_t *list, const char *base,
         size_t base_len, const char *suffix)
 {
     size_t suffix_len = strlen(suffix);
@@ -75,7 +75,7 @@ static bool add_suffix_dir(service_dir_pathlist_t *list, const char *base,
     return true;
 }
 
-bool service_dir_opt_build_paths(service_dir_opt_t *opt, bool dc23_am_sys_init)
+bool service_dir_opt_build_paths(dc23_dir_opts_t *opt, bool dc23_am_sys_init)
 {
     if (opt->service_dirs_count == 0) {
         bool dc23_home_unit_dir_set = false;

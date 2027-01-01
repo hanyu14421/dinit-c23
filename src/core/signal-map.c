@@ -7,7 +7,7 @@
 #include "core/signal-map.h"
 #include <string.h>
 
-const signal_name_number_pair_t dc23_signal_to_int_map[] = {
+const dc23_sig_pair_t dc23_signal_to_int_map[] = {
     { "none", 0 },
     { "NONE", 0 },
     { "HUP",  SIGHUP },

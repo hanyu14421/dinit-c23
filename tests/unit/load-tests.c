@@ -113,8 +113,8 @@ static void write_service(const char *name, const char *fmt, ...)
  * Loader setup
  * -------------------------------------------------------------------------- */
 
-static service_dir_opt_t dir_opts;
-static dirload_service_set_t *sset;
+static dc23_dir_opts_t dir_opts;
+static dc23_dirscan_unit_set_t *sset;
 
 static void loader_init(void)
 {
@@ -124,7 +124,7 @@ static void loader_init(void)
     service_dir_opt_add_specified_service_dir(&dir_opts, svc_dir);
     service_dir_opt_build_paths(&dir_opts, false);
 
-    sset = (dirload_service_set_t *)malloc(sizeof(dirload_service_set_t));
+    sset = (dc23_dirscan_unit_set_t *)malloc(sizeof(dc23_dirscan_unit_set_t));
     if (sset == NULL) {
         printf("FATAL: out of memory\n");
         exit(2);
@@ -132,9 +132,9 @@ static void loader_init(void)
     dirload_service_set_init_with_paths(sset, service_dir_opt_get_paths(&dir_opts));
 }
 
-static service_record_t *load(const char *name)
+static dc23_unit_entry_t *load(const char *name)
 {
-    service_record_t *r = dirload_service_set_load_service(sset, name, NULL, 0);
+    dc23_unit_entry_t *r = dirload_service_set_load_service(sset, name, NULL, 0);
     if (r == NULL && getenv("LT_DEBUG")) {
         fprintf(stderr, "LOAD FAILED '%s' (errors=%u)\n", name,
                 load_service_description_errors());
@@ -142,14 +142,14 @@ static service_record_t *load(const char *name)
     return r;
 }
 
-static base_process_service_t *load_proc(const char *name)
+static dc23_task_base_t *load_proc(const char *name)
 {
-    service_record_t *rec = load(name);
+    dc23_unit_entry_t *rec = load(name);
     if (rec == NULL) return NULL;
-    return (base_process_service_t *)rec;
+    return (dc23_task_base_t *)rec;
 }
 
-static const char *arg_at(base_process_service_t *bps, size_t idx)
+static const char *arg_at(dc23_task_base_t *bps, size_t idx)
 {
     const char *const *parts = base_process_service_get_exec_arg_parts(bps);
     if (parts == NULL) return NULL;
@@ -171,7 +171,7 @@ static void case_run_once_bool(void)
 {
     current_case = "run_once_bool";
 
-    base_process_service_t *bps = NULL;
+    dc23_task_base_t *bps = NULL;
 
     write_service("ro_yes", "type = scripted\ncommand = /bin/true\nrun-once = yes\n");
     bps = load_proc("ro_yes");
@@ -205,7 +205,7 @@ static void case_basic(void)
     current_case = "basic";
     write_service("t1", "type = internal\n");
 
-    service_record_t *rec = load("t1");
+    dc23_unit_entry_t *rec = load("t1");
     CHECK(rec != NULL);
     if (rec == NULL) return;
     check_str("name", "t1", service_record_get_name(rec));
@@ -231,7 +231,7 @@ static void case_env_subst(void)
                     "$FOURVAR ${FOURVAR} ${FOURVAR+empty2} ${FOURVAR:+empty2} "
                     "${FOURVAR-empty2} ${FOURVAR:-empty2}\n");
 
-    base_process_service_t *bps = load_proc("t2");
+    dc23_task_base_t *bps = load_proc("t2");
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
@@ -268,7 +268,7 @@ static void case_dollar_escape(void)
             "type = process\n"
             "command = /bin/echo x$ONEVAR-${ONEVAR}~ y$${TWOVAR}$TWOVAR$$ONEVAR\n");
 
-    base_process_service_t *bps = load_proc("t3");
+    dc23_task_base_t *bps = load_proc("t3");
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
@@ -289,7 +289,7 @@ static void case_word_split(void)
 
     /* "$/EMPTY" with nothing around it disappears entirely */
     write_service("t4", "type = process\ncommand = /bin/echo $/EMPTY foo\n");
-    base_process_service_t *bps = load_proc("t4");
+    dc23_task_base_t *bps = load_proc("t4");
     CHECK(bps != NULL);
     if (bps == NULL) return;
     check_str("split-empty arg1", "foo", arg_at(bps, 1));
@@ -384,7 +384,7 @@ static void case_quoting(void)
             "type = process\n"
             "command = /bin/echo \"a b\" 'c d' e\\ f\n");
 
-    base_process_service_t *bps = load_proc("q1");
+    dc23_task_base_t *bps = load_proc("q1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
     check_str("double-quoted", "a b", arg_at(bps, 1));
@@ -402,7 +402,7 @@ static void case_comments(void)
             "command = /bin/echo one # trailing comment\n"
             "# whole-line comment\n");
 
-    base_process_service_t *bps = load_proc("c1");
+    dc23_task_base_t *bps = load_proc("c1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
     check_str("arg1", "one", arg_at(bps, 1));
@@ -421,8 +421,8 @@ static size_t parts_count(setting_part_position_t *p)
 static void case_plus_assign(void)
 {
     current_case = "plus-assign";
-    file_pos_ref_t pos = { 1, "dummy", -1 };
-    ha_string_t val;
+    dc23_src_pos_ref_t pos = { 1, "dummy", -1 };
+    dc23_dynstr_t val;
     ha_string_init(&val);
     setting_part_position_t *parts = NULL;
     char buf[64];
@@ -470,7 +470,7 @@ static void case_plus_assign_command(void)
             "command = /bin/echo one\n"
             "command += two \"three four\"\n");
 
-    base_process_service_t *bps = load_proc("pcmd");
+    dc23_task_base_t *bps = load_proc("pcmd");
     CHECK(bps != NULL);
     if (bps == NULL) return;
     check_str("arg0", "/bin/echo", arg_at(bps, 0));
@@ -506,7 +506,7 @@ static void case_finalise_rules(void)
 }
 
 /* "extra": 'consumer-of' is a process-backed relationship, and BGPROCESS is process-backed -
- * bgproc_service_t embeds process_service_t, whose `consumer_for` field and stdin wiring are what
+ * dc23_bgproc_unit_t embeds dc23_task_unit_t, whose `consumer_for` field and stdin wiring are what
  * the relationship consists of. Upstream commits and validates the relationship for PROCESS and
  * BGPROCESS alike; this port only ever did it for PROCESS, so a BGPROCESS consumer never received
  * its producer's output, and a reload of one silently ignored a changed 'consumer-of'. */
@@ -517,22 +517,22 @@ static void case_consumer_of_bgprocess(void)
     write_service("cp-cons", "type = bgprocess\ncommand = /bin/sh -c 'cat'\n"
             "pid-file = /run/cp-cons.pid\nconsumer-of = cp-prod\n");
 
-    service_record_t *prod = load("cp-prod");
+    dc23_unit_entry_t *prod = load("cp-prod");
     CHECK(prod != NULL);
-    service_record_t *cons = load("cp-cons");
+    dc23_unit_entry_t *cons = load("cp-cons");
     CHECK(cons != NULL);
     if (prod == NULL || cons == NULL) return;
     CHECK(cons->dc23_entry_type == ST_BGPROCESS);
     CHECK(service_record_can_consume(cons));
 
     /* Both ends of the relationship are in place. */
-    CHECK(((process_service_t *)cons)->dc23_consumer_for == prod);
-    CHECK((service_record_t *)service_record_get_log_consumer(prod) == cons);
+    CHECK(((dc23_task_unit_t *)cons)->dc23_consumer_for == prod);
+    CHECK((dc23_unit_entry_t *)service_record_get_log_consumer(prod) == cons);
 
     /* And the child's stdin is wired to the producer's output pipe, which is the part that
      * actually delivers data: without the type fix this returned -1. */
     int dc23_input_fd = -1;
-    CHECK(base_process_service_get_input_fd((base_process_service_t *)cons, &dc23_input_fd));
+    CHECK(base_process_service_get_input_fd((dc23_task_base_t *)cons, &dc23_input_fd));
     CHECK(dc23_input_fd != -1);
 
     /* A running consumer may not change which producer it reads from. */
@@ -544,13 +544,13 @@ static void case_consumer_of_bgprocess(void)
     /* A stopped one may, and the change is applied rather than merely accepted: the old producer
      * stops being consumed and the new one is. */
     cons->dc23_unit_state = SS_STOPPED;
-    service_record_t *reloaded = dirload_service_set_reload_service(sset, cons);
+    dc23_unit_entry_t *reloaded = dirload_service_set_reload_service(sset, cons);
     CHECK(reloaded != NULL);
     if (reloaded == NULL) return;
-    service_record_t *other = service_set_find_service(&sset->base, "cp-other", true);
+    dc23_unit_entry_t *other = service_set_find_service(&sset->base, "cp-other", true);
     CHECK(other != NULL);
-    CHECK(((process_service_t *)reloaded)->dc23_consumer_for == other);
-    CHECK((service_record_t *)service_record_get_log_consumer(prod) == NULL);
+    CHECK(((dc23_task_unit_t *)reloaded)->dc23_consumer_for == other);
+    CHECK((dc23_unit_entry_t *)service_record_get_log_consumer(prod) == NULL);
 }
 
 /* Ported from loadtests.cc test_includes */
@@ -560,7 +560,7 @@ static void case_include(void)
     write_service("fragment-1", "command = /bin/echo from-fragment\n");
     write_service("inc1", "type = process\n@include \"fragment-1\"\n");
 
-    base_process_service_t *bps = load_proc("inc1");
+    dc23_task_base_t *bps = load_proc("inc1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
     check_str("arg0", "/bin/echo", arg_at(bps, 0));
@@ -581,7 +581,7 @@ static void case_settings(void)
             "nice = 5\n"
             "rlimit-nofile = 128:256\n");
 
-    base_process_service_t *bps = load_proc("s1");
+    dc23_task_base_t *bps = load_proc("s1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
@@ -594,7 +594,7 @@ static void case_settings(void)
     /* rlimit-nofile applies to the child; the loader must have accepted it. */
     CHECK(bps->dc23_rlimits.count == 1);
     if (bps->dc23_rlimits.count == 1) {
-        service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&bps->dc23_rlimits, 0);
+        dc23_unit_limits_t *rl = (dc23_unit_limits_t *)dvec_get(&bps->dc23_rlimits, 0);
         CHECK(rl->dc23_resource_id == RLIMIT_NOFILE);
         CHECK(rl->limits.rlim_cur == 128);
         CHECK(rl->limits.rlim_max == 256);
@@ -633,7 +633,7 @@ static void case_console_options(void)
     write_service("cons1",
             "type = process\ncommand = /bin/sleep 5\n"
             "options = shares-console runs-on-console\n");
-    service_record_t *r = load("cons1");
+    dc23_unit_entry_t *r = load("cons1");
     CHECK(r != NULL);
     if (r != NULL) {
         CHECK(!r->dc23_onstart_flags.dc23_shares_term);
@@ -710,11 +710,11 @@ static void case_service_arg_deps(void)
 
     write_service("argtpl", "type = internal\ndepends-on = dep-$1\n");
     write_service("dep-bar", "type = internal\n");
-    service_record_t *r = load("argtpl@bar");
+    dc23_unit_entry_t *r = load("argtpl@bar");
     CHECK(r != NULL);
     if (r != NULL) {
         check_str("record name", "argtpl@bar", service_record_get_name(r));
-        service_dep_t **deps = NULL;
+        dc23_unit_edge_t **deps = NULL;
         size_t ndeps = 0;
         service_record_get_dependencies(r, &deps, &ndeps);
         CHECK(ndeps == 1);
@@ -729,7 +729,7 @@ static void case_service_arg_deps(void)
     r = load("argtpl2@bar");
     CHECK(r != NULL);
     if (r != NULL) {
-        service_dep_t **deps = NULL;
+        dc23_unit_edge_t **deps = NULL;
         size_t ndeps = 0;
         service_record_get_dependencies(r, &deps, &ndeps);
         CHECK(ndeps == 1);
@@ -754,7 +754,7 @@ static void case_service_arg_deps(void)
     r = load("argtpl4@bar");
     CHECK(r != NULL);
     if (r != NULL) {
-        service_dep_t **deps = NULL;
+        dc23_unit_edge_t **deps = NULL;
         size_t ndeps = 0;
         service_record_get_dependencies(r, &deps, &ndeps);
         CHECK(ndeps == 1);
@@ -781,7 +781,7 @@ static void case_extra_settings(void)
             "restart = on-failure\n"
             "ioprio = best-effort:4\n"
             "oom-score-adj = 100\n");
-    base_process_service_t *bps = load_proc("e1");
+    dc23_task_base_t *bps = load_proc("e1");
     CHECK(bps != NULL);
     if (bps != NULL) {
         /* Naming a log file selects file logging. */
@@ -820,15 +820,15 @@ static void case_extra_settings(void)
     /* prepared-by becomes a dependency of the "prepared" type. */
     write_service("e4", "type = internal\nprepared-by = e4-helper\n");
     write_service("e4-helper", "type = internal\n");
-    service_record_t *r = load("e4");
+    dc23_unit_entry_t *r = load("e4");
     CHECK(r != NULL);
     if (r != NULL) {
-        service_dep_t **deps = NULL;
+        dc23_unit_edge_t **deps = NULL;
         size_t ndeps = 0;
         service_record_get_dependencies(r, &deps, &ndeps);
         bool found = false;
         for (size_t i = 0; i < ndeps; i++) {
-            service_dep_t *d = deps[i];
+            dc23_unit_edge_t *d = deps[i];
             if (d != NULL && d->dc23_prereq_type == DT_PREPARED_BY) found = true;
         }
         CHECK(found);
@@ -852,11 +852,11 @@ static void case_dep_types(void)
             "before = d-before\n"
             "after = d-after\n");
 
-    service_record_t *rec = load("d-all");
+    dc23_unit_entry_t *rec = load("d-all");
     CHECK(rec != NULL);
     if (rec == NULL) return;
 
-    service_dep_t **deps = NULL;
+    dc23_unit_edge_t **deps = NULL;
     size_t count = 0;
     service_record_get_dependencies(rec, &deps, &count);
 
@@ -879,10 +879,10 @@ static void case_dep_types(void)
     CHECK(n_before == 0);
     CHECK(n_after == 1);
 
-    service_record_t *other = load("d-before");
+    dc23_unit_entry_t *other = load("d-before");
     CHECK(other != NULL);
     if (other != NULL) {
-        service_dep_t **odeps = NULL;
+        dc23_unit_edge_t **odeps = NULL;
         size_t ocount = 0;
         service_record_get_dependencies(other, &odeps, &ocount);
         int found_before = 0;
@@ -908,7 +908,7 @@ static void case_dep_types(void)
 /* "unload-invariants": every dependency type, in both directions, before / during / after an
  * unload.
  *
- * The ownership rule is one line: a service_dep_t is owned by exactly one record (from's
+ * The ownership rule is one line: a dc23_unit_edge_t is owned by exactly one record (from's
  * depends_on) and referenced by exactly one other (to's dependents). Unload has two different
  * jobs depending on the type, and getting them swapped -- or half-done -- leaves one side
  * pointing at a freed object:
@@ -926,7 +926,7 @@ static void case_unload_invariants_by_type(void)
     current_case = "unload-invariants";
     const char *err = NULL;
     size_t n = 0;
-    service_dep_t **arr = NULL;
+    dc23_unit_edge_t **arr = NULL;
 
     write_service("iv-base", "type = internal\n");
     /* "iv-x: before = iv-core" is the shape that puts a DT_BEFORE link in *core's* depends_on
@@ -942,14 +942,14 @@ static void case_unload_invariants_by_type(void)
     write_service("iv-wf", "type = internal\nwaits-for = iv-core\n");
     write_service("iv-after", "type = internal\nafter = iv-core\n");
 
-    service_record_t *core = load("iv-core");
-    service_record_t *base = load("iv-base");
-    service_record_t *x = load("iv-x");
-    service_record_t *reg = load("iv-reg");
-    service_record_t *pb = load("iv-pb");
-    service_record_t *ms = load("iv-ms");
-    service_record_t *wf = load("iv-wf");
-    service_record_t *after = load("iv-after");
+    dc23_unit_entry_t *core = load("iv-core");
+    dc23_unit_entry_t *base = load("iv-base");
+    dc23_unit_entry_t *x = load("iv-x");
+    dc23_unit_entry_t *reg = load("iv-reg");
+    dc23_unit_entry_t *pb = load("iv-pb");
+    dc23_unit_entry_t *ms = load("iv-ms");
+    dc23_unit_entry_t *wf = load("iv-wf");
+    dc23_unit_entry_t *after = load("iv-after");
     CHECK(core && base && x && reg && pb && ms && wf && after);
     if (!(core && base && x && reg && pb && ms && wf && after)) return;
 
@@ -966,7 +966,7 @@ static void case_unload_invariants_by_type(void)
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
             "after unload: %s", err ? err : "(none)");
 
-    service_record_t *ph = service_set_find_service(&sset->base, "iv-core", true);
+    dc23_unit_entry_t *ph = service_set_find_service(&sset->base, "iv-core", true);
     CHECK(ph != NULL && ph != core);
     if (ph == NULL) return;
     CHECK(service_record_get_type(ph) == ST_PLACEHOLDER);
@@ -1002,7 +1002,7 @@ static void case_unload_invariants_by_type(void)
 
     /* --- hard / soft / milestone / waits-for dependents: removed from both sides. None of
      * those services may still hold a link, and core may not still reference them. --- */
-    service_record_t *victims[] = { reg, pb, ms, wf };
+    dc23_unit_entry_t *victims[] = { reg, pb, ms, wf };
     for (size_t i = 0; i < 4; i++) {
         service_record_get_dependencies(victims[i], &arr, &n);
         CHECK(n == 0);
@@ -1034,13 +1034,13 @@ static void case_unload_chain(void)
     current_case = "unload-chain";
     const char *err = NULL;
     size_t n = 0;
-    service_dep_t **arr = NULL;
+    dc23_unit_edge_t **arr = NULL;
 
     write_service("uc-core", "type = internal\n");
     write_service("uc-y", "type = internal\nafter = uc-core\n");
 
-    service_record_t *core = load("uc-core");
-    service_record_t *y = load("uc-y");
+    dc23_unit_entry_t *core = load("uc-core");
+    dc23_unit_entry_t *y = load("uc-y");
     CHECK(core && y);
     if (!(core && y)) return;
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
@@ -1050,7 +1050,7 @@ static void case_unload_chain(void)
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
             "after first unload: %s", err ? err : "(none)");
 
-    service_record_t *ph = service_set_find_service(&sset->base, "uc-core", true);
+    dc23_unit_entry_t *ph = service_set_find_service(&sset->base, "uc-core", true);
     CHECK(ph != NULL && ph != core);
     if (ph == NULL) return;
 
@@ -1064,7 +1064,7 @@ static void case_unload_chain(void)
 
     /* The placeholder had nothing else keeping it alive, so the set must not still hold it with
      * a name that resolves -- a freed object would still resolve if the removal was skipped. */
-    service_record_t *still = service_set_find_service(&sset->base, "uc-core", true);
+    dc23_unit_entry_t *still = service_set_find_service(&sset->base, "uc-core", true);
     if (still != NULL) {
         /* If it is still here it must at least be consistent: no dangling from either side. */
         service_record_get_dependencies(still, &arr, &n);
@@ -1087,16 +1087,16 @@ static void case_placeholder_migration(void)
     write_service("pm-b", "type = internal\nbefore = pm-a\n");
     write_service("pm-c", "type = internal\nafter = pm-a\n");
 
-    service_record_t *a = load("pm-a");
-    service_record_t *b = load("pm-b");
-    service_record_t *c = load("pm-c");
+    dc23_unit_entry_t *a = load("pm-a");
+    dc23_unit_entry_t *b = load("pm-b");
+    dc23_unit_entry_t *c = load("pm-c");
     CHECK(a != NULL);
     CHECK(b != NULL);
     CHECK(c != NULL);
     if (a == NULL || b == NULL || c == NULL) return;
 
     size_t count = 0;
-    service_dep_t **deps = NULL;
+    dc23_unit_edge_t **deps = NULL;
     const char *inv_err = NULL;
 
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &inv_err) == 0,
@@ -1108,7 +1108,7 @@ static void case_placeholder_migration(void)
     /* An empty dependent list hands back a NULL array; a broken one could hand back a
      * single NULL element. Both are the same failure, and neither may be dereferenced
      * to find out. */
-    service_dep_t *link = (count == 1 && deps != NULL) ? deps[0] : NULL;  /* identity checks */
+    dc23_unit_edge_t *link = (count == 1 && deps != NULL) ? deps[0] : NULL;  /* identity checks */
     CHECK(link != NULL);
     if (count == 1 && deps != NULL && deps[0] != NULL) {
         CHECK(deps[0]->from == a);
@@ -1123,7 +1123,7 @@ static void case_placeholder_migration(void)
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &inv_err) == 0,
             "after unload: %s", inv_err ? inv_err : "(none)");
 
-    service_record_t *ph = service_set_find_service(&sset->base, "pm-a", true);
+    dc23_unit_entry_t *ph = service_set_find_service(&sset->base, "pm-a", true);
     CHECK(ph != NULL);
     CHECK(ph != a);
     if (ph != NULL) {
@@ -1160,7 +1160,7 @@ static void case_placeholder_migration(void)
     }
 
     /* Reload: the fresh record takes the placeholder's links over instead of starting empty. */
-    service_record_t *a2 = load("pm-a");
+    dc23_unit_entry_t *a2 = load("pm-a");
     CHECK(a2 != NULL);
     if (a2 == NULL) return;
 
@@ -1222,10 +1222,10 @@ static void case_unload_refuses_corrupt_graph(void)
     write_service("cg-b", "type = internal\nafter = cg-core\n");
     write_service("cg-c", "type = internal\ndepends-on = cg-core\n");
 
-    service_record_t *core = load("cg-core");
-    service_record_t *a = load("cg-a");
-    service_record_t *b = load("cg-b");
-    service_record_t *c = load("cg-c");
+    dc23_unit_entry_t *core = load("cg-core");
+    dc23_unit_entry_t *a = load("cg-a");
+    dc23_unit_entry_t *b = load("cg-b");
+    dc23_unit_entry_t *c = load("cg-c");
     CHECK(core && a && b && c);
     if (!(core && a && b && c)) return;
 
@@ -1235,7 +1235,7 @@ static void case_unload_refuses_corrupt_graph(void)
     /* --- corruption 1: the referring side loses the link, the owner keeps it. ---
      * This is what a failed rewrite of to->dependents leaves behind (the shape of the defect the
      * DT_BEFORE copy used to produce). */
-    service_dep_t *lost = NULL;
+    dc23_unit_edge_t *lost = NULL;
     size_t idx = (size_t)-1;
     for (size_t i = 0; i < core->dependents_count; i++) {
         if (core->dc23_dependents[i]->from == b) { lost = core->dc23_dependents[i]; idx = i; break; }
@@ -1243,7 +1243,7 @@ static void case_unload_refuses_corrupt_graph(void)
     CHECK(lost != NULL);
     if (lost == NULL) return;
     memmove(&core->dc23_dependents[idx], &core->dc23_dependents[idx + 1],
-            (core->dependents_count - idx - 1) * sizeof(service_dep_t *));
+            (core->dependents_count - idx - 1) * sizeof(dc23_unit_edge_t *));
     core->dependents_count--;
 
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) != 0,
@@ -1272,15 +1272,15 @@ static void case_unload_refuses_corrupt_graph(void)
      * mean "delete index 0 of that other service". */
     write_service("cg2-core", "type = internal\n");
     write_service("cg2-x", "type = internal\nbefore = cg2-core\n");
-    service_record_t *core2 = load("cg2-core");
-    service_record_t *x2 = load("cg2-x");
+    dc23_unit_entry_t *core2 = load("cg2-core");
+    dc23_unit_entry_t *x2 = load("cg2-x");
     CHECK(core2 && x2);
     if (!(core2 && x2)) return;
     CHECK(core2->depends_on_count == 1);
     CHECK_MSG(service_set_check_dependency_invariants(&sset->base, &err) == 0,
             "cg2 start: %s", err ? err : "(none)");
 
-    service_dep_t *orphan = core2->dc23_depends_on[0];
+    dc23_unit_edge_t *orphan = core2->dc23_depends_on[0];
     core2->dc23_depends_on[0] = NULL;
     core2->depends_on_count = 0;
     /* x2->dependents still references it: one side says the link exists, the other does not. */
@@ -1323,9 +1323,9 @@ static void case_migrate_short_reservation(void)
     write_service("ms-p5", "type = internal\nafter = ms-core\n");
     write_service("ms-target", "type = internal\n");
 
-    service_record_t *core = load("ms-core");
-    service_record_t *target = load("ms-target");
-    service_record_t *p[5];
+    dc23_unit_entry_t *core = load("ms-core");
+    dc23_unit_entry_t *target = load("ms-target");
+    dc23_unit_entry_t *p[5];
     p[0] = load("ms-p1"); p[1] = load("ms-p2"); p[2] = load("ms-p3");
     p[3] = load("ms-p4"); p[4] = load("ms-p5");
     CHECK(core && target && p[0] && p[1] && p[2] && p[3] && p[4]);
@@ -1380,8 +1380,8 @@ static void case_dep_depth(void)
         write_service(name, "%s", body);
     }
 
-    service_record_t *r0 = load("dd0");
-    service_record_t *r5 = load("dd5");
+    dc23_unit_entry_t *r0 = load("dd0");
+    dc23_unit_entry_t *r5 = load("dd5");
     CHECK(r0 != NULL);
     CHECK(r5 != NULL);
     if (r0 != NULL) CHECK(service_record_get_dep_depth(r0) == 0);
@@ -1392,13 +1392,13 @@ static void case_dep_depth(void)
      * what upstream's daemon does and what this code used to do in the remove path - would
      * report 1 and let any graph through the limit as long as one branch is short.) */
     write_service("dia", "type = internal\ndepends-on = dd0\ndepends-on = dd3\n");
-    service_record_t *rd = load("dia");
+    dc23_unit_entry_t *rd = load("dia");
     CHECK(rd != NULL);
     if (rd != NULL) CHECK(service_record_get_dep_depth(rd) == 4);
 
     /* 'after' is ordering, not nesting: it must not add depth (upstream counts it). */
     write_service("dd-after", "type = internal\nafter = dd5\n");
-    service_record_t *ra = load("dd-after");
+    dc23_unit_entry_t *ra = load("dd-after");
     CHECK(ra != NULL);
     if (ra != NULL) CHECK(service_record_get_dep_depth(ra) == 0);
 
@@ -1414,7 +1414,7 @@ static void case_dep_depth(void)
 
     char deepest[32];
     snprintf(deepest, sizeof(deepest), "deep%d", (int)MAX_DEP_DEPTH);
-    service_record_t *ok_rec = load(deepest);
+    dc23_unit_entry_t *ok_rec = load(deepest);
     CHECK(ok_rec != NULL);
     if (ok_rec != NULL) {
         CHECK(service_record_get_dep_depth(ok_rec) == (unsigned)MAX_DEP_DEPTH);
@@ -1428,7 +1428,7 @@ static void case_dep_depth(void)
 static void case_nonexistent(void)
 {
     current_case = "nonexistent";
-    service_record_t *rec = load("does-not-exist");
+    dc23_unit_entry_t *rec = load("does-not-exist");
     CHECK(rec == NULL);
 }
 
@@ -1441,10 +1441,10 @@ static void case_socket_listen(void)
             "command = /bin/sleep 1\n"
             "socket-listen = /tmp/dinit-unit-test.sock\n");
 
-    base_process_service_t *bps = load_proc("sock1");
+    dc23_task_base_t *bps = load_proc("sock1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
-    check_str("socket path", "/tmp/dinit-unit-test.sock", ((service_record_t *)bps)->dc23_sock_path);
+    check_str("socket path", "/tmp/dinit-unit-test.sock", ((dc23_unit_entry_t *)bps)->dc23_sock_path);
 }
 
 /* "extra": environment file for the service, applied at load time. */
@@ -1468,7 +1468,7 @@ static void case_env_file(void)
             "command = /bin/echo $FROMFILE\n", path);
     write_service("ef1", "%s", desc);
 
-    base_process_service_t *bps = load_proc("ef1");
+    dc23_task_base_t *bps = load_proc("ef1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
     check_str("arg1", "file-value", arg_at(bps, 1));
@@ -1509,11 +1509,11 @@ static void case_continuation(void)
             "  arg3\n"
             "type = process\n");
 
-    base_process_service_t *bps = load_proc("cont1");
+    dc23_task_base_t *bps = load_proc("cont1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
-    CHECK(((service_record_t *)bps)->dc23_entry_type == ST_PROCESS);
+    CHECK(((dc23_unit_entry_t *)bps)->dc23_entry_type == ST_PROCESS);
     check_str("arg0", "command1", arg_at(bps, 0));
     check_str("arg1", "cont1", arg_at(bps, 1));
     check_str("arg2", "arg1", arg_at(bps, 2));
@@ -1572,7 +1572,7 @@ static void case_continuation_backslash(void)
             "stop-command = /something/stop\\\\\\\n"
             " next line\n");
 
-    base_process_service_t *bps = load_proc("nl2");
+    dc23_task_base_t *bps = load_proc("nl2");
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
@@ -1594,7 +1594,7 @@ static void case_passwd_lookup_reason(void)
     CHECK(strcmp(passwd_lookup_error_reason(EIO), "error accessing user database") == 0);
 
     /* And the whole path still fails the load for an id that is not in the database. */
-    environment_t env;
+    dc23_envctx_t env;
     environment_init(&env);
     unsigned errors_before = load_service_description_errors();
     CHECK(!dc23_fill_envctx_userinfo((uid_t)4000000, "pw-missing", &env));
@@ -1612,7 +1612,7 @@ static void case_passwd_lookup_reason(void)
 static void case_cap_parse_errno(void)
 {
     current_case = "cap-parse-errno";
-    cap_iab_wrapper_t w;
+    dc23_cap_iab_wrap_t w;
     cap_iab_wrapper_init(&w);
 
     errno = ENOMEM;              /* left over from whatever ran before */
@@ -1635,16 +1635,16 @@ static void case_rlimit_bounds(void)
             "rlimit-core = 60:\n"
             "rlimit-data = -:-\n");
 
-    base_process_service_t *bps = load_proc("rl1");
+    dc23_task_base_t *bps = load_proc("rl1");
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
     CHECK(bps->dc23_rlimits.count == 2);
 
-    service_rlimits_t *core = NULL;
-    service_rlimits_t *data = NULL;
+    dc23_unit_limits_t *core = NULL;
+    dc23_unit_limits_t *data = NULL;
     for (size_t i = 0; i < (size_t)bps->dc23_rlimits.count; i++) {
-        service_rlimits_t *rl = (service_rlimits_t *)dvec_get(&bps->dc23_rlimits, i);
+        dc23_unit_limits_t *rl = (dc23_unit_limits_t *)dvec_get(&bps->dc23_rlimits, i);
         if (rl->dc23_resource_id == RLIMIT_CORE) core = rl;
         if (rl->dc23_resource_id == RLIMIT_DATA) data = rl;
     }
@@ -1669,7 +1669,7 @@ static void case_rlimit_bounds(void)
 static void case_snum_minimum(void)
 {
     current_case = "snum-minimum";
-    file_pos_ref_t pos = { .dc23_line_num = 1, .dc23_file_name = "test", .dc23_find_dir_fd = -1 };
+    dc23_src_pos_ref_t pos = { .dc23_line_num = 1, .dc23_file_name = "test", .dc23_find_dir_fd = -1 };
 
     load_reset_report_state();
     last_error_line = 0;
@@ -1707,7 +1707,7 @@ static void case_snum_minimum(void)
 static void case_timespec_seconds_range(void)
 {
     current_case = "timespec-seconds-range";
-    file_pos_ref_t pos = { .dc23_line_num = 1, .dc23_file_name = "test", .dc23_find_dir_fd = -1 };
+    dc23_src_pos_ref_t pos = { .dc23_line_num = 1, .dc23_file_name = "test", .dc23_find_dir_fd = -1 };
     struct timespec ts;
 
     load_reset_report_state();
@@ -1772,13 +1772,13 @@ static void case_rlimit_type_max(void)
             "command = /bin/sleep 1\n"
             "rlimit-nofile = 18446744073709551614:18446744073709551615\n");
 
-    base_process_service_t *bps = load_proc("rl2");
+    dc23_task_base_t *bps = load_proc("rl2");
     CHECK(bps != NULL);
     if (bps != NULL) {
         CHECK(last_error_line == 0);
-        service_rlimits_t *rl = NULL;
+        dc23_unit_limits_t *rl = NULL;
         for (size_t i = 0; i < (size_t)bps->dc23_rlimits.count; i++) {
-            service_rlimits_t *cand = (service_rlimits_t *)dvec_get(&bps->dc23_rlimits, i);
+            dc23_unit_limits_t *cand = (dc23_unit_limits_t *)dvec_get(&bps->dc23_rlimits, i);
             if (cand->dc23_resource_id == RLIMIT_NOFILE) rl = cand;
         }
         CHECK(rl != NULL);
@@ -1841,7 +1841,7 @@ static void case_path_env_subst(void)
             "command = /something/test\n"
             "logfile = /some/$1/$username/${1}/dir\n");
 
-    base_process_service_t *bps = load_proc("pe1@foo");
+    dc23_task_base_t *bps = load_proc("pe1@foo");
     CHECK(bps != NULL);
     if (bps == NULL) return;
 
@@ -1855,9 +1855,9 @@ static void case_path_env_subst(void)
 /* Count the DT_BEFORE dependents of 'svc' whose owner is 'from'. A 'before = x' link is stored
  * on x's depends_on array pointing back at the service, so it shows up on the service's side as
  * a dependent (from = x). */
-static int count_before_dependents(service_record_t *svc, service_record_t *from)
+static int count_before_dependents(dc23_unit_entry_t *svc, dc23_unit_entry_t *from)
 {
-    service_dep_t **deps = NULL;
+    dc23_unit_edge_t **deps = NULL;
     size_t n = 0;
     (void)service_record_get_dependents(svc, &deps, &n);
     int c = 0;
@@ -1871,9 +1871,9 @@ static int count_before_dependents(service_record_t *svc, service_record_t *from
 }
 
 /* Count the DT_AFTER dependencies of 'svc' that point at 'to'. */
-static int count_after_deps(service_record_t *svc, service_record_t *to)
+static int count_after_deps(dc23_unit_entry_t *svc, dc23_unit_entry_t *to)
 {
-    service_dep_t **deps = NULL;
+    dc23_unit_edge_t **deps = NULL;
     size_t n = 0;
     service_record_get_dependencies(svc, &deps, &n);
     int c = 0;
@@ -1913,7 +1913,7 @@ static void case_reload_fd_census(void)
     write_service("fdc-svc", "type = process\ncommand = /bin/sleep 100\n"
             "@include fdc-frag\nlogfile = /dev/null\n");
 
-    service_record_t *r = load("fdc-svc");
+    dc23_unit_entry_t *r = load("fdc-svc");
     CHECK(r != NULL);
     if (r == NULL) return;
 
@@ -1930,7 +1930,7 @@ static void case_reload_fd_census(void)
         if (r == NULL) return;
     }
 
-    CHECK(base_process_service_get_exec_arg_parts((base_process_service_t *)r) != NULL);
+    CHECK(base_process_service_get_exec_arg_parts((dc23_task_base_t *)r) != NULL);
 }
 
 /* A reload that changes 'before'/'after' must replace the link, not add a second one. The
@@ -1972,7 +1972,7 @@ static void case_include_failure(void)
     load_reset_report_state();
     write_service("incf-frag", "command = /bin/true\n");
     write_service("incf-d", "type = process\n@include incf-frag\n");
-    service_record_t *d = load("incf-d");
+    dc23_unit_entry_t *d = load("incf-d");
     CHECK(d != NULL);
     CHECK(load_service_description_errors() == 0);
 }
@@ -2005,7 +2005,7 @@ static void case_export_passwd_subst(void)
             "load-options = export-passwd-vars\n"
             "type = process\n"
             "command = /bin/echo $USER $UID\n");
-    base_process_service_t *bps = load_proc("pwv1");
+    dc23_task_base_t *bps = load_proc("pwv1");
     CHECK(bps != NULL);
     if (bps == NULL) {
         if (saved_user != nullptr) {
@@ -2023,7 +2023,7 @@ static void case_export_passwd_subst(void)
     write_service("pwv2",
             "type = process\n"
             "command = /bin/echo $USER\n");
-    base_process_service_t *bps2 = load_proc("pwv2");
+    dc23_task_base_t *bps2 = load_proc("pwv2");
     CHECK(bps2 != NULL);
     if (bps2 != NULL) {
         check_str("arg1", "parent-env-user", arg_at(bps2, 1));
@@ -2087,8 +2087,8 @@ static void case_type_change_depth(void)
     write_service("tcd-dep", "type = internal\ndepends-on = tcd-svc\n");
 
     CHECK(load("tcd-leaf") != NULL);
-    service_record_t *svc = load("tcd-svc");
-    service_record_t *dep = load("tcd-dep");
+    dc23_unit_entry_t *svc = load("tcd-svc");
+    dc23_unit_entry_t *dep = load("tcd-dep");
     CHECK(svc != NULL);
     CHECK(dep != NULL);
     if (svc == NULL || dep == NULL) return;
@@ -2107,7 +2107,7 @@ static void case_type_change_depth(void)
     CHECK(service_record_get_dep_depth(dep) == 2);
 
     write_service("tcd-svc", "type = process\ncommand = /bin/sleep 100\n");
-    service_record_t *replaced = dirload_service_set_reload_service(sset, svc);
+    dc23_unit_entry_t *replaced = dirload_service_set_reload_service(sset, svc);
     CHECK(replaced != NULL);
     if (replaced == NULL) return;
     /* The type change really did replace the record; if it did not, this case would be
@@ -2130,17 +2130,17 @@ static void case_ordering_reload(void)
     CHECK(load("ord-a") != NULL);
     CHECK(load("ord-e") != NULL);
 
-    service_record_t *b = load("ord-b");
+    dc23_unit_entry_t *b = load("ord-b");
     CHECK(b != NULL);
     if (b == NULL) return;
-    service_record_t *a = service_set_find_service(&sset->base, "ord-a", false);
-    service_record_t *e;
+    dc23_unit_entry_t *a = service_set_find_service(&sset->base, "ord-a", false);
+    dc23_unit_entry_t *e;
     CHECK(a != NULL);
     CHECK(count_before_dependents(b, a) == 1);
 
     /* before: a -> e */
     write_service("ord-b", "type = process\ncommand = /bin/sleep 100\nbefore = ord-e\n");
-    service_record_t *r = dirload_service_set_reload_service(sset, b);
+    dc23_unit_entry_t *r = dirload_service_set_reload_service(sset, b);
     CHECK(r == b);
     e = service_set_find_service(&sset->base, "ord-e", false);
     CHECK(e != NULL);
@@ -2200,12 +2200,12 @@ static void case_ordering_placeholder(void)
     write_service("ordp-b", "type = process\ncommand = /bin/sleep 100\n"
             "before = ordp-x\nafter = ordp-y\n");
 
-    service_record_t *b = load("ordp-b");
+    dc23_unit_entry_t *b = load("ordp-b");
     CHECK(b != NULL);
     if (b == NULL) return;
 
-    service_record_t *x = service_set_find_service(&sset->base, "ordp-x", true);
-    service_record_t *y = service_set_find_service(&sset->base, "ordp-y", true);
+    dc23_unit_entry_t *x = service_set_find_service(&sset->base, "ordp-x", true);
+    dc23_unit_entry_t *y = service_set_find_service(&sset->base, "ordp-y", true);
     CHECK(x != NULL);
     CHECK(y != NULL);
     if (x == NULL || y == NULL) return;
@@ -2226,7 +2226,7 @@ static void case_ordering_placeholder(void)
     CHECK(count_after_deps(b, y) == 0);
 
     write_service("ordp-x", "type = process\ncommand = /bin/sleep 100\n");
-    service_record_t *xr = load("ordp-x");
+    dc23_unit_entry_t *xr = load("ordp-x");
     CHECK(xr != NULL);
     CHECK(xr != NULL && service_record_get_type(xr) != ST_PLACEHOLDER);
 }
@@ -2246,11 +2246,11 @@ static void case_dir_env_subst(void)
     /* This one has no service of the same name: it must not break the load. */
     write_service("d1/d2/orphan-dep", "type = internal\n");
 
-    service_record_t *rec = load("dirtest1");
+    dc23_unit_entry_t *rec = load("dirtest1");
     CHECK(rec != NULL);
     if (rec == NULL) return;
 
-    service_dep_t **deps = NULL;
+    dc23_unit_edge_t **deps = NULL;
     size_t count = 0;
     service_record_get_dependencies(rec, &deps, &count);
     CHECK(count == 2);
@@ -2282,10 +2282,10 @@ static void case_dep_dir_entry_failure(void)
     write_service("dd-deps-ok/ddok-dep", "type = internal\n");
     write_service("dd-deps-ok/no-such-service", "type = internal\n");
 
-    service_record_t *rec = load("ddgood");
+    dc23_unit_entry_t *rec = load("ddgood");
     CHECK(rec != NULL);
     if (rec != NULL) {
-        service_dep_t **deps = NULL;
+        dc23_unit_edge_t **deps = NULL;
         size_t count = 0;
         service_record_get_dependencies(rec, &deps, &count);
         CHECK(count == 1);
@@ -2322,10 +2322,10 @@ static void case_dep_dir_ignored_names(void)
     write_service("ddi-deps/.hidden", "type = internal\n");
     write_service("ddidir", "type = internal\ndepends-on.d = ddi-deps\n");
 
-    service_record_t *rec = load("ddidir");
+    dc23_unit_entry_t *rec = load("ddidir");
     CHECK(rec != NULL);
     if (rec != NULL) {
-        service_dep_t **deps = NULL;
+        dc23_unit_edge_t **deps = NULL;
         size_t count = 0;
         service_record_get_dependencies(rec, &deps, &count);
         CHECK(count == 1);
@@ -2354,7 +2354,7 @@ static void case_env_file_dir_fd_dup_fail(void)
 
     int (*saved_dup)(int) = dc23_bp_sys.dup;
     dc23_bp_sys.dup = fail_dup;
-    service_record_t *rec = load("dupdir-svc");
+    dc23_unit_entry_t *rec = load("dupdir-svc");
     dc23_bp_sys.dup = saved_dup;
 
     CHECK(rec == NULL);
@@ -2393,7 +2393,7 @@ static void case_numeric_parse(void)
     write_service("n6", "type = process\ncommand = /bin/sleep 1\nnice = \"- 1\"\n");
     CHECK(load_proc("n6") == NULL);
     write_service("n5", "type = process\ncommand = /bin/sleep 1\nnice = -1\n");
-    base_process_service_t *bps = load_proc("n5");
+    dc23_task_base_t *bps = load_proc("n5");
     CHECK(bps != NULL);
     if (bps != NULL) CHECK(bps->dc23_nice_is_set && bps->nice == -1);
     /* A sign in front of a base-0 conversion is still one sign in front of a number. */
@@ -2413,7 +2413,7 @@ static void case_ioprio_none(void)
     current_case = "ioprio-none";
 
     write_service("p1", "type = process\ncommand = /bin/sleep 1\nioprio = none\n");
-    base_process_service_t *bps = load_proc("p1");
+    dc23_task_base_t *bps = load_proc("p1");
     CHECK(bps != NULL);
     if (bps != NULL) CHECK(bps->dc23_ioprio == 0);
 
@@ -2451,7 +2451,7 @@ static void case_run_as_group(void)
     char desc[256];
     snprintf(desc, sizeof(desc), "type = process\ncommand = /bin/sleep 1\nrun-as = %s\n", uidbuf);
     write_service("ra1", "%s", desc);
-    base_process_service_t *bps = load_proc("ra1");
+    dc23_task_base_t *bps = load_proc("ra1");
     CHECK(bps != NULL);
     if (bps != NULL) {
         CHECK(bps->dc23_run_as_uid == pw->pw_uid);

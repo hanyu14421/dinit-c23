@@ -39,7 +39,7 @@
 
 /* The environment a daemon reply is merged into. Repeated here (C11 allows a typedef to be
  * repeated) so that including this header does not pull in the whole environment layer. */
-typedef struct dc23_envctx environment_t;
+typedef struct dc23_envctx dc23_envctx_t;
 
 /* ---- Result codes ------------------------------------------------------ */
 
@@ -99,7 +99,7 @@ typedef enum dinit_client_read {
 
 dinit_client_result_t dinit_client_check_protocol_version(int dc23_minversion, int maxversion,
         dc23_ringbuf_t *dc23_rbuffer, int fd, uint16_t *out_version);
-dinit_client_result_t dinit_client_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, environment_t *menv);
+dinit_client_result_t dinit_client_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, dc23_envctx_t *menv);
 dinit_client_result_t dinit_client_get_service_description_dirs(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer,
         char ***out_paths, size_t *out_count);
 

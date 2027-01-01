@@ -16,15 +16,15 @@
 typedef struct dc23_dir_entry {
     const char *dir;
     bool dc23_dir_dyn_allocd;
-} dir_entry_t;
+} dc23_dir_entry_t;
 
-static inline void dir_entry_init(dir_entry_t *entry, const char *dir_p, bool dyn_allocd)
+static inline void dir_entry_init(dc23_dir_entry_t *entry, const char *dir_p, bool dyn_allocd)
 {
     entry->dir = dir_p;
     entry->dc23_dir_dyn_allocd = dyn_allocd;
 }
 
-static inline void dir_entry_free(dir_entry_t *entry)
+static inline void dir_entry_free(dc23_dir_entry_t *entry)
 {
     if (entry->dc23_dir_dyn_allocd) {
         /* dir is owned here when dir_dyn_allocd is set; casting through uintptr_t keeps this one
@@ -36,19 +36,19 @@ static inline void dir_entry_free(dir_entry_t *entry)
 }
 
 typedef struct dc23_unit_dir_pathlist {
-    dir_entry_t *dc23_alt_entries;
+    dc23_dir_entry_t *dc23_alt_entries;
     size_t count;
     size_t capacity;
-} service_dir_pathlist_t;
+} dc23_unit_dir_pathlist_t;
 
-static inline void service_dir_pathlist_init(service_dir_pathlist_t *list)
+static inline void service_dir_pathlist_init(dc23_unit_dir_pathlist_t *list)
 {
     list->dc23_alt_entries = nullptr;
     list->count = 0;
     list->capacity = 0;
 }
 
-static inline void service_dir_pathlist_free(service_dir_pathlist_t *list)
+static inline void service_dir_pathlist_free(dc23_unit_dir_pathlist_t *list)
 {
     for (size_t i = 0; i < list->count; i++) {
         dir_entry_free(&list->dc23_alt_entries[i]);
@@ -59,13 +59,13 @@ static inline void service_dir_pathlist_free(service_dir_pathlist_t *list)
     list->capacity = 0;
 }
 
-static inline bool service_dir_pathlist_add(service_dir_pathlist_t *list, const char *dir,
+static inline bool service_dir_pathlist_add(dc23_unit_dir_pathlist_t *list, const char *dir,
         bool dyn_allocd)
 {
     if (list->count == list->capacity) {
         size_t new_cap;
-        if (!dinit_grow_capacity(list->capacity, 4, sizeof(dir_entry_t), &new_cap)) return false;
-        dir_entry_t *new_entries = realloc(list->dc23_alt_entries, new_cap * sizeof(dir_entry_t));
+        if (!dinit_grow_capacity(list->capacity, 4, sizeof(dc23_dir_entry_t), &new_cap)) return false;
+        dc23_dir_entry_t *new_entries = realloc(list->dc23_alt_entries, new_cap * sizeof(dc23_dir_entry_t));
         if (new_entries == nullptr) return false;
         list->dc23_alt_entries = new_entries;
         list->capacity = new_cap;

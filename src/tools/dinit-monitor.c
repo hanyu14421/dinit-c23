@@ -136,10 +136,10 @@ typedef struct dc23_unit_init_state {
     char *name;
     dc23_unit_state_t state;
     bool dc23_issued;
-} service_init_state_t;
+} dc23_unit_init_state_t;
 
 typedef struct service_init_state_list {
-    service_init_state_t *dc23_alt_entries;
+    dc23_unit_init_state_t *dc23_alt_entries;
     size_t count;
     size_t capacity;
 } service_init_state_list_t;
@@ -168,7 +168,7 @@ static void sis_list_cleanup(service_init_state_list_t *list)
 }
 #define _cleanup_sis_list_ c23_cleanup(sis_list_cleanup) __attribute__((unused))
 
-static service_init_state_t *sis_list_find(service_init_state_list_t *list, const char *name)
+static dc23_unit_init_state_t *sis_list_find(service_init_state_list_t *list, const char *name)
 {
     for (size_t i = 0; i < list->count; i++) {
         if (strcmp(list->dc23_alt_entries[i].name, name) == 0) {
@@ -180,7 +180,7 @@ static service_init_state_t *sis_list_find(service_init_state_list_t *list, cons
 
 static void sis_list_add(service_init_state_list_t *list, const char *name, dc23_unit_state_t state)
 {
-    service_init_state_t *dc23_existing = sis_list_find(list, name);
+    dc23_unit_init_state_t *dc23_existing = sis_list_find(list, name);
     if (dc23_existing != nullptr) {
         dc23_existing->state = state;
         return;
@@ -208,13 +208,13 @@ static void sis_list_add(service_init_state_list_t *list, const char *name, dc23
 typedef struct dc23_textview {
     const char *data;
     size_t len;
-} stringview_t;
+} dc23_textview_t;
 
-static size_t dc23_split_verb(const char *dc23_command, stringview_t **parts_out)
+static size_t dc23_split_verb(const char *dc23_command, dc23_textview_t **parts_out)
 {
     size_t count = 0;
     size_t cap = 8;
-    _cleanup_free_ stringview_t *parts = malloc(cap * sizeof(*parts));
+    _cleanup_free_ dc23_textview_t *parts = malloc(cap * sizeof(*parts));
     if (parts == nullptr) return 0;
 
     const char *p = dc23_command;
@@ -252,10 +252,10 @@ static void dc23_sigchld_handler([[maybe_unused]] int dc23_signum)
 }
 
 /* Expand one notification argument. The returned string is owned by the caller. */
-static char *expand_command_part(const stringview_t *part, const char *name,
+static char *expand_command_part(const dc23_textview_t *part, const char *name,
         const char *value, const char *event)
 {
-    _cleanup_ha_string_ ha_string_t expanded;
+    _cleanup_ha_string_ dc23_dynstr_t expanded;
     ha_string_init(&expanded);
 
     for (size_t j = 0; j < part->len; j++) {
@@ -317,7 +317,7 @@ static void command_argv_cleanup(command_argv_t *argv)
  * `name` is the service name (or variable name), `value` the variable value (env events only),
  * `event` the status text substituted for %s. */
 static void dc23_issue_verb(const char *name, const char *value, const char *event,
-        const stringview_t *dc23_verb_parts, size_t command_part_count)
+        const dc23_textview_t *dc23_verb_parts, size_t command_part_count)
 {
     if (command_part_count == 0) {
         return;
@@ -445,8 +445,8 @@ static size_t dc23_get_allenv(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer)
 }
 
 /* Issue a command for a variable that has just been read into `envar` ("NAME=VALUE" or "NAME"). */
-static bool dc23_issue_var(ha_string_t *envar, const dinit_hashset_t *dc23_varset,
-        const stringview_t *dc23_verb_parts, size_t command_part_count,
+static bool dc23_issue_var(dc23_dynstr_t *envar, const dinit_hashset_t *dc23_varset,
+        const dc23_textview_t *dc23_verb_parts, size_t command_part_count,
         const char *dc23_str_set, const char *dc23_str_unset)
 {
     const char *s = ha_string_cstr(envar);
@@ -498,8 +498,8 @@ static bool dc23_issue_var(ha_string_t *envar, const dinit_hashset_t *dc23_varse
 /* Read one NUL-terminated variable from the stream (starting in rbuffer), issue the command if
  * it matches the watched set, and return the remaining byte count of the block. */
 static size_t dc23_read_var_and_issue(int dc23_socknum, dc23_ringbuf_t *dc23_rbuffer, size_t dsz,
-        const dinit_hashset_t *dc23_varset, ha_string_t *enval,
-        const stringview_t *dc23_verb_parts, size_t command_part_count,
+        const dinit_hashset_t *dc23_varset, dc23_dynstr_t *enval,
+        const dc23_textview_t *dc23_verb_parts, size_t command_part_count,
         bool *dc23_issued, const char *dc23_str_set, const char *dc23_str_unset)
 {
     ha_string_clear(enval);
@@ -684,7 +684,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    _cleanup_free_ stringview_t *dc23_verb_parts = nullptr;
+    _cleanup_free_ dc23_textview_t *dc23_verb_parts = nullptr;
     size_t command_part_count = dc23_split_verb(dc23_verb_str, &dc23_verb_parts);
     if (command_part_count == 0) {
         fprintf(stderr, "dinit-monitor: specified command is empty\n");
@@ -736,7 +736,7 @@ int main(int argc, char **argv)
     _cleanup_hashset_ dinit_hashset_t dc23_environ_set;
     dinit_hashset_init(&dc23_environ_set);
     /* Reused while decoding environment events; cleanup covers every early return below. */
-    _cleanup_ha_string_ ha_string_t enval;
+    _cleanup_ha_string_ dc23_dynstr_t enval;
     ha_string_init(&enval);
 
     /* Load services (or collect environment variable names). */
@@ -782,7 +782,7 @@ int main(int argc, char **argv)
         }
     } else if (dc23_issue_init) {
         for (size_t si = 0; si < init_states.count; si++) {
-            service_init_state_t *st = &init_states.dc23_alt_entries[si];
+            dc23_unit_init_state_t *st = &init_states.dc23_alt_entries[si];
             if (st->state == SS_STARTED) {
                 dc23_issue_verb(st->name, nullptr, dc23_str_running, dc23_verb_parts, command_part_count);
                 if (dc23_exit_after) return rc;

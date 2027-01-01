@@ -45,7 +45,7 @@
 
 typedef struct check_edge {
     char *name;
-    dependency_type_t dc23_prereq_type;
+    dc23_prereq_kind_t dc23_prereq_type;
 } check_edge_t;
 
 typedef struct check_svc {
@@ -53,7 +53,7 @@ typedef struct check_svc {
     dc23_unit_type_t dc23_unit_type;
     char *dc23_chain_to;
     char *dc23_consumer_of;
-    log_type_id_t dc23_log_type;
+    dc23_log_type_id_t dc23_log_type;
 
     check_edge_t *deps;       /* dependencies, including ordering links added later */
     size_t deps_count;
@@ -132,7 +132,7 @@ static check_svc_t *add_svc(const char *name)
  * graph than the one on disk. Like the rest of the checker's own allocation, a failure here
  * ends the run instead of quietly shrinking the graph (upstream throws). The previous
  * boolean result was ignored by all three callers. */
-static void svc_add_dep(check_svc_t *svc, const char *name, dependency_type_t type)
+static void svc_add_dep(check_svc_t *svc, const char *name, dc23_prereq_kind_t type)
 {
     if (svc->deps_count == svc->deps_cap
             && !c23_array_grow(svc->deps, svc->deps_cap, 8)) {
@@ -392,11 +392,11 @@ static void finalise_settings(check_service_info_t *info)
  * Loading
  * -------------------------------------------------------------------------- */
 
-static service_dir_pathlist_t dc23_unit_dirs;
+static dc23_unit_dir_pathlist_t dc23_unit_dirs;
 
 /* Environment used for variable substitution while checking. Offline this is the real
  * environment plus any env file; online it is whatever the daemon reports. */
-static env_map_t check_envmap;
+static dc23_env_table_t check_envmap;
 static bool var_subst_warning_issued;
 static bool dc23_offline_operation = true;
 
@@ -536,7 +536,7 @@ static void env_bad_command(const void *ctx, int dc23_line_num)
 
 int main(int argc, char **argv)
 {
-    _cleanup_service_dir_opt_ service_dir_opt_t dc23_unit_dir_opts;
+    _cleanup_service_dir_opt_ dc23_dir_opts_t dc23_unit_dir_opts;
     bool dc23_user_dinit = (getuid() != 0);
     const char *dc23_env_file = nullptr;
     const char *dc23_cmd_sock_str = nullptr;
@@ -626,7 +626,7 @@ int main(int argc, char **argv)
             fprintf(stderr, CHECK_APPNAME ": out of memory\n");
             return 1;
         }
-        service_dir_pathlist_t *paths = service_dir_opt_get_paths(&dc23_unit_dir_opts);
+        dc23_unit_dir_pathlist_t *paths = service_dir_opt_get_paths(&dc23_unit_dir_opts);
         for (size_t i = 0; i < paths->count; i++) {
             if (!service_dir_pathlist_add(&dc23_unit_dirs, paths->dc23_alt_entries[i].dir, false)) {
                 fprintf(stderr, CHECK_APPNAME ": out of memory\n");
@@ -964,7 +964,7 @@ int main(int argc, char **argv)
             size_t dc23_prereq_index = chain_index[i];
             printf("    %s ->", svc->name);
             if (dc23_prereq_index < svc->deps_count) {
-                dependency_type_t t = svc->deps[dc23_prereq_index].dc23_prereq_type;
+                dc23_prereq_kind_t t = svc->deps[dc23_prereq_index].dc23_prereq_type;
                 if (t == DT_BEFORE) {
                     printf(" (via 'before')");
                 }

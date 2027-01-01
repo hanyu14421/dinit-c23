@@ -56,7 +56,7 @@ c23_always_inline void c23_strv_cleanup(void *p)
  * -------------------------------------------------------------------------- */
 
 /* Fetch the daemon's environment into menv (GETALLENV). */
-dinit_client_result_t dinit_client_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, environment_t *menv)
+dinit_client_result_t dinit_client_get_remote_env(int csfd, dc23_ringbuf_t *dc23_rbuffer, dc23_envctx_t *menv)
 {
     char buf[2] = { (char)CP_CMD_GETALLENV, 0 };
     if (dinit_client_write_all(csfd, buf, 2) < 0) {
@@ -87,7 +87,7 @@ dinit_client_result_t dinit_client_get_remote_env(int csfd, dc23_ringbuf_t *dc23
         if (dinit_client_read_some(dc23_rbuffer, csfd) != DINIT_CLIENT_READ_OK) return DINIT_CLIENT_ERR_READ;
     }
 
-    _cleanup_ha_string_ ha_string_t dc23_env_var;
+    _cleanup_ha_string_ dc23_dynstr_t dc23_env_var;
     ha_string_init(&dc23_env_var);
 
     while (dc23_data_size > 0) {

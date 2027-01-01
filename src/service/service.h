@@ -64,65 +64,65 @@ typedef struct dc23_unit_edge {
      * behalf, so changing it later would silently invalidate that accounting. C cannot make the
      * member read-only without giving up the one assignment that construction needs, so this is
      * held by the single construction point below rather than by the type. */
-    dependency_type_t dc23_prereq_type;
-} service_dep_t;
+    dc23_prereq_kind_t dc23_prereq_type;
+} dc23_unit_edge_t;
 
-static inline bool service_dep_is_hard(const service_dep_t *dep)
+static inline bool service_dep_is_hard(const dc23_unit_edge_t *dep)
 {
     return dep->dc23_prereq_type == DT_REGULAR || dep->dc23_prereq_type == DT_PREPARED_BY
             || (dep->dc23_prereq_type == DT_MILESTONE && dep->dc23_waiting_on);
 }
 
-static inline bool service_dep_is_only_ordering(const service_dep_t *dep)
+static inline bool service_dep_is_only_ordering(const dc23_unit_edge_t *dep)
 {
     return dep->dc23_prereq_type == DT_BEFORE || dep->dc23_prereq_type == DT_AFTER;
 }
 
 /* The only place a link is given its endpoints and type. `dep_type` is const, so the assignment
  * has to happen in one go, at creation. */
-static inline service_dep_t *service_dep_new(struct dc23_unit_entry *from,
-        struct dc23_unit_entry *to, dependency_type_t dc23_prereq_type)
+static inline dc23_unit_edge_t *service_dep_new(struct dc23_unit_entry *from,
+        struct dc23_unit_entry *to, dc23_prereq_kind_t dc23_prereq_type)
 {
-    service_dep_t *dep = (service_dep_t *)malloc(sizeof(service_dep_t));
+    dc23_unit_edge_t *dep = (dc23_unit_edge_t *)malloc(sizeof(dc23_unit_edge_t));
     if (dep == nullptr) {
         return nullptr;
     }
-    *dep = (service_dep_t){ .from = from, .to = to, .dc23_prereq_type = dc23_prereq_type };
+    *dep = (dc23_unit_edge_t){ .from = from, .to = to, .dc23_prereq_type = dc23_prereq_type };
     return dep;
 }
 
 /* Preliminary dependency information: what a description said, before the names have been
  * resolved. `to` holds a name during parsing and is replaced by the record once the loader
  * resolves it - the field keeps that two-stage hand-off rather than being const, which is why it
- * is a separate type from service_dep_t. `dep_type` is fixed once the entry is parsed. */
+ * is a separate type from dc23_unit_edge_t. `dep_type` is fixed once the entry is parsed. */
 typedef struct dc23_draft_prereq {
     struct dc23_unit_entry *to;
-    dependency_type_t dc23_prereq_type;
-} prelim_dep_t;
+    dc23_prereq_kind_t dc23_prereq_type;
+} dc23_draft_prereq_t;
 
 /* Forward declarations. */
-typedef struct dc23_unit_entry service_record_t;
+typedef struct dc23_unit_entry dc23_unit_entry_t;
 typedef struct dc23_unit_pool dc23_unit_set_t;
-typedef struct dc23_task_unit process_service_t;
+typedef struct dc23_task_unit dc23_task_unit_t;
 
 /* Service record vtable: the operations each concrete service type overrides.
  * Each concrete service type provides an instance, and every instance fills every slot: the
  * call sites dereference the slot they need without checking it, so a table with a hole is a
  * table defect, not a condition to handle. Where a type has nothing to say, the slot gets the
  * service_record_default_* implementation of that operation. */
-typedef struct service_record_vtable {
-    bool (*dc23_bring_up)(service_record_t *svc);
-    void (*dc23_bring_down)(service_record_t *svc);
-    bool (*dc23_can_interrupt_start)(service_record_t *svc);
-    bool (*dc23_issue_start_interrupt)(service_record_t *svc);
-    void (*dc23_becoming_idle)(service_record_t *svc);
-    int (*dc23_get_output_pipe_fd)(service_record_t *svc);
-    void (*dc23_transfer_output_pipe)(service_record_t *svc, int *read_fd, int *write_fd);
-    pid_t (*dc23_get_pid)(service_record_t *svc);
-    void (*destroy)(service_record_t *svc);
+typedef struct dc23_unit_vtable {
+    bool (*dc23_bring_up)(dc23_unit_entry_t *svc);
+    void (*dc23_bring_down)(dc23_unit_entry_t *svc);
+    bool (*dc23_can_interrupt_start)(dc23_unit_entry_t *svc);
+    bool (*dc23_issue_start_interrupt)(dc23_unit_entry_t *svc);
+    void (*dc23_becoming_idle)(dc23_unit_entry_t *svc);
+    int (*dc23_get_output_pipe_fd)(dc23_unit_entry_t *svc);
+    void (*dc23_transfer_output_pipe)(dc23_unit_entry_t *svc, int *read_fd, int *write_fd);
+    pid_t (*dc23_get_pid)(dc23_unit_entry_t *svc);
+    void (*destroy)(dc23_unit_entry_t *svc);
     /* Whether the last run of the service (if any) terminated cleanly (exit status 0). */
-    bool (*dc23_did_exit_clean)(service_record_t *svc);
-} service_record_vtable_t;
+    bool (*dc23_did_exit_clean)(dc23_unit_entry_t *svc);
+} dc23_unit_vtable_t;
 
 /* Service record base struct.
  *
@@ -140,14 +140,14 @@ typedef struct service_record_vtable {
  *     `service_record_rm_dep()`; a link is one heap object reachable from both arrays, so it can
  *     only be withdrawn from both at once. Placeholder migration is the one path allowed to
  *     retarget a link's endpoints, and it moves the link between the arrays in the same step
- *     (see service_dep_t).
+ *     (see dc23_unit_edge_t).
  *   - Ownership pointers (`service_name`, `socket_path`, `listeners`, the environment map) are
  *     released by `service_record_destroy()` and by nothing else.
  *
  * Fields outside that set are ordinary configuration or bookkeeping and can be written by the
  * code that owns the record. */
 struct dc23_unit_entry {
-    const service_record_vtable_t *vtable;
+    const dc23_unit_vtable_t *vtable;
 
     /* Static information. */
     char *dc23_unit_name;
@@ -175,10 +175,10 @@ struct dc23_unit_entry {
     struct timespec dc23_sdf_mod_time;
 
     dc23_unit_flags_t dc23_onstart_flags;
-    environment_t dc23_unit_env;
+    dc23_envctx_t dc23_unit_env;
     char *dc23_unit_dsc_dir;   /* owned copy; the getter exposes it as const */
 
-    auto_restart_mode_t dc23_auto_reboot;
+    dc23_auto_reboot_mode_t dc23_auto_reboot;
     dc23_fault_conditions_t dc23_fault_conditions;
     bool dc23_smooth_recovery : 1;
 
@@ -209,23 +209,23 @@ struct dc23_unit_entry {
     int dc23_required_by;
 
     /* Dependency lists using embedded linked-list nodes. */
-    service_dep_t **dc23_depends_on;  /* array of pointers; each dependency is heap-allocated so
+    dc23_unit_edge_t **dc23_depends_on;  /* array of pointers; each dependency is heap-allocated so
                                   * that the pointers held in dependents[] stay valid */
     size_t depends_on_count;
     size_t depends_on_capacity;
 
-    service_dep_t **dc23_dependents;
+    dc23_unit_edge_t **dc23_dependents;
     size_t dependents_count;
     size_t dependents_capacity;
 
     dc23_unit_set_t *dc23_services;
 
-    /* Listener set: simple dynamic array of service_listener_t pointers. */
-    service_listener_t **dc23_listeners;
+    /* Listener set: simple dynamic array of dc23_unit_watcher_t pointers. */
+    dc23_unit_watcher_t **dc23_listeners;
     size_t listener_count;
     size_t listener_capacity;
 
-    process_service_t *dc23_log_consumer;
+    dc23_task_unit_t *dc23_log_consumer;
 
     bool dc23_force_stop;
     int dc23_term_signal;
@@ -248,9 +248,9 @@ struct dc23_unit_entry {
     char *dc23_start_on_completion;
 
     /* Embedded queue nodes. */
-    lld_node_t dc23_term_queue_node;
-    lld_node_t dc23_prop_queue_node;
-    lld_node_t dc23_stop_queue_node;
+    dc23_dll_node_t dc23_term_queue_node;
+    dc23_dll_node_t dc23_prop_queue_node;
+    dc23_dll_node_t dc23_stop_queue_node;
 };
 
 /* Process exit status. */
@@ -321,29 +321,30 @@ typedef struct proc_timer {
 } proc_timer_t;
 
 /* Forward declarations for concrete process service types. */
-typedef struct dc23_task_base base_process_service_t;
-typedef struct dc23_task_unit process_service_t;
-typedef struct dc23_bgproc_unit bgproc_service_t;
-typedef struct dc23_script_unit scripted_service_t;
+typedef struct dc23_task_base dc23_task_base_t;
+typedef struct dc23_task_unit dc23_task_unit_t;
+typedef struct dc23_bgproc_unit dc23_bgproc_unit_t;
+typedef struct dc23_script_unit dc23_script_unit_t;
 
 /* Error information from process execution transferred via the status pipe. */
 typedef struct dc23_spawn_fault {
-    exec_stage_t stage;
+    dc23_exec_stage_t stage;
     int dc23_st_errno;
-} run_proc_err_t;
+} dc23_spawn_fault_t;
 
-/* Base process service.
- * Contains a service_record as the first member so that a base_process_service_t *
- * can be cast to service_record_t *. */
+/* Base task struct.
+ * The unit entry is its first member, so a dc23_task_base_t * converts to a
+ * dc23_unit_entry_t * and back by casting; every concrete task struct embeds
+ * this one the same way. */
 struct dc23_task_base {
-    service_record_t base;
+    dc23_unit_entry_t base;
 
     /* Command and arguments. */
-    ha_string_t dc23_prog_name;
+    dc23_dynstr_t dc23_prog_name;
     const char **dc23_exec_arg_parts;
 
     /* Stop command and arguments. */
-    ha_string_t dc23_stop_verb;
+    dc23_dynstr_t dc23_stop_verb;
     const char **dc23_stop_arg_parts;
 
     char *dc23_working_dir;
@@ -354,7 +355,7 @@ struct dc23_task_base {
      * start is refused rather than run with the setting silently missing. */
     bool setup_incomplete;
 
-    log_type_id_t dc23_log_type;
+    dc23_log_type_id_t dc23_log_type;
     char *dc23_logfile;
     int dc23_logfile_perms;
     uid_t dc23_logfile_uid;
@@ -421,7 +422,7 @@ struct dc23_task_base {
     bool dc23_reserved_child_watch : 1;
     bool dc23_tracking_child : 1;
 
-    run_proc_err_t dc23_exec_err_info;
+    dc23_spawn_fault_t dc23_exec_err_info;
 };
 
 /* Parameters for process execution. */
@@ -459,66 +460,66 @@ typedef struct dc23_spawn_cfg {
     const char *dc23_notify_var;   /* variable that will carry the readiness descriptor number */
     uid_t uid;
     gid_t gid;
-    const service_rlimits_t *dc23_rlimits;
+    const dc23_unit_limits_t *dc23_rlimits;
     size_t rlimits_count;
     int dc23_input_fd;             /* descriptor wired to standard input */
-} run_proc_params_t;
+} dc23_spawn_cfg_t;
 
 /* Run a child process (call after forking). File descriptors may be moved before exec. */
-void base_process_service_run_child_proc(base_process_service_t *svc, const run_proc_params_t *dc23_params);
+void base_process_service_run_child_proc(dc23_task_base_t *svc, const dc23_spawn_cfg_t *dc23_params);
 
 /* Service record lifecycle and methods.
  * Most complex methods are declared here and implemented in service.c. */
-bool service_record_init(service_record_t *svc, dc23_unit_set_t *set, const char *name);
-void service_set_state(service_record_t *svc, dc23_unit_state_t dc23_new_state);
-bool service_record_init_loading(service_record_t *svc, dc23_unit_set_t *set, const char *name);
+bool service_record_init(dc23_unit_entry_t *svc, dc23_unit_set_t *set, const char *name);
+void service_set_state(dc23_unit_entry_t *svc, dc23_unit_state_t dc23_new_state);
+bool service_record_init_loading(dc23_unit_entry_t *svc, dc23_unit_set_t *set, const char *name);
 /* Initialise a record and add its preliminary dependencies. Returns false if the record could
  * not be set up (allocation failure) -- in that case any dependencies already added have been
  * removed again and the caller must destroy/free the record. It used to return void, which meant
  * a record could silently end up with fewer dependencies than its description asked for: a
  * service that starts before the things it depends on, which is exactly the failure mode the
  * loader is otherwise careful to prevent. */
-bool service_record_init_with_deps(service_record_t *svc, dc23_unit_set_t *set, const char *name,
-        dc23_unit_type_t dc23_entry_type, const prelim_dep_t *dc23_deplist, size_t deplist_count);
-void service_record_destroy(service_record_t *svc);
-void service_record_destroy_record(service_record_t *svc);
+bool service_record_init_with_deps(dc23_unit_entry_t *svc, dc23_unit_set_t *set, const char *name,
+        dc23_unit_type_t dc23_entry_type, const dc23_draft_prereq_t *dc23_deplist, size_t deplist_count);
+void service_record_destroy(dc23_unit_entry_t *svc);
+void service_record_destroy_record(dc23_unit_entry_t *svc);
 
-dc23_unit_type_t service_record_get_type(service_record_t *svc);
-void service_record_execute_transition(service_record_t *svc);
-void service_record_do_propagation(service_record_t *svc);
-void service_record_acquired_console(service_record_t *svc);
-dc23_unit_state_t service_record_get_target_state(const service_record_t *svc);
-pid_t service_record_get_pid(service_record_t *svc);
-bool service_record_is_marked_active(service_record_t *svc);
-bool service_record_set_service_dsc_dir(service_record_t *svc, const char *dc23_dsc_dir);
-void service_record_set_auto_restart(service_record_t *svc, auto_restart_mode_t dc23_auto_reboot);
-void service_record_set_smooth_recovery(service_record_t *svc, bool dc23_smooth_recovery);
-void service_record_set_flags(service_record_t *svc, const dc23_unit_flags_t *flags);
-bool service_record_set_socket_details(service_record_t *svc, const char *dc23_sock_path,
+dc23_unit_type_t service_record_get_type(dc23_unit_entry_t *svc);
+void service_record_execute_transition(dc23_unit_entry_t *svc);
+void service_record_do_propagation(dc23_unit_entry_t *svc);
+void service_record_acquired_console(dc23_unit_entry_t *svc);
+dc23_unit_state_t service_record_get_target_state(const dc23_unit_entry_t *svc);
+pid_t service_record_get_pid(dc23_unit_entry_t *svc);
+bool service_record_is_marked_active(dc23_unit_entry_t *svc);
+bool service_record_set_service_dsc_dir(dc23_unit_entry_t *svc, const char *dc23_dsc_dir);
+void service_record_set_auto_restart(dc23_unit_entry_t *svc, dc23_auto_reboot_mode_t dc23_auto_reboot);
+void service_record_set_smooth_recovery(dc23_unit_entry_t *svc, bool dc23_smooth_recovery);
+void service_record_set_flags(dc23_unit_entry_t *svc, const dc23_unit_flags_t *flags);
+bool service_record_set_socket_details(dc23_unit_entry_t *svc, const char *dc23_sock_path,
         int dc23_sock_perms, uid_t dc23_sock_uid, gid_t dc23_sock_gid);
-bool service_record_set_chain_to(service_record_t *svc, const char *dc23_chain_to);
-void service_record_set_log_consumer(service_record_t *svc, process_service_t *dc23_consumer);
-process_service_t *service_record_get_log_consumer(service_record_t *svc);
+bool service_record_set_chain_to(dc23_unit_entry_t *svc, const char *dc23_chain_to);
+void service_record_set_log_consumer(dc23_unit_entry_t *svc, dc23_task_unit_t *dc23_consumer);
+dc23_task_unit_t *service_record_get_log_consumer(dc23_unit_entry_t *svc);
 /* Drop both ends of the record's 'consumer-of' relationships. Needed before freeing a record that
  * is being abandoned outside service_set_unload_service() (issue #141). */
-void service_record_detach_consumer_links(service_record_t *svc);
-void service_record_set_failure_conditions(service_record_t *svc, dc23_fault_conditions_t conditions);
-const char *service_record_get_name(const service_record_t *svc);
-dc23_unit_state_t service_record_get_state(const service_record_t *svc);
-void service_record_start(service_record_t *svc);
-void service_record_stop(service_record_t *svc, bool dc23_bring_down);
-bool service_record_restart(service_record_t *svc);
-void service_record_forced_stop(service_record_t *svc);
-void service_record_pin_start(service_record_t *svc);
-void service_record_pin_stop(service_record_t *svc);
-void service_record_unpin(service_record_t *svc);
-void service_record_require(service_record_t *svc);
-void service_record_release(service_record_t *svc, bool dc23_issue_stop);
-bool service_record_is_start_pinned(service_record_t *svc);
-bool service_record_is_stop_pinned(service_record_t *svc);
-bool service_record_was_start_skipped(service_record_t *svc);
-bool service_record_add_listener(service_record_t *svc, service_listener_t *dc23_observer);
-void service_record_remove_listener(service_record_t *svc, service_listener_t *dc23_observer);
+void service_record_detach_consumer_links(dc23_unit_entry_t *svc);
+void service_record_set_failure_conditions(dc23_unit_entry_t *svc, dc23_fault_conditions_t conditions);
+const char *service_record_get_name(const dc23_unit_entry_t *svc);
+dc23_unit_state_t service_record_get_state(const dc23_unit_entry_t *svc);
+void service_record_start(dc23_unit_entry_t *svc);
+void service_record_stop(dc23_unit_entry_t *svc, bool dc23_bring_down);
+bool service_record_restart(dc23_unit_entry_t *svc);
+void service_record_forced_stop(dc23_unit_entry_t *svc);
+void service_record_pin_start(dc23_unit_entry_t *svc);
+void service_record_pin_stop(dc23_unit_entry_t *svc);
+void service_record_unpin(dc23_unit_entry_t *svc);
+void service_record_require(dc23_unit_entry_t *svc);
+void service_record_release(dc23_unit_entry_t *svc, bool dc23_issue_stop);
+bool service_record_is_start_pinned(dc23_unit_entry_t *svc);
+bool service_record_is_stop_pinned(dc23_unit_entry_t *svc);
+bool service_record_was_start_skipped(dc23_unit_entry_t *svc);
+bool service_record_add_listener(dc23_unit_entry_t *svc, dc23_unit_watcher_t *dc23_observer);
+void service_record_remove_listener(dc23_unit_entry_t *svc, dc23_unit_watcher_t *dc23_observer);
 /* Whether the record may lose its identity (unload, or a replacing reload): the dependency shape
  * has to allow it - BEFORE/AFTER ordering links survive an unload as a placeholder, real
  * dependencies do not - and exactly one client must still be able to see the record.
@@ -532,36 +533,36 @@ void service_record_remove_listener(service_record_t *svc, service_listener_t *d
  * (control_conn_is_only_holder()) rather than trusting this proxy for the question that decides
  * whether a record may be destroyed. */
 /* Whether this record can be the consumer end of a 'consumer-of' link. The relationship is a
- * `process_service_t` field (the producer it reads from) plus that record's stdin being the
+ * `dc23_task_unit_t` field (the producer it reads from) plus that record's stdin being the
  * producer's output pipe, so it is the process-backed types - PROCESS and BGPROCESS, which embeds
- * process_service_t - and upstream treats exactly those two alike. */
-static inline bool service_record_can_consume(const service_record_t *svc)
+ * dc23_task_unit_t - and upstream treats exactly those two alike. */
+static inline bool service_record_can_consume(const dc23_unit_entry_t *svc)
 {
     return svc->dc23_entry_type == ST_PROCESS || svc->dc23_entry_type == ST_BGPROCESS;
 }
 
-bool service_record_has_lone_ref(service_record_t *svc, bool dc23_check_prereqs);
+bool service_record_has_lone_ref(dc23_unit_entry_t *svc, bool dc23_check_prereqs);
 
 /* Whether `listener` is currently registered on `svc`. Lets the control layer verify that its own
  * handle bookkeeping and this layer's listener set describe the same connection. */
-bool service_record_has_listener(const service_record_t *svc, const service_listener_t *dc23_observer);
-bool service_record_is_unrefd(service_record_t *svc);
-bool service_record_unload_preconditions_ok(service_record_t *svc, const char **why);
-void service_record_prepare_for_unload(service_record_t *svc);
-void service_record_unrecoverable_stop(service_record_t *svc);
-void service_record_count_ordering_links(service_record_t *svc, size_t *n_after, size_t *n_before);
+bool service_record_has_listener(const dc23_unit_entry_t *svc, const dc23_unit_watcher_t *dc23_observer);
+bool service_record_is_unrefd(dc23_unit_entry_t *svc);
+bool service_record_unload_preconditions_ok(dc23_unit_entry_t *svc, const char **why);
+void service_record_prepare_for_unload(dc23_unit_entry_t *svc);
+void service_record_unrecoverable_stop(dc23_unit_entry_t *svc);
+void service_record_count_ordering_links(dc23_unit_entry_t *svc, size_t *n_after, size_t *n_before);
 /* Internal: exported so the short-reservation rollback path can be tested. */
-bool service_record_migrate_ordering_links(service_record_t *svc, service_record_t *ph,
+bool service_record_migrate_ordering_links(dc23_unit_entry_t *svc, dc23_unit_entry_t *ph,
         size_t reserve_after, size_t reserve_before);
-bool service_record_is_waiting_for_console(service_record_t *svc);
-bool service_record_has_console(service_record_t *svc);
-void service_record_get_dependencies(service_record_t *svc, service_dep_t ***out_deps, size_t *out_count);
-[[nodiscard]] bool service_record_get_dependents(service_record_t *svc, service_dep_t ***out_dependents, size_t *out_count);
+bool service_record_is_waiting_for_console(dc23_unit_entry_t *svc);
+bool service_record_has_console(dc23_unit_entry_t *svc);
+void service_record_get_dependencies(dc23_unit_entry_t *svc, dc23_unit_edge_t ***out_deps, size_t *out_count);
+[[nodiscard]] bool service_record_get_dependents(dc23_unit_entry_t *svc, dc23_unit_edge_t ***out_dependents, size_t *out_count);
 
 /* Adopt the dependency links (and dependents) held by a placeholder record, so that
  * "before"/"after" ordering constraints of an unloaded service survive a reload.
  * The placeholder's own link arrays are emptied; on false nothing is changed. */
-bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *svc);
+bool service_record_absorb_placeholder(dc23_unit_entry_t *ph, dc23_unit_entry_t *svc);
 
 /* Adopt what a *replaced* record still owes and is owed, when a stopped service changed its type
  * during reload (#90). Unlike the placeholder case this is not "move every link": the
@@ -571,35 +572,35 @@ bool service_record_absorb_placeholder(service_record_t *ph, service_record_t *s
  * instead of being added next to the ones the new description just created (#139).
  * The standing obligations (requirements, pins, listeners, queue entries, log consumer) move in
  * both cases; on false nothing is changed. */
-bool service_record_take_over_replaced(service_record_t *replaced, service_record_t *svc);
+bool service_record_take_over_replaced(dc23_unit_entry_t *replaced, dc23_unit_entry_t *svc);
 
 /* Internal state machine transitions used by process services. */
-void service_record_started(service_record_t *svc);
-void service_record_stopped(service_record_t *svc);
-void service_record_failed_to_start(service_record_t *svc, bool dc23_prereq_broken, bool dc23_with_reboot);
-void service_record_do_stop(service_record_t *svc, bool dc23_with_reboot);
-bool service_record_stop_check_dependents(service_record_t *svc);
-service_dep_t *service_record_add_dep(service_record_t *svc, service_record_t *to,
-        dependency_type_t dc23_prereq_type);
-bool service_record_rm_dep(service_record_t *svc, service_record_t *to, dependency_type_t dc23_prereq_type);
-void service_record_start_dep(service_record_t *svc, service_dep_t *dep);
-unsigned service_record_get_dep_depth(service_record_t *svc);
-unsigned service_record_compute_dep_depth(service_record_t *svc);
-void service_record_set_dep_depth(service_record_t *svc, unsigned dc23_prereq_depth);
+void service_record_started(dc23_unit_entry_t *svc);
+void service_record_stopped(dc23_unit_entry_t *svc);
+void service_record_failed_to_start(dc23_unit_entry_t *svc, bool dc23_prereq_broken, bool dc23_with_reboot);
+void service_record_do_stop(dc23_unit_entry_t *svc, bool dc23_with_reboot);
+bool service_record_stop_check_dependents(dc23_unit_entry_t *svc);
+dc23_unit_edge_t *service_record_add_dep(dc23_unit_entry_t *svc, dc23_unit_entry_t *to,
+        dc23_prereq_kind_t dc23_prereq_type);
+bool service_record_rm_dep(dc23_unit_entry_t *svc, dc23_unit_entry_t *to, dc23_prereq_kind_t dc23_prereq_type);
+void service_record_start_dep(dc23_unit_entry_t *svc, dc23_unit_edge_t *dep);
+unsigned service_record_get_dep_depth(dc23_unit_entry_t *svc);
+unsigned service_record_compute_dep_depth(dc23_unit_entry_t *svc);
+void service_record_set_dep_depth(dc23_unit_entry_t *svc, unsigned dc23_prereq_depth);
 
 /* Inline helpers. */
-static inline bool service_record_is_fundamentally_stopped(service_record_t *svc)
+static inline bool service_record_is_fundamentally_stopped(dc23_unit_entry_t *svc)
 {
     return svc->dc23_unit_state == SS_STOPPED
             || (svc->dc23_unit_state == SS_STARTING && svc->dc23_waiting_for_prereqs);
 }
 
-static inline bool service_record_can_interrupt_stop(service_record_t *svc)
+static inline bool service_record_can_interrupt_stop(dc23_unit_entry_t *svc)
 {
     return svc->dc23_waiting_for_prereqs && !svc->dc23_force_stop;
 }
 
-static inline void service_record_notify_listeners(service_record_t *svc, dc23_unit_note_t event)
+static inline void service_record_notify_listeners(dc23_unit_entry_t *svc, dc23_unit_note_t event)
 {
     for (size_t i = 0; i < svc->listener_count; i++) {
         svc->dc23_listeners[i]->dc23_unit_note(svc->dc23_listeners[i], svc, event);
@@ -607,37 +608,37 @@ static inline void service_record_notify_listeners(service_record_t *svc, dc23_u
 }
 
 /* Base vtable methods (can be used by concrete types). */
-bool service_record_default_can_interrupt_start(service_record_t *svc);
-void service_record_default_becoming_inactive(service_record_t *svc);
-int service_record_default_get_output_pipe_fd(service_record_t *svc);
-void service_record_default_transfer_output_pipe(service_record_t *svc, int *read_fd, int *write_fd);
-pid_t service_record_default_get_pid(service_record_t *svc);
+bool service_record_default_can_interrupt_start(dc23_unit_entry_t *svc);
+void service_record_default_becoming_inactive(dc23_unit_entry_t *svc);
+int service_record_default_get_output_pipe_fd(dc23_unit_entry_t *svc);
+void service_record_default_transfer_output_pipe(dc23_unit_entry_t *svc, int *read_fd, int *write_fd);
+pid_t service_record_default_get_pid(dc23_unit_entry_t *svc);
 
 /* Placeholder service. */
 typedef struct dc23_stub_unit {
-    service_record_t base;
+    dc23_unit_entry_t base;
     int dc23_log_output_fd;
     int dc23_log_input_fd;
-} placeholder_service_t;
+} dc23_stub_unit_t;
 
-bool placeholder_service_init(placeholder_service_t *svc, dc23_unit_set_t *set, const char *name);
+bool placeholder_service_init(dc23_stub_unit_t *svc, dc23_unit_set_t *set, const char *name);
 /* The four below are vtable entries, so they take the base record type like every other
  * implementation of those slots and cast to the concrete type themselves. */
-void placeholder_service_destroy(service_record_t *svc);
-int placeholder_service_get_output_pipe_fd(service_record_t *svc);
-void placeholder_service_transfer_output_pipe(service_record_t *svc, int *read_fd, int *write_fd);
-void placeholder_service_set_output_pipe(placeholder_service_t *svc, int read_fd, int write_fd);
+void placeholder_service_destroy(dc23_unit_entry_t *svc);
+int placeholder_service_get_output_pipe_fd(dc23_unit_entry_t *svc);
+void placeholder_service_transfer_output_pipe(dc23_unit_entry_t *svc, int *read_fd, int *write_fd);
+void placeholder_service_set_output_pipe(dc23_stub_unit_t *svc, int read_fd, int write_fd);
 
 /* Triggered service. */
 typedef struct dc23_triggered_unit {
-    service_record_t base;
+    dc23_unit_entry_t base;
     bool dc23_is_triggered;
-} triggered_service_t;
+} dc23_triggered_unit_t;
 
-bool triggered_service_init(triggered_service_t *svc, dc23_unit_set_t *set, const char *name);
-bool triggered_service_bring_up(service_record_t *svc);
-bool triggered_service_can_interrupt_start(service_record_t *svc);
-void triggered_service_set_trigger(triggered_service_t *svc, bool dc23_new_trigger);
+bool triggered_service_init(dc23_triggered_unit_t *svc, dc23_unit_set_t *set, const char *name);
+bool triggered_service_bring_up(dc23_unit_entry_t *svc);
+bool triggered_service_can_interrupt_start(dc23_unit_entry_t *svc);
+void triggered_service_set_trigger(dc23_triggered_unit_t *svc, bool dc23_new_trigger);
 
 /* Service set. */
 typedef struct dc23_unit_pool dc23_unit_set_t;
@@ -646,10 +647,10 @@ struct dc23_unit_pool;
 
 /* Hooks allowing a derived service set (e.g. dirload_service_set) to supply
  * name-based loading.  NULL means "find only". */
-typedef service_record_t *(*service_set_load_fn)(dc23_unit_set_t *sset, const char *name,
+typedef dc23_unit_entry_t *(*service_set_load_fn)(dc23_unit_set_t *sset, const char *name,
         const char *dc23_unit_arg);
-typedef service_record_t *(*service_set_reload_fn)(dc23_unit_set_t *sset,
-        service_record_t *dc23_service);
+typedef dc23_unit_entry_t *(*service_set_reload_fn)(dc23_unit_set_t *sset,
+        dc23_unit_entry_t *dc23_service);
 
 struct dc23_unit_pool {
     service_set_load_fn load_fn;
@@ -658,7 +659,7 @@ struct dc23_unit_pool {
      * directory-loading set. */
     int set_type;
     int dc23_live_units;
-    service_record_t **dc23_entries;
+    dc23_unit_entry_t **dc23_entries;
     size_t records_count;
     size_t records_capacity;
     bool dc23_reboot_enabled;
@@ -670,30 +671,30 @@ struct dc23_unit_pool {
      * invalidate exactly them and nothing else. */
     unsigned cycle_search_gen;
 
-    dlist_t dc23_term_queue;
-    dlist_t dc23_prop_queue;
-    dlist_t dc23_stop_queue;
+    dc23_dlist_t dc23_term_queue;
+    dc23_dlist_t dc23_prop_queue;
+    dc23_dlist_t dc23_stop_queue;
 };
 
 void service_set_init(dc23_unit_set_t *sset);
 void service_set_destroy(dc23_unit_set_t *sset);
 
-void service_set_start_service(dc23_unit_set_t *sset, service_record_t *svc);
-void service_set_stop_service(dc23_unit_set_t *sset, service_record_t *svc);
-service_record_t *service_set_find_service(dc23_unit_set_t *sset, const char *name, bool dc23_find_placeholders);
+void service_set_start_service(dc23_unit_set_t *sset, dc23_unit_entry_t *svc);
+void service_set_stop_service(dc23_unit_set_t *sset, dc23_unit_entry_t *svc);
+dc23_unit_entry_t *service_set_find_service(dc23_unit_set_t *sset, const char *name, bool dc23_find_placeholders);
 /* The record for `name`, or a newly created placeholder registered under it. NULL only when the
  * placeholder could not be allocated or registered. */
-service_record_t *service_set_get_or_create_placeholder(dc23_unit_set_t *sset, const char *name);
-service_record_t *service_set_load_service(dc23_unit_set_t *sset, const char *name);
-service_record_t *service_set_load_service_with_arg(dc23_unit_set_t *sset, const char *name,
+dc23_unit_entry_t *service_set_get_or_create_placeholder(dc23_unit_set_t *sset, const char *name);
+dc23_unit_entry_t *service_set_load_service(dc23_unit_set_t *sset, const char *name);
+dc23_unit_entry_t *service_set_load_service_with_arg(dc23_unit_set_t *sset, const char *name,
         const char *dc23_unit_arg);
-service_record_t *service_set_reload_service(dc23_unit_set_t *sset, service_record_t *dc23_service);
+dc23_unit_entry_t *service_set_reload_service(dc23_unit_set_t *sset, dc23_unit_entry_t *dc23_service);
 /* Register a record in the set. Returns false (leaving the set unchanged) if the record
  * array cannot grow; the caller still owns `svc` and must destroy it. */
-bool service_set_add_service(dc23_unit_set_t *sset, service_record_t *svc);
-void service_set_remove_service(dc23_unit_set_t *sset, service_record_t *svc);
-bool service_set_unload_service(dc23_unit_set_t *sset, service_record_t *svc);
-[[nodiscard]] bool service_set_list_services(dc23_unit_set_t *sset, service_record_t ***out_records, size_t *out_count);
+bool service_set_add_service(dc23_unit_set_t *sset, dc23_unit_entry_t *svc);
+void service_set_remove_service(dc23_unit_set_t *sset, dc23_unit_entry_t *svc);
+bool service_set_unload_service(dc23_unit_set_t *sset, dc23_unit_entry_t *svc);
+[[nodiscard]] bool service_set_list_services(dc23_unit_set_t *sset, dc23_unit_entry_t ***out_records, size_t *out_count);
 
 /* Walk every dependency link in the set and check that both directions agree. Returns the number
  * of violations (0 == consistent); *first_error, when not NULL, receives a static description of
@@ -702,22 +703,22 @@ bool service_set_unload_service(dc23_unit_set_t *sset, service_record_t *svc);
  * CONVERSION-REPORT.md item 184.
  *
  * Invariants:
- *   1. every service_dep_t is owned by exactly one record, through that record's depends_on;
+ *   1. every dc23_unit_edge_t is owned by exactly one record, through that record's depends_on;
  *   2. the same object is referenced (non-owning) exactly once by to->dependents;
  *   3. dep->from / dep->to name the records whose arrays hold and reference it;
  *   4. no record's depends_on / dependents contains a null or duplicated pointer;
  *   5. the number of owning entries equals the number of referencing entries. */
 size_t service_set_check_dependency_invariants(dc23_unit_set_t *sset, const char **first_error);
-void service_set_add_prop_queue(dc23_unit_set_t *sset, service_record_t *dc23_service);
-void service_set_add_transition_queue(dc23_unit_set_t *sset, service_record_t *dc23_service);
+void service_set_add_prop_queue(dc23_unit_set_t *sset, dc23_unit_entry_t *dc23_service);
+void service_set_add_transition_queue(dc23_unit_set_t *sset, dc23_unit_entry_t *dc23_service);
 void service_set_process_queues(dc23_unit_set_t *sset);
-void service_set_append_console_queue(dc23_unit_set_t *sset, service_record_t *dc23_new_tail);
+void service_set_append_console_queue(dc23_unit_set_t *sset, dc23_unit_entry_t *dc23_new_tail);
 void service_set_pull_console_queue(dc23_unit_set_t *sset);
-void service_set_unqueue_console(dc23_unit_set_t *sset, service_record_t *dc23_service);
+void service_set_unqueue_console(dc23_unit_set_t *sset, dc23_unit_entry_t *dc23_service);
 bool service_set_is_console_queue_empty(dc23_unit_set_t *sset);
-bool service_set_is_queued_for_console(dc23_unit_set_t *sset, service_record_t *dc23_service);
-void service_set_service_active(dc23_unit_set_t *sset, service_record_t *svc);
-void service_set_service_inactive(dc23_unit_set_t *sset, service_record_t *svc);
+bool service_set_is_queued_for_console(dc23_unit_set_t *sset, dc23_unit_entry_t *dc23_service);
+void service_set_service_active(dc23_unit_set_t *sset, dc23_unit_entry_t *svc);
+void service_set_service_inactive(dc23_unit_set_t *sset, dc23_unit_entry_t *svc);
 int service_set_count_active_services(dc23_unit_set_t *sset);
 void service_set_stop_all_services(dc23_unit_set_t *sset, dc23_halt_type_t type);
 bool service_set_is_shutting_down(dc23_unit_set_t *sset);
@@ -727,44 +728,44 @@ int service_set_get_set_type_id(dc23_unit_set_t *sset);
 /* Directory-loading service set. */
 typedef struct dc23_dirscan_unit_set {
     dc23_unit_set_t base;
-    service_dir_pathlist_t dc23_unit_dirs;
-} dirload_service_set_t;
+    dc23_unit_dir_pathlist_t dc23_unit_dirs;
+} dc23_dirscan_unit_set_t;
 
-void dirload_service_set_init_with_paths(dirload_service_set_t *sset,
-        const service_dir_pathlist_t *dc23_pathlist);
-void dirload_service_set_destroy(dirload_service_set_t *sset);
+void dirload_service_set_init_with_paths(dc23_dirscan_unit_set_t *sset,
+        const dc23_unit_dir_pathlist_t *dc23_pathlist);
+void dirload_service_set_destroy(dc23_dirscan_unit_set_t *sset);
 
-int dirload_service_set_get_service_dir_count(dirload_service_set_t *sset);
-const char *dirload_service_set_get_service_dir(dirload_service_set_t *sset, int n);
-service_record_t *dirload_service_set_load_service(dirload_service_set_t *sset, const char *name,
-        const service_record_t *dc23_avoid_circular, int dc23_recursion_depth);
+int dirload_service_set_get_service_dir_count(dc23_dirscan_unit_set_t *sset);
+const char *dirload_service_set_get_service_dir(dc23_dirscan_unit_set_t *sset, int n);
+dc23_unit_entry_t *dirload_service_set_load_service(dc23_dirscan_unit_set_t *sset, const char *name,
+        const dc23_unit_entry_t *dc23_avoid_circular, int dc23_recursion_depth);
 
 /* Suppress the error messages emitted while loading a service description. The caller then
  * reports the failure itself -- this mirrors upstream, where a failed load throws and the
  * catcher decides what to print (e.g. the recovery-service and boot-restart paths print a
  * single line and must not leak the loader's own diagnostics). */
 void load_service_set_quiet(bool quiet);
-service_record_t *dirload_service_set_reload_service(dirload_service_set_t *sset,
-        service_record_t *dc23_service);
+dc23_unit_entry_t *dirload_service_set_reload_service(dc23_dirscan_unit_set_t *sset,
+        dc23_unit_entry_t *dc23_service);
 
 /* Records the callback invoked when a reload replaces a service record with one of a different
  * type. The old record is about to be destroyed, so everything holding a pointer to it - the
  * control layer's per-connection handle maps above all - has to be told first. Registered once at
  * start-up; services.c keeps the pointer so the loader does not depend on the control layer. */
-void service_set_replace_notify(void (*fn)(service_record_t *old_rec, service_record_t *new_rec));
+void service_set_replace_notify(void (*fn)(dc23_unit_entry_t *old_rec, dc23_unit_entry_t *new_rec));
 
 /* Tell the registered callback (if any) that `old_rec` is being replaced by `new_rec`. */
-void service_record_notify_replaced(service_record_t *old_rec, service_record_t *new_rec);
+void service_record_notify_replaced(dc23_unit_entry_t *old_rec, dc23_unit_entry_t *new_rec);
 
 /* Dependency depth updater. */
 typedef struct dc23_depth_fix {
-    service_record_t *dc23_service;
+    dc23_unit_entry_t *dc23_service;
     unsigned dc23_orig_depth;
     bool modified;          /* depth was changed in this run; rolled back unless committed */
-} svc_depth_update_t;
+} dc23_depth_fix_t;
 
 typedef struct dc23_depth_fixer {
-    svc_depth_update_t *updates;
+    dc23_depth_fix_t *updates;
     size_t count;
     size_t capacity;
     size_t processed_count;
@@ -774,12 +775,12 @@ typedef struct dc23_depth_fixer {
      * over the control protocol: an allocation failure is an out-of-memory close, a depth or
      * cycle rejection is an ordinary refusal. */
     bool failed_oom;
-} dep_depth_updater_t;
+} dc23_depth_fixer_t;
 
-void dep_depth_updater_init(dep_depth_updater_t *dc23_updater);
-void dep_depth_updater_destroy(dep_depth_updater_t *dc23_updater);
-bool dep_depth_updater_add_potential_update(dep_depth_updater_t *dc23_updater, service_record_t *svc);
-bool dep_depth_updater_process_updates(dep_depth_updater_t *dc23_updater);
-void dep_depth_updater_commit(dep_depth_updater_t *dc23_updater);
+void dep_depth_updater_init(dc23_depth_fixer_t *dc23_updater);
+void dep_depth_updater_destroy(dc23_depth_fixer_t *dc23_updater);
+bool dep_depth_updater_add_potential_update(dc23_depth_fixer_t *dc23_updater, dc23_unit_entry_t *svc);
+bool dep_depth_updater_process_updates(dc23_depth_fixer_t *dc23_updater);
+void dep_depth_updater_commit(dc23_depth_fixer_t *dc23_updater);
 
 #endif

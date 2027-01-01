@@ -44,7 +44,7 @@ typedef struct dc23_log_stream {
     size_t len;
     bool dc23_discarded;
     bool released;     /* permanently shut down after a write error */
-} log_stream_t;
+} dc23_log_stream_t;
 
 /* Console output is asynchronous, exactly like upstream: the line is buffered and written
  * from an event-loop fd watcher. This matters for ordering - a client process that is woken
@@ -82,7 +82,7 @@ void log_main_mark_disarmed(void)
     log_main_armed = false;
 }
 
-static log_stream_t dc23_log_stream[DLOG_NUM];
+static dc23_log_stream_t dc23_log_stream[DLOG_NUM];
 
 static int dc23_log_level_to_syslog_level(dc23_loglevel_t l)
 {
@@ -99,7 +99,7 @@ static int dc23_log_level_to_syslog_level(dc23_loglevel_t l)
 /* Shut a log stream down after a hard write error (e.g. ENOSPC): this mirrors the upstream
  * behaviour, where the watcher is removed and the file descriptor is closed so that we do not
  * keep retrying writes on a broken log. */
-static void log_stream_shutdown(log_stream_t *s)
+static void log_stream_shutdown(dc23_log_stream_t *s)
 {
     if (s->fd > STDERR_FILENO) {
         bp_close(s->fd);
@@ -120,7 +120,7 @@ static void log_stream_shutdown(log_stream_t *s)
 
 /* Write as much of the buffered content as the fd accepts. Returns true if the buffer is
  * now empty. */
-static bool log_stream_write_now(log_stream_t *s)
+static bool log_stream_write_now(dc23_log_stream_t *s)
 {
     if (s->fd == -1) {
         /* No stream yet: keep what is buffered. The main log file is opened a little later
@@ -162,7 +162,7 @@ bool log_main_drain(void)
 
 /* Buffer and let the event loop write it out. Both streams are event-loop driven: the
  * console and the main (log-file) stream are each registered for write readiness. */
-static void log_stream_flush(log_stream_t *s)
+static void log_stream_flush(dc23_log_stream_t *s)
 {
     if (s->fd == -1 || s->len == 0) return;
 
@@ -204,7 +204,7 @@ void log_flush_all(void)
     log_stream_write_now(&dc23_log_stream[DLOG_MAIN]);
 }
 
-static bool log_stream_append(log_stream_t *s, const char *data, size_t n)
+static bool log_stream_append(dc23_log_stream_t *s, const char *data, size_t n)
 {
     if (n > LOG_BUFFER_SIZE - s->len) {
         s->dc23_discarded = true;
@@ -215,12 +215,12 @@ static bool log_stream_append(log_stream_t *s, const char *data, size_t n)
     return true;
 }
 
-static void log_stream_rollback(log_stream_t *s, size_t mark)
+static void log_stream_rollback(dc23_log_stream_t *s, size_t mark)
 {
     s->len = mark;
 }
 
-static void log_stream_discard(log_stream_t *s)
+static void log_stream_discard(dc23_log_stream_t *s)
 {
     s->len = 0;
     s->dc23_discarded = false;
@@ -298,7 +298,7 @@ void dc23_discard_term_log_buf(void)
 
 /* Emit the syslog priority mark and/or the "dinit: " prefix shared by the
  * ordinary log lines and multi-part messages. */
-static void log_stream_append_prefix(log_stream_t *s, dc23_loglevel_t lvl,
+static void log_stream_append_prefix(dc23_log_stream_t *s, dc23_loglevel_t lvl,
         bool syslog_mark, bool dinit_prefix)
 {
     if (syslog_mark) {
@@ -314,7 +314,7 @@ static void log_stream_append_prefix(log_stream_t *s, dc23_loglevel_t lvl,
     }
 }
 
-static void log_stream_append_parts(log_stream_t *s, const char *const *parts)
+static void log_stream_append_parts(dc23_log_stream_t *s, const char *const *parts)
 {
     for (const char *const *p = parts; *p != nullptr; p++) {
         log_stream_append(s, *p, strlen(*p));

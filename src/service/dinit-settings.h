@@ -143,13 +143,13 @@ typedef struct dc23_opt_spec {
     bool dc23_supp_assign : 1;
     bool dc23_supp_plus_assign : 1;
     unsigned name_kind : 2; /* setting_name_kind_t */
-} setting_details_t;
+} dc23_opt_spec_t;
 
-extern setting_details_t dc23_all_opts[];
+extern dc23_opt_spec_t dc23_all_opts[];
 
 /* Resolve a setting name to its entry, or NULL when the name is not a setting at
  * all. Every consumer (the parser, the '+=' check, dinit-check) goes through this,
  * so "known name" and "handled name" cannot drift apart. */
-const setting_details_t *lookup_setting(const char *name);
+const dc23_opt_spec_t *lookup_setting(const char *name);
 
 #endif

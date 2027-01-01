@@ -74,8 +74,8 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
      * variable set by an earlier scenario cannot leak in. */
     clearenv();
 
-    environment_t parent;
-    environment_t env;
+    dc23_envctx_t parent;
+    dc23_envctx_t env;
     environment_init(&parent);
     environment_init(&env);
     env.dc23_keep_parent_env = true;
@@ -106,7 +106,7 @@ static int run_scenario(bool with_undefine, bool with_set_vars, bool parent_has_
         environment_set_var(&env, var, false);
     }
 
-    env_map_t map = environment_build_from_parent(&env, &parent);
+    dc23_env_table_t map = environment_build_from_parent(&env, &parent);
     if (build_allocs != NULL) *build_allocs = shim_count != NULL ? shim_count() : 0;
     /* A build that reports failure must not hand back a partial environment: callers exec with
      * whatever is in the list. */
@@ -182,8 +182,8 @@ static void probe_set_var(long arm)
 {
     clearenv();
 
-    environment_t parent;
-    environment_t env;
+    dc23_envctx_t parent;
+    dc23_envctx_t env;
     environment_init(&parent);
     environment_init(&env);
     env.dc23_keep_parent_env = true;
@@ -193,7 +193,7 @@ static void probe_set_var(long arm)
     bool join_ok = environment_set_var_join(&env, "PJOINED", "value");
     shim_disarm();
 
-    env_map_t map = environment_build_from_parent(&env, &parent);
+    dc23_env_table_t map = environment_build_from_parent(&env, &parent);
 
     dinit_string_view_t n = dsv_from_parts("PNEW", 4);
     const char *v = env_map_lookup(&map, &n);
@@ -224,8 +224,8 @@ static void probe_atomic(long arm)
     /* (1) Failed overwrite of an existing variable. */
     {
         clearenv();
-        environment_t parent;
-        environment_t env;
+        dc23_envctx_t parent;
+        dc23_envctx_t env;
         environment_init(&parent);
         environment_init(&env);
         env.dc23_keep_parent_env = true;
@@ -235,7 +235,7 @@ static void probe_atomic(long arm)
         bool ok = environment_set_var(&env, "POLD=new", false);
         shim_disarm();
 
-        env_map_t map = environment_build_from_parent(&env, &parent);
+        dc23_env_table_t map = environment_build_from_parent(&env, &parent);
         const char *v = env_map_lookup(&map, &n);
         CHECK(ok ? (v != nullptr && strcmp(v, "new") == 0)
                  : (v != nullptr && strcmp(v, "old") == 0),
@@ -249,8 +249,8 @@ static void probe_atomic(long arm)
     /* (2) Failed undefine of an existing variable: it must still be there, not "inherited". */
     {
         clearenv();
-        environment_t parent;
-        environment_t env;
+        dc23_envctx_t parent;
+        dc23_envctx_t env;
         environment_init(&parent);
         environment_init(&env);
         env.dc23_keep_parent_env = true;
@@ -260,7 +260,7 @@ static void probe_atomic(long arm)
         bool ok = environment_undefine_var(&env, "POLD", false);
         shim_disarm();
 
-        env_map_t map = environment_build_from_parent(&env, &parent);
+        dc23_env_table_t map = environment_build_from_parent(&env, &parent);
         const char *v = env_map_lookup(&map, &n);
         CHECK(ok ? (v == nullptr) : (v != nullptr && strcmp(v, "old") == 0),
                 "arm=%ld: undefine %s but the variable is \"%s\"", arm,
@@ -273,8 +273,8 @@ static void probe_atomic(long arm)
     /* (3) Failed "import from parent": the old own value must survive. */
     {
         clearenv();
-        environment_t parent;
-        environment_t env;
+        dc23_envctx_t parent;
+        dc23_envctx_t env;
         environment_init(&parent);
         environment_init(&env);
         env.dc23_keep_parent_env = false;   /* makes the import mark allocate */
@@ -284,7 +284,7 @@ static void probe_atomic(long arm)
         bool ok = environment_import_parent_var(&env, "POLD");
         shim_disarm();
 
-        env_map_t map = environment_build_from_parent(&env, &parent);
+        dc23_env_table_t map = environment_build_from_parent(&env, &parent);
         const char *v = env_map_lookup(&map, &n);
         /* Success means the variable now comes from the (empty) parent, so it is gone. */
         CHECK(ok ? (v == nullptr) : (v != nullptr && strcmp(v, "old") == 0),
@@ -304,14 +304,14 @@ static void probe_build_direct(long arm)
     clearenv();
     setenv("PDIRECT", "from-parent", 1);
 
-    environment_t env;
+    dc23_envctx_t env;
     environment_init(&env);
     env.dc23_keep_parent_env = true;
     CHECK(environment_undefine_var(&env, "PDIRECT", false),
             "arm=%ld: recording an undefine must succeed before the build", arm);
 
     shim_arm(arm);
-    env_map_t map = environment_build(&env);
+    dc23_env_table_t map = environment_build(&env);
     shim_disarm();
 
     if (env_map_failed(&map)) {
@@ -345,7 +345,7 @@ static void probe_build_direct(long arm)
 /* Read the file and check what came out. The injection is disarmed *before* the environment is
  * built: the build is a separate step with its own scenarios above, and leaving it armed here
  * made a build-time failure look like a read-time one. */
-static bool read_directive_file(environment_t *env)
+static bool read_directive_file(dc23_envctx_t *env)
 {
     environment_init(env);
     return dc23_read_env_file("env-oom-out.env", -1, false, env, true);
@@ -368,7 +368,7 @@ static void probe_env_file(long arm)
 
     setenv("FINHERIT", "from-parent", 1);
 
-    environment_t env;
+    dc23_envctx_t env;
     if (arm >= 0) shim_arm(arm);
     bool ok = read_directive_file(&env);
     shim_disarm();
@@ -386,9 +386,9 @@ static void probe_env_file(long arm)
         return;
     }
 
-    environment_t parent;
+    dc23_envctx_t parent;
     environment_init(&parent);
-    env_map_t map = environment_build_from_parent(&env, &parent);
+    dc23_env_table_t map = environment_build_from_parent(&env, &parent);
     CHECK(!env_map_failed(&map), "arm=%ld: the build after the read failed", arm);
     CHECK(map.env_list_count == 2, "arm=%ld: expected 2 entries (FINHERIT, FSET), got %zu", arm,
             map.env_list_count);
@@ -465,7 +465,7 @@ int main(int argc, char **argv)
     long env_file_points = 0;
     {
         probe_env_file(-1);      /* writes the file and checks the clean result */
-        environment_t env;
+        dc23_envctx_t env;
         shim_arm(0x7fffffffL);
         (void)read_directive_file(&env);
         long allocations = shim_count != NULL ? shim_count() : 0;

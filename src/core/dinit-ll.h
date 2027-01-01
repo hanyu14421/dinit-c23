@@ -19,58 +19,58 @@
 typedef struct dc23_dll_node {
     void *next;
     void *prev;
-} lld_node_t;
+} dc23_dll_node_t;
 
 /* Singly-linked list node. Embed this in the element struct. */
 typedef struct dc23_sll_node {
     void *next;
-} lls_node_t;
+} dc23_sll_node_t;
 
 /* Doubly-linked list handle. The list is circular: the tail is first->prev.  An empty list is
  * represented by first == nullptr. */
-typedef struct dlist {
+typedef struct dc23_dlist {
     void *first;
-} dlist_t;
+} dc23_dlist_t;
 
-static inline void dlist_init(dlist_t *list)
+static inline void dlist_init(dc23_dlist_t *list)
 {
     list->first = nullptr;
 }
 
-static inline void dlist_node_init(lld_node_t *node)
+static inline void dlist_node_init(dc23_dll_node_t *node)
 {
     node->next = nullptr;
     node->prev = nullptr;
 }
 
-static inline bool dlist_is_empty(const dlist_t *list)
+static inline bool dlist_is_empty(const dc23_dlist_t *list)
 {
     return list->first == nullptr;
 }
 
-static inline lld_node_t *node_from_elem(void *elem, size_t node_offset)
+static inline dc23_dll_node_t *node_from_elem(void *elem, size_t node_offset)
 {
-    return (lld_node_t *)((char *)elem + node_offset);
+    return (dc23_dll_node_t *)((char *)elem + node_offset);
 }
 
-static inline lls_node_t *snode_from_elem(void *elem, size_t node_offset)
+static inline dc23_sll_node_t *snode_from_elem(void *elem, size_t node_offset)
 {
-    return (lls_node_t *)((char *)elem + node_offset);
+    return (dc23_sll_node_t *)((char *)elem + node_offset);
 }
 
 /* Read-only views of the embedded node. The queued checks take a const element and only read
  * `next`; rather than casting the const away, derive a const pointer to the embedded node
- * directly. Each helper keeps the node's real type (lld for dlist, lls for slist): reading a
+ * directly. Each helper keeps the node's real type (lld for dc23_dlist, lls for dc23_slist): reading a
  * node through the wrong struct type is a type-based-alias-analysis violation, which at -O2
  * makes the read miss a preceding write through the right type. */
-static inline const lld_node_t *node_from_elem_const(const void *elem, size_t node_offset)
+static inline const dc23_dll_node_t *node_from_elem_const(const void *elem, size_t node_offset)
 {
-    return (const lld_node_t *)((const char *)elem + node_offset);
+    return (const dc23_dll_node_t *)((const char *)elem + node_offset);
 }
 
-static inline const lls_node_t *snode_from_elem_const(const void *elem, size_t node_offset)
+static inline const dc23_sll_node_t *snode_from_elem_const(const void *elem, size_t node_offset)
 {
-    return (const lls_node_t *)((const char *)elem + node_offset);
+    return (const dc23_sll_node_t *)((const char *)elem + node_offset);
 }
 
 /* Return true if the node is currently linked (next != nullptr). */
@@ -80,10 +80,10 @@ static inline bool dlist_node_is_queued(const void *elem, size_t node_offset)
 }
 
 /* Append element to the tail of a doubly-linked list.
- * node_offset is the offset of the embedded lld_node_t within the element type. */
-static inline void dlist_append(dlist_t *list, void *elem, size_t node_offset)
+ * node_offset is the offset of the embedded dc23_dll_node_t within the element type. */
+static inline void dlist_append(dc23_dlist_t *list, void *elem, size_t node_offset)
 {
-    lld_node_t *node = node_from_elem(elem, node_offset);
+    dc23_dll_node_t *node = node_from_elem(elem, node_offset);
     if (list->first == nullptr) {
         list->first = elem;
         node->next = elem;
@@ -91,9 +91,9 @@ static inline void dlist_append(dlist_t *list, void *elem, size_t node_offset)
     }
     else {
         void *first = list->first;
-        lld_node_t *dc23_first_node = node_from_elem(first, node_offset);
+        dc23_dll_node_t *dc23_first_node = node_from_elem(first, node_offset);
         void *tail = dc23_first_node->prev;
-        lld_node_t *tail_node = node_from_elem(tail, node_offset);
+        dc23_dll_node_t *tail_node = node_from_elem(tail, node_offset);
         node->next = first;
         node->prev = tail;
         tail_node->next = elem;
@@ -102,7 +102,7 @@ static inline void dlist_append(dlist_t *list, void *elem, size_t node_offset)
 }
 
 /* Return the tail element, or nullptr if the list is empty. */
-static inline void *dlist_tail(const dlist_t *list, size_t node_offset)
+static inline void *dlist_tail(const dc23_dlist_t *list, size_t node_offset)
 {
     if (list->first == nullptr) {
         return nullptr;
@@ -111,11 +111,11 @@ static inline void *dlist_tail(const dlist_t *list, size_t node_offset)
 }
 
 /* Remove and return the element at the front of the list. */
-static inline void *dlist_pop_front(dlist_t *list, size_t node_offset)
+static inline void *dlist_pop_front(dc23_dlist_t *list, size_t node_offset)
 {
     void *r = list->first;
     if (r == nullptr) return nullptr;
-    lld_node_t *dc23_first_node = node_from_elem(r, node_offset);
+    dc23_dll_node_t *dc23_first_node = node_from_elem(r, node_offset);
     if (dc23_first_node->next == r) {
         dc23_first_node->next = nullptr;
         dc23_first_node->prev = nullptr;
@@ -123,9 +123,9 @@ static inline void *dlist_pop_front(dlist_t *list, size_t node_offset)
     }
     else {
         void *next = dc23_first_node->next;
-        lld_node_t *next_node = node_from_elem(next, node_offset);
+        dc23_dll_node_t *next_node = node_from_elem(next, node_offset);
         void *tail = dc23_first_node->prev;
-        lld_node_t *tail_node = node_from_elem(tail, node_offset);
+        dc23_dll_node_t *tail_node = node_from_elem(tail, node_offset);
         next_node->prev = tail;
         tail_node->next = next;
         list->first = next;
@@ -136,9 +136,9 @@ static inline void *dlist_pop_front(dlist_t *list, size_t node_offset)
 }
 
 /* Unlink an element from a doubly-linked list. */
-static inline void dlist_unlink(dlist_t *list, void *elem, size_t node_offset)
+static inline void dlist_unlink(dc23_dlist_t *list, void *elem, size_t node_offset)
 {
-    lld_node_t *node = node_from_elem(elem, node_offset);
+    dc23_dll_node_t *node = node_from_elem(elem, node_offset);
     if (list->first == elem) {
         list->first = node->next;
         if (list->first == elem) {
@@ -146,11 +146,11 @@ static inline void dlist_unlink(dlist_t *list, void *elem, size_t node_offset)
         }
     }
     if (node->next != nullptr) {
-        lld_node_t *next_node = node_from_elem(node->next, node_offset);
+        dc23_dll_node_t *next_node = node_from_elem(node->next, node_offset);
         next_node->prev = node->prev;
     }
     if (node->prev != nullptr) {
-        lld_node_t *prev_node = node_from_elem(node->prev, node_offset);
+        dc23_dll_node_t *prev_node = node_from_elem(node->prev, node_offset);
         prev_node->next = node->next;
     }
     node->next = nullptr;
@@ -158,16 +158,16 @@ static inline void dlist_unlink(dlist_t *list, void *elem, size_t node_offset)
 }
 
 /* Singly-linked list handle. */
-typedef struct slist {
+typedef struct dc23_slist {
     void *first;
-} slist_t;
+} dc23_slist_t;
 
-static inline void slist_init(slist_t *list)
+static inline void slist_init(dc23_slist_t *list)
 {
     list->first = nullptr;
 }
 
-static inline bool slist_is_empty(const slist_t *list)
+static inline bool slist_is_empty(const dc23_slist_t *list)
 {
     return list->first == nullptr;
 }
@@ -178,9 +178,9 @@ static inline bool slist_node_is_queued(const void *elem, size_t node_offset)
 }
 
 /* Insert at the front of a singly-linked list. */
-static inline void slist_insert(slist_t *list, void *elem, size_t node_offset)
+static inline void slist_insert(dc23_slist_t *list, void *elem, size_t node_offset)
 {
-    lls_node_t *node = snode_from_elem(elem, node_offset);
+    dc23_sll_node_t *node = snode_from_elem(elem, node_offset);
     if (list->first == nullptr) {
         node->next = elem;
     }
@@ -191,11 +191,11 @@ static inline void slist_insert(slist_t *list, void *elem, size_t node_offset)
 }
 
 /* Remove and return the element at the front of the list. */
-static inline void *slist_pop_front(slist_t *list, size_t node_offset)
+static inline void *slist_pop_front(dc23_slist_t *list, size_t node_offset)
 {
     void *r = list->first;
     if (r == nullptr) return nullptr;
-    lls_node_t *node = snode_from_elem(r, node_offset);
+    dc23_sll_node_t *node = snode_from_elem(r, node_offset);
     if (list->first == node->next) {
         list->first = nullptr;
         node->next = nullptr;

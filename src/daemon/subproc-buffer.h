@@ -30,18 +30,18 @@ typedef struct dc23_child_buf {
     dinit_fd_watcher_t dc23_out_watch;
     int dc23_out_fd;       /* fd we are watching (duped if necessary) */
     bool own_out_fd;  /* true if we should close out_fd on destroy */
-} subproc_buffer_t;
+} dc23_child_buf_t;
 
-void subproc_buffer_init(subproc_buffer_t *dc23_sub_buf, dinit_event_loop_t *loop, int dc23_out_fd);
-void subproc_buffer_destroy(subproc_buffer_t *dc23_sub_buf);
-void subproc_buffer_append(subproc_buffer_t *dc23_sub_buf, const char *msg);
-bool subproc_buffer_resume_from_newline(subproc_buffer_t *dc23_sub_buf, const char *data, int n);
-void subproc_buffer_mark_overflow(subproc_buffer_t *dc23_sub_buf);
-void subproc_buffer_append_raw(subproc_buffer_t *dc23_sub_buf, const char *data, int n);
-void subproc_buffer_consume(subproc_buffer_t *dc23_sub_buf, int n);
-void subproc_buffer_flush_to_fd(int fd, subproc_buffer_t *dc23_sub_buf);
-void subproc_buffer_set_enabled(subproc_buffer_t *dc23_sub_buf, bool enabled);
-int subproc_buffer_get_free(const subproc_buffer_t *dc23_sub_buf);
-char *subproc_buffer_get_ptr(subproc_buffer_t *dc23_sub_buf, int index);
+void subproc_buffer_init(dc23_child_buf_t *dc23_sub_buf, dinit_event_loop_t *loop, int dc23_out_fd);
+void subproc_buffer_destroy(dc23_child_buf_t *dc23_sub_buf);
+void subproc_buffer_append(dc23_child_buf_t *dc23_sub_buf, const char *msg);
+bool subproc_buffer_resume_from_newline(dc23_child_buf_t *dc23_sub_buf, const char *data, int n);
+void subproc_buffer_mark_overflow(dc23_child_buf_t *dc23_sub_buf);
+void subproc_buffer_append_raw(dc23_child_buf_t *dc23_sub_buf, const char *data, int n);
+void subproc_buffer_consume(dc23_child_buf_t *dc23_sub_buf, int n);
+void subproc_buffer_flush_to_fd(int fd, dc23_child_buf_t *dc23_sub_buf);
+void subproc_buffer_set_enabled(dc23_child_buf_t *dc23_sub_buf, bool enabled);
+int subproc_buffer_get_free(const dc23_child_buf_t *dc23_sub_buf);
+char *subproc_buffer_get_ptr(dc23_child_buf_t *dc23_sub_buf, int index);
 
 #endif

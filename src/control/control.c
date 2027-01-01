@@ -48,19 +48,19 @@ static const uint16_t dc23_cp_version = DINIT_CP_VERSION;
 
 /* Forward declarations for internal helpers. */
 static bool queue_packet_copy(dc23_cmd_link_t *conn, const char *pkt, unsigned size);
-static dinit_handle_t dc23_obtain_unit_handle(dc23_cmd_link_t *conn, service_record_t *record);
-static service_record_t *dc23_find_unit_for_key(dc23_cmd_link_t *conn, dinit_handle_t key);
+static dinit_handle_t dc23_obtain_unit_handle(dc23_cmd_link_t *conn, dc23_unit_entry_t *record);
+static dc23_unit_entry_t *dc23_find_unit_for_key(dc23_cmd_link_t *conn, dinit_handle_t key);
 static void close_service_handle(dc23_cmd_link_t *conn, dinit_handle_t key);
-static size_t count_handles_for_service(const dc23_cmd_link_t *conn, const service_record_t *svc);
+static size_t count_handles_for_service(const dc23_cmd_link_t *conn, const dc23_unit_entry_t *svc);
 static bool is_valid_shutdown_type(dc23_halt_type_t t);
 static bool is_valid_control_dep_type(int t);
 static bool control_validate_service_name(const char *name);
-static bool would_create_cycle(service_record_t *start, service_record_t *target);
-static void dc23_fill_phase_buf(char *dc23_buffer, service_record_t *dc23_service);
-static void dc23_fill_phase_buffer5(char *dc23_buffer, service_record_t *dc23_service);
-static void dc23_fill_phase_buffer6(char *dc23_buffer, service_record_t *dc23_service);
-static char dc23_get_stop_reason_code(service_record_t *dc23_service);
-static dc23_task_phase_t get_service_exit_status(service_record_t *dc23_service);
+static bool would_create_cycle(dc23_unit_entry_t *start, dc23_unit_entry_t *target);
+static void dc23_fill_phase_buf(char *dc23_buffer, dc23_unit_entry_t *dc23_service);
+static void dc23_fill_phase_buffer5(char *dc23_buffer, dc23_unit_entry_t *dc23_service);
+static void dc23_fill_phase_buffer6(char *dc23_buffer, dc23_unit_entry_t *dc23_service);
+static char dc23_get_stop_reason_code(dc23_unit_entry_t *dc23_service);
+static dc23_task_phase_t get_service_exit_status(dc23_unit_entry_t *dc23_service);
 
 /* Per-packet handlers. */
 static bool dc23_task_frame(dc23_cmd_link_t *conn);
@@ -70,7 +70,7 @@ static bool dc23_task_start_stop(dc23_cmd_link_t *conn, dc23_cp_cmd_t dc23_pktTy
 static bool dc23_task_unpin_unit(dc23_cmd_link_t *conn);
 static bool dc23_task_evict_unit(dc23_cmd_link_t *conn);
 static bool dc23_task_reparse_unit(dc23_cmd_link_t *conn);
-static bool dc23_check_dependents(dc23_cmd_link_t *conn, service_record_t *dc23_service, bool *dc23_had_dependents);
+static bool dc23_check_dependents(dc23_cmd_link_t *conn, dc23_unit_entry_t *dc23_service, bool *dc23_had_dependents);
 static bool dc23_list_units(dc23_cmd_link_t *conn);
 static bool dc23_list_services5(dc23_cmd_link_t *conn);
 static bool dc23_task_unit_phase(dc23_cmd_link_t *conn);
@@ -169,7 +169,7 @@ void control_conn_do_oom_close(dc23_cmd_link_t *conn)
  * Service handle management
  * -------------------------------------------------------------------------- */
 
-static size_t count_handles_for_service(const dc23_cmd_link_t *conn, const service_record_t *svc)
+static size_t count_handles_for_service(const dc23_cmd_link_t *conn, const dc23_unit_entry_t *svc)
 {
     size_t count = 0;
     for (size_t i = 0; i < conn->service_keys_count; i++) {
@@ -186,7 +186,7 @@ static size_t count_handles_for_service(const dc23_cmd_link_t *conn, const servi
  * that count is a proxy - the correspondence between "this connection holds a handle" and "this
  * connection's listener is registered on the record" is maintained by allocate_service_handle() and
  * close_service_handle(), not by anything in the service layer. */
-static size_t count_handles_all_conns(const service_record_t *svc)
+static size_t count_handles_all_conns(const dc23_unit_entry_t *svc)
 {
     size_t total = 0;
     for (const dc23_cmd_link_t *conn = conn_list; conn != nullptr; conn = conn->next_tracked) {
@@ -197,7 +197,7 @@ static size_t count_handles_all_conns(const service_record_t *svc)
 
 /* True when `conn` is the only connection referring to `svc`, and refers to it by exactly one
  * handle. The guards use this rather than trusting that one listener means one holder. */
-bool control_conn_is_only_holder(dc23_cmd_link_t *conn, service_record_t *svc)
+bool control_conn_is_only_holder(dc23_cmd_link_t *conn, dc23_unit_entry_t *svc)
 {
     return count_handles_for_service(conn, svc) == 1 && count_handles_all_conns(svc) == 1;
 }
@@ -218,7 +218,7 @@ bool control_check_handle_invariants(void)
         }
 
         for (size_t i = 0; i < conn->service_keys_count; i++) {
-            service_record_t *svc = conn->service_keys[i].dc23_service;
+            dc23_unit_entry_t *svc = conn->service_keys[i].dc23_service;
             dinit_handle_t dc23_handle = conn->service_keys[i].dc23_handle;
 
             /* One entry per record: the allocator deduplicates, and the guards depend on it. */
@@ -274,7 +274,7 @@ bool control_check_handle_invariants(void)
     return true;
 }
 
-static dinit_handle_t dc23_obtain_unit_handle(dc23_cmd_link_t *conn, service_record_t *record)
+static dinit_handle_t dc23_obtain_unit_handle(dc23_cmd_link_t *conn, dc23_unit_entry_t *record)
 {
     bool have_service = false;
     for (size_t i = 0; i < conn->service_keys_count; i++) {
@@ -330,7 +330,7 @@ static dinit_handle_t dc23_obtain_unit_handle(dc23_cmd_link_t *conn, service_rec
     return candidate;
 }
 
-static service_record_t *dc23_find_unit_for_key(dc23_cmd_link_t *conn, dinit_handle_t key)
+static dc23_unit_entry_t *dc23_find_unit_for_key(dc23_cmd_link_t *conn, dinit_handle_t key)
 {
     if (key == BAD_SERVICE_HANDLE) {
         return nullptr;
@@ -345,7 +345,7 @@ static service_record_t *dc23_find_unit_for_key(dc23_cmd_link_t *conn, dinit_han
 
 static void close_service_handle(dc23_cmd_link_t *conn, dinit_handle_t key)
 {
-    service_record_t *record = nullptr;
+    dc23_unit_entry_t *record = nullptr;
     size_t ki;
     for (ki = 0; ki < conn->key_services_count; ki++) {
         if (conn->key_services[ki].dc23_handle == key) {
@@ -378,7 +378,7 @@ static void close_service_handle(dc23_cmd_link_t *conn, dinit_handle_t key)
  * one: the alternative is a handle that resolves to a record the loader destroyed, which any
  * later command on that connection would dereference. The listener registration moves with the
  * handles, because a connection only has one and it was attached to the old record. */
-void control_conn_replace_service(service_record_t *old_rec, service_record_t *new_rec)
+void control_conn_replace_service(dc23_unit_entry_t *old_rec, dc23_unit_entry_t *new_rec)
 {
     if (old_rec == nullptr || new_rec == nullptr || old_rec == new_rec) return;
 
@@ -424,7 +424,7 @@ static void release_all_handles(dc23_cmd_link_t *conn)
  * Listener callbacks
  * -------------------------------------------------------------------------- */
 
-void control_conn_service_event(service_listener_t *dc23_observer, service_record_t *dc23_service,
+void control_conn_service_event(dc23_unit_watcher_t *dc23_observer, dc23_unit_entry_t *dc23_service,
         dc23_unit_note_t event)
 {
     dc23_cmd_link_t *conn = (dc23_cmd_link_t *)dc23_observer;
@@ -465,7 +465,7 @@ void control_conn_service_event(service_listener_t *dc23_observer, service_recor
     control_conn_set_watches(conn);
 }
 
-void control_conn_environ_event(env_listener_t *dc23_observer, [[maybe_unused]] environment_t *env,
+void control_conn_environ_event(dc23_env_watcher_t *dc23_observer, [[maybe_unused]] dc23_envctx_t *env,
         const char *dc23_var_and_val, bool dc23_overridden)
 {
     /* env_listener is not the first member of control_conn_t (service_listener is), so the
@@ -961,7 +961,7 @@ static bool control_validate_service_name(const char *name)
     return true;
 }
 
-static char dc23_get_stop_reason_code(service_record_t *dc23_service)
+static char dc23_get_stop_reason_code(dc23_unit_entry_t *dc23_service)
 {
     dc23_halted_reason_t reason = dc23_service->dc23_stop_reason;
     if (reason == SRD_TERMINATED_FAILED) {
@@ -970,11 +970,11 @@ static char dc23_get_stop_reason_code(service_record_t *dc23_service)
     return (char)reason;
 }
 
-static dc23_task_phase_t get_service_exit_status(service_record_t *dc23_service)
+static dc23_task_phase_t get_service_exit_status(dc23_unit_entry_t *dc23_service)
 {
     dc23_unit_type_t type = service_record_get_type(dc23_service);
     if (type == ST_PROCESS || type == ST_BGPROCESS || type == ST_SCRIPTED) {
-        base_process_service_t *bps = (base_process_service_t *)dc23_service;
+        dc23_task_base_t *bps = (dc23_task_base_t *)dc23_service;
         return bps->dc23_exit_phase;
     }
     dc23_task_phase_t empty;
@@ -982,7 +982,7 @@ static dc23_task_phase_t get_service_exit_status(service_record_t *dc23_service)
     return empty;
 }
 
-static void dc23_fill_phase_buf(char *dc23_buffer, service_record_t *dc23_service)
+static void dc23_fill_phase_buf(char *dc23_buffer, dc23_unit_entry_t *dc23_service)
 {
     dc23_buffer[0] = (char)service_record_get_state(dc23_service);
     dc23_buffer[1] = (char)service_record_get_target_state(dc23_service);
@@ -1005,8 +1005,8 @@ static void dc23_fill_phase_buf(char *dc23_buffer, service_record_t *dc23_servic
     }
     else {
         if (dc23_buffer[3] == (char)SRD_EXECFAILED) {
-            base_process_service_t *bps = (base_process_service_t *)dc23_service;
-            run_proc_err_t dc23_exec_err = base_process_service_get_exec_err_info(bps);
+            dc23_task_base_t *bps = (dc23_task_base_t *)dc23_service;
+            dc23_spawn_fault_t dc23_exec_err = base_process_service_get_exec_err_info(bps);
             uint16_t stage = (uint16_t)dc23_exec_err.stage;
             memcpy(dc23_buffer + 4, &stage, 2);
             memcpy(dc23_buffer + 6, &dc23_exec_err.dc23_st_errno, sizeof(int));
@@ -1019,7 +1019,7 @@ static void dc23_fill_phase_buf(char *dc23_buffer, service_record_t *dc23_servic
     }
 }
 
-static void dc23_fill_phase_buffer5(char *dc23_buffer, service_record_t *dc23_service)
+static void dc23_fill_phase_buffer5(char *dc23_buffer, dc23_unit_entry_t *dc23_service)
 {
     dc23_buffer[0] = (char)service_record_get_state(dc23_service);
     dc23_buffer[1] = (char)service_record_get_target_state(dc23_service);
@@ -1044,8 +1044,8 @@ static void dc23_fill_phase_buffer5(char *dc23_buffer, service_record_t *dc23_se
     }
     else {
         if (dc23_buffer[3] == (char)SRD_EXECFAILED) {
-            base_process_service_t *bps = (base_process_service_t *)dc23_service;
-            run_proc_err_t dc23_exec_err = base_process_service_get_exec_err_info(bps);
+            dc23_task_base_t *bps = (dc23_task_base_t *)dc23_service;
+            dc23_spawn_fault_t dc23_exec_err = base_process_service_get_exec_err_info(bps);
             uint16_t stage = (uint16_t)dc23_exec_err.stage;
             memcpy(dc23_buffer + 4, &stage, 2);
             memcpy(dc23_buffer + 6, &dc23_exec_err.dc23_st_errno, sizeof(int));
@@ -1074,18 +1074,18 @@ static void dc23_fill_phase_buffer5(char *dc23_buffer, service_record_t *dc23_se
     }
 }
 
-static void dc23_fill_phase_buffer6(char *dc23_buffer, service_record_t *dc23_service)
+static void dc23_fill_phase_buffer6(char *dc23_buffer, dc23_unit_entry_t *dc23_service)
 {
     dc23_fill_phase_buffer5(dc23_buffer, dc23_service);
     struct timespec dc23_mod_time = dc23_service->dc23_sdf_mod_time;
     memcpy(dc23_buffer + 6 + 2 * sizeof(int), &dc23_mod_time, sizeof(dc23_mod_time));
 }
 
-static bool would_create_cycle(service_record_t *start, service_record_t *target)
+static bool would_create_cycle(dc23_unit_entry_t *start, dc23_unit_entry_t *target)
 {
-    _cleanup_free_ service_record_t **stack = nullptr;
+    _cleanup_free_ dc23_unit_entry_t **stack = nullptr;
     size_t scount = 0, scap = 0;
-    _cleanup_free_ service_record_t **dc23_visited = nullptr;
+    _cleanup_free_ dc23_unit_entry_t **dc23_visited = nullptr;
     size_t vcount = 0, vcap = 0;
     bool cycle = false;
 
@@ -1098,7 +1098,7 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
     PUSH(start);
 
     while (scount > 0 && !cycle) {
-        service_record_t *sr = stack[--scount];
+        dc23_unit_entry_t *sr = stack[--scount];
 
         bool seen = false;
         for (size_t i = 0; i < vcount; i++) {
@@ -1118,11 +1118,11 @@ static bool would_create_cycle(service_record_t *start, service_record_t *target
         }
         dc23_visited[vcount++] = sr;
 
-        service_dep_t **deps;
+        dc23_unit_edge_t **deps;
         size_t dcount;
         service_record_get_dependencies(sr, &deps, &dcount);
         for (size_t i = 0; i < dcount && !cycle; i++) {
-            service_record_t *dc23_prereq_to = deps[i]->to;
+            dc23_unit_entry_t *dc23_prereq_to = deps[i]->to;
             if (dc23_prereq_to == target) {
                 cycle = true;
                 break;
@@ -1186,7 +1186,7 @@ static bool dc23_task_find_load(dc23_cmd_link_t *conn, dc23_cp_cmd_t dc23_pktTyp
     }
 
     dc23_cp_rply_t dc23_fail_code = CP_RPLY_NOSERVICE;
-    service_record_t *record = nullptr;
+    dc23_unit_entry_t *record = nullptr;
 
     if (dc23_pktType == CP_CMD_LOADSERVICE) {
         unsigned errs_before = load_service_description_errors();
@@ -1248,7 +1248,7 @@ static bool dc23_task_close_handle(dc23_cmd_link_t *conn)
     dinit_handle_t dc23_handle;
     cpbuffer_extract(&conn->rbuf, &dc23_handle, 1, sizeof(dc23_handle));
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
@@ -1269,9 +1269,9 @@ static bool dc23_task_close_handle(dc23_cmd_link_t *conn)
     return queue_packet_copy(conn, ack, 1);
 }
 
-static bool dc23_check_dependents(dc23_cmd_link_t *conn, service_record_t *dc23_service, bool *dc23_had_dependents)
+static bool dc23_check_dependents(dc23_cmd_link_t *conn, dc23_unit_entry_t *dc23_service, bool *dc23_had_dependents)
 {
-    _cleanup_free_ service_dep_t **dc23_dependents = nullptr;
+    _cleanup_free_ dc23_unit_edge_t **dc23_dependents = nullptr;
     size_t count;
     /* A failed snapshot looks exactly like "no dependents". Answering that would let a gentle
      * stop take down a service that active services still hold, so fail the request instead. */
@@ -1281,7 +1281,7 @@ static bool dc23_check_dependents(dc23_cmd_link_t *conn, service_record_t *dc23_
 
     size_t dc23_num_depts = 0;
     for (size_t i = 0; i < count; i++) {
-        service_dep_t *dep = dc23_dependents[i];
+        dc23_unit_edge_t *dep = dc23_dependents[i];
         if ((dep->dc23_prereq_type == DT_REGULAR || dep->dc23_prereq_type == DT_PREPARED_BY) && dep->dc23_holding_acq) {
             dc23_num_depts++;
         }
@@ -1296,7 +1296,7 @@ static bool dc23_check_dependents(dc23_cmd_link_t *conn, service_record_t *dc23_
         memcpy(reply + 1, &dc23_num_depts, sizeof(dc23_num_depts));
         size_t pos = 1 + sizeof(dc23_num_depts);
         for (size_t i = 0; i < count; i++) {
-            service_dep_t *dep = dc23_dependents[i];
+            dc23_unit_edge_t *dep = dc23_dependents[i];
             if ((dep->dc23_prereq_type == DT_REGULAR || dep->dc23_prereq_type == DT_PREPARED_BY) && dep->dc23_holding_acq) {
                 dinit_handle_t h = dc23_obtain_unit_handle(conn, dep->from);
                 if (h == BAD_SERVICE_HANDLE) return false;
@@ -1329,7 +1329,7 @@ static bool dc23_task_start_stop(dc23_cmd_link_t *conn, dc23_cp_cmd_t dc23_pktTy
     dinit_handle_t dc23_handle;
     cpbuffer_extract(&conn->rbuf, &dc23_handle, 2, sizeof(dc23_handle));
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
@@ -1436,7 +1436,7 @@ static bool dc23_task_start_stop(dc23_cmd_link_t *conn, dc23_cp_cmd_t dc23_pktTy
             break;
         }
         bool dc23_found_dpt = false;
-        _cleanup_free_ service_dep_t **dc23_dependents = nullptr;
+        _cleanup_free_ dc23_unit_edge_t **dc23_dependents = nullptr;
         size_t count = 0;
         if (!service_record_get_dependents(dc23_service, &dc23_dependents, &count)) {
             /* The dependents could not be listed, so nothing was decided about the wake.
@@ -1446,11 +1446,11 @@ static bool dc23_task_start_stop(dc23_cmd_link_t *conn, dc23_cp_cmd_t dc23_pktTy
             return false;
         }
         for (size_t i = 0; i < count; i++) {
-            service_dep_t *dpt = dc23_dependents[i];
+            dc23_unit_edge_t *dpt = dc23_dependents[i];
             if (service_dep_is_only_ordering(dpt)) {
                 continue;
             }
-            service_record_t *from = dpt->from;
+            dc23_unit_entry_t *from = dpt->from;
             dc23_unit_state_t dc23_from_state = service_record_get_state(from);
             if (dc23_from_state == SS_STARTED || dc23_from_state == SS_STARTING) {
                 dc23_found_dpt = true;
@@ -1504,7 +1504,7 @@ static bool dc23_task_unpin_unit(dc23_cmd_link_t *conn)
     dinit_handle_t dc23_handle;
     cpbuffer_extract(&conn->rbuf, &dc23_handle, 1, sizeof(dc23_handle));
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
@@ -1538,7 +1538,7 @@ static bool dc23_task_evict_unit(dc23_cmd_link_t *conn)
     dinit_handle_t dc23_handle;
     cpbuffer_extract(&conn->rbuf, &dc23_handle, 1, sizeof(dc23_handle));
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
@@ -1630,7 +1630,7 @@ static bool dc23_task_reparse_unit(dc23_cmd_link_t *conn)
     dinit_handle_t dc23_handle;
     cpbuffer_extract(&conn->rbuf, &dc23_handle, 1, sizeof(dc23_handle));
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
         if (!queue_packet_copy(conn, bad, 1)) {
@@ -1657,7 +1657,7 @@ static bool dc23_task_reparse_unit(dc23_cmd_link_t *conn)
 
     close_service_handle(conn, dc23_handle);
 
-    service_record_t *new_svc = service_set_reload_service(conn->dc23_services, dc23_service);
+    dc23_unit_entry_t *new_svc = service_set_reload_service(conn->dc23_services, dc23_service);
     service_set_process_queues(conn->dc23_services);
 
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
@@ -1710,7 +1710,7 @@ static bool dc23_list_units(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, 1);
     conn->dc23_chklen = 0;
 
-    service_record_t **dc23_entries;
+    dc23_unit_entry_t **dc23_entries;
     size_t count;
     if (!service_set_list_services(conn->dc23_services, &dc23_entries, &count)) {
         /* An empty list would be a successful reply claiming the daemon has no services. */
@@ -1718,7 +1718,7 @@ static bool dc23_list_units(dc23_cmd_link_t *conn)
         return true;
     }
     for (size_t i = 0; i < count; i++) {
-        service_record_t *sptr = dc23_entries[i];
+        dc23_unit_entry_t *sptr = dc23_entries[i];
         if (service_record_get_type(sptr) == ST_PLACEHOLDER) {
             continue;
         }
@@ -1759,7 +1759,7 @@ static bool dc23_list_services5(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, 1);
     conn->dc23_chklen = 0;
 
-    _cleanup_free_ service_record_t **dc23_entries = nullptr;
+    _cleanup_free_ dc23_unit_entry_t **dc23_entries = nullptr;
     size_t count;
     if (!service_set_list_services(conn->dc23_services, &dc23_entries, &count)) {
         control_conn_do_oom_close(conn);
@@ -1767,7 +1767,7 @@ static bool dc23_list_services5(dc23_cmd_link_t *conn)
     }
 
     for (size_t i = 0; i < count; i++) {
-        service_record_t *sptr = dc23_entries[i];
+        dc23_unit_entry_t *sptr = dc23_entries[i];
         if (service_record_get_type(sptr) == ST_PLACEHOLDER) {
             continue;
         }
@@ -1810,7 +1810,7 @@ static bool dc23_task_unit_phase(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
     conn->dc23_chklen = 0;
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr || strlen(service_record_get_name(dc23_service)) > UINT16_MAX) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
@@ -1837,7 +1837,7 @@ static bool dc23_task_unit_status5(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
     conn->dc23_chklen = 0;
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr || strlen(service_record_get_name(dc23_service)) > UINT16_MAX) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
@@ -1864,7 +1864,7 @@ static bool dc23_task_unit_status6(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
     conn->dc23_chklen = 0;
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr || strlen(service_record_get_name(dc23_service)) > UINT16_MAX) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
@@ -1892,8 +1892,8 @@ static bool dc23_add_unit_prereq(dc23_cmd_link_t *conn, bool dc23_do_allow, bool
     cpbuffer_extract(&conn->rbuf, &dc23_from_handle, 2, sizeof(dc23_from_handle));
     cpbuffer_extract(&conn->rbuf, &dc23_to_handle, 2 + sizeof(dc23_from_handle), sizeof(dc23_to_handle));
 
-    service_record_t *dc23_from_unit = dc23_find_unit_for_key(conn, dc23_from_handle);
-    service_record_t *dc23_to_unit = dc23_find_unit_for_key(conn, dc23_to_handle);
+    dc23_unit_entry_t *dc23_from_unit = dc23_find_unit_for_key(conn, dc23_from_handle);
+    dc23_unit_entry_t *dc23_to_unit = dc23_find_unit_for_key(conn, dc23_to_handle);
 
     if (dc23_from_unit == nullptr || dc23_to_unit == nullptr || dc23_from_unit == dc23_to_unit) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
@@ -1918,7 +1918,7 @@ static bool dc23_add_unit_prereq(dc23_cmd_link_t *conn, bool dc23_do_allow, bool
         conn->dc23_chklen = 0;
         return true;
     }
-    dependency_type_t dc23_prereq_type = (dependency_type_t)dc23_prereq_type_int;
+    dc23_prereq_kind_t dc23_prereq_type = (dc23_prereq_kind_t)dc23_prereq_type_int;
 
     if (dc23_prereq_type == DT_REGULAR) {
         if (service_record_get_state(dc23_from_unit) != SS_STOPPED
@@ -1935,9 +1935,9 @@ static bool dc23_add_unit_prereq(dc23_cmd_link_t *conn, bool dc23_do_allow, bool
     }
 
     bool dc23_prereq_exists = false;
-    service_dep_t *dc23_prereq_entry = nullptr;
+    dc23_unit_edge_t *dc23_prereq_entry = nullptr;
 
-    service_dep_t **deps;
+    dc23_unit_edge_t **deps;
     size_t dep_count;
     service_record_get_dependencies(dc23_from_unit, &deps, &dep_count);
     for (size_t i = 0; i < dep_count; i++) {
@@ -1967,7 +1967,7 @@ static bool dc23_add_unit_prereq(dc23_cmd_link_t *conn, bool dc23_do_allow, bool
             return ctl_reply_oom(conn, dc23_pkt_size);
         }
 
-        dep_depth_updater_t dc23_updater;
+        dc23_depth_fixer_t dc23_updater;
         dep_depth_updater_init(&dc23_updater);
         if (!dep_depth_updater_add_potential_update(&dc23_updater, dc23_from_unit)) {
             service_record_rm_dep(dc23_from_unit, dc23_to_unit, dc23_prereq_type);
@@ -2050,8 +2050,8 @@ static bool dc23_rm_unit_prereq(dc23_cmd_link_t *conn, bool dc23_with_phase_resp
     cpbuffer_extract(&conn->rbuf, &dc23_from_handle, 2, sizeof(dc23_from_handle));
     cpbuffer_extract(&conn->rbuf, &dc23_to_handle, 2 + sizeof(dc23_from_handle), sizeof(dc23_to_handle));
 
-    service_record_t *dc23_from_unit = dc23_find_unit_for_key(conn, dc23_from_handle);
-    service_record_t *dc23_to_unit = dc23_find_unit_for_key(conn, dc23_to_handle);
+    dc23_unit_entry_t *dc23_from_unit = dc23_find_unit_for_key(conn, dc23_from_handle);
+    dc23_unit_entry_t *dc23_to_unit = dc23_find_unit_for_key(conn, dc23_to_handle);
 
     if (dc23_from_unit == nullptr || dc23_to_unit == nullptr || dc23_from_unit == dc23_to_unit) {
         char bad[1] = { (char)CP_RPLY_BADREQ };
@@ -2076,7 +2076,7 @@ static bool dc23_rm_unit_prereq(dc23_cmd_link_t *conn, bool dc23_with_phase_resp
         conn->dc23_chklen = 0;
         return true;
     }
-    dependency_type_t dc23_prereq_type = (dependency_type_t)dc23_prereq_type_int;
+    dc23_prereq_kind_t dc23_prereq_type = (dc23_prereq_kind_t)dc23_prereq_type_int;
 
     unsigned dc23_orig_depth = service_record_get_dep_depth(dc23_from_unit);
 
@@ -2088,7 +2088,7 @@ static bool dc23_rm_unit_prereq(dc23_cmd_link_t *conn, bool dc23_with_phase_resp
     unsigned dc23_new_depth = 0;
     bool dc23_prereq_seen = false;
 
-    service_dep_t **deps;
+    dc23_unit_edge_t **deps;
     size_t dep_count;
     service_record_get_dependencies(dc23_from_unit, &deps, &dep_count);
     for (size_t i = 0; i < dep_count; i++) {
@@ -2108,10 +2108,10 @@ static bool dc23_rm_unit_prereq(dc23_cmd_link_t *conn, bool dc23_with_phase_resp
          * updater must not recompute from_service's depth - it would read the old graph and
          * put the old number back. Set it here and only let the dependents be recomputed. */
         service_record_set_dep_depth(dc23_from_unit, dc23_new_depth);
-        dep_depth_updater_t dc23_updater;
+        dc23_depth_fixer_t dc23_updater;
         dep_depth_updater_init(&dc23_updater);
 
-        service_dep_t **dc23_dependents = nullptr;
+        dc23_unit_edge_t **dc23_dependents = nullptr;
         size_t dept_count = 0;
         /* A failed snapshot would let the edge be removed while every service depending on
          * from_service keeps the depth it had before the removal. */
@@ -2195,7 +2195,7 @@ static bool dc23_task_query_name(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
     conn->dc23_chklen = 0;
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr || strlen(service_record_get_name(dc23_service)) > UINT16_MAX) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
@@ -2307,7 +2307,7 @@ static bool dc23_task_getallenv(dc23_cmd_link_t *conn)
 
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
 
-    env_map_t env = environment_build(&dc23_main_env);
+    dc23_env_table_t env = environment_build(&dc23_main_env);
     if (env_map_failed(&env)) {
         env_map_free(&env);
         control_conn_do_oom_close(conn);
@@ -2384,13 +2384,13 @@ static bool dc23_task_set_trigger(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
     conn->dc23_chklen = 0;
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr || service_record_get_type(dc23_service) != ST_TRIGGERED) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
     }
 
-    triggered_service_t *dc23_tservice = (triggered_service_t *)dc23_service;
+    dc23_triggered_unit_t *dc23_tservice = (dc23_triggered_unit_t *)dc23_service;
     triggered_service_set_trigger(dc23_tservice, dc23_trigger_val != 0);
     service_set_process_queues(conn->dc23_services);
 
@@ -2413,7 +2413,7 @@ static bool dc23_task_catlog(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
     conn->dc23_chklen = 0;
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
@@ -2425,7 +2425,7 @@ static bool dc23_task_catlog(dc23_cmd_link_t *conn)
         return queue_packet_copy(conn, nak, 1);
     }
 
-    base_process_service_t *bps = (base_process_service_t *)dc23_service;
+    dc23_task_base_t *bps = (dc23_task_base_t *)dc23_service;
     if (base_process_service_get_log_mode(bps) != LT_BUFFER) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
@@ -2469,7 +2469,7 @@ static bool dc23_task_signal(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
     conn->dc23_chklen = 0;
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
@@ -2511,7 +2511,7 @@ static bool dc23_task_query_dsc_dir(dc23_cmd_link_t *conn)
     cpbuffer_consume(&conn->rbuf, dc23_pkt_size);
     conn->dc23_chklen = 0;
 
-    service_record_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
+    dc23_unit_entry_t *dc23_service = dc23_find_unit_for_key(conn, dc23_handle);
     if (dc23_service == nullptr || !dc23_spare_ok) {
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
@@ -2542,7 +2542,7 @@ static bool dc23_query_load_mech(dc23_cmd_link_t *conn)
     conn->dc23_chklen = 0;
 
     if (service_set_get_set_type_id(conn->dc23_services) == SSET_TYPE_DIRLOAD) {
-        dirload_service_set_t *dss = (dirload_service_set_t *)conn->dc23_services;
+        dc23_dirscan_unit_set_t *dss = (dc23_dirscan_unit_set_t *)conn->dc23_services;
 
         size_t size = 2 + 2 * sizeof(uint32_t);
         char *pkt = (char *)malloc(size);

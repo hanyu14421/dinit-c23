@@ -476,18 +476,18 @@ static inline void dinit_hashset_clear(dinit_hashset_t *set)
  * ========================================================================== */
 
 #if SUPPORT_CAPABILITIES
-typedef struct cap_iab_wrapper {
+typedef struct dc23_cap_iab_wrap {
     cap_iab_t iab;
-} cap_iab_wrapper_t;
+} dc23_cap_iab_wrap_t;
 
-static inline void cap_iab_wrapper_init(cap_iab_wrapper_t *w)
+static inline void cap_iab_wrapper_init(dc23_cap_iab_wrap_t *w)
 {
     w->iab = nullptr;
 }
 
-static inline bool cap_iab_wrapper_parse(cap_iab_wrapper_t *w, const char *text)
+static inline bool cap_iab_wrapper_parse(dc23_cap_iab_wrap_t *w, const char *text)
 {
-    /* Upstream's cap_iab_wrapper constructor returns early on an empty string and leaves
+    /* Upstream's dc23_cap_iab_wrap constructor returns early on an empty string and leaves
      * the wrapped handle null, so an empty value is rejected as "invalid capabilities"
      * even though libcap itself accepts "". A whitespace-only value is not empty, goes to
      * libcap, and is rejected there. Both therefore fail. (This used to return true for
@@ -506,13 +506,13 @@ static inline bool cap_iab_wrapper_parse(cap_iab_wrapper_t *w, const char *text)
     return w->iab != nullptr;
 }
 
-static inline void cap_iab_wrapper_move(cap_iab_wrapper_t *dest, cap_iab_wrapper_t *src)
+static inline void cap_iab_wrapper_move(dc23_cap_iab_wrap_t *dest, dc23_cap_iab_wrap_t *src)
 {
     dest->iab = src->iab;
     src->iab = nullptr;
 }
 
-static inline void cap_iab_wrapper_free(cap_iab_wrapper_t *w)
+static inline void cap_iab_wrapper_free(dc23_cap_iab_wrap_t *w)
 {
     if (w->iab != nullptr) {
         cap_free(w->iab);
@@ -672,15 +672,15 @@ static inline char *buf_print_char(char *buf, char c)
 typedef struct dc23_dynstr {
     char *dc23_str_data;
     size_t dc23_str_len;
-} ha_string_t;
+} dc23_dynstr_t;
 
-static inline void ha_string_init(ha_string_t *str)
+static inline void ha_string_init(dc23_dynstr_t *str)
 {
     str->dc23_str_data = nullptr;
     str->dc23_str_len = 0;
 }
 
-static inline bool ha_string_assign_parts(ha_string_t *str, const char *cstr, size_t clen)
+static inline bool ha_string_assign_parts(dc23_dynstr_t *str, const char *cstr, size_t clen)
 {
     char *new_data = (char *)malloc(clen + 1);
     if (new_data == nullptr) return false;
@@ -692,12 +692,12 @@ static inline bool ha_string_assign_parts(ha_string_t *str, const char *cstr, si
     return true;
 }
 
-static inline bool ha_string_assign_cstr(ha_string_t *str, const char *cstr)
+static inline bool ha_string_assign_cstr(dc23_dynstr_t *str, const char *cstr)
 {
     return ha_string_assign_parts(str, cstr, strlen(cstr));
 }
 
-static inline void ha_string_free(ha_string_t *str)
+static inline void ha_string_free(dc23_dynstr_t *str)
 {
     free(str->dc23_str_data);
     str->dc23_str_data = nullptr;
@@ -705,10 +705,10 @@ static inline void ha_string_free(ha_string_t *str)
 }
 
 /* RAII: release an owning string at scope exit. Defined once here; the loader,
- * dinitctl and the control client all own ha_string_t locals. */
+ * dinitctl and the control client all own dc23_dynstr_t locals. */
 c23_always_inline void c23_ha_string_cleanup(void *p)
 {
-    ha_string_free((ha_string_t *)p);
+    ha_string_free((dc23_dynstr_t *)p);
 }
 #define _cleanup_ha_string_ c23_cleanup(c23_ha_string_cleanup) c23_unused
 
@@ -728,7 +728,7 @@ c23_always_inline void c23_ha_string_cleanup(void *p)
  * only kept dishonest with a `(char *)(uintptr_t)` cast so that -Wcast-qual stayed meaningful
  * for the casts that might really be wrong. Callers that write into the buffer must say so by
  * taking str_data directly. */
-static inline const char *ha_string_cstr(const ha_string_t *str)
+static inline const char *ha_string_cstr(const dc23_dynstr_t *str)
 {
     return str->dc23_str_data != nullptr ? str->dc23_str_data : "";
 }
@@ -737,7 +737,7 @@ static inline const char *ha_string_cstr(const ha_string_t *str)
  * (free() it). This is the honest form of "build a string, hand the bytes out"; returning
  * ha_string_cstr() instead left the caller's ownership implicit, which is what the const return
  * type above now refuses to allow. */
-static inline char *ha_string_release(ha_string_t *str)
+static inline char *ha_string_release(dc23_dynstr_t *str)
 {
     char *p = str->dc23_str_data;
     str->dc23_str_data = nullptr;
@@ -745,7 +745,7 @@ static inline char *ha_string_release(ha_string_t *str)
     return p;
 }
 
-static inline bool ha_string_reserve(ha_string_t *str, size_t cap)
+static inline bool ha_string_reserve(dc23_dynstr_t *str, size_t cap)
 {
     if (cap <= str->dc23_str_len) return true;
     /* cap + 1 is the terminator slot; at SIZE_MAX it wraps to a zero-byte allocation and the
@@ -758,7 +758,7 @@ static inline bool ha_string_reserve(ha_string_t *str, size_t cap)
     return true;
 }
 
-static inline bool ha_string_append_parts(ha_string_t *str, const char *s, size_t n)
+static inline bool ha_string_append_parts(dc23_dynstr_t *str, const char *s, size_t n)
 {
     if (n == 0) {
         /* Appending nothing must still leave the string in a valid (possibly
@@ -779,17 +779,17 @@ static inline bool ha_string_append_parts(ha_string_t *str, const char *s, size_
     return true;
 }
 
-static inline bool ha_string_append_cstr(ha_string_t *str, const char *s)
+static inline bool ha_string_append_cstr(dc23_dynstr_t *str, const char *s)
 {
     return ha_string_append_parts(str, s, strlen(s));
 }
 
-static inline bool ha_string_append_char(ha_string_t *str, char c)
+static inline bool ha_string_append_char(dc23_dynstr_t *str, char c)
 {
     return ha_string_append_parts(str, &c, 1);
 }
 
-static inline void ha_string_erase(ha_string_t *str, size_t pos, size_t n)
+static inline void ha_string_erase(dc23_dynstr_t *str, size_t pos, size_t n)
 {
     if (pos >= str->dc23_str_len) return;
     if (pos + n > str->dc23_str_len) n = str->dc23_str_len - pos;
@@ -798,7 +798,7 @@ static inline void ha_string_erase(ha_string_t *str, size_t pos, size_t n)
     str->dc23_str_data[str->dc23_str_len] = '\0';
 }
 
-static inline void ha_string_clear(ha_string_t *str)
+static inline void ha_string_clear(dc23_dynstr_t *str)
 {
     if (str->dc23_str_data != nullptr) str->dc23_str_data[0] = '\0';
     str->dc23_str_len = 0;

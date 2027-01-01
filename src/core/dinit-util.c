@@ -29,7 +29,7 @@
  * bp_sys function table
  * -------------------------------------------------------------------------- */
 
-extern bp_sys_t dc23_bp_sys;  /* defined in baseproc-sys.c */
+extern dc23_bp_sys_t dc23_bp_sys;  /* defined in baseproc-sys.c */
 
 /* --------------------------------------------------------------------------
  * Path helpers

@@ -48,7 +48,7 @@ enum {
 };
 
 /* Service flags as a bit-field struct. */
-typedef struct service_flags {
+typedef struct dc23_unit_flags {
     bool dc23_rw_ready : 1;
     bool dc23_log_ready : 1;
     bool dc23_runs_on_term : 1;
@@ -75,9 +75,9 @@ typedef struct dc23_unit_limits {
     bool dc23_soft_set : 1;
     bool dc23_hard_set : 1;
     struct rlimit limits;
-} service_rlimits_t;
+} dc23_unit_limits_t;
 
-static inline void service_rlimits_init(service_rlimits_t *rl, int id)
+static inline void service_rlimits_init(dc23_unit_limits_t *rl, int id)
 {
     rl->dc23_resource_id = id;
     rl->dc23_soft_set = false;
@@ -91,15 +91,15 @@ typedef struct dc23_src_pos_ref {
     unsigned dc23_line_num;
     const char *dc23_file_name;
     int dc23_find_dir_fd;
-} file_pos_ref_t;
+} dc23_src_pos_ref_t;
 
-void file_pos_ref_init(file_pos_ref_t *fpr, const char *dc23_file_name, unsigned dc23_line_num);
+void file_pos_ref_init(dc23_src_pos_ref_t *fpr, const char *dc23_file_name, unsigned dc23_line_num);
 
 /* Owning file position. */
 typedef struct dc23_src_pos {
     unsigned dc23_line_num;
     char *dc23_file_name;
-} file_pos_t;
+} dc23_src_pos_t;
 
 
 /* Service load error information.
@@ -116,11 +116,11 @@ typedef struct dc23_load_fault {
     const char *source;
     int line;
     service_load_error_type_t type;
-} service_load_error_t;
+} dc23_load_fault_t;
 
-void service_load_error_init(service_load_error_t *err, const char *dc23_unit_name,
+void service_load_error_init(dc23_load_fault_t *err, const char *dc23_unit_name,
         const char *source, int line, service_load_error_type_t type);
-void service_load_error_free(service_load_error_t *err);
+void service_load_error_free(dc23_load_fault_t *err);
 
 /* Setting-line operators. */
 typedef enum dc23_opt_op {
@@ -192,44 +192,44 @@ typedef struct setting_part_position {
  * unseparated '#' comment). The error has already been reported in that case and the
  * caller must discard the setting: upstream raises service_description_exc, which
  * abandons the whole line, so the setting never takes effect. */
-bool dc23_read_opt_value(ha_string_t *dc23_opt_val, dc23_opt_op_t dc23_operation, file_pos_ref_t dc23_input_pos,
+bool dc23_read_opt_value(dc23_dynstr_t *dc23_opt_val, dc23_opt_op_t dc23_operation, dc23_src_pos_ref_t dc23_input_pos,
         char **i, const char *end, setting_part_position_t **dc23_part_positions, char delimiter);
 
 
 /* Fill environment block with user-specific variables. */
 /* Export USER/LOGNAME/HOME/SHELL/UID/GID for `uid` into `env`. Returns false (and counts a
  * load error) if the passwd entry is unavailable or the variables cannot all be recorded. */
-bool dc23_fill_envctx_userinfo(uid_t uid, const char *dc23_unit_name, environment_t *env);
+bool dc23_fill_envctx_userinfo(uid_t uid, const char *dc23_unit_name, dc23_envctx_t *env);
 
 /* The reason text for a failed passwd lookup: a zero lookup_errno means the id is not in the
  * database, anything else is a database access failure (issue #146). */
 const char *passwd_lookup_error_reason(int lookup_errno);
 
 /* Parse user, group, permissions, times and numeric parameters. */
-uid_t dc23_parse_uid_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
+uid_t dc23_parse_uid_param(dc23_src_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
         const char *dc23_opt_name, gid_t *dc23_group_p);
-gid_t dc23_parse_gid_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
+gid_t dc23_parse_gid_param(dc23_src_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
         const char *dc23_opt_name);
-int dc23_parse_perms(file_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_unit_name,
+int dc23_parse_perms(dc23_src_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_unit_name,
         const char *dc23_opt_name);
-void dc23_parse_timespec(file_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_servicename,
+void dc23_parse_timespec(dc23_src_pos_ref_t dc23_input_pos, const char *dc23_paramval, const char *dc23_servicename,
         const char *dc23_paramname, struct timespec *ts);
-unsigned long long dc23_parse_unum_param(file_pos_ref_t dc23_input_pos, const char *param,
+unsigned long long dc23_parse_unum_param(dc23_src_pos_ref_t dc23_input_pos, const char *param,
         const char *dc23_unit_name, unsigned long long max);
-long long dc23_parse_snum_param(file_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
+long long dc23_parse_snum_param(dc23_src_pos_ref_t dc23_input_pos, const char *param, const char *dc23_unit_name,
         long long min, long long max);
 
 /* Find or create rlimits entry for a resource. */
-service_rlimits_t *dc23_find_rlimits(dinit_vector_t *dc23_all_rlimits, int dc23_resource_id);
+dc23_unit_limits_t *dc23_find_rlimits(dinit_vector_t *dc23_all_rlimits, int dc23_resource_id);
 
 /* Parse a resource limit setting. */
-void dc23_parse_rlimit(const char *line, file_pos_ref_t dc23_input_pos, const char *dc23_unit_name,
-        const char *dc23_param_name, service_rlimits_t *rlimit);
+void dc23_parse_rlimit(const char *line, dc23_src_pos_ref_t dc23_input_pos, const char *dc23_unit_name,
+        const char *dc23_param_name, dc23_unit_limits_t *rlimit);
 
 /* Variable resolution callback type for process_service_file. */
 typedef const char *(*resolve_var_fn)(void *ctx, const char *name);
 typedef void (*process_meta_fn)(void *ctx, const char *begin, const char *end);
-typedef void (*process_line_fn)(void *ctx, const char *line, file_pos_ref_t position,
+typedef void (*process_line_fn)(void *ctx, const char *line, dc23_src_pos_ref_t position,
         const char *dc23_setting, dc23_opt_op_t op, char *i, const char *end);
 
 /* Process a service file line by line. */
@@ -246,7 +246,7 @@ static inline void dc23_null_task_meta([[maybe_unused]] void *ctx,
 
 static inline const char *dc23_find_env_var(void *ctx, const char *name)
 {
-    const env_map_t *dc23_envmap = (const env_map_t *)ctx;
+    const dc23_env_table_t *dc23_envmap = (const dc23_env_table_t *)ctx;
     dinit_string_view_t sv = dsv_from_cstr(name);
     return env_map_lookup(dc23_envmap, &sv);
 }
@@ -275,7 +275,7 @@ void load_reset_report_state(void);
 
 typedef struct check_dep_info {
     char *name;
-    dependency_type_t dc23_prereq_type;
+    dc23_prereq_kind_t dc23_prereq_type;
 } check_dep_info_t;
 
 /* Everything dinit-check needs to know about one service description. */
@@ -290,7 +290,7 @@ typedef struct check_service_info {
     size_t before_count;
     char **dc23_after_svcs;
     size_t after_count;
-    log_type_id_t dc23_log_type;
+    dc23_log_type_id_t dc23_log_type;
     bool log_type_set;
     char *dc23_logfile;
     char *dc23_command;
@@ -352,7 +352,7 @@ typedef const char *(*check_resolve_env_fn)(void *ctx, const char *dc23_var_name
 
 /* As load_service_for_check(), but with a caller-supplied variable resolver (pass NULL/NULL to
  * resolve against the service's own environment, which is what the dinit daemon would see). */
-int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *name,
+int load_service_for_check_res(const dc23_unit_dir_pathlist_t *dirs, const char *name,
         const char *dc23_unit_arg, void *res_ctx, check_resolve_env_fn res_fn,
         check_service_info_t *out);
 
@@ -401,9 +401,9 @@ struct dc23_unit_entry;
 bool dirload_cycle_check(struct dc23_unit_entry *svc, bool *unchecked);
 
 /* Set the file/line used to report substitution errors found by value_var_subst(). */
-void load_set_value_pos(file_pos_ref_t pos);
+void load_set_value_pos(dc23_src_pos_ref_t pos);
 
-void dc23_value_var_subst(const char *dc23_opt_name, ha_string_t *line,
+void dc23_value_var_subst(const char *dc23_opt_name, dc23_dynstr_t *line,
         setting_part_position_t **dc23_offsets, resolve_var_fn dc23_var_find, void *var_resolve_ctx,
         const char *dc23_argval);
 

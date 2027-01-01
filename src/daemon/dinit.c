@@ -224,7 +224,7 @@ static void dc23_print_version(void);
  * Variables
  * -------------------------------------------------------------------------- */
 
-static dirload_service_set_t *dc23_services;
+static dc23_dirscan_unit_set_t *dc23_services;
 
 static bool dc23_am_sys_mgr = false;     /* running as PID 1 (system manager) */
 static bool dc23_am_sys_init = false;    
@@ -240,7 +240,7 @@ sigset_t dc23_orig_signal_mask; /* signal mask when started */
 /* Active control socket location: control_socket_str owns any allocated
  * buffer, while control_socket_path is what callers read. */
 static const char *dc23_cmd_sock_path = SYSCONTROLSOCKET;
-static ha_string_t dc23_cmd_sock_str;
+static dc23_dynstr_t dc23_cmd_sock_str;
 
 static const char *dc23_env_file_path = "/etc/dinit/environment";
 
@@ -252,7 +252,7 @@ static bool dc23_term_input_ready = false;
 #if SUPPORT_CGROUPS
 /* Path of the root cgroup according to dinit. This will be dinit's own cgroup path.
  * Kept in cgroups-state.c so the child-process code can read it after fork. */
-static ha_string_t cgroups_path_str;
+static dc23_dynstr_t cgroups_path_str;
 
 #define dc23_cgroups_path (cgroups_path_str)
 #define dc23_have_cgroups_path (cgroups_state_have_path)
@@ -316,7 +316,7 @@ struct dc23_options {
 
     bool dc23_task_sys_args;
 
-    service_dir_opt_t dc23_unit_dir_opts;
+    dc23_dir_opts_t dc23_unit_dir_opts;
 
     /* list of services to start */
     str_list_t dc23_units_to_start;
@@ -333,9 +333,9 @@ static void event_loop_ptr_cleanup(dinit_event_loop_t **lp)
 }
 #define _cleanup_event_loop_ c23_cleanup(event_loop_ptr_cleanup) __attribute__((unused))
 
-static void dirload_set_ptr_cleanup(dirload_service_set_t **pp)
+static void dirload_set_ptr_cleanup(dc23_dirscan_unit_set_t **pp)
 {
-    dirload_service_set_t *old = *pp;
+    dc23_dirscan_unit_set_t *old = *pp;
     if (old != nullptr) {
         dirload_service_set_destroy(old);
         free(old);
@@ -409,7 +409,7 @@ static int dc23_task_commandline_arg(char **argv, int argc, int *i, struct dc23_
     bool *dc23_cmd_sock_path_set = &opts->dc23_cmd_sock_path_set;
     bool *dc23_env_file_set = &opts->dc23_env_file_set;
     bool *dc23_log_specified = &opts->dc23_log_specified;
-    service_dir_opt_t *dc23_unit_dir_opts = &opts->dc23_unit_dir_opts;
+    dc23_dir_opts_t *dc23_unit_dir_opts = &opts->dc23_unit_dir_opts;
     str_list_t *dc23_units_to_start = &opts->dc23_units_to_start;
 
     if (argv[*i][0] == '-') {
@@ -625,7 +625,7 @@ static void shutdown_watch_cb([[maybe_unused]] void *user)
 
     dc23_halt_type_t st = service_set_get_shutdown_type(&dc23_services->base);
     if (st != SDT_NONE) {
-        _cleanup_free_ service_record_t **recs = nullptr;
+        _cleanup_free_ dc23_unit_entry_t **recs = nullptr;
         size_t count = 0;
         if (!service_set_list_services(&dc23_services->base, &recs, &count)) {
             /* Report the failure instead of implying that nothing is still running. */
@@ -858,8 +858,8 @@ int dc23_dinit_main(int argc, char **argv)
     }
 
     /* Start requested services */
-    _cleanup_dirload_set_ dirload_service_set_t *svc_set =
-            (dirload_service_set_t *)malloc(sizeof(*svc_set));
+    _cleanup_dirload_set_ dc23_dirscan_unit_set_t *svc_set =
+            (dc23_dirscan_unit_set_t *)malloc(sizeof(*svc_set));
     if (svc_set == nullptr) {
         dc23_log_emit(DLOG_ERROR, "Out of memory creating service set.");
         dc23_flush_log();
@@ -894,7 +894,7 @@ int dc23_dinit_main(int argc, char **argv)
     for (size_t sidx = 0; sidx < opts.dc23_units_to_start.count; sidx++) {
         const char *svc = opts.dc23_units_to_start.items[sidx];
         unsigned errs_before = load_service_description_errors();
-        service_record_t *record = dirload_service_set_load_service(dc23_services, svc, nullptr, 0);
+        dc23_unit_entry_t *record = dirload_service_set_load_service(dc23_services, svc, nullptr, 0);
         if (record == nullptr) {
             /* A service-level failure (an '@include' that could not be opened, say) carries
              * its own message and is reported as "<svc>: error loading: <msg>". The
@@ -1016,7 +1016,7 @@ int dc23_dinit_main(int argc, char **argv)
                      * error during initialisation and exit with status 1, rather than
                      * inventing a graceful fallback. */
                     load_service_set_quiet(true);
-                    service_record_t *recovery_rec = dirload_service_set_load_service(dc23_services,
+                    dc23_unit_entry_t *recovery_rec = dirload_service_set_load_service(dc23_services,
                             "recovery", nullptr, 0);
                     load_service_set_quiet(false);
                     if (recovery_rec == nullptr) {
@@ -1034,7 +1034,7 @@ int dc23_dinit_main(int argc, char **argv)
                 dc23_halt_type = service_set_get_shutdown_type(&dc23_services->base);
                 if (dc23_halt_type == SDT_NONE) {
                     load_service_set_quiet(true);
-                    service_record_t *boot_rec = dirload_service_set_load_service(dc23_services,
+                    dc23_unit_entry_t *boot_rec = dirload_service_set_load_service(dc23_services,
                             "boot", nullptr, 0);
                     load_service_set_quiet(false);
                     if (boot_rec != nullptr) {
@@ -1174,7 +1174,7 @@ static void dc23_confirm_reboot_boot(void)
                     /* The loader's own diagnostics must not leak here: upstream catches every
                      * exception from start_service() and prints exactly one line. */
                     load_service_set_quiet(true);
-                    service_record_t *recovery_rec = dirload_service_set_load_service(dc23_services,
+                    dc23_unit_entry_t *recovery_rec = dirload_service_set_load_service(dc23_services,
                             "recovery", nullptr, 0);
                     load_service_set_quiet(false);
                     if (recovery_rec == nullptr) {
@@ -1714,12 +1714,12 @@ static void emergency_kill_all(void)
      * allocated, and this is the path used when memory may already be exhausted. Treating a
      * failed allocation as "no services" would report an emergency kill that never happened.
      * Nothing here modifies the set, so iterating it in place is safe. */
-    service_record_t **recs = dc23_services->base.dc23_entries;
+    dc23_unit_entry_t **recs = dc23_services->base.dc23_entries;
     size_t count = dc23_services->base.records_count;
 
     unsigned killed = 0;
     for (size_t i = 0; i < count; i++) {
-        service_record_t *rec = recs[i];
+        dc23_unit_entry_t *rec = recs[i];
         if (service_record_get_state(rec) == SS_STOPPED) continue;
         switch (rec->dc23_entry_type) {
         case ST_PROCESS:
@@ -1727,7 +1727,7 @@ static void emergency_kill_all(void)
         case ST_SCRIPTED:
             /* Use the process-service kill policy: it honours signal_process_only and takes
              * the cgroup down with SIGKILL, which the plain kill(-pid) does not. */
-            base_process_service_kill_pg((base_process_service_t *)rec, SIGKILL);
+            base_process_service_kill_pg((dc23_task_base_t *)rec, SIGKILL);
             break;
         default: {
             pid_t pid = service_record_get_pid(rec);

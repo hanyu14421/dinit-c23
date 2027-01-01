@@ -12,9 +12,9 @@
 typedef struct dc23_sig_pair {
     const char *name;
     int number;
-} signal_name_number_pair_t;
+} dc23_sig_pair_t;
 
-extern const signal_name_number_pair_t dc23_signal_to_int_map[];
+extern const dc23_sig_pair_t dc23_signal_to_int_map[];
 extern const size_t signal_to_int_map_count;
 
 /* Convert a signal name to its number. Returns -1 if not found. */

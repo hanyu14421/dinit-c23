@@ -10,6 +10,12 @@
 > 第三档结构残留的第一轮也已清除：39 个照搬上游 C++ 类接口但全仓无调用者的
 > `static inline` 函数、5 个未使用 typedef、`bp_sys_t.writev` 表项与 `proctests.c` 的
 > `bp_sys::signal_listener` 死桩一并删除（356 行，零逻辑变动）。
+> 第三档第二轮把 `_t` 后缀归一化下仍与上游类名重合的 46 个 typedef / struct 标签
+> 统一到与 `dc23_*` 标签配套的名字（如 `service_record_t` → `dc23_unit_entry_t`、
+> `base_process_service_t` → `dc23_task_base_t`、`service_record_vtable_t` →
+> `dc23_unit_vtable_t`、`environment_t` → `dc23_envctx_t`），代码零逻辑变动；
+> 复查项目 typedef 与上游重合为 0，`src/` 剩余归一化命中全部是标准/系统类型名与通用词，
+> 均在下方「统计口径」的剔除范围内。
 > 下表的逐字注释与命名统计为清理前的历史基线；`src/service/` 的整体重切仍按清单推进。
 
 结论先说：

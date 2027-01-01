@@ -48,7 +48,7 @@ static const char *state_name(dc23_unit_state_t st)
     }
 }
 
-static void check_state_at(service_record_t *svc, dc23_unit_state_t expected, int line)
+static void check_state_at(dc23_unit_entry_t *svc, dc23_unit_state_t expected, int line)
 {
     checks_run++;
     if (svc->dc23_unit_state != expected) {
@@ -59,7 +59,7 @@ static void check_state_at(service_record_t *svc, dc23_unit_state_t expected, in
     }
 }
 
-static void check_target_at(service_record_t *svc, dc23_unit_state_t expected, int line)
+static void check_target_at(dc23_unit_entry_t *svc, dc23_unit_state_t expected, int line)
 {
     checks_run++;
     if (svc->dc23_want_state != expected) {
@@ -88,7 +88,7 @@ static const char *reason_name(dc23_halted_reason_t r)
     }
 }
 
-static void check_reason_at(service_record_t *svc, dc23_halted_reason_t expected, int line)
+static void check_reason_at(dc23_unit_entry_t *svc, dc23_halted_reason_t expected, int line)
 {
     checks_run++;
     if (svc->dc23_stop_reason != expected) {
@@ -106,7 +106,7 @@ static void check_reason_at(service_record_t *svc, dc23_halted_reason_t expected
  * -------------------------------------------------------------------------- */
 
 typedef struct test_service {
-    service_record_t base;
+    dc23_unit_entry_t base;
     int bring_up_count;  /* how many times bring_up() ran: a restart shows up here */
     bool bring_up_reqd;
     bool bring_down_reqd;
@@ -115,13 +115,13 @@ typedef struct test_service {
     /* Sampling hook for ordering tests: when bring_up() runs, record the state of
      * another record. This is how "the prepared-by restart must see us stopped" is
      * checked from the outside, without reading the implementation. */
-    service_record_t *observe;
+    dc23_unit_entry_t *observe;
     dc23_unit_state_t observed;          /* sampled when bring_up() runs */
     dc23_unit_state_t observed_bring_down; /* sampled when bring_down() runs */
     bool exit_dirty;                   /* did_exit_clean() answers false */
 } test_service_t;
 
-static bool ts_bring_up(service_record_t *svc)
+static bool ts_bring_up(dc23_unit_entry_t *svc)
 {
     test_service_t *ts = (test_service_t *)svc;
     if (ts->observe != NULL) {
@@ -132,7 +132,7 @@ static bool ts_bring_up(service_record_t *svc)
     return true;
 }
 
-static void ts_bring_down(service_record_t *svc)
+static void ts_bring_down(dc23_unit_entry_t *svc)
 {
     test_service_t *ts = (test_service_t *)svc;
     if (ts->observe != NULL) {
@@ -145,34 +145,34 @@ static void ts_bring_down(service_record_t *svc)
     }
 }
 
-static bool ts_did_exit_clean(service_record_t *svc)
+static bool ts_did_exit_clean(dc23_unit_entry_t *svc)
 {
     return !((test_service_t *)svc)->exit_dirty;
 }
 
-static bool ts_can_interrupt_start(service_record_t *svc)
+static bool ts_can_interrupt_start(dc23_unit_entry_t *svc)
 {
     return ((test_service_t *)svc)->dc23_start_interruptible;
 }
 
-static bool ts_issue_start_interrupt(service_record_t *svc)
+static bool ts_issue_start_interrupt(dc23_unit_entry_t *svc)
 {
     (void)svc;
     return true;
 }
 
-static pid_t ts_get_pid(service_record_t *svc)
+static pid_t ts_get_pid(dc23_unit_entry_t *svc)
 {
     (void)svc;
     return -1;
 }
 
-static void ts_destroy(service_record_t *svc)
+static void ts_destroy(dc23_unit_entry_t *svc)
 {
     (void)svc;
 }
 
-static const service_record_vtable_t test_service_vtable = {
+static const dc23_unit_vtable_t test_service_vtable = {
     .dc23_did_exit_clean = ts_did_exit_clean,
     .dc23_bring_up = ts_bring_up,
     .dc23_bring_down = ts_bring_down,
@@ -198,9 +198,9 @@ static test_service_t *ts_new(dc23_unit_set_t *sset, const char *name)
     return ts;
 }
 
-static service_record_t *sr_new(dc23_unit_set_t *sset, const char *name)
+static dc23_unit_entry_t *sr_new(dc23_unit_set_t *sset, const char *name)
 {
-    service_record_t *svc = (service_record_t *)calloc(1, sizeof(service_record_t));
+    dc23_unit_entry_t *svc = (dc23_unit_entry_t *)calloc(1, sizeof(dc23_unit_entry_t));
     if (svc == NULL) abort();
     service_record_init(svc, sset, name);
     svc->dc23_entry_type = ST_INTERNAL;
@@ -208,7 +208,7 @@ static service_record_t *sr_new(dc23_unit_set_t *sset, const char *name)
     return svc;
 }
 
-static void dep(service_record_t *from, service_record_t *to, dependency_type_t type)
+static void dep(dc23_unit_entry_t *from, dc23_unit_entry_t *to, dc23_prereq_kind_t type)
 {
     if (service_record_add_dep(from, to, type) == NULL) abort();
 }
@@ -249,7 +249,7 @@ static void ts_failed_to_start(test_service_t *ts)
     service_record_failed_to_start(&ts->base, false, true);
 }
 
-static void set_restart(service_record_t *svc, auto_restart_mode_t mode)
+static void set_restart(dc23_unit_entry_t *svc, dc23_auto_reboot_mode_t mode)
 {
     svc->dc23_auto_reboot = mode;
 }
@@ -270,9 +270,9 @@ static void basic_test1(void)
     dc23_unit_set_t sset;
     service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
 
@@ -301,10 +301,10 @@ static void basic_test2(void)
     dc23_unit_set_t sset;
     service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
-    service_record_t *s4 = sr_new(&sset, "test-service-4");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s4 = sr_new(&sset, "test-service-4");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
     dep(s4, s2, DT_REGULAR);
@@ -340,9 +340,9 @@ static void basic_test3(void)
     dc23_unit_set_t sset;
     service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
 
@@ -367,8 +367,8 @@ static void basic_test4(void)
     service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, &s1->base, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
     set_restart(s2, ARM_ALWAYS);
@@ -503,9 +503,9 @@ static void basic_test7(void)
     dc23_unit_set_t sset;
     service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
     set_restart(s2, ARM_ALWAYS);
@@ -684,9 +684,9 @@ static void test_pin1(void)
     current_case = "pin1";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
     set_restart(s2, ARM_ALWAYS);
@@ -721,9 +721,9 @@ static void test_pin2(void)
     current_case = "pin2";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
     set_restart(s2, ARM_ALWAYS);
@@ -750,9 +750,9 @@ static void test_pin3(void)
     current_case = "pin3";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
     set_restart(s2, ARM_ALWAYS);
@@ -794,7 +794,7 @@ static void test_pin4(void)
     current_case = "pin4";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
     service_record_pin_start(s1);
     service_set_start_service(&sset, s1);
 
@@ -819,9 +819,9 @@ static void test_pin5(void)
     current_case = "pin5";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
 
@@ -854,8 +854,8 @@ static void test_pin6(void)
     current_case = "pin6";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
     dep(s2, s1, DT_WAITS_FOR);
 
     service_record_pin_start(s2);
@@ -877,7 +877,7 @@ static void test_pin7(void)
     current_case = "pin7";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
     service_record_pin_stop(s1);
     service_set_start_service(&sset, s1);
 
@@ -895,9 +895,9 @@ static void test_pin8(void)
     current_case = "pin8";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
 
@@ -923,8 +923,8 @@ static void test_pin9(void)
     current_case = "pin9";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
     dep(s2, s1, DT_WAITS_FOR);
 
     service_record_pin_stop(s1);
@@ -946,9 +946,9 @@ static void test_pin10(void)
     current_case = "pin10";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_REGULAR);
     set_restart(s2, ARM_ALWAYS);
@@ -1101,9 +1101,9 @@ static void test_softdep1(void)
     current_case = "softdep1";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_REGULAR);
     dep(s3, s2, DT_WAITS_FOR);
 
@@ -1122,8 +1122,8 @@ static void test_softdep2(void)
     current_case = "softdep2";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
     dep(s2, s1, DT_MILESTONE);
 
     service_set_start_service(&sset, s2);
@@ -1166,7 +1166,7 @@ static void test_softdep4(void)
     dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
     dep(s2, &s1->base, DT_MILESTONE);
 
     service_set_start_service(&sset, s2);
@@ -1192,8 +1192,8 @@ static void test_softdep5(void)
     current_case = "softdep5";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
     dep(s2, s1, DT_WAITS_FOR);
 
     service_set_start_service(&sset, s2);
@@ -1221,9 +1221,9 @@ static void test_softdep6(void)
     current_case = "softdep6";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
     dep(s2, s1, DT_WAITS_FOR);
     dep(s3, s1, DT_WAITS_FOR);
 
@@ -1250,7 +1250,7 @@ static void test_softdep7(void)
     dc23_unit_set_t sset; service_set_init(&sset);
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
     dep(s2, &s1->base, DT_WAITS_FOR);
     set_restart(&s1->base, ARM_ALWAYS);
     s1->auto_stop = false;
@@ -1291,7 +1291,7 @@ static void test_softdep8(void)
 
     test_service_t *s1 = ts_new(&sset, "test-service-1");
     s1->auto_stop = false;
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
     dep(s2, &s1->base, DT_WAITS_FOR);
 
     service_set_start_service(&sset, s2);
@@ -1322,14 +1322,14 @@ static void test_softdep8(void)
  * -------------------------------------------------------------------------- */
 
 typedef struct test_listener {
-    service_listener_t base;
+    dc23_unit_watcher_t base;
     bool got_started;
     bool got_stopped;
     bool start_cancelled;
     bool stop_cancelled;
 } test_listener_t;
 
-static void tl_event(service_listener_t *dc23_observer, service_record_t *svc, dc23_unit_note_t event)
+static void tl_event(dc23_unit_watcher_t *dc23_observer, dc23_unit_entry_t *svc, dc23_unit_note_t event)
 {
     (void)svc;
     test_listener_t *tl = (test_listener_t *)dc23_observer;
@@ -1406,10 +1406,10 @@ static void test_other2(void)
     current_case = "other2";
     dc23_unit_set_t sset; service_set_init(&sset);
 
-    service_record_t *s4 = sr_new(&sset, "test-service-4");
-    service_record_t *s3 = sr_new(&sset, "test-service-3");
-    service_record_t *s2 = sr_new(&sset, "test-service-2");
-    service_record_t *s1 = sr_new(&sset, "test-service-1");
+    dc23_unit_entry_t *s4 = sr_new(&sset, "test-service-4");
+    dc23_unit_entry_t *s3 = sr_new(&sset, "test-service-3");
+    dc23_unit_entry_t *s2 = sr_new(&sset, "test-service-2");
+    dc23_unit_entry_t *s1 = sr_new(&sset, "test-service-1");
     dep(s1, s2, DT_WAITS_FOR);
     dep(s1, s3, DT_REGULAR);
     dep(s1, s4, DT_MILESTONE);
@@ -2185,8 +2185,8 @@ static void test_service_failure(void)
 
 typedef struct list_elem {
     int val;
-    lld_node_t dnode;
-    lls_node_t snode;
+    dc23_dll_node_t dnode;
+    dc23_sll_node_t snode;
 } list_elem_t;
 
 #define DNODE_OFF offsetof(list_elem_t, dnode)
@@ -2196,7 +2196,7 @@ typedef struct list_elem {
 static void test_sll(void)
 {
     current_case = "sll";
-    slist_t s;
+    dc23_slist_t s;
     slist_init(&s);
 
     list_elem_t one = { .val = 1111 }, two = { .val = 2222 }, three = { .val = 3333 };
@@ -2230,7 +2230,7 @@ static void test_sll(void)
 static void test_dll(void)
 {
     current_case = "dll";
-    dlist_t d;
+    dc23_dlist_t d;
     dlist_init(&d);
 
     list_elem_t one = { .val = 1111 }, two = { .val = 2222 }, three = { .val = 3333 };

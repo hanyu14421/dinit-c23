@@ -53,7 +53,7 @@ extern int dc23_live_cmd_conns;
 
 /* Outgoing packet. Each packet is represented as a dynamically allocated byte buffer. */
 typedef struct outbuf_packet {
-    lld_node_t link;
+    dc23_dll_node_t link;
     char *data;
     unsigned size;
     unsigned sent;
@@ -72,8 +72,8 @@ typedef struct key_service_entry {
 } key_service_entry_t;
 
 struct dc23_cmd_link {
-    service_listener_t dc23_unit_watcher;
-    env_listener_t dc23_env_watcher;
+    dc23_unit_watcher_t dc23_unit_watcher;
+    dc23_env_watcher_t dc23_env_watcher;
 
     dinit_fd_watcher_t dc23_fd_watcher;
     dinit_event_loop_t *loop;
@@ -102,7 +102,7 @@ struct dc23_cmd_link {
     dinit_handle_t next_handle;
 
     /* Outgoing packet list and total buffered size. */
-    dlist_t dc23_outbuf;
+    dc23_dlist_t dc23_outbuf;
     unsigned dc23_outbuf_size;
 
     /* Whether this connection is registered as an environment listener. */
@@ -130,11 +130,11 @@ void control_conn_free(dc23_cmd_link_t *conn);
 
 /* Relay a service state change to a registered watcher.
  * May run re-entrantly while an incoming packet is being decoded. */
-void control_conn_service_event(service_listener_t *dc23_observer, struct dc23_unit_entry *dc23_service,
+void control_conn_service_event(dc23_unit_watcher_t *dc23_observer, struct dc23_unit_entry *dc23_service,
         dc23_unit_note_t event);
 
 /* Process environment event broadcast. */
-void control_conn_environ_event(env_listener_t *dc23_observer, environment_t *env,
+void control_conn_environ_event(dc23_env_watcher_t *dc23_observer, dc23_envctx_t *env,
         const char *dc23_var_and_val, bool dc23_overridden);
 
 bool control_conn_data_ready(dc23_cmd_link_t *conn);

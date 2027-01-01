@@ -538,3 +538,44 @@ Valgrind 动态验证（非 test 套件）：
 97/97 零警告通过；`meson test -C build-clang -j8 --timeout-multiplier 3` 30 OK /
 1 FAIL（`dinitctl-enable-tests` 因沙箱 `[SAFE_DELETE_BULK_CONFIRM_REQUIRED]` 拦截
 `tests/dinitctl-out` 清理，移走残留目录后单跑 19/19 PASS）。
+
+## 5.12 第三档第二轮：C++ 类名形状的类型别名清零（C23 常规 -j8）
+
+上一轮 `3d01c64` 的归一化口径只覆盖 struct 标签、字段与局部变量；typedef 名带 `_t`
+后缀，在「小写 + 去下划线」归一化后与上游 C++ 类名不会重合，因此 46 个仍沿用上游
+类名/枚举名的 typedef 与 struct 标签被漏过（`service_record_t`、`base_process_service_t`、
+`process_service_t`、`service_record_vtable_t`、`environment_t`、`service_dep_t` 等）。
+
+按「去 `_t` 后缀后归一化」重新盘点并做 token 级替换，把这些类型别名统一到与既有
+`dc23_*` struct 标签配套的名字：
+
+- 核心继承链：`service_record_t` → `dc23_unit_entry_t`、`base_process_service_t` →
+  `dc23_task_base_t`、`process_service_t` → `dc23_task_unit_t`、`bgproc_service_t` →
+  `dc23_bgproc_unit_t`、`scripted_service_t` → `dc23_script_unit_t`、
+  `placeholder_service_t` → `dc23_stub_unit_t`、`triggered_service_t` →
+  `dc23_triggered_unit_t`、`dirload_service_set_t` → `dc23_dirscan_unit_set_t`、
+  `service_record_vtable` / `_t` → `dc23_unit_vtable` / `_t`、
+  `service_dep_t` → `dc23_unit_edge_t`、`environment_t` → `dc23_envctx_t`。
+- 其余 34 个 typedef 与 2 个 struct 标签按各自已有的 `dc23_*` 标签配套重命名
+  （`ha_string_t` → `dc23_dynstr_t`、`file_pos_ref_t` → `dc23_src_pos_ref_t`、
+  `dependency_type_t` → `dc23_prereq_kind_t`、`subproc_buffer_t` → `dc23_child_buf_t`、
+  `service_flags` → `dc23_unit_flags`、`stopped_reason` → `dc23_halted_reason` 等）。
+
+脚本 `/tmp/apply_type_rename.py`（第一批 12 项）与 `/tmp/apply_type_rename2.py`
+（第二批 37 项，映射 `/tmp/type_map_2.json`）：token 级替换，保护注释、字符串字面量、
+预处理指令行与 `#include` 路径；随后同步 30 行注释里的旧类型名，并重写两处解释 C++
+继承的注释为地道 C 表述。**代码零逻辑变动**，共 49 个文件、2283 处 token 替换。
+
+**复查**：按 `/tmp/final_check.py` 口径（去注释/字符串/预处理行，剔除 C23 关键字、
+libc/libcap 导出符号、系统结构体成员、全大写宏与通用词）统计，`src/` 归一化命中
+从 69 降到 **32**，剩余全部是标准/系统类型名与通用词（`size_t`、`uint32_t`、
+`siginfo_t`、`cap_iab_t`、`dirent`、`timespec`、`offsetof`、`capacity`、`pending` 等），
+属文档「统计口径」明确剔除的范围；项目自定义标识符命中 0，项目 typedef 与上游重合 0。
+`#dc23_` 伪指令 0、`#include <...dc23_...>` 误改 0、旧类型名代码残留 0
+（仅 1 处编译期断言字符串保留原名）。
+
+**验证**：GCC 16.1.1 / Clang 23.1.7 `-Dc_std=c23 -Dwerror=true -j8` 各 149/149
+零警告通过；`meson test -C build-clang -j8 --timeout-multiplier 3` 30 OK / 1 FAIL
+（`consumer-tests` 因沙箱 `[SAFE_DELETE_BULK_CONFIRM_REQUIRED]` 拦截
+`tests/consumer-out` 残留目录清理，移走后单跑 1/1 OK）；`oom-tests` 563.17s OK、
+`longrun-tests` 169.70s OK。

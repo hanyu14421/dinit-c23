@@ -85,7 +85,7 @@ int main(void)
 
     /* --- 1. plain output goes through unchanged --- */
     CHECK(make_pipe(fds) == 0, "pipe");
-    subproc_buffer_t buf;
+    dc23_child_buf_t buf;
     subproc_buffer_init(&buf, loop, fds[1]);
     subproc_buffer_append(&buf, "hello\n");
     subproc_buffer_append(&buf, "world\n");

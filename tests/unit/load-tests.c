@@ -2650,13 +2650,20 @@ static void case_run_as_group(void)
     CHECK(bps != NULL);
     if (bps != NULL) {
         CHECK(bps->run_as_uid == pw->pw_uid);
-        /* Unset sentinel: the child resolves the account and calls initgroups(). */
-        CHECK(bps->run_as_gid == (gid_t)-1);
+#if USE_INITGROUPS
+        /* A numeric uid keeps dinit's primary group and drops the supplementary ones: upstream
+         * sets run_as_gid = getgid() here to inhibit initgroups() (load-service.h:1891-1896),
+         * so no passwd lookup happens in the child. */
+        CHECK(bps->run_as_gid == getgid());
+#else
+        /* Without initgroups() the child applies the account's primary group, resolved at load. */
+        CHECK(bps->run_as_gid == pw->pw_gid);
+#endif
     }
 
-    /* A named user also stays at the sentinel, which is this port's established behaviour
-     * (upstream passes the account's primary group through and the child then clears the
-     * supplementary ones; that divergence is tracked separately, not changed here). */
+    /* A named user stays at the sentinel: parse_uid_param() records the account's primary group
+     * in run_as_uid_gid, so the numeric-uid branch above does not fire and the child resolves the
+     * account and calls initgroups() -- the behaviour upstream's commit 985ce98 documents. */
     write_service("ra3", "type = process\ncommand = /bin/sleep 1\nrun-as = root\n");
     bps = load_proc("ra3");
     CHECK(bps != NULL);

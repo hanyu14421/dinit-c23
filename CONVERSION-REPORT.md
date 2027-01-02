@@ -4673,6 +4673,29 @@ port: ... for 'e8' (file sd/e8, line 3): options: unknown option: nosuchopt
 （`proc-service.cc:716`）。移植版两侧本来就对，这一条只补了注释，没有改代码——之前按单一
 "上游是 WARN" 的记忆去改反而改错了，是对拍把它拦下来的。
 
+### 7. 两个 issue：passwd 导出的失败分类，与数字 run-as 的组语义
+
+**#191**：`load-options = export-passwd-vars` 且 passwd 查不到时，`fill_environment_userinfo()`
+已经按真实原因报过错（`user id '<n>' does not exist in system database` /
+`error accessing user database: <strerror>`），调用方却再补一句
+`out of memory building the environment`，把一个"账号不存在"标成分配失败。现在：
+
+- 查表失败改成**加载失败**（`report_service_load_failure()`），文案取上游 `load-service.h:694-703`
+  原文，前端照上游渲染 `Could not load service <svc>: <msg>`、`dinitctl` 回
+  `error loading service (or dependency of service)`；
+- 记录构造里那句 OOM 只在**本次失败没有报过任何诊断**时才打（分配失败仍走它）。
+
+对拍：`run-as = 123456789` + `export-passwd-vars`，daemon 日志与 `dinitctl` 输出两侧逐字节一致。
+
+**#144**：`USE_INITGROUPS=1` 时数字 `run-as` 被当成"要 `getpwuid()` + `initgroups()`"，
+与上游相反。上游 `includes/load-service.h:1891-1896` 在数字 uid 分支里
+`run_as_gid = getgid()`，子进程因此走显式组分支（`setgroups(0, nullptr)` + `setregid`），
+不查 passwd 库——这正是数字 `run-as` 存在的理由（早期 initramfs 里没有 passwd 库）。
+现在按上游补上这一支；命名 `run-as` 因为 `run_as_uid_gid` 已有值，不进这一支，仍由子进程
+`initgroups()`。单元测试 `run-as-gid-sentinel` 的断言随之改成上游语义。
+（子进程侧原本就分两支，未改动；本机以非 root 运行，`setuid` 到别的 uid 无法实测，
+运行期只验证到"记录里的 gid 值"这一层。）
+
 ### 本轮回归数据
 
 | 套件 | 结果 |

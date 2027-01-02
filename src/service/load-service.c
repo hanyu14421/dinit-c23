@@ -390,6 +390,35 @@ static void report_service_load_exc(const char *fmt, ...)
     }
 }
 
+/* A service-level load failure raised outside the line parser, with no position: the message is
+ * kept in both slots so that the daemon prints "Could not load service <svc>: <msg>" and
+ * dinit-check prints "Unable to load service '<svc>': <msg>", and the failure classifies as
+ * SERVICE_LOAD_ERR like every non-description exception upstream. */
+static bool report_service_load_failure(const char *msg)
+{
+    if (load_first_error == nullptr) {
+        load_first_error = strdup(msg);
+    }
+    if (load_first_error_plain == nullptr) {
+        load_first_error_plain = strdup(msg);
+    }
+    load_description_errors++;
+    load_error_external = true;
+    load_service_exc_seen = true;
+    return false;
+}
+
+DINIT_PRINTF_FMT(1, 2)
+static bool report_service_load_failuref(const char *fmt, ...)
+{
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    return report_service_load_failure(msg);
+}
+
 /* A service-level failure that upstream raises from inside the line parser and that *does*
  * carry a position (a malformed line continuation): one exception, but the two front-ends
  * render it differently. dinit-check prints "Unable to load service '<svc>': <text>" because
@@ -823,15 +852,20 @@ bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_
          * description that is fine, and the wording matches the namesake path above, which has
          * made this distinction all along. */
         int lookup_err = errno;
+        /* Upstream throws service_load_exc from here (includes/load-service.h:694-703) with
+         * "user id '<digits>' does not exist in system database" or "error accessing user
+         * database: <strerror>", so the front-ends print it as a load failure ("Unable to load
+         * service '<svc>': <msg>" / "<svc>: error loading: <msg>"), not as a description error
+         * with a "Service 'x':" prefix. */
         if (lookup_err == 0) {
-            load_log(DLOG_ERROR, "Service '%s': user id %u %s", service_name, (unsigned)uid,
-                    passwd_lookup_error_reason(lookup_err));
+            report_service_load_failuref("user id '%u' does not exist in system database",
+                    (unsigned)uid);
         }
         else {
-            load_log(DLOG_ERROR, "Service '%s': %s: %s", service_name,
-                    passwd_lookup_error_reason(lookup_err), strerror(lookup_err));
+            report_service_load_failuref("error accessing user database: %s",
+                    strerror(lookup_err));
         }
-        load_description_errors++;
+        (void)service_name;
         return false;
     }
 
@@ -3857,18 +3891,26 @@ static bool apply_common_proc_settings(base_process_service_t *bps, daemon_setti
     }
     if (settings->run_as_uid != (uid_t)-1) {
         bps->run_as_uid = settings->run_as_uid;
-#if !USE_INITGROUPS
+#if USE_INITGROUPS
+        /* With initgroups() the child picks its path from the group value alone: a group means
+         * "set this group, drop the supplementary ones", the sentinel means "resolve the account
+         * with getpwuid() and call initgroups()".
+         *
+         * Upstream fills in the daemon's own gid for a *numeric* uid and leaves the sentinel for a
+         * named one (includes/load-service.h:1891-1896):
+         *   run_as_gid = getgid();   // run-as-UID specified by number; inhibit supplementary groups
+         * Numeric run-as exists so a service can be described before the passwd database is
+         * available (early initramfs), so it must not require a lookup in the child -- it keeps
+         * dinit's primary group and drops the supplementary groups. A named run-as names an
+         * account, so parse_uid_param() records its primary group in run_as_uid_gid, this branch
+         * does not fire, and the child does resolve the account. */
+        if (settings->run_as_uid_gid == (gid_t)-1 && settings->run_as_gid == (gid_t)-1) {
+            bps->run_as_gid = getgid();
+        }
+#else
         /* Without initgroups() the child can only apply a literal group, so the account's
          * primary group has to be resolved here; parse_uid_param() supplies it only when
-         * `run-as` named a user.
-         * With initgroups() the child decides from the sentinel alone: a group means "set this
-         * group and drop the supplementary ones", unset means "resolve the account with
-         * getpwuid() and call initgroups()". So nothing is filled in here.
-         * In particular a numeric id must leave it unset -- upstream's numeric branch of
-         * parse_uid_param() does not touch group_p either. Substituting the daemon's own gid
-         * for the sentinel put every `run-as = <uid>` service into the explicit-group branch,
-         * so it ran with the daemon's primary group and none of the account's supplementary
-         * groups. */
+         * `run-as` named a user. */
         if (settings->run_as_gid == (gid_t)-1) {
             bps->run_as_gid = settings->run_as_uid_gid;
         }
@@ -4315,11 +4357,18 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
      * serves this path and the reload path: loading without the socket path (or the chain-to
      * target) would start a service whose 'socket-listen' was silently dropped, so a failure
      * here refuses the load. */
+    unsigned common_errors_before = load_description_errors;
     if (!apply_common_record_settings(rval, settings)) {
-        load_log(DLOG_ERROR, "%s: error loading: out of memory preparing the environment or "
-                "the record's settings", settings->name);
-        load_description_errors++;
-        load_error_external = false;
+        /* Only an allocation failure here needs this message; when the failure came from a
+         * setting applied above (a failed passwd lookup for 'export-passwd-vars' is the one that
+         * reaches this path) it has already been reported with its real reason, and upstream
+         * propagates that exception without adding anything (issue #191). */
+        if (load_description_errors == common_errors_before) {
+            load_log(DLOG_ERROR, "%s: error loading: out of memory preparing the environment or "
+                    "the record's settings", settings->name);
+            load_description_errors++;
+            load_error_external = false;
+        }
         /* The record is a complete concrete object here - its type-specific init already ran and
          * installed the vtable - so it has to go through its own destructor, the way upstream's
          * destruction of the throwing load does. The common cleanup only clears the base fields
@@ -5626,7 +5675,11 @@ static bool build_subst_environment(daemon_settings_t *s, const char *name)
 {
     if (s->export_passwd_vars
             && !fill_environment_userinfo(s->run_as_uid, name, &s->settings_env)) {
-        report_service_error(name, "out of memory building the environment");
+        /* The helper reports its own failure -- a failed passwd lookup as a load failure with
+         * the database's reason, an allocation failure as "out of memory exporting passwd
+         * variables". Adding "out of memory building the environment" here labelled a missing
+         * passwd entry as an allocation failure (issue #191); upstream throws the lookup error
+         * out of finalise() and nothing is appended to it. */
         return false;
     }
     if (s->export_service_name && !export_service_name_to(&s->settings_env, name)) {

@@ -4255,3 +4255,33 @@ daemon 加载与 checker 用同一份合并逻辑，所以 `dinit-check` 报告�
 另外 #182（`always-chain` 在自动重启时会启动 chain-to 目标）是误报：上游 `service_record_stopped()` 里
 chain 段落在 `if (will_restart) … else …` **之后**（`src/service.cc` 170–206 是分支，214 起才是 chain
 条件），`!will_restart` 只约束"干净退出"那一半，`always_chain` 不受它限制。我们的形状与上游相同，未改动。
+
+## 外部服务树实测：dinit-chimera 0.99.25
+
+用 Chimera Linux 的 `dinit-chimera`（`github.com/chimera-linux/dinit-chimera`，55 个服务描述，全用 `type:` 冒号
+语法、`@SCRIPT_PATH@` 一类 Meson 占位符）做了一次真实语料的对拍：把占位符换成安装后的绝对路径，逐个
+`dinit-check -d <dir> <name>`，上游 `dinit-master` 与本移植的输出逐字节比较。
+
+| | 个数 |
+|---|---|
+| 描述文件总数 | 54（另有 `services/meson.build`，不是服务描述） |
+| 与上游输出逐字节一致 | 51 |
+| 有差异 | 3（`device`、`zram-device`、`single`，原因见下） |
+| 语法/语义上被本移植拒绝的设置 | 0 |
+
+54 个文件全部通过解析；剩下的诊断都是在这次临时目录里执行文件与 `.d` 目录不存在造成的（
+`could not stat command executable ...`、`error reading dependencies from directory ...`），上游同样报，
+且逐字节相同。三处差异都不是缺陷：
+
+- `device` / `zram-device`：描述里 `command = .../devclient $1 4`，`dinit-check` 不提供服务参数，所以
+  上游抛服务级异常整份中止（`Unable to load service 'device': missing value in argument substitution`），
+  本移植按设置报错、带 `file:line`，并继续检查其余依赖。这是已登记的差异（见"模糊测试里剩下的差异"）。
+- `single`：`chain-to: boot`。上游 checker 从不跟进 `chain-to`（`service_record` 构造时根本不带它，
+  `finalise` 里那段检查是死代码），所以只报一条 sulogin 警告；本移植把目标真的加载进去。这是
+  "上游确凿缺陷的修复补全 2" 里登记过的那条。
+
+顺带修掉的一处措辞：上游 checker 在"依赖目录打不开"和"描述读不了"这两种由加载器自己抛的问题上，
+服务名后面是**逗号**（`Service 'x', error reading dependencies from directory ...`），其余诊断用冒号。
+本移植原来一律用冒号，导致 `boot`、`system` 两个真实服务文件逐字节对不上。现在 `load_report_fn` 多带一个
+`comma_after_name` 参数，这两类消息按上游的逗号形式输出，`known-divergences.txt` 里对应的三条白名单条目
+随之删除。

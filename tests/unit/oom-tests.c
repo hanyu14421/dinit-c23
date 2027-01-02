@@ -704,9 +704,10 @@ static void verify_check_info(const check_service_info_t *info, long arm)
  * that silently loses a field without a single report is what issue #20 is about. */
 static int export_reports;
 static void export_report_hook(const char *service_name, const char *file, unsigned line,
-        const char *msg, bool warning, void *ctx)
+        const char *msg, bool warning, bool comma_after_name, void *ctx)
 {
-    (void)service_name; (void)file; (void)line; (void)msg; (void)warning; (void)ctx;
+    (void)service_name; (void)file; (void)line; (void)msg; (void)warning;
+    (void)comma_after_name; (void)ctx;
     export_reports++;
 }
 

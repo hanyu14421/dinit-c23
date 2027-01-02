@@ -2305,7 +2305,8 @@ static void enable_env_bad_command(const void *ctx, int line_num)
 
 /* Problems found while parsing are printed here, in dinitctl's own voice. */
 static void enable_report(const char *service_name, const char *file, unsigned line,
-        const char *msg, bool warning, [[maybe_unused]] void *ctx)
+        const char *msg, bool warning, [[maybe_unused]] bool comma_after_name,
+        [[maybe_unused]] void *ctx)
 {
     fputs(warning ? DINITCTL_APPNAME ": warning: " : DINITCTL_APPNAME ": ", stderr);
     fputs("error in service description for '", stderr);

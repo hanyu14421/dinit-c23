@@ -157,7 +157,7 @@ static void report_parse_error(file_pos_ref_t input_pos, const char *service_nam
     va_end(ap);
 
     if (report_hook != nullptr) {
-        report_hook(service_name, input_pos.file_name, input_pos.line_num, msg, false,
+        report_hook(service_name, input_pos.file_name, input_pos.line_num, msg, false, false,
                 report_hook_ctx);
     }
 
@@ -191,21 +191,21 @@ static void report_oom_in_description(file_pos_ref_t position, const char *servi
  * severity as report_parse_error, but the position is left empty so reporters print
  * `Service '<name>': <msg>` -- the shape upstream uses for description-level errors such
  * as an unreadable environment file or an unreadable dependency directory. */
-DINIT_PRINTF_FMT(2, 3)
-static void report_service_error(const char *service_name, const char *fmt, ...)
+/* Report a problem that carries no position. `comma_after_name` picks the punctuation upstream's
+ * checker uses for the problems it raises from the loader itself rather than from the parser
+ * ("Service 'x', <msg>" instead of "Service 'x': <msg>"). */
+static void report_service_error_ex(const char *service_name, bool comma_after_name,
+        const char *fmt, va_list ap)
 {
     if (service_name == nullptr) {
         service_name = current_service_name;
     }
     load_description_errors++;
     char msg[512];
-    va_list ap;
-    va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
 
     if (report_hook != nullptr) {
-        report_hook(service_name, "", 0, msg, false, report_hook_ctx);
+        report_hook(service_name, "", 0, msg, false, comma_after_name, report_hook_ctx);
     }
 
     load_error_was_dep = false;
@@ -215,6 +215,24 @@ static void report_service_error(const char *service_name, const char *fmt, ...)
                 service_name != nullptr ? service_name : "<unknown>", msg);
         load_first_error = strdup(full);
     }
+}
+
+DINIT_PRINTF_FMT(2, 3)
+static void report_service_error(const char *service_name, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    report_service_error_ex(service_name, false, fmt, ap);
+    va_end(ap);
+}
+
+DINIT_PRINTF_FMT(2, 3)
+static void report_service_error_comma(const char *service_name, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    report_service_error_ex(service_name, true, fmt, ap);
+    va_end(ap);
 }
 
 /* Service-level load failure, the C equivalent of upstream's service_load_exc.
@@ -1806,7 +1824,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
             report_service_error(name, "out of memory reading service description");
         }
         else {
-            report_service_error(name, "cannot read service description: %s",
+            report_service_error_comma(name, "error reading service description: %s",
                     strerror(service_input->stopped_errno));
         }
     }
@@ -4163,7 +4181,8 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
              * loading: refusing to start a service because an optional drop-in directory
              * vanished would be worse than launching with fewer dependencies, and upstream
              * only warns. */
-            report_service_error(service_name, "error reading dependencies from directory %s: %s",
+            report_service_error_comma(service_name,
+                    "error reading dependencies from directory %s: %s",
                     dirpath, strerror(dir_errno));
         }
         else {
@@ -4290,7 +4309,8 @@ static void check_expand_dep_dir(const char *service_name, int base_dir_fd,
         dir = opendir(depdir_path);
     }
     if (dir == nullptr) {
-        report_service_error(service_name, "error reading dependencies from directory %s: %s",
+        report_service_error_comma(service_name,
+                "error reading dependencies from directory %s: %s",
                 dirpath, strerror(errno));
         return;
     }
@@ -4334,7 +4354,8 @@ static void check_expand_dep_dir(const char *service_name, int base_dir_fd,
     if (read_errno != 0) {
         /* Entries after the error were never seen, so the dependency list being checked is
          * incomplete - exactly what this checker exists to catch. */
-        report_service_error(service_name, "error reading dependencies from directory %s: %s",
+        report_service_error_comma(service_name,
+                "error reading dependencies from directory %s: %s",
                 dirpath, strerror(read_errno));
     }
 }
@@ -5709,7 +5730,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
          * be applied, and the service would be loaded with no dependencies, no command and
          * no error whatsoever. A second read that cannot be set up fails the load. */
         if (found2 != 0) {
-            report_service_error(name, "cannot read service description: %s", strerror(-found2));
+            report_service_error_comma(name, "error reading service description: %s", strerror(-found2));
         }
         else if (!dio_istream_init_fd(&stream2, fd2)) {
             bp_close(fd2);

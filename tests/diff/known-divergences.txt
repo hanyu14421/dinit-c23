@@ -29,9 +29,6 @@
 # "setting 'depends-on'". The port keeps the position on purpose: without it a `$` typo in
 # a 400-line description is a hunt. Message text only -- the verdict is the same.
 text  scenario.var-lone-dollar  <empty>  port includes file:line, upstream omits the position
-# Upstream prints "Service 'p1', error reading dependencies from directory ..." -- a comma,
-# where every other diagnostic in the same program uses a colon. The port uses the colon.
-text  scenario.depdir-missing   <empty>  upstream's comma after the service name
 # `chain-to` naming a service that does not exist: upstream's checker never walks chain_to
 # (service_record is built without it and the check in finalise is dead code), so it says
 # "No problems found". The port loads the target and reports it missing.
@@ -77,6 +74,3 @@ text  socket-permissions      *  we append ": badly-formed or out-of-range numer
 text  logfile-permissions     *  we append ": badly-formed or out-of-range numeric value"
 # Every description-level diagnostic here is `Service 'x': <msg>`; upstream uses a comma
 # for this one message ("Service 'x', error reading dependencies from directory ...").
-text  depends-on.d            *  comma vs colon in the description-level prefix
-text  depends-ms.d            *  comma vs colon in the description-level prefix
-text  waits-for.d             *  comma vs colon in the description-level prefix

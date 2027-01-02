@@ -1564,9 +1564,9 @@ static char last_error_msg[512];
 static char last_error_setting[128];
 
 static void capture_report(const char *service_name, const char *file, unsigned line,
-        const char *msg, bool warning, void *ctx)
+        const char *msg, bool warning, bool comma_after_name, void *ctx)
 {
-    (void)service_name; (void)file; (void)warning; (void)ctx;
+    (void)service_name; (void)file; (void)warning; (void)comma_after_name; (void)ctx;
     last_error_line = line;
     snprintf(last_error_msg, sizeof(last_error_msg), "%s", msg);
     (void)last_error_setting;

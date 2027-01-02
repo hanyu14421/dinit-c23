@@ -29,6 +29,14 @@
 # "setting 'depends-on'". The port keeps the position on purpose: without it a `$` typo in
 # a 400-line description is a hunt. Message text only -- the verdict is the same.
 text  scenario.var-lone-dollar  <empty>  port includes file:line, upstream omits the position
+# A broken env-file with a substituted path below it. The port substitutes values as it reads each
+# line (which is what keeps the file:line position on a substitution error); upstream collects raw
+# values and substitutes them in finalise(), after it has read - and failed on - the env-file. So
+# dinit-check's own "variable substitution ... may not match dinit daemon" warning, which is issued
+# on the first variable it resolves, lands before the env-file failure here and after it upstream.
+# Every message is otherwise identical and so is the verdict; only the warning's position moves.
+order scenario.envfile-missing-var-subst  <empty>  port substitutes while reading, upstream in finalise
+
 # `chain-to` naming a service that does not exist: upstream's checker never walks chain_to
 # (service_record is built without it and the check in finalise is dead code), so it says
 # "No problems found". The port loads the target and reports it missing.

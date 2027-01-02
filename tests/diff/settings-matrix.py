@@ -153,6 +153,23 @@ SCENARIOS = [
       "odwd": "type = internal\n",
       "odw.d/odwd": "type = internal\n"}, {}),
 
+    # An env-file that cannot be read, with problems after it. Upstream reads the env-file in
+    # finalise(), after the whole description, so the file's own diagnostics are still reported (in
+    # order) and the env-file failure comes last. Reporting the failure and abandoning the real
+    # parse pass, as the port did, made a mistyped env-file hide every problem below that line.
+    ("envfile-missing-later-errors", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nenv-file = /nonexistent-xyz/env\n"
+            "stop-timeout = abc\nbogus-name = 1\n"}, {}),
+
+    # A value below a broken env-file is still substituted (upstream carries on with the rest of
+    # finalise after recording the failure), from the environment that exists - the env-file's own
+    # variables are not there, so ${FROM_ENV_FILE} expands to nothing and the working directory
+    # cannot be opened. Only the position of dinit-check's own "may differ" warning differs here
+    # (see known-divergences.txt): the port substitutes while reading the line, upstream later.
+    ("envfile-missing-var-subst", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nenv-file = /nonexistent-xyz/env\n"
+            "working-dir = ${FROM_ENV_FILE}/x\n"}, {}),
+
     # A '$' in a setting the reference implementation does not substitute. Only six settings are
     # resolved (the five paths it opens or chdir's to, plus command and stop-command); everywhere
     # else the character is ordinary text. Resolving all of them turned each of these into a

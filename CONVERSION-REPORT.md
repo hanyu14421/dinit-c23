@@ -4337,3 +4337,68 @@ chain 段落在 `if (will_restart) … else …` **之后**（`src/service.cc` 1
 之间）、`settings-matrix.py` 从 1040 增到 1042 例 0 差异（新增 `dep-order-cross-kind`、
 `depdir-cross-kind-order`）。两个新场景对着改动前的 checker 跑会红（`ocd1 ocd2 ocw1 ocw2` /
 `odwd odw1 odw2`），改后与上游逐字节一致。
+
+## 语义对拍第三轮：设置语法值、组合，与上游自带集成套件
+
+前两轮的语料（设置名 × 通用敌意值 1040 例、两份真实服务树）之后，又补了三个方向：
+
+**（1）上游自己的集成测试套件。** `ref/dinit-master/src/igr-tests` 是上游的 30 个端到端用例
+（`basic`、`environ`、`environ2`、`ps-environ`、`chain-to`、`force-stop`、`restart`、`check-basic`、
+`check-cycle`、`check-cycle2`、`check-lint`、`check-consumer-of`、`reload1`、`reload2`、
+`no-command-error`、`add-rm-dep`、`var-subst`、`svc-start-fail`、`dep-not-found`、`pseudo-cycle`、
+`before-after`、`before-after2`、`log-via-pipe`、`catlog`、`offline-enable`、`xdg-config`、`cycles`、
+`svc-arg`、`svc-arg-consumer`、`svc-arg-enable`），它以非 PID1 方式拉起 dinit/dinitctl/dinit-check，
+用 `DINIT_BINDIR` 指定被测二进制，所以可以直接拿它当语义 oracle：
+
+| 被测二进制 | 结果 |
+|---|---|
+| 上游 `src/dinit` `dinitctl` `dinit-check`（基线） | 30 passed / 0 failed |
+| 本移植 `build/bnew` 的三个二进制 | **30 passed / 0 failed** |
+
+这覆盖了重启、强停、重载（含 `reload1`/`reload2` 的类型替换与依赖增删）、`chain-to`、环境导出、
+日志走管道、`--offline` 的 enable、服务参数实例化等运行期语义。
+
+**（2）设置表属性。** `settings.c` 与上游 `settings.cc` 逐项比：53 个设置名，以及每项的
+"允许 `:` / 允许 `=` / 允许 `+=`" 三个许可位，**逐位一致**（`options`/`load-options` 接受 `:` 和 `=`，
+`capabilities`/`securebits` 接受 `+=`，`command`/`stop-command` 接受 `+=`，其余只接受 `=`）。
+
+**（3）按设置语法的值扫描与组合扫描。** 通用值语料覆盖不到各设置自己的文法（`rlimit-*` 的
+`soft:hard`/`unlimited`、`ioprio` 的 `class:level`、`log-buffer-size` 的 `4k`、`term-signal` 的信号名与编号、
+`run-as` 的 `user:group`、`ready-notification` 的 `pipevar=`/`pipefd=`、`capabilities`/`securebits` 的能力语法），
+另外把"同一设置 × 五种 `type`"、`log-type` × `logfile`/`consumer-of`、`options` 关键字大小写、
+`command` 的引号与转义（`'a  b'`、`"a  b"`、`a\ b`、制表符、`+=` 拼接）也扫了一遍：209 个用例里
+200 个逐字节一致，9 个差异全部是已登记项（`getty` 一类 `$1`、`chain-to`、空 `run-in-cgroup`、
+两个 `*-permissions` 的措辞），没有新差异。
+
+### 第三轮查出并修掉的真差异：env-file 打不开时，后面的诊断全被吞掉
+
+`env-file` 指向一个不存在的文件时：
+
+```
+上游: bad value for stop-timeout        (第 4 行)
+      unknown setting: 'bogus-name'.    (第 5 行)
+      could not load environment file: No such file or directory
+本移植(改前): could not load environment file: ...        <- 只有这一行，4/5 行的诊断消失
+```
+
+根因是结构性的：本移植为了把 `file:line` 带上，值是在读行时替换的，而替换要用 env-file 的变量，
+所以 env-file 必须在"真解析"之前打开；打开失败就 `return`，真解析整趟不跑，文件里剩下的诊断一条都
+不出来。上游是先把整份文件读完（行级诊断都在这个时候报），`finalise()` 里才去读 env-file，失败也算
+一条错误继续走完 finalise，所以它是"行级诊断在前、env-file 在后、最后整体失败"。
+
+改法：`build_subst_environment()` 打不开 env-file 时只记下 errno（`daemon_settings.env_file_error`），
+不再中止；真解析照常跑完并报出所有行级诊断；env-file 的失败消息按上游的位置发（行级诊断之后、
+finalise 之前），并计一条错误让整个 load 失败。checker 侧同样不提前返回，`finalise` 余下的检查
+（`'command' setting not specified`、工作目录打不开）继续跑，与上游一致：
+
+```
+p4 上游: could not load environment file ... / 'command' setting not specified
+p4 现在: could not load environment file ... / 'command' setting not specified   (逐字节一致)
+```
+
+唯一剩下的差别是 `dinit-check` 自己那句 `variable substitution ... may not match dinit daemon` 的
+位置（我们在读行时替换，它在 finalise 时替换），已按 `order` 维度登记进 `known-divergences.txt`
+（`scenario.envfile-missing-var-subst`），消息集合与判定都相同。
+
+回归：`meson test` 33/33、`load-tests` 620 checks、`settings-matrix.py` **1044 例 0 差异 0 unused**
+（新增 `envfile-missing-later-errors`、`envfile-missing-var-subst` 两个场景）、上游 igr 30/30、gcc-16 复编无告警。

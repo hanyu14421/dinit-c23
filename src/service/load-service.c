@@ -2400,6 +2400,11 @@ typedef struct daemon_settings {
     const char *argval;          /* service argument (for '$1' substitution) */
     service_set_t *get_service_set;
     bool env_only_pass;          /* pre-pass: only collect load-options / env-file */
+    /* errno of an env-file that could not be read (0: none). The description still gets parsed
+     * and reported in full: upstream reads the env-file in finalise(), after the whole file has
+     * been read, so a broken env-file never costs the administrator the diagnostics for the rest
+     * of the file. The message itself is emitted after the parse for the same reason. */
+    int env_file_error;
     /* Optional caller-supplied variable resolver (used by dinit-check, which must resolve
      * against the daemon's environment rather than the service's own). NULL = default. */
     void *res_ctx;
@@ -2474,6 +2479,7 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     env_map_init(&s->pre_envmap);
     s->pre_envmap_valid = false;
     s->subst_pre_load = false;
+    s->env_file_error = 0;
     s->settings_envmap = environment_build(&main_env);
     /* The settings environment is the base every substitution is resolved against; a failed
      * build would silently resolve against nothing. */
@@ -5414,12 +5420,15 @@ static bool build_subst_environment(daemon_settings_t *s, const char *name)
     }
     if (s->env_file != nullptr
             && !read_env_file(s->env_file, s->env_file_dir_fd, true, &s->settings_env, true)) {
-        /* Upstream throws service_load_exc here; the daemon reports the same wording it has
-         * always used for an env-file it cannot read. */
+        /* Upstream reads the env-file in finalise(), after the description has been read, and the
+         * exception it throws there ends the load before any value is substituted. Reporting here
+         * and returning false abandoned the real parse pass entirely, so a service with a mistyped
+         * env-file lost every diagnostic below that line (an unknown setting, a bad numeric value)
+         * while upstream still printed them - in the file's own order, with the env-file failure
+         * last. Remember the failure, let the parse run for its diagnostics, and emit the message
+         * where upstream emits it. */
         int env_errno = errno;
-        report_service_error(name, "could not load environment file: %s",
-                strerror(env_errno != 0 ? env_errno : ENOENT));
-        return false;
+        s->env_file_error = env_errno != 0 ? env_errno : ENOENT;
     }
 
     env_map_free(&s->settings_envmap);
@@ -5867,6 +5876,20 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     }
 
     file_input_stack_destroy(&input_stack);
+
+    /* The env-file failure, reported where upstream reports it: after everything the description
+     * itself had to say (finalise() reads the env-file first and throws, so nothing below it in the
+     * description is substituted or validated either - see the value_subst gate in
+     * process_settings_line()). The load fails as upstream's does; the diagnostics above survive,
+     * which is the point: a mistyped env-file used to hide every problem below that line. */
+    if (settings.env_file_error != 0) {
+        report_service_error(name, "could not load environment file: %s",
+                strerror(settings.env_file_error));
+        free(take_load_first_error());
+        daemon_settings_free(&settings);
+        free(argval);
+        return nullptr;
+    }
 
     if (load_description_errors != errs_before) {
         if (load_service_exc_seen) {
@@ -7159,6 +7182,19 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
 
         current_input_cache = nullptr;
         input_cache_destroy(input_cache);
+    }
+
+    /* The env-file failure, reported where upstream reports it: after the description's own
+     * diagnostics and before the finalise checks, which still run - upstream records the failure
+     * and carries on with the rest of finalise (a broken env-file does not stop it from reporting
+     * "'command' setting not specified" or a working directory it cannot open), and the load fails
+     * because the failure is counted. Abandoning the load here dropped exactly those messages, and
+     * abandoning the parse (see build_subst_environment()) dropped the ones above. */
+    if (settings.env_file_error != 0) {
+        report_service_error(fullname, "could not load environment file: %s",
+                strerror(settings.env_file_error));
+        load_description_errors++;
+        load_error_was_dep = false;
     }
 
     if (load_service_exc_seen) {

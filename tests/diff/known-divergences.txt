@@ -57,10 +57,9 @@ both  waits-for.d             <empty>  empty directory setting is a no-op here
 # Same truncated-line guard for restart limiting/delay: upstream reads "" as 0s, which for
 # restart-limit-interval disables the restart limit and for restart-delay restarts with no
 # pause. An editor-truncated line must not silently remove restart throttling.
-# Per-service cgroups are created below the configured parent cgroup; an empty parent would
-# resolve to the cgroup root, where a cgroup.kill cleanup could target unrelated processes.
-both  run-in-cgroup           <empty>  empty parent cgroup refused rather than resolving to cgroup root
-both  run-in-cgroup           <space>  whitespace-only cgroup path refused like empty
+# An empty (or whitespace-only) `run-in-cgroup` is a no-op, as it is upstream: the service runs
+# in the daemon's own cgroup. The port still refuses "/" and a ".." component, which upstream
+# accepts verbatim -- those values are not in this corpus, so no entry is needed for them.
 both  depends-on.d            <space>  whitespace-only directory setting is a no-op here
 both  depends-ms.d            <space>  whitespace-only directory setting is a no-op here
 both  waits-for.d             <space>  whitespace-only directory setting is a no-op here

@@ -3545,14 +3545,21 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
     } break;
 #if SUPPORT_CGROUPS
     case SETTING_RUN_IN_CGROUP: {
-        /* Refused here rather than at entry time: the child-side entry and the cleanup path
-         * resolve this value with the same helper, and both refuse a ".." component, so a
-         * description that reaches the child with one would fail to start anyway - every start,
-         * with the reason visible only in the child's exit status. A ".." names a cgroup outside
-         * the tree the rest of the code assumes, so the description is rejected as a whole. */
+        /* An empty value is a no-op, not an error: upstream stores whatever the line held
+         * (`settings.run_in_cgroup = read_setting_value(...)`, load-service.h:2024-2026) and every
+         * consumer tests the string for emptiness before using it
+         * (proc-service.cc: `if (!run_in_cgroup.empty())`), so `run-in-cgroup =` starts the
+         * service in the daemon's own cgroup. Refusing here failed a description the daemon
+         * runs, which is the one thing a checker must not do. */
+        /* The remaining checks are this port's own hardening, and they do reject values upstream
+         * accepts verbatim: "/" (or any run of slashes) names the cgroup root, where a
+         * cgroup.kill cleanup reaches every process on the system, and a ".." component names a
+         * cgroup outside the tree the rest of the code assumes. Both would fail to start at
+         * entry time anyway - every start, with the reason visible only in the child's exit
+         * status - so the description is rejected as a whole instead. */
         if (ha_string_cstr(&val)[0] == '\0') {
-            report_parse_error(position, service_name, "run-in-cgroup cannot be empty");
-            return;
+            s->run_in_cgroup = nullptr;
+            break;
         }
         /* "/" (or any run of slashes) names the cgroup root. The daemon refuses to start a
          * service placed there - a cgroup-wide kill would reach every process on the system -

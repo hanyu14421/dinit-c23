@@ -81,12 +81,12 @@ for setting in depends-on.d depends-ms.d waits-for.d; do
     check_case "blank-$setting" "$DIR" t 0 "No problems found."
 done
 
-echo "== an empty run-in-cgroup is refused"
+echo "== an empty run-in-cgroup is a no-op: the service runs in dinit's own cgroup"
 DIR=$(tree cgroup)
 printf 'type = process\ncommand = /bin/true\nrun-in-cgroup =\n' > "$DIR/t"
-check_case empty-run-in-cgroup "$DIR" t 1 "run-in-cgroup cannot be empty"
+check_case empty-run-in-cgroup "$DIR" t 0 "No problems found."
 printf 'type = process\ncommand = /bin/true\nrun-in-cgroup =   \n' > "$DIR/t"
-check_case blank-run-in-cgroup "$DIR" t 1 "run-in-cgroup cannot be empty"
+check_case blank-run-in-cgroup "$DIR" t 0 "No problems found."
 
 # "/" names the cgroup root. The daemon will not start a service there (a cgroup-wide kill would
 # reach every process), and the checker has to say the same thing instead of "No problems found".
@@ -98,18 +98,18 @@ check_case cgroup-root-slashes "$DIR" t 1 "run-in-cgroup cannot name the cgroup 
 echo "== the daemon reaches the same verdicts"
 if [ -x "$NEW/dinit" ] && [ -x "$NEW/dinitctl" ]; then
     DIR=$(tree live)
-    printf 'type = process\ncommand = /bin/sleep 600\nrun-in-cgroup =\n' > "$DIR/refused"
+    printf 'type = process\ncommand = /bin/sleep 600\nrun-in-cgroup =\n' > "$DIR/nocgroup"
     printf 'type = process\ncommand = /bin/sleep 600\nstop-timeout =\nwaits-for.d =\n' > "$DIR/accepted"
     "$NEW/dinit" -d "$DIR" -p "$ROOT/sock" -u --log-file "$ROOT/log" >/dev/null 2>&1 &
     dpid=$!
     for _ in $(seq 1 100); do [ -S "$ROOT/sock" ] && break; sleep 0.05; done
 
-    "$NEW/dinitctl" -p "$ROOT/sock" start refused >"$ROOT/out1" 2>&1
-    if [ $? -ne 0 ] && grep -q "run-in-cgroup cannot be empty" "$ROOT/log"; then
-        pass=$((pass + 1)); [ -n "$VERBOSE" ] && echo "  PASS daemon-refuses-empty-cgroup"
+    "$NEW/dinitctl" -p "$ROOT/sock" start nocgroup >"$ROOT/out1" 2>&1
+    if [ $? -eq 0 ] && ! grep -q "run-in-cgroup" "$ROOT/log"; then
+        pass=$((pass + 1)); [ -n "$VERBOSE" ] && echo "  PASS daemon-accepts-empty-cgroup"
     else
-        fail=$((fail + 1)); failed_cases="$failed_cases daemon-refuses-empty-cgroup"
-        echo "  FAIL daemon-refuses-empty-cgroup"; sed 's/^/    | /' "$ROOT/log"
+        fail=$((fail + 1)); failed_cases="$failed_cases daemon-accepts-empty-cgroup"
+        echo "  FAIL daemon-accepts-empty-cgroup"; sed 's/^/    | /' "$ROOT/log"
     fi
 
     "$NEW/dinitctl" -p "$ROOT/sock" start accepted >"$ROOT/out2" 2>&1

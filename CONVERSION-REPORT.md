@@ -4696,6 +4696,26 @@ port: ... for 'e8' (file sd/e8, line 3): options: unknown option: nosuchopt
 （子进程侧原本就分两支，未改动；本机以非 root 运行，`setuid` 到别的 uid 无法实测，
 运行期只验证到"记录里的 gid 值"这一层。）
 
+### 8. 空 `run-in-cgroup` 改成 no-op（与上游一致）
+
+上游把这个设置原样存下来（`settings.run_in_cgroup = read_setting_value(...)`，
+`load-service.h:2024-2026`），所有消费者都先判空再使用（`proc-service.cc`：
+`if (!run_in_cgroup.empty())`），所以 `run-in-cgroup =` 等于"不换 cgroup"，服务照常启动。
+移植版原来直接拒绝（"run-in-cgroup cannot be empty"），`dinit-check` 也说
+`One or more errors/warnings issued`——检查器把一个 daemon 能跑的描述判成错误，方向就是错的。
+
+现在空值（含纯空白，取值先去空白）按 no-op 处理：不记录 cgroup 路径，服务在 daemon 自己的
+cgroup 里启动，`dinit-check` 输出 `No problems found.`，与上游逐字节一致。
+
+**保留的两条硬化**（这两条仍然拒绝上游放行的值，但不在这份语料里，所以不占白名单条目）：
+`/`（根 cgroup，`cgroup.kill` 清全会打到系统上每个进程）与含 `..` 的路径（指向代码假设之外的
+cgroup）——两者在子进程入口/清理路径本来也会失败，只是原因只体现在子进程退出码上，所以整条
+描述直接拒掉。
+
+`tests/empty-value-tests.sh` 的 `empty-run-in-cgroup`/`blank-run-in-cgroup` 由"拒绝"改成
+"No problems found."，daemon 侧那条由 `daemon-refuses-empty-cgroup` 改成
+`daemon-accepts-empty-cgroup`（启动成功且日志里没有 run-in-cgroup 相关行）。
+
 ### 本轮回归数据
 
 | 套件 | 结果 |

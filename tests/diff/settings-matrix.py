@@ -170,6 +170,18 @@ SCENARIOS = [
      {"p1": "type = process\ncommand = /bin/true\nenv-file = /nonexistent-xyz/env\n"
             "working-dir = ${FROM_ENV_FILE}/x\n"}, {}),
 
+    # 'consumer-of' is only meaningful for a service that produces output. Upstream checks the
+    # type in finalise() and refuses the description; accepting it and quietly dropping the link
+    # left an internal service "consuming" another's log with nothing behind it.
+    ("consumer-of-non-proc-type", "p1",
+     {"p1": "type = internal\nconsumer-of = p2\n",
+      "p2": "type = internal\n"}, {}),
+
+    # Two finalise() failures at once: only the first is reported, and the order is upstream's
+    # ('command' before kill-all-on-stop), not the order the port happened to check them in.
+    ("finalise-first-error-order", "p1",
+     {"p1": "type = process\noptions = kill-all-on-stop\n"}, {}),
+
     # A '$' in a setting the reference implementation does not substitute. Only six settings are
     # resolved (the five paths it opens or chdir's to, plus command and stop-command); everywhere
     # else the character is ordinary text. Resolving all of them turned each of these into a

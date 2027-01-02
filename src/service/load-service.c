@@ -48,9 +48,21 @@
 /* When set, service-loading diagnostics are suppressed (see load_service_set_quiet()). */
 static bool load_quiet = false;
 
+/* Set while a *reload* is being processed. Upstream reports a reload failure from the control
+ * connection ("Could not reload service <svc>: <msg>", message only, no file/line), while a fresh
+ * load prints the positioned "Error in service description for '<svc>' (file <path>, line <n>)"
+ * line. The loader therefore stays quiet in this mode and the plain message is kept for the
+ * connection to print. */
+static bool load_caller_reload = false;
+
 void load_service_set_quiet(bool quiet)
 {
     load_quiet = quiet;
+}
+
+void load_service_set_caller_reload(bool reload)
+{
+    load_caller_reload = reload;
 }
 
 /* Every diagnostic in this file goes through this rather than log_fmt_unknown()
@@ -78,17 +90,36 @@ static unsigned load_description_errors;
  * "dinit: <service>: error loading: <message>"; we do the same. */
 static char *load_first_error;
 
-/* Whether the error being reported is caused by a dependency failing to load (as opposed
- * to a problem in the description itself). dinitctl reports the two cases differently. */
-/* Set when the failure came from something *outside* this service description: a dependency that
- * could not be loaded, a cyclic dependency, or a system error reading the file. Those map to
- * CP_RPLY_SERVICE_LOAD_ERR. A failure of the service's own description or configuration (every
- * allocation that applies a setting, a failed copy of socket/chain-to/description-directory,
- * a rejected setting) maps to CP_RPLY_SERVICE_DESC_ERR, which is `false`.
+/* The same message without the position wrapper. Upstream's exception keeps the two apart
+ * (exc_description vs the file position it also carries), and the reload path prints only the
+ * message: "Could not reload service <svc>: unknown setting: 'x'." (no file, no line). */
+static char *load_first_error_plain;
+
+/* Set when the failure did not come from a setting being rejected while the description was
+ * being read. Those map to CP_RPLY_SERVICE_LOAD_ERR ("error loading service (or dependency of
+ * service)"). A rejected setting -- an unparsable value, an unknown name, a failed copy while
+ * applying a line -- maps to CP_RPLY_SERVICE_DESC_ERR ("error in service description"), which
+ * is `false`.
  *
- * Upstream draws the same line: `service_description_exc` -> SERVICE_DESC_ERR, every other
- * `service_load_exc` (dependency, cyclic, io) -> SERVICE_LOAD_ERR. */
-static bool load_error_was_dep;
+ * Upstream draws the same line by exception class: `service_description_exc` -> SERVICE_DESC_ERR,
+ * every other `service_load_exc` -> SERVICE_LOAD_ERR. The cases that reach LOAD_ERR there are
+ * not only dependencies, cycles and IO errors: `service_settings::finalise()` runs inside
+ * `load_service()` *after* all lines are read and reports through a functor that throws
+ * `service_load_exc` (load-service.cc: `auto report_err = [&](const char *msg){ throw
+ * service_load_exc(name, msg); }`), so every post-parse check -- "'command' setting not
+ * specified", "pid-file not specified for bgprocess service", "readiness notification ...
+ * not supported for bgprocess", "kill-all-on-stop can only be set on scripted or internal",
+ * "only a process or bgprocess service can be a log consumer", and a failed variable
+ * substitution in a path -- answers SERVICE_LOAD_ERR upstream. Verified against the reference
+ * build with `dinitctl start`: all of those print "error loading service (or dependency of
+ * service)", while an unknown setting prints "error in service description". */
+static bool load_error_external;
+
+/* Set around the post-parse checks below so that they classify as finalise errors above.
+ * Upstream raises those from finalise(), i.e. after the last line was read, which is why they
+ * are service_load_exc and not service_description_exc. */
+static bool in_finalise_checks;
+static bool load_error_external;
 
 /* Number of service-description errors reported so far (monotonic). Lets callers
  * distinguish "no such service" from "the description failed to load". */
@@ -119,6 +150,14 @@ static void *report_hook_ctx;
  * report_parse_error()/report_service_error(). */
 static char *load_service_exc_msg;
 
+/* Whether the recorded failure is "no such description". Upstream has a separate exception class
+ * for it (service_not_found), whose description is the fixed string "service description not
+ * found." -- the errno from the failed lookup is not part of it. The two front-ends word the
+ * outcome differently ("<svc>: could not find service description." when the daemon starts the
+ * service named on its command line, "Could not load service <svc>: service description not
+ * found." for a client's LOADSERVICE), so the flag travels with the message. */
+static bool load_exc_not_found;
+
 /* Whether a service-level load failure happened, independent of whether its message could
  * be stored. Upstream throws service_load_exc, so the failure exists even if building the
  * exception's string throws bad_alloc; a caller still has to know that the description did
@@ -136,10 +175,13 @@ void load_reset_report_state(void)
     load_description_errors = 0;
     free(load_first_error);
     load_first_error = nullptr;
+    free(load_first_error_plain);
+    load_first_error_plain = nullptr;
     free(load_service_exc_msg);
     load_service_exc_msg = nullptr;
     load_service_exc_seen = false;
-    load_error_was_dep = false;
+    load_exc_not_found = false;
+    load_error_external = false;
 }
 
 DINIT_PRINTF_FMT(3, 4)
@@ -161,7 +203,10 @@ static void report_parse_error(file_pos_ref_t input_pos, const char *service_nam
                 report_hook_ctx);
     }
 
-    load_error_was_dep = false;
+    load_error_external = false;
+    if (load_first_error_plain == nullptr) {
+        load_first_error_plain = strdup(msg);
+    }
     if (load_first_error == nullptr) {
         /* Upstream formats description errors as
          *   Error in service description for '<svc>' (file <path>, line <n>): <msg>
@@ -208,7 +253,7 @@ static void report_service_error_ex(const char *service_name, bool comma_after_n
         report_hook(service_name, "", 0, msg, false, comma_after_name, report_hook_ctx);
     }
 
-    load_error_was_dep = false;
+    load_error_external = false;
     if (load_first_error == nullptr) {
         char full[700];
         snprintf(full, sizeof(full), "Error in service description for '%s': %s",
@@ -255,7 +300,7 @@ static void report_service_load_exc(const char *fmt, ...)
 {
     load_description_errors++;
     load_service_exc_seen = true;
-    load_error_was_dep = false;
+    load_error_external = false;
 
     char msg[512];
     va_list ap;
@@ -283,7 +328,7 @@ static void report_description_exc_at(file_pos_ref_t input_pos, const char *fmt,
     const char *service_name = current_service_name;
     load_description_errors++;
     load_service_exc_seen = true;
-    load_error_was_dep = false;
+    load_error_external = false;
 
     char msg[512];
     va_list ap;
@@ -320,6 +365,24 @@ static void clear_nested_service_exc(void)
     free(load_service_exc_msg);
     load_service_exc_msg = nullptr;
     load_service_exc_seen = false;
+    load_exc_not_found = false;
+}
+
+/* Read the recorded failure message without taking ownership. The control connection needs it to
+ * log the failure the way upstream's control.cc does, which happens after the load returned. */
+const char *load_service_peek_exc_msg(void)
+{
+    return load_service_exc_msg;
+}
+
+bool load_service_last_error_not_found(void)
+{
+    return load_exc_not_found;
+}
+
+const char *load_service_peek_plain_error(void)
+{
+    return load_first_error_plain != nullptr ? load_first_error_plain : load_service_exc_msg;
 }
 
 /* Hand the service-level failure message (if any) to the caller, transferring ownership.
@@ -348,9 +411,9 @@ static char *take_load_first_error(void)
     return r;
 }
 
-bool load_service_last_error_was_dependency(void)
+bool load_service_last_error_external(void)
 {
-    return load_error_was_dep;
+    return load_error_external;
 }
 
 /* --------------------------------------------------------------------------
@@ -716,7 +779,7 @@ bool fill_environment_userinfo(uid_t uid, const char *service_name, environment_
         load_log(DLOG_ERROR, "Service '%s': out of memory exporting passwd variables",
                 service_name);
         load_description_errors++;
-        load_error_was_dep = false;
+        load_error_external = false;
     }
     return ok;
 }
@@ -3947,54 +4010,80 @@ static bool apply_common_record_settings(service_record_t *rval, daemon_settings
     return true;
 }
 
+/* Report one of the post-parse problems and fail the load. Upstream raises these from
+ * service_settings::finalise(), whose report_error functor throws service_load_exc, so they are
+ * classified as external failures (SERVICE_LOAD_ERR) rather than rejected settings. */
+static bool report_finalise_error(const char *msg)
+{
+    if (load_first_error == nullptr) {
+        load_first_error = strdup(msg);
+    }
+    /* These carry no position, so the plain and the wrapped form are the same text; a reload
+     * reports the plain one. */
+    if (load_first_error_plain == nullptr) {
+        load_first_error_plain = strdup(msg);
+    }
+    load_description_errors++;
+    load_error_external = in_finalise_checks;
+    return false;
+}
+
+/* The post-parse checks, in service_settings::finalise()'s order. Order matters because only the
+ * first failure is reported, so a description that is wrong twice must fail the same way as
+ * upstream: 'command' first, then the two bgprocess checks, then kill-all-on-stop, then
+ * consumer-of. */
+static bool finalise_settings_for_load(daemon_settings_t *settings)
+{
+    bool proc_type = settings->service_type == ST_PROCESS
+            || settings->service_type == ST_BGPROCESS
+            || settings->service_type == ST_SCRIPTED;
+
+    if (proc_type && settings->command.str_len == 0) {
+        return report_finalise_error("'command' setting not specified.");
+    }
+
+    if (settings->service_type == ST_BGPROCESS) {
+        if (settings->pid_file == nullptr || settings->pid_file[0] == '\0') {
+            return report_finalise_error("process ID file ('pid-file') not specified for "
+                    "bgprocess service.");
+        }
+        if (settings->readiness_fd != -1
+                || (settings->readiness_var != nullptr && settings->readiness_var[0] != '\0')) {
+            return report_finalise_error("readiness notification ('ready-notification') "
+                    "is not supported for bgprocess services.");
+        }
+    }
+
+    if (settings->onstart_flags.kill_all_on_stop
+            && settings->service_type != ST_INTERNAL
+            && settings->service_type != ST_SCRIPTED) {
+        return report_finalise_error(
+                "kill-all-on-stop can only be set on scripted or internal services.");
+    }
+
+    /* Only a service that produces output can consume another's. The port accepted the setting
+     * on every type and then quietly did nothing with it; upstream refuses the description. */
+    if (settings->service_type != ST_PROCESS && settings->service_type != ST_BGPROCESS
+            && settings->consumer_of_name != nullptr && settings->consumer_of_name[0] != '\0') {
+        return report_finalise_error("only a process or bgprocess service can be a log consumer "
+                "('consumer-of') another service.");
+    }
+
+    return true;
+}
+
 static service_record_t *create_service_from_settings(dirload_service_set_t *sset,
         daemon_settings_t *settings, [[maybe_unused]] const char *service_arg)
 {
     service_record_t *rval = nullptr;
 
-    /* Upstream validates these in service_settings::finalise(), which the port had not
-     * implemented at all: a bgprocess without a pid file would load cleanly and then sit
-     * un-monitorable forever, and kill-all-on-stop would be silently ignored on a process
-     * service. Both are load-time errors there, so they are load-time errors here. */
-    if (settings->onstart_flags.kill_all_on_stop
-            && settings->service_type != ST_INTERNAL
-            && settings->service_type != ST_SCRIPTED) {
-        if (load_first_error == nullptr) {
-            load_first_error = strdup(
-                    "kill-all-on-stop can only be set on scripted or internal services.");
-        }
-        load_description_errors++;
-        return nullptr;
-    }
+    in_finalise_checks = true;
+    bool finalise_ok = finalise_settings_for_load(settings);
+    in_finalise_checks = false;
+    if (!finalise_ok) return nullptr;
 
     if (settings->service_type == ST_PROCESS || settings->service_type == ST_BGPROCESS
             || settings->service_type == ST_SCRIPTED) {
-        if (settings->command.str_len == 0) {
-            if (load_first_error == nullptr) {
-                load_first_error = strdup("'command' setting not specified.");
-            }
-            load_description_errors++;
-            return nullptr;
-        }
-        if (settings->service_type == ST_BGPROCESS) {
-            if (settings->pid_file == nullptr || settings->pid_file[0] == '\0') {
-                if (load_first_error == nullptr) {
-                    load_first_error = strdup("process ID file ('pid-file') not specified for "
-                            "bgprocess service.");
-                }
-                load_description_errors++;
-                return nullptr;
-            }
-            if (settings->readiness_fd != -1
-                    || (settings->readiness_var != nullptr && settings->readiness_var[0] != '\0')) {
-                if (load_first_error == nullptr) {
-                    load_first_error = strdup("readiness notification ('ready-notification') "
-                            "is not supported for bgprocess services.");
-                }
-                load_description_errors++;
-                return nullptr;
-            }
-        }
         if (settings->service_type == ST_BGPROCESS) {
             bgproc_service_t *bs = (bgproc_service_t *)alloc_service_record(sizeof(bgproc_service_t));
             if (bs == nullptr) return nullptr;
@@ -4126,7 +4215,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         load_log(DLOG_ERROR, "Service '%s': out of memory", settings->name);
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         load_description_errors++;
-        load_error_was_dep = false;
+        load_error_external = false;
         return nullptr;
     }
 
@@ -4138,7 +4227,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         load_log(DLOG_ERROR, "Service '%s': out of memory", settings->name);
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         load_description_errors++;
-        load_error_was_dep = false;
+        load_error_external = false;
         return nullptr;
     }
 
@@ -4150,7 +4239,7 @@ static service_record_t *create_service_from_settings(dirload_service_set_t *sse
         load_log(DLOG_ERROR, "%s: error loading: out of memory preparing the environment or "
                 "the record's settings", settings->name);
         load_description_errors++;
-        load_error_was_dep = false;
+        load_error_external = false;
         /* The record is a complete concrete object here - its type-specific init already ran and
          * installed the vtable - so it has to go through its own destructor, the way upstream's
          * destruction of the throwing load does. The common cleanup only clears the base fields
@@ -4709,12 +4798,22 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
             pd = dep_next_in_order(&cur)) {
         if (pd->to == nullptr) continue;
         if (!resolve_prelim_dep(sset, pd, service)) {
+            /* Upstream's dependency catch (load_service_n) logs the dependency's own failure and
+             * then rethrows this service's "could not load dependency." -- so a chain of failed
+             * loads prints one line per level, innermost first, all with the same wording:
+             *   dinit: Could not load service nosuch: service description not found.
+             *   dinit: Could not load service p1: could not load dependency.
+             * The nested message is dropped afterwards; it belongs to the dependency's attempt.
+             * A dependency that failed inside its own description has already had its positioned
+             * line printed, and prints nothing here. */
+            if (load_service_exc_msg != nullptr && !load_quiet) {
+                log_fmt_unknown(DLOG_ERROR, "Could not load service %s: %s",
+                        (const char *)pd->to, load_service_exc_msg);
+            }
             /* A missing dependency makes the whole description unloadable (upstream throws);
              * clear the entry so that it can't be mistaken for a resolved dependency. */
             if (load_first_error == nullptr) {
-                char msg[300];
-                snprintf(msg, sizeof(msg), "couldn't load dependency '%s'", (const char *)pd->to);
-                load_first_error = strdup(msg);
+                load_first_error = strdup("could not load dependency.");
             }
             /* Unconditionally: a dependency that failed to load makes *this* service's load
              * a load error (upstream rethrows every dependency failure as service_load_exc),
@@ -4722,7 +4821,11 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
              * alone when a message already existed reported the dependent as a description
              * error instead. */
             clear_nested_service_exc();
-            load_error_was_dep = true;
+            load_service_exc_seen = true;
+            if (load_service_exc_msg == nullptr) {
+                load_service_exc_msg = strdup("could not load dependency.");
+            }
+            load_error_external = true;
             load_description_errors++;
             pd->to = nullptr;
         }
@@ -4936,18 +5039,14 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
         /* A cycle is classified as a dependency error, the same as the cycle checks elsewhere:
          * the description itself is fine, the graph it asks for is not. A search that could not
          * be completed is an allocation failure instead, and must not be reported as one. */
-        if (cycle_found) {
-            load_log(DLOG_ERROR, "%s: error loading: dependency cycle", svc_name);
-        }
-        else {
-            load_log(DLOG_ERROR, "%s: error loading: out of memory checking the dependency graph",
-                    svc_name);
-        }
+        /* Upstream raises service_cyclic_dependency, whose description is the fixed
+         * "has cyclic dependency." -- and it does not log it: the level that caught the failure
+         * logs it once, under the name of the service it was loading. */
         if (load_first_error == nullptr) {
-            load_first_error = strdup(cycle_found ? "dependency cycle" : "out of memory");
+            load_first_error = strdup(cycle_found ? "has cyclic dependency." : "out of memory");
         }
         load_description_errors++;
-        load_error_was_dep = cycle_found;
+        load_error_external = cycle_found;
         free(old_deps);
         free(dependents);
         free(after_list);
@@ -5458,12 +5557,11 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
 {
     for (size_t i = 0; i < loading_depth; i++) {
         if (strcmp(loading_names[i], fullname) == 0) {
-            load_log(DLOG_ERROR, "%s: error loading: dependency cycle", fullname);
             if (load_first_error == nullptr) {
-                load_first_error = strdup("dependency cycle");
+                load_first_error = strdup("has cyclic dependency.");
             }
             load_description_errors++;
-            load_error_was_dep = true;
+            load_error_external = true;
             return nullptr;
         }
     }
@@ -5474,13 +5572,11 @@ static service_record_t *dirload_service_set_load_reload_service(dirload_service
          * entry; returning nullptr without recording an error made them warn and continue,
          * so a dependency that exists on disk was silently dropped and the service loaded
          * without it. Record the same way the cycle branch above does. */
-        load_log(DLOG_ERROR, "%s: error loading: dependency nesting deeper than %d levels",
-                fullname, LOAD_STACK_MAX);
         if (load_first_error == nullptr) {
             load_first_error = strdup("dependency nesting too deep");
         }
         load_description_errors++;
-        load_error_was_dep = true;
+        load_error_external = true;
         return nullptr;
     }
 
@@ -5609,10 +5705,12 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * this service. */
     free(load_first_error);
     load_first_error = nullptr;
+    free(load_first_error_plain);
+    load_first_error_plain = nullptr;
     free(load_service_exc_msg);
     load_service_exc_msg = nullptr;
     load_service_exc_seen = false;
-    load_error_was_dep = false;
+    load_error_external = false;
 
     /* A service name given as "name@arg" carries a service argument (used for '$1' in the
      * description). Only '@' separates the argument: '=' is an ordinary character in a
@@ -5640,7 +5738,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * to 'service not found'. */
             load_log(DLOG_ERROR, "Service '%s': out of memory", fullname);
             load_description_errors++;
-            load_error_was_dep = false;
+            load_error_external = false;
             if (load_first_error == nullptr) load_first_error = strdup("out of memory");
             return nullptr;
         }
@@ -5650,7 +5748,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         if (argval == nullptr) {
             load_log(DLOG_ERROR, "Service '%s': out of memory", fullname);
             load_description_errors++;
-            load_error_was_dep = false;
+            load_error_external = false;
             if (load_first_error == nullptr) load_first_error = strdup("out of memory");
             return nullptr;
         }
@@ -5680,8 +5778,17 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     int found = find_service_file(&sset->service_dirs, name, full_path, sizeof(full_path),
             &file_fd, &parent_dir_fd);
     if (found != 0) {
-        load_log(DLOG_ERROR, "Service '%s': could not find service file: %s",
-                fullname, strerror(-found));
+        /* Upstream raises service_not_found here: the description is fixed and carries no errno,
+         * and nothing is logged from inside the loader. The caller words it: "Could not load
+         * service <svc>: service description not found." when a client asked, or
+         * "<svc>: could not find service description." when the daemon started it itself.
+         * (Logging the strerror() from the failed lookup was an extra line upstream never
+         * prints, and the two front-ends above print the outcome once.) */
+        load_exc_not_found = true;
+        load_service_exc_seen = true;
+        if (load_service_exc_msg == nullptr) {
+            load_service_exc_msg = strdup("service description not found.");
+        }
         free(argval);
         return nullptr;
     }
@@ -5697,7 +5804,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         load_log(DLOG_ERROR, "Service '%s': out of memory", fullname);
         free(argval);
         load_description_errors++;
-        load_error_was_dep = false;
+        load_error_external = false;
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         return nullptr;
     }
@@ -5712,7 +5819,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         bp_close(parent_dir_fd);
         load_log(DLOG_ERROR, "Service '%s': out of memory reading description", name);
         load_description_errors++;
-        load_error_was_dep = false;
+        load_error_external = false;
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         daemon_settings_free(&settings);
         free(argval);
@@ -5734,7 +5841,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         if (svc_dir_fd >= 0) bp_close(svc_dir_fd);
         load_log(DLOG_ERROR, "Service '%s': out of memory reading description", name);
         load_description_errors++;
-        load_error_was_dep = false;
+        load_error_external = false;
         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         daemon_settings_free(&settings);
         free(argval);
@@ -5781,7 +5888,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             free(argval);
             load_log(DLOG_ERROR, "Service '%s': out of memory reading description", name);
             load_description_errors++;
-            load_error_was_dep = false;
+            load_error_external = false;
             if (load_first_error == nullptr) load_first_error = strdup("out of memory");
             return nullptr;
         }
@@ -5921,8 +6028,12 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
          *   dinit: <service>: error loading: <message> */
         char *err = take_load_first_error();
         if (err != nullptr && strncmp(err, "Error in service description for '", 34) == 0) {
-            /* Already carries the full upstream wording (service, file, line). */
-            load_log(DLOG_ERROR, "%s", err);
+            /* Already carries the full upstream wording (service, file, line). A reload keeps
+             * quiet here: its failure is reported by the connection as
+             * "Could not reload service <svc>: <msg>", with the message only. */
+            if (!load_caller_reload) {
+                load_log(DLOG_ERROR, "%s", err);
+            }
         }
         else {
             load_log(DLOG_ERROR, "%s: error loading: %s", name,
@@ -5997,7 +6108,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
          * classified) by its own load; the scanner's own failure is an allocation failure. */
         if (load_description_errors == errs_before) {
             load_description_errors++;
-            load_error_was_dep = false;
+            load_error_external = false;
             if (load_first_error == nullptr) load_first_error = strdup("out of memory");
         }
         daemon_settings_free(&settings);
@@ -6015,6 +6126,24 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * Only a stopped service is replaced. A running one keeps its type, because its process,
      * its output pipe and its control-protocol handle all belong to the record that is running;
      * check_settings_for_reload() refuses that case before this point. */
+    /* A reload is finalised here: a description that would not be accepted as a new service must
+     * not be applied to an existing one either. Without this, a reload that removed 'command'
+     * from a process service, or introduced any other post-parse problem, was applied and
+     * reported as successful where upstream refuses it. (A fresh load is finalised by
+     * create_service_from_settings(), which runs after the dependencies have been resolved, so a
+     * broken dependency still takes precedence there, as it does upstream.) */
+    bool finalise_ok = true;
+    if (reload_svc != nullptr) {
+        in_finalise_checks = true;
+        finalise_ok = finalise_settings_for_load(&settings);
+        in_finalise_checks = false;
+    }
+    if (!finalise_ok) {
+        daemon_settings_free(&settings);
+        free(argval);
+        return nullptr;
+    }
+
     service_record_t *replaced = nullptr;
     if (reload_svc != nullptr && reload_svc->service_state == SS_STOPPED
             && settings.service_type != reload_svc->record_type) {
@@ -6084,7 +6213,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 load_log(DLOG_ERROR, "%s: could not be reloaded: %s", name,
                         load_error_reason(&err));
                 load_description_errors++;
-                load_error_was_dep = false;
+                load_error_external = false;
                 if (load_first_error == nullptr && !prepared
                         && err.type == SERVICE_LOAD_ERROR_GENERIC) {
                     /* The only generic failure left in the preparation phase is an allocation. */
@@ -6200,7 +6329,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * does not track (it would be unfindable, unfreeable and un-startable). */
                 load_log(DLOG_ERROR, "%s: error loading: out of memory", name);
                 load_description_errors++;
-                load_error_was_dep = false;
+                load_error_external = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 /* Nothing links to the record yet, but it is a complete object of its declared
                  * type: destroy it through that type's destructor. */
@@ -6215,7 +6344,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * a dependency that could not be loaded, and only the error counter tells them
                  * apart. Treating both as OOM logged "out of memory adding dependencies" for a
                  * missing dependency or an ordering cycle, and - because the OOM branch forces
-                 * load_error_was_dep to false - made the daemon answer SERVICE_DESC_ERR where
+                 * load_error_external to false - made the daemon answer SERVICE_DESC_ERR where
                  * upstream answers SERVICE_LOAD_ERR ("error in service description" instead of
                  * "error loading service (or dependency of service)"). A dependency failure now
                  * falls through to the generic block below, which keeps the classification
@@ -6223,7 +6352,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 load_log(DLOG_ERROR, "%s: error loading: out of memory adding dependencies",
                         name);
                 load_description_errors++;
-                load_error_was_dep = false;
+                load_error_external = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 service_set_remove_service(&sset->base, rval);
                 /* update_depenencies() rolled back the links it had added, so the record is out
@@ -6243,10 +6372,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 bool cycle = dirload_cycle_check(rval, &unchecked);
                 if (cycle || unchecked) {
                     if (load_first_error == nullptr) {
-                        load_first_error = strdup(cycle ? "dependency cycle" : "out of memory");
+                        load_first_error = strdup(cycle ? "has cyclic dependency." : "out of memory");
                     }
                     load_description_errors++;
-                    load_error_was_dep = cycle;
+                    load_error_external = cycle;
                 }
             }
 
@@ -6254,8 +6383,17 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 /* The description referenced something that could not be loaded. Undo the
                  * partial load, exactly as upstream does by throwing out of the loader. */
                 char *err = take_load_first_error();
-                load_log(DLOG_ERROR, "%s: error loading: %s", name,
-                        err != nullptr ? err : "service description error");
+                /* The failure is reported by the caller, which words it per front-end; upstream
+                 * never logs it from inside the loader, and that is what keeps a dependency chain
+                 * to one line per level. A setting-level failure was already printed with its
+                 * file/line above, so only a service-level one is handed over. */
+                if (load_error_external) {
+                    if (load_service_exc_msg == nullptr) {
+                        load_service_exc_msg = err != nullptr ? err : strdup("service description error");
+                        err = nullptr;
+                    }
+                    load_service_exc_seen = true;
+                }
                 free(err);
                 /* The record already carries the dependencies phase 2 added, and its targets
                  * carry the matching back-references. Destroying it without unlinking leaves
@@ -6303,7 +6441,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 service_set_remove_service(&sset->base, rval);
                 service_record_destroy_record(rval);
                 load_description_errors++;
-                load_error_was_dep = false;
+                load_error_external = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 daemon_settings_free(&settings);
                 free(argval);
@@ -6321,7 +6459,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     service_set_remove_service(&sset->base, rval);
                     service_record_destroy_record(rval);
                     load_description_errors++;
-                    load_error_was_dep = false;
+                    load_error_external = false;
                     if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                     daemon_settings_free(&settings);
                     free(argval);
@@ -6352,7 +6490,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     if (consumed == nullptr) {
                         load_log(DLOG_ERROR, "%s: error loading: out of memory", name);
                         load_description_errors++;
-                        load_error_was_dep = false;
+                        load_error_external = false;
                         if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                     }
                 }
@@ -6390,7 +6528,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                             load_first_error = strdup(why);
                         }
                         load_description_errors++;
-                        load_error_was_dep = false;
+                        load_error_external = false;
                     }
                     load_service_undo_consumer_link(rval, consumer_of_svc);
                     service_record_prepare_for_unload(rval);
@@ -6423,7 +6561,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     service_set_remove_service(&sset->base, rval);
                     service_record_destroy_record(rval);
                     load_description_errors++;
-                    load_error_was_dep = false;
+                    load_error_external = false;
                     if (load_first_error == nullptr) {
                         load_first_error = strdup("service type changed while it has a log consumer");
                     }
@@ -6441,7 +6579,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                     service_set_remove_service(&sset->base, rval);
                     service_record_destroy_record(rval);
                     load_description_errors++;
-                    load_error_was_dep = false;
+                    load_error_external = false;
                     if (load_first_error == nullptr) {
                         load_first_error = strdup("out of memory");
                     }
@@ -6458,10 +6596,14 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         }
         else {
             char *err = take_load_first_error();
-            if (err != nullptr) {
-                load_log(DLOG_ERROR, "%s: error loading: %s", name, err);
-                free(err);
+            if (load_error_external) {
+                if (load_service_exc_msg == nullptr) {
+                    load_service_exc_msg = err != nullptr ? err : strdup("service description error");
+                    err = nullptr;
+                }
+                load_service_exc_seen = true;
             }
+            free(err);
         }
     }
 
@@ -6477,7 +6619,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 service_set_remove_service(&sset->base, rval);
                 service_record_destroy_record(rval);
                 load_description_errors++;
-                load_error_was_dep = false;
+                load_error_external = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
                 rval = nullptr;
                 /* The old record still owns the links that could not be moved; it goes back
@@ -7194,7 +7336,7 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
         report_service_error(fullname, "could not load environment file: %s",
                 strerror(settings.env_file_error));
         load_description_errors++;
-        load_error_was_dep = false;
+        load_error_external = false;
     }
 
     if (load_service_exc_seen) {

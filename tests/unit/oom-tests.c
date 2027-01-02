@@ -877,7 +877,7 @@ static int class_probe_one(long arm_at)
 
     if (shim_arm != NULL) shim_arm(arm_at);
     service_record_t *r = dirload_service_set_load_service(sset, "cls", NULL, 0);
-    bool dep = load_service_last_error_was_dependency();
+    bool dep = load_service_last_error_external();
     if (shim_disarm != NULL) shim_disarm();
 
     if (r == NULL) {

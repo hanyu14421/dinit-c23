@@ -904,8 +904,15 @@ int dinit_main(int argc, char **argv)
             /* A service-level failure (an '@include' that could not be opened, say) carries
              * its own message and is reported as "<svc>: error loading: <msg>". The
              * setting-level diagnostics, if any, have already been logged by the loader. */
+            bool not_found = load_service_last_error_not_found();
             _cleanup_free_ char *exc = load_service_take_exc_msg();
-            if (exc != nullptr) {
+            if (not_found) {
+                /* The requested description does not exist. Upstream reports this from its
+                 * service_not_found catch, with wording of its own; the message the loader
+                 * recorded is the exception's description and is not printed here. */
+                log_parts(DLOG_ERROR, svc, ": could not find service description.", nullptr);
+            }
+            else if (exc != nullptr) {
                 log_parts(DLOG_ERROR, svc, ": error loading: ", exc, nullptr);
             }
             else if (load_service_exc_was_seen()) {

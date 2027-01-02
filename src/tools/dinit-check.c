@@ -523,6 +523,14 @@ static void finalise_settings(check_service_info_t *info)
                 "services.");
     }
 
+    /* Only a service that produces output can consume another's; upstream checks this at the end
+     * of finalise(), after kill-all-on-stop. */
+    if (info->service_type != ST_PROCESS && info->service_type != ST_BGPROCESS
+            && info->consumer_of != nullptr && info->consumer_of[0] != '\0') {
+        report_err(info->name, "only a process or bgprocess service can be a log consumer "
+                "('consumer-of') another service.");
+    }
+
     if (info->has_command) {
         check_command_path(info->name, "command", info->command);
     }

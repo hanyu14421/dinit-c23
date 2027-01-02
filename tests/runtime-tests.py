@@ -87,7 +87,10 @@ class Dinit:
         self.service("idle", "type = process\ncommand = /bin/sleep 300\nrestart = false\n")
         self.log_fd = open(self.log, "w")
         self.proc = subprocess.Popen(
-            [os.path.join(self.bindir, "dinit"), "-u", "-d", "sd", "-p", self.ctl, "-q", "idle"],
+            # No -q: the daemon logs load failures to stdout, and the log is where the reason for
+            # a refused start is visible (dinitctl only prints the generic message). The log is
+            # redirected below, so nothing leaks into the transcript.
+            [os.path.join(self.bindir, "dinit"), "-u", "-d", "sd", "-p", self.ctl, "idle"],
             cwd=self.workdir, stdout=self.log_fd, stderr=subprocess.STDOUT)
         if not wait_for(self.ctl):
             raise Failure("control socket never appeared; dinit log:\n" + self.log_text())
@@ -385,6 +388,64 @@ def test_restart_always_restarts_success(d):
 
 
 # --------------------------------------------------------------------------------------------
+# Load failures: which of the two reply codes the daemon sends
+# --------------------------------------------------------------------------------------------
+
+def test_load_error_classification(d):
+    """A description that fails to load is reported with one of two messages, and which one is part
+    of the contract: "error in service description" means a setting was rejected while the file was
+    read, "error loading service (or dependency of service)" means the failure came from anywhere
+    else -- a dependency, a cycle, IO, or a post-parse check. Upstream draws the line by exception
+    class (service_description_exc vs service_load_exc), and its finalise() reports through
+    service_load_exc, so everything it checks after the last line lands in the second group even
+    though the problem is written in the description."""
+    p1 = d.script("loadcls-exit0.sh", "#!/bin/sh\nexit 0\n")
+    cases = [
+        # post-parse checks: upstream service_settings::finalise()
+        ("cls-no-command", "type = process\n", "error loading service"),
+        ("cls-bg-no-pidfile", "type = bgprocess\ncommand = /bin/true\n", "error loading service"),
+        ("cls-bg-ready", "type = bgprocess\ncommand = /bin/true\npid-file = %s/bg.pid\n"
+                         "ready-notification = pipevar:RF\n" % d.workdir, "error loading service"),
+        ("cls-kill-all-on-process", "type = process\ncommand = /bin/sleep 30\n"
+                                    "options = kill-all-on-stop\n", "error loading service"),
+        ("cls-consumer-of-internal", "type = internal\nconsumer-of = idle\n", "error loading service"),
+        ("cls-consumer-of-scripted", "type = scripted\ncommand = %s\nconsumer-of = idle\n" % p1,
+                                     "error loading service"),
+        ("cls-consumer-of-triggered", "type = triggered\nconsumer-of = idle\n",
+                                     "error loading service"),
+        # rejected while reading: a setting the implementation does not know
+        ("cls-unknown-setting", "type = process\ncommand = /bin/sleep 30\nbogus-setting = 1\n",
+                                "error in service description"),
+    ]
+    for name, text, expect_text in cases:
+        d.service(name, text)
+        rc, out = d.ctl_cmd("start", name, timeout=10)
+        first = out.strip().splitlines()[0] if out.strip() else ""
+        print("  %-26s rc=%d  %s" % (name, rc, first))
+        expect(rc != 0, "%s: a service that cannot be loaded must not start" % name)
+        expect(expect_text in first,
+               "%s: reported %r, expected it to say %r" % (name, first, expect_text))
+
+
+def test_finalise_first_error_wins(d):
+    """Two post-parse problems: only the first is reported, in upstream's order ('command' before
+    kill-all-on-stop). The checker reports both; the daemon reports the first."""
+    d.service("two-errors", "type = process\noptions = kill-all-on-stop\n")
+    before = d.log_text()
+    rc, out = d.ctl_cmd("start", "two-errors", timeout=10)
+    time.sleep(0.3)
+    added = d.log_text()[len(before):]
+    print("  dinitctl start rc:", rc)
+    print("  dinitctl output:", " / ".join(out.strip().splitlines()))
+    print("  daemon log:", " / ".join(l.strip() for l in added.strip().splitlines() if l.strip()))
+    expect(rc != 0, "a description with two finalise problems must not load")
+    expect("'command' setting not specified." in added,
+           "the first reported problem should be the missing command, got: %r" % added)
+    expect("kill-all-on-stop" not in added,
+           "only the first finalise problem should be reported, got: %r" % added)
+
+
+# --------------------------------------------------------------------------------------------
 # run-in-cgroup
 # --------------------------------------------------------------------------------------------
 
@@ -406,6 +467,30 @@ def test_cgroup_missing(d):
     expect_state(state, "STOPPED", "after the cgroup refusal")
 
 
+def test_reload_finalise_refused(d):
+    """A reload is finalised like a fresh load: a description that would not be accepted as a new
+    service is refused, the running record keeps working, and the reason is reported with the
+    message alone ("Could not reload service <svc>: <msg>", no file/line), as upstream does."""
+    d.service("svc", "type = process\ncommand = /bin/sleep 30\nrestart = false\n")
+    rc, out = d.ctl_cmd("start", "svc", timeout=15)
+    expect(rc == 0, "could not start the service to reload: %r" % (out,))
+    d.service("svc", "type = process\noptions = kill-all-on-stop\n")
+    before = d.log_text()
+    rc, out = d.ctl_cmd("reload", "svc", timeout=10)
+    time.sleep(0.3)
+    added = d.log_text()[len(before):]
+    print("  dinitctl reload rc:", rc)
+    print("  dinitctl output:", " / ".join(out.strip().splitlines()))
+    print("  daemon log:", " / ".join(l.strip() for l in added.strip().splitlines() if l.strip()))
+    expect(rc != 0, "a reload that removes 'command' from a process service must be refused")
+    expect("Could not reload service svc: 'command' setting not specified." in added,
+           "the reload failure should be reported as upstream does, got: %r" % added)
+    expect("Error in service description" not in added,
+           "a reload failure carries no file/line, got: %r" % added)
+    state, _ = d.status("svc")
+    expect_state(state, "STARTED", "after the refused reload")
+
+
 TESTS = [
     ("ready-pipevar", test_ready_pipevar),
     ("ready-pipefd", test_ready_pipefd),
@@ -413,6 +498,9 @@ TESTS = [
     ("ready-exits-first", test_ready_exits_first),
     ("socket-listen-perms", test_socket_listen_perms),
     ("socket-listen-default-perms", test_socket_listen_default_perms),
+    ("load-error-classification", test_load_error_classification),
+    ("finalise-first-error-wins", test_finalise_first_error_wins),
+    ("reload-finalise-refused", test_reload_finalise_refused),
     ("stop-timeout", test_stop_timeout_kills),
     ("restart-on-failure-ignores-success", test_restart_on_failure_ignores_success),
     ("restart-on-failure-restarts-failure", test_restart_on_failure_restarts_failure),

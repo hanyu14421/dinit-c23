@@ -4479,3 +4479,110 @@ bash tests/runtime-tests.sh          # DINIT_NEW / DINIT_REF；REF 为空时只�
 
 本机 `qemu-pid1-tests`（PID1 真内核启动 + 转写对拍）在纯 TCG 下 900s 超时，按既定口径（不做 PID1
 验证）不计入本轮结论；全量其余 **38/38 通过**。
+
+## 第三轮：finalise 的归属、`consumer-of` 的类型检查、加载失败的日志链
+
+这一轮的切入点不是"某个设置解析错了"，而是**失败路径的归属**：同一个坏描述，从
+`dinitctl start`、从 daemon 命令行启动、从 `dinit-check`，上游打的是三套不同文案；而"描述里哪一步先失败"
+决定了用户看到哪一条。移植版在这两件事上都偏了。以下四组都是与上游逐字节对拍后改的。
+
+### 1. `finalise()` 阶段的失败属于"加载失败"，不属于"描述错误"
+
+上游 `service_settings::finalise()` 用 `service_load_exc` 报错（`load-service.cc`,
+`report_error` 调用点 1741/1839/1843/1850/1863/1907），所以下面五条**全部**是
+`dinitctl` 的 `error loading service (or dependency of service)`：
+
+```
+'command' setting not specified.
+process ID file ('pid-file') not specified for bgprocess service.
+readiness notification ('ready-notification') is not supported for bgprocess services.
+kill-all-on-stop can only be set on scripted or internal services.
+only a process or bgprocess service can be a log consumer ('consumer-of') another service.
+```
+
+只有**读行时**就被拒绝的设置（未知设置名、值无法解析等）才是 `error in service description`。
+移植版把这五条全归到了后者；改前用 `dinitctl start` 逐条对拍，4/4 报错分类都错。
+
+改法：把原来的 `load_error_was_dep` 语义拆干净——`load_error_external` 表示"这次失败发生在
+描述解析之后"（finalise 与依赖加载都算），新增 `in_finalise_checks` 标记与
+`report_finalise_error()`，并把 finalise 的五项检查按上游顺序抽成 `finalise_settings_for_load()`
+（command → bgprocess pid-file → bgprocess readiness → kill-all-on-stop → consumer-of）。顺序有意义：
+一条描述同时犯两个错时，只报第一个，且必须是上游那个"第一个"。
+
+### 2. `consumer-of` 用在非进程类型上：上游拒绝，移植版照旧启动
+
+这是本轮唯一**不只是文案**的差异：`type = internal` 加 `consumer-of` 上游直接拒绝加载，移植版
+静默接受并把服务拉起来。daemon 侧（`finalise_settings_for_load`）与 checker 侧
+（`dinit-check.c` 的 `finalise_settings()`）各补一条检查，文案逐字节对齐；多错文件里的报错顺序也
+对齐了（`finalise-first-error-order` 场景两边都是同样的 3 行）。
+
+### 3. 加载失败的日志链：谁打哪一行、按什么顺序打
+
+上游每层打一行，**最内层在前**：
+
+```
+dinit: Could not load service nosuch: service description not found.
+dinit: Could not load service dep-err: could not load dependency.
+```
+
+移植版原来自己拼文案（`Service 'nosuch': could not find service file: ...` /
+`svc: error loading: couldn't load dependency 'nosuch'`），并且环检测还会**把同一行打两遍**。
+改法：loader 不再自己打服务级失败文案（只保留带 file/line 的定位行），改为记录消息交前端打印；
+三个前端各按上游原文输出——控制连接 `Could not load service %s: %s`（`control.cc` 185–203）、
+daemon 命令行 `<svc>: could not find service description.`（`dinit.cc` 675–690）、checker 不变。
+消息本体统一成 `service description not found.` / `could not load dependency.` /
+`has cyclic dependency.`。
+
+### 4. reload 也要走 finalise，且失败文案不带 file/line
+
+两处差异：
+
+- **语义**：把服务 reload 成 `type = process` 但没有 `command`（或任何其它 finalise 问题）时，
+  移植版报 `Service 'svc' reloaded.` 并且真的应用了；**上游拒绝**。已在 reload 分支前插入
+  finalise 检查。注意这里刻意**只对 reload** 前置：新加载仍由 `create_service_from_settings()`
+  在依赖解析之后 finalise，这样"依赖坏了"仍然先于"设置不全"被报出来，与上游一致。
+- **文案**：上游 reload 失败打 `Could not reload service svc: unknown setting: 'bogus-setting'.`
+  （只有消息，没有 file/line），移植版打的是定位行。已加 `load_caller_reload` 上下文：reload
+  期间 loader 不打印定位行，改为把**纯消息**（`load_first_error_plain`）交给控制连接打印。
+
+对拍结果（同一组坏描述，daemon 日志逐字节相同）：
+
+```
+dinit: Could not load service nosuch: service description not found.
+dinit: Could not load service dep-err2: could not load dependency.
+dinit: Could not load service two-errors: 'command' setting not specified.
+dinit: Could not reload service svc: unknown setting: 'bogus-setting'.
+dinit: Could not reload service svc: 'command' setting not specified.
+```
+
+### 新增的回归覆盖
+
+| 覆盖 | 位置 | 断言 |
+|---|---|---|
+| 8 条 finalise/解析失败的错误分类 | `tests/runtime-tests.py` `load-error-classification` | 五条 finalise 错 → `error loading service`；未知设置 → `error in service description` |
+| 一条描述多个 finalise 错时只报第一个 | `finalise-first-error-wins` | daemon 日志含 `'command' setting not specified.`，不含 `kill-all-on-stop` |
+| reload 被 finalise 拒绝 + 文案 | `reload-finalise-refused`（本轮新增） | reload 返回失败、日志 `Could not reload service svc: 'command' setting not specified.`、不含 `Error in service description`、服务仍 `STARTED` |
+| `consumer-of` 非进程类型 | `tests/diff/settings-matrix.py` `consumer-of-non-proc-type` | checker 判定与文案一致 |
+| finalise 报错顺序 | `finalise-first-error-order` | 多错文件两边 3 行相同 |
+
+### 本轮已知残留差异（未改，记在这里）
+
+**依赖失败与 finalise 失败的先后**：一条描述同时"没有 `command`"和"依赖不存在"时，上游报依赖
+（`service description not found.` + `could not load dependency.`），移植版报 `'command' setting
+not specified.`。根因是结构性的：上游在解析期递归加载依赖、之后再 finalise；移植版是"先建记录，
+依赖解析在其后"，所以 finalise 在依赖之前。判定（两个都拒绝加载）一致，只有消息不同。
+
+**多服务环的日志链行数**：`p1 ↔ p2` 时上游打 3 行（`p1: has cyclic dependency.` /
+`p2: could not load dependency.` / `p1: could not load dependency.`），移植版只打 1 行。同一个根因：
+上游的环在 p2 的依赖加载层被发现，移植版的环在 p1 层被发现。自环（`p1 depends-on p1`）两边一致。
+
+### 本轮回归数据
+
+| 套件 | 结果 |
+|---|---|
+| `meson test --no-suite long --exclude qemu-pid1-tests` | **38/38** |
+| `load-tests` | **620 checks, 0 failures** |
+| `tests/diff/settings-matrix.py` | **1046 例，0 意外差异，0 unused**（1044 + 本轮 2 场景） |
+| 上游 `igr-tests`（`DINIT_BINDIR=build/bnew`） | **30/30** |
+| `tests/runtime-tests.py` | **14/14**，port 与 reference 各 14/14，归一化后 transcripts identical |
+| gcc-16（trunk）构建 | 无告警 |

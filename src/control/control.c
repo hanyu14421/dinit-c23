@@ -1223,11 +1223,32 @@ static bool process_find_load(control_conn_t *conn, cp_cmd_t pktType)
     if (pktType == CP_CMD_LOADSERVICE) {
         unsigned errs_before = load_service_description_errors();
         record = service_set_load_service(conn->services, service_name);
-        if (record == nullptr && load_service_description_errors() != errs_before) {
-            /* The description exists but is invalid; report that rather than
-             * claiming the service was not found. */
-            fail_code = load_service_last_error_was_dependency()
-                    ? CP_RPLY_SERVICE_LOAD_ERR : CP_RPLY_SERVICE_DESC_ERR;
+        if (record == nullptr) {
+            if (load_service_description_errors() != errs_before) {
+                /* The description exists but is invalid; report that rather than
+                 * claiming the service was not found. */
+                fail_code = load_service_last_error_external()
+                        ? CP_RPLY_SERVICE_LOAD_ERR : CP_RPLY_SERVICE_DESC_ERR;
+            }
+            /* Upstream logs the failure here, in the connection handler, not in the loader:
+             *   control.cc  "Could not load service <svc>: <desc>"
+             *   dinit.cc    "<svc>: error loading: <desc>"   (service started from the command line)
+             *   dinit-check "Unable to load service '<svc>': <desc>"
+             * A setting-level failure was already printed with its file/line by the loader, and
+             * upstream logs nothing further for it; a missing description has its own wording. */
+            if (load_service_last_error_not_found()) {
+                log_fmt_unknown(DLOG_ERROR, "Could not load service %s: service description"
+                        " not found.", service_name);
+            }
+            else if (load_service_last_error_external()) {
+                /* Finalise failures carry no position, so their plain form is the message
+                 * itself; dependency failures carry it in the exception message. */
+                const char *desc = load_service_peek_plain_error();
+                if (desc != nullptr) {
+                    log_fmt_unknown(DLOG_ERROR, "Could not load service %s: %s", service_name,
+                            desc);
+                }
+            }
         }
     }
     else {
@@ -1689,13 +1710,22 @@ static bool process_reload_service(control_conn_t *conn)
 
     close_service_handle(conn, handle);
 
+    load_service_set_caller_reload(true);
     service_record_t *new_svc = service_set_reload_service(conn->services, service);
+    load_service_set_caller_reload(false);
     service_set_process_queues(conn->services);
 
     cpbuffer_consume(&conn->rbuf, pkt_size);
     conn->chklen = 0;
 
     if (new_svc == nullptr) {
+        /* Upstream logs this from the reload handler (control.cc), with the message alone:
+         *   "Could not reload service <svc>: <msg>" */
+        const char *desc = load_service_peek_plain_error();
+        if (desc != nullptr) {
+            const char *sname = service_record_get_name(service);
+            log_fmt_unknown(DLOG_ERROR, "Could not reload service %s: %s", sname, desc);
+        }
         char nak[1] = { (char)CP_RPLY_NAK };
         return queue_packet_copy(conn, nak, 1);
     }

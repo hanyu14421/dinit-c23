@@ -263,7 +263,15 @@ unsigned load_service_description_errors(void);
 
 /* Whether the most recent load error was caused by a dependency (as opposed to the
  * service description itself). */
-bool load_service_last_error_was_dependency(void);
+bool load_service_last_error_external(void);
+/* Recorded failure message without taking ownership, and whether it is "no such description"
+ * (service_not_found upstream) rather than a general load failure. */
+void load_service_set_caller_reload(bool reload);
+bool load_service_last_error_not_found(void);
+const char *load_service_peek_exc_msg(void);
+/* The first setting-level failure's text without the file/line wrapper (upstream's
+ * exc_description), which is what a reload failure is reported with. */
+const char *load_service_peek_plain_error(void);
 
 /* --------------------------------------------------------------------------
  * Service description checking (used by dinit-check)

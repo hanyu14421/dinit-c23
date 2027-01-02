@@ -1374,6 +1374,7 @@ typedef struct input_cache_entry {
 
 typedef struct input_cache {
     input_cache_entry_t *head;
+    input_cache_entry_t *tail;      /* entries are consumed in the order they were recorded */
     bool replay;                    /* the real pass: serve from the snapshot */
 } input_cache_t;
 
@@ -1400,14 +1401,19 @@ static char *input_cache_key(int dir_fd, const char *name)
 /* Record the fragment's content while the pre-pass reads it. Anything that cannot be snapshotted
  * (not a regular file, huge, out of memory) is simply not recorded: the real pass then reopens it
  * by path, which is the behaviour this snapshot replaces. */
-static void input_cache_record(input_cache_t *c, int fd, int parent_dir_fd, const char *key)
+/* Record the fragment's content while the pre-pass reads it, and return the entry so the pre-pass
+ * can parse exactly these bytes too. Anything that cannot be snapshotted (not a regular file,
+ * huge, out of memory) is simply not recorded: the fragment is then read from its descriptor and
+ * the real pass reopens it by path, which is the behaviour this snapshot replaces. */
+static input_cache_entry_t *input_cache_record(input_cache_t *c, int fd, int parent_dir_fd,
+        const char *key)
 {
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
-    if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)8 * 1024 * 1024) return;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return nullptr;
+    if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)8 * 1024 * 1024) return nullptr;
     size_t size = (size_t)st.st_size;
     char *data = malloc(size != 0 ? size : 1);
-    if (data == nullptr) return;
+    if (data == nullptr) return nullptr;
     size_t got = 0;
     while (got < size) {
         /* pread, so the parser's own position in the fragment is untouched. */
@@ -1415,7 +1421,7 @@ static void input_cache_record(input_cache_t *c, int fd, int parent_dir_fd, cons
         if (n < 0) {
             if (errno == EINTR) continue;
             free(data);
-            return;
+            return nullptr;
         }
         if (n == 0) break;
         got += (size_t)n;
@@ -1423,13 +1429,13 @@ static void input_cache_record(input_cache_t *c, int fd, int parent_dir_fd, cons
     input_cache_entry_t *e = calloc(1, sizeof(*e));
     if (e == nullptr) {
         free(data);
-        return;
+        return nullptr;
     }
     e->key = strdup(key);
     if (e->key == nullptr) {
         free(e);
         free(data);
-        return;
+        return nullptr;
     }
     /* The fragment's real parent directory is part of what the replay needs: a nested relative
      * '@include' inside the fragment resolves against it. An entry that cannot carry the
@@ -1442,13 +1448,36 @@ static void input_cache_record(input_cache_t *c, int fd, int parent_dir_fd, cons
             free(e->key);
             free(e);
             free(data);
-            return;
+            return nullptr;
         }
     }
     e->data = data;
     e->len = got;
-    e->next = c->head;
-    c->head = e;
+    /* Appended, not prepended: the real pass walks the same directives in the same order, so
+     * repeated includes of one file must be consumed in the order they were recorded (#189). */
+    e->next = nullptr;
+    if (c->tail != nullptr) c->tail->next = e;
+    else c->head = e;
+    c->tail = e;
+    return e;
+}
+
+/* Drop an entry that the pre-pass could not be served from, so the real pass reopens the fragment
+ * instead of replaying content the pre-pass never used. */
+static void input_cache_discard(input_cache_t *c, input_cache_entry_t *target)
+{
+    input_cache_entry_t *prev = nullptr;
+    for (input_cache_entry_t *e = c->head; e != nullptr; prev = e, e = e->next) {
+        if (e != target) continue;
+        if (prev != nullptr) prev->next = e->next;
+        else c->head = e->next;
+        if (c->tail == e) c->tail = prev;
+        free(e->key);
+        free(e->data);
+        if (e->parent_dir_fd >= 0) bp_close(e->parent_dir_fd);
+        free(e);
+        return;
+    }
 }
 
 static input_cache_entry_t *input_cache_take(input_cache_t *c, const char *key)
@@ -1688,8 +1717,25 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                         fds = open_with_dir(include_name_dir, include_name_base, include_resolve_fd);
                         if (cache_key != nullptr && !current_input_cache->replay
                                 && fds.file_fd >= 0) {
-                            input_cache_record(current_input_cache, fds.file_fd, fds.parent_fd,
-                                    cache_key);
+                            input_cache_entry_t *rec = input_cache_record(current_input_cache,
+                                    fds.file_fd, fds.parent_fd, cache_key);
+                            if (rec != nullptr) {
+                                /* Parse the pre-pass from the recorded bytes as well, not from the
+                                 * descriptor: the file could be rewritten in place between the
+                                 * recording and the parse, which would leave the two passes reading
+                                 * different versions - the very thing the snapshot exists to
+                                 * prevent (issue #188). */
+                                int mfd = input_cache_stream_fd(rec);
+                                if (mfd >= 0) {
+                                    bp_close(fds.file_fd);
+                                    fds.file_fd = mfd;
+                                }
+                                else {
+                                    /* Parsing the descriptor would not match what was recorded,
+                                     * so drop the entry and let the real pass reopen by path. */
+                                    input_cache_discard(current_input_cache, rec);
+                                }
+                            }
                         }
                     }
                     free(cache_key);

@@ -4402,3 +4402,80 @@ p4 现在: could not load environment file ... / 'command' setting not specified
 
 回归：`meson test` 33/33、`load-tests` 620 checks、`settings-matrix.py` **1044 例 0 差异 0 unused**
 （新增 `envfile-missing-later-errors`、`envfile-missing-var-subst` 两个场景）、上游 igr 30/30、gcc-16 复编无告警。
+
+## 第四轮：运行期语义的逐条对拍（`tests/runtime-tests.py`）
+
+前三轮都是"喂配置、看输出"——加载期与 `dinit-check`。但有些语义根本不在配置里：`ready-notification`
+是运行期的一次写入，`socket-listen` 的协议环境是子进程继承的 fd 表，`stop-timeout` 是一次真实的信号
+升级，`restart` 策略要等进程真的退出，`run-in-cgroup` 的失败路径要走到 `exec` 前一刻。这些只在 dinit
+真的跑起来之后才存在，而 `igr-tests`（30 例）虽然也是端到端，却把断言压在"文件里出现了某句话"上，
+状态与协议的细节并不显形。
+
+所以补了一个运行期套件，用与 igr 相同的方式拉起被测二进制（`-u`，不做 PID1 的事），再用 `dinitctl`
+驱动服务：
+
+```
+python3 tests/runtime-tests.py --bindir <bindir> [--only NAME] [--keep]
+```
+
+被测二进制是参数，所以同一份用例可以对上游与本移植各跑一次，再用脚本层把两边转写对拍：
+
+```
+bash tests/runtime-tests.sh          # DINIT_NEW / DINIT_REF；REF 为空时只跑本移植
+```
+
+**11 个用例与它们的断言：**
+
+| 用例 | 设置 | 断言 |
+|---|---|---|
+| `ready-pipevar` | `ready-notification = pipevar:READYFD` | 通知前 state=`STARTING`，通知后 `STARTED`，`dinitctl start` 输出 `Service 'rd' started.` |
+| `ready-pipefd` | `pipefd:7` | 同上，fd 号由设置给出而非环境变量 |
+| `ready-timeout` | `start-timeout = 1` 且从不通知 | `rc=1`、`Reason: start timed out.`、state `STOPPED (start timed out)` |
+| `ready-exits-first` | 通知前进程退出 3 | `Reason: service process terminated before ready: exited - status 3` |
+| `socket-listen-perms` | `socket-listen` + `socket-permissions = 660` | socket 模式 `0o660`；子进程 `LISTEN_FDS=1`、`LISTEN_PID=<自身 pid>`、fd 3 是 socket；可 connect；stop 后 `ECONNREFUSED` |
+| `socket-listen-default-perms` | 不给 `socket-permissions` | 模式 `0o666`（默认值），其余同上 |
+| `stop-timeout` | `stop-timeout = 1`，服务忽略 TERM | stop 耗时 ≈1.0s，服务确实收到过 SIGTERM，之后被 KILL，state `STOPPED` |
+| `restart-on-failure-ignores-success` | `restart = on-failure`，退出 0 | 只执行 **1** 次，state `STOPPED (terminated)` |
+| `restart-on-failure-restarts-failure` | 同上，退出 1，`restart-limit-count = 2` | 执行 **3** 次后 `STOPPED (terminated; exited - status 1)` |
+| `restart-always-restarts-success` | `restart = true`，退出 0 | 同样执行 **3** 次 |
+| `cgroup-missing` | `run-in-cgroup = rt-no-such-cgroup` | `rc=1`、`Reason: execution of service process failed:` / `Stage: entering cgroup` / `Error: No such file or directory`、state `STOPPED (could not be launched)` |
+
+**结果：**
+
+| 被测二进制 | 结果 |
+|---|---|
+| 上游 `src/{dinit,dinitctl}` | **11 passed / 0 failed** |
+| 本移植 `build/bnew` | **11 passed / 0 failed** |
+
+把两边输出里的 pid 与实测耗时归一化后 `diff` 为空——不只是"都通过"，是**逐字节一致**：消息文本、
+`Reason:`/`Stage:`/`Error:` 三行结构、停止后的 state 串、`LISTEN_*` 协议、socket 模式八进制写法、
+重启次数都相同。
+
+**写这 11 条时才看清的三件事**（都是上游行为，不是缺陷，照抄就好）：
+
+1. **stop 之后 activation socket 文件仍然存在**，只是不再有人监听。最初的断言写成"stop 后文件应消失"
+   是错的，上游同样保留文件；改成断言 `connect()` 得到 `ECONNREFUSED` 才是真正可观测的语义。
+2. **`dinitctl start` 报 `STARTED` 之后，子进程的 info 文件未必已经落盘**，直接读会读空；用例里加了
+   有界重试（2s），否则会随机假失败——这条也解释了为什么"文件里出现某句话"式的断言需要重试。
+3. **`restart = on-failure` 与 `restart = true` 的差别就在"干净退出要不要重来"**，而且要配合
+   `restart-limit-count` 才看得出：两者都执行 3 次时，唯一区别是 `on-failure` 在退出 0 时只跑 1 次。
+   这项之前只有 `igr restart` 覆盖过"会重启"，没覆盖"什么时候**不**重启"。
+
+**接入 `meson test`**：注册为 `runtime-tests`（`DINIT_REF` 可选，空值即"只跑本移植"，与前几个对比套件
+同一约定），`timeout : 600`，`depends : [dinit_exe, dinitctl_exe]`，不归入 `long`。本机实测 18.4s。
+
+### 同一轮修掉的一处测试假失败：`dinit-monitor --version`
+
+跑全量时 `monitor-tests` 唯一失败项是 `cli/version`：
+
+```
+< Dinit version 0.23.1pre.        (参考构建)
+> Dinit version 0.23.1.           (本移植)
+```
+
+这不是移植差异，是参考构建的版本串来自它被构建时的那份上游快照（开发树是 `0.23.1pre`），而本移植报
+自己的发布版本。版本号本来就不该参与"CLI 文本是否等价"的比较——格式才是契约。于是把这一行改成
+按形状比对（`Dinit version <version>.`），其余每个字符仍然逐字节比较；`monitor-tests` 恢复 22/22。
+
+本机 `qemu-pid1-tests`（PID1 真内核启动 + 转写对拍）在纯 TCG 下 900s 超时，按既定口径（不做 PID1
+验证）不计入本轮结论；全量其余 **38/38 通过**。

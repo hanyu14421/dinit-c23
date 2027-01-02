@@ -619,6 +619,19 @@ if get_option('tests')
       depends : [dinit_exe, dinitctl_exe],
       timeout : 120)
 
+    # Runtime behaviour that only exists while dinit is running as an ordinary user process:
+    # the activation-socket environment a service inherits, ready-notification (pipe channel and
+    # start-timeout), stop-timeout, the restart policy, and the refusal path for a cgroup that
+    # does not exist. The reference half stays optional: DINIT_REF empty means "port only".
+    test('runtime-tests', find_program('bash'),
+      args : [files('tests/runtime-tests.sh')],
+      env : {
+        'DINIT_NEW' : meson.current_build_dir(),
+        'DINIT_REF' : ref_bindir,
+      },
+      depends : [dinit_exe, dinitctl_exe],
+      timeout : 600)
+
     # run-in-cgroup: one meaning for the configured value. A ".." component is refused when the
     # description is read (rather than accepted at entry and skipped by the cgroup-wide kill),
     # and a running service may not have the setting reloaded under it. Neither case enters a

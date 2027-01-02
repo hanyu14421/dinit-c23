@@ -38,12 +38,22 @@ mkdir -p "$ROOT"
 
 # ---------------------------------------------------------------- CLI only (no daemon needed)
 
+# The version line is compared by shape, not by number: the reference build's version comes from
+# whichever upstream snapshot it was built from (a dev tree reports e.g. "0.23.1pre"), and the port
+# reports its own release version. What matters here is that dinit-monitor prints the same line
+# format, which every other character of the comparison still enforces.
+norm_version() {
+    sed -E 's/^(Dinit version )[^ ]+(\.[[:space:]]*)$/\1<version>\2/' "$1"
+}
+
 run_cli_case() {
     local name=$1
     shift
     local rc_ref rc_new
-    "$REF/dinit-monitor" "$@" >"$ROOT/cli-$name.ref.out" 2>"$ROOT/cli-$name.ref.err"; rc_ref=$?
-    "$NEW/dinit-monitor" "$@" >"$ROOT/cli-$name.new.out" 2>"$ROOT/cli-$name.new.err"; rc_new=$?
+    "$REF/dinit-monitor" "$@" >"$ROOT/cli-$name.ref.raw" 2>"$ROOT/cli-$name.ref.err"; rc_ref=$?
+    "$NEW/dinit-monitor" "$@" >"$ROOT/cli-$name.new.raw" 2>"$ROOT/cli-$name.new.err"; rc_new=$?
+    norm_version "$ROOT/cli-$name.ref.raw" >"$ROOT/cli-$name.ref.out"
+    norm_version "$ROOT/cli-$name.new.raw" >"$ROOT/cli-$name.new.out"
 
     local ok=1
     [ "$rc_ref" -eq "$rc_new" ] || ok=0

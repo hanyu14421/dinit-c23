@@ -1,1 +1,155 @@
-__PROBE__
+name: verify
+
+# Three things this repository has never been able to check on the development host:
+# a strict C23 build, a clang-tidy gate, and an actual musl run. The host is a phone
+# container (aarch64, no Docker), so these run on GitHub runners instead.
+#
+# A failing job still publishes its log: the failure is the result. Nothing here is
+# allowed to report success for work it did not do.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  debian-c23:
+    runs-on: ubuntu-latest
+    container: debian:sid
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential meson ninja-build python3 pkg-config libcap-dev
+      - name: build with -Dwerror=true, replay the whole non-long suite
+        run: |
+          set +e
+          mkdir -p ci-logs
+          {
+            echo "### build"
+            meson setup b -Dc_std=c23 -Dwerror=true 2>&1 | tail -5
+            echo "meson rc=$?"
+            ninja -C b 2>&1 | tail -3
+            echo "ninja rc=$?"
+            echo "### tests (everything except the long suite and the qemu pid1 suite)"
+            meson test -C b --print-errorlogs --no-suite long --exclude qemu-pid1-tests 2>&1 | tail -40
+            echo "meson test rc=$?"
+          } | tee ci-logs/debian-c23.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-debian-c23
+          path: ci-logs/debian-c23.log
+          if-no-files-found: warn
+
+  tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 clang-tidy-18 meson ninja-build python3 pkg-config libcap-dev
+      - name: clang-tidy gate
+        run: |
+          set +e
+          mkdir -p ci-logs
+          {
+            echo "### clang-tidy"
+            CC=clang-18 bash tests/clang-tidy-check.sh 2>&1
+            echo "clang-tidy rc=$?"
+          } | tee ci-logs/tidy.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-tidy
+          path: ci-logs/tidy.log
+          if-no-files-found: warn
+
+  musl-igr:
+    runs-on: ubuntu-latest
+    container: alpine:edge
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: |
+          apk add --no-cache build-base meson ninja linux-headers libcap-dev musl-dev git python3 bash file m4
+      - name: build ours, build the upstream reference, replay igr
+        run: |
+          set +e
+          mkdir -p ci-logs
+          status=0
+          {
+            echo "### cc"; cc --version | head -2
+            echo "### our build"
+            meson setup b 2>&1 | tail -5; ninja -C b 2>&1 | tail -3
+            echo "### dynamic?"; file b/dinit | sed 's/^/    /'
+            echo "### upstream reference (C++, musl dynamic)"
+            # --recurse-submodules: dasynq is a submodule and the C++ sources need its headers.
+            git clone -q --recurse-submodules https://github.com/davmac314/dinit.git /tmp/up \
+              2>/tmp/up-clone.log || true
+            ( cd /tmp/up \
+                && git checkout -q f719305 \
+                && ./configure > /tmp/up-conf.log 2>&1 \
+                && make mconfig > /tmp/up-mconfig.log 2>&1 \
+                && make -C build all > /tmp/up-build.log 2>&1 \
+                && make -C src all > /tmp/up-make.log 2>&1 \
+                && make -C src/igr-tests igr-runner > /tmp/up-igr-build.log 2>&1
+              echo "upstream build rc=$?" )
+            echo "    clone tail:"; tail -5 /tmp/up-clone.log 2>/dev/null | sed 's/^/    /'
+            echo "    configure tail:"; tail -20 /tmp/up-conf.log 2>/dev/null | sed 's/^/    /'
+            echo "    make tail:"; tail -40 /tmp/up-make.log 2>/dev/null | sed 's/^/    /'
+            echo "    igr-runner build tail:"; tail -20 /tmp/up-igr-build.log 2>/dev/null | sed 's/^/    /'
+            file /tmp/up/src/igr-tests/igr-runner 2>/dev/null | sed 's/^/    /'
+            echo "### igr"
+            # doc/manpages is skipped on purpose: it needs m4 and generates man pages this job
+            # has no use for. What has to work here is the C++ reference and its igr-runner.
+            ( cd /tmp/up/src/igr-tests \
+                && IGR_OUTPUT_BASE=/tmp/igr-out DINIT_BINDIR="$GITHUB_WORKSPACE/b" ./igr-runner 2>&1
+              echo "igr rc=$?" )
+          } | tee ci-logs/musl-igr.log
+          # The log is an artifact either way, but the job must not stay green when the replay
+          # did not actually run: that is how this job spent its whole life reporting success
+          # while igr never started (upstream build died on the man pages, igr-runner missing).
+          if ! grep -q "igr rc=0" ci-logs/musl-igr.log; then
+            echo "::error::musl igr did not finish successfully; see the log artifact"
+            status=1
+          fi
+          if [ "$status" -ne 0 ]; then exit 1; fi
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs-musl-igr
+          path: ci-logs/musl-igr.log
+          if-no-files-found: warn
+
+  publish:
+    needs: [debian-c23, tidy, musl-igr]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: logs
+          pattern: ci-logs-*
+          merge-multiple: false
+      - name: collect and push to ci-logs
+        run: |
+          mkdir -p out
+          for d in logs/ci-logs-*; do
+            for f in "$d"/*; do cp -v "$f" "out/$(basename "$f")"; done
+          done
+          ls -l out
+          echo "run $GITHUB_RUN_ID" > out/RUN.txt
+          echo "commit $GITHUB_SHA" >> out/RUN.txt
+      - name: push
+        run: |
+          cd out
+          git init -q -b ci-logs
+          git config user.email "ci@users.noreply.github.com"
+          git config user.name "ci"
+          git add -A
+          git commit -q -m "ci logs for $GITHUB_SHA"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ci-logs

@@ -4565,16 +4565,57 @@ dinit: Could not reload service svc: 'command' setting not specified.
 | `consumer-of` 非进程类型 | `tests/diff/settings-matrix.py` `consumer-of-non-proc-type` | checker 判定与文案一致 |
 | finalise 报错顺序 | `finalise-first-error-order` | 多错文件两边 3 行相同 |
 
-### 本轮已知残留差异（未改，记在这里）
+### 4. 加载顺序：依赖先于 finalise，环在依赖层被发现（本轮最后两块）
 
-**依赖失败与 finalise 失败的先后**：一条描述同时"没有 `command`"和"依赖不存在"时，上游报依赖
-（`service description not found.` + `could not load dependency.`），移植版报 `'command' setting
-not specified.`。根因是结构性的：上游在解析期递归加载依赖、之后再 finalise；移植版是"先建记录，
-依赖解析在其后"，所以 finalise 在依赖之前。判定（两个都拒绝加载）一致，只有消息不同。
+上一轮末尾留下的两条"结构性差异"这一轮都修掉了，根因是同一个：**上游在解析期递归加载依赖**
+（`load_service_n` 在 `process_service_line` 里被调用，`load-service.cc:518`），之后才 `finalise()`
+（586）；而移植版是"先建记录、finalise、再解析依赖"。顺序不同带来两处可观测差异：
 
-**多服务环的日志链行数**：`p1 ↔ p2` 时上游打 3 行（`p1: has cyclic dependency.` /
-`p2: could not load dependency.` / `p1: could not load dependency.`），移植版只打 1 行。同一个根因：
-上游的环在 p2 的依赖加载层被发现，移植版的环在 p1 层被发现。自环（`p1 depends-on p1`）两边一致。
+- **依赖失败 vs finalise 失败谁先报**：一条同时"缺 `command`"和"依赖不存在"的描述，上游报依赖
+  （`nosuch: service description not found.` + `dep-err: could not load dependency.`），移植版报
+  `'command' setting not specified.`。
+- **环的日志链行数**：`p1 ↔ p2` 时上游打 3 行（`p1: has cyclic dependency.` / `p2: could not load
+  dependency.` / `p1: could not load dependency.`），移植版只打 1 行且归到最外层。自环（`sa
+  depends-on sa`）上游 2 行，移植版 1 行且没有环形文案。
+
+改法三步：
+
+1. **把 finalise 拆成"判定"与"上报"**：`finalise_settings_problem()` 纯函数返回第一条问题（记录创建
+   会消费掉 `command`，所以必须在建记录之前求值），调用方决定何时上报——新加载在**依赖解析成功之后**
+   才上报，于是依赖失败先出；reload 仍立即上报。
+2. **记录在依赖解析期间打"加载中"标记**（`service_record::load_in_progress`，对应上游放进服务集里的
+   `LOADING` 占位记录）：`dirload_service_set_load_service()` 找到"正在加载"的记录（或正好是
+   `avoid_circular` 那个）就按上游 `load-service.cc:363` 抛环，于是环形失败在**依赖层**发生，外层逐级
+   包成 `could not load dependency.`，链自然就成了每层一行、最内层在前。
+3. **ordering 边**：`after = X` 指向正在加载的服务时也算环，且算在**带这条设置的那个服务**头上
+   （上游 670/674）；`before = X` 不算——它约束的是启动顺序而不是依赖边，所以 `service before = boot`
+   而 `boot` 传递依赖 `service` 是上游的 pseudo-cycle 用例，必须照旧启动（`igr-tests/pseudo-cycle`）。
+   这一条第一版写错过一次：把 `before` 也当环判，直接让 igr 的 pseudo-cycle 崩掉，才回头去读
+   `check_cycle(settings.depends, before_svc, name)` 的方向。
+
+对拍结果（同一次 daemon 里依次触发 12 种失败，daemon 日志 `diff` 为空）：
+
+```
+dinit: Could not load service sa: has cyclic dependency.
+dinit: Could not load service sa: could not load dependency.
+dinit: Could not load service p1: has cyclic dependency.
+dinit: Could not load service p2: could not load dependency.
+dinit: Could not load service p1: could not load dependency.
+dinit: Could not load service q1: has cyclic dependency.
+dinit: Could not load service q3: could not load dependency.
+dinit: Could not load service q2: could not load dependency.
+dinit: Could not load service q1: could not load dependency.
+dinit: Could not load service nosuch: service description not found.
+dinit: Could not load service dep-err: could not load dependency.
+dinit: Could not load service two-errors: 'command' setting not specified.
+dinit: Could not load service r2: has cyclic dependency.
+dinit: Could not load service r1: could not load dependency.
+dinit: Could not reload service svc: unknown setting: 'bogus-setting'.
+dinit: Could not reload service svc: 'command' setting not specified.
+```
+
+新增用例 `cycle-load-chains`（自环 / 二元环 / `after` 环的整条链 + pseudo-cycle 必须仍能启动），
+port 与 reference 两侧均通过且 transcripts identical。
 
 ### 本轮回归数据
 
@@ -4584,5 +4625,5 @@ not specified.`。根因是结构性的：上游在解析期递归加载依赖�
 | `load-tests` | **620 checks, 0 failures** |
 | `tests/diff/settings-matrix.py` | **1046 例，0 意外差异，0 unused**（1044 + 本轮 2 场景） |
 | 上游 `igr-tests`（`DINIT_BINDIR=build/bnew`） | **30/30** |
-| `tests/runtime-tests.py` | **14/14**，port 与 reference 各 14/14，归一化后 transcripts identical |
+| `tests/runtime-tests.py` | **15/15**，port 与 reference 各 15/15，归一化后 transcripts identical |
 | gcc-16（trunk）构建 | 无告警 |

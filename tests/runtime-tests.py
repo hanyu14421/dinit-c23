@@ -491,6 +491,51 @@ def test_reload_finalise_refused(d):
     expect_state(state, "STARTED", "after the refused reload")
 
 
+def test_cycle_load_chains(d):
+    """A dependency cycle is detected while the description is loaded, so the failure is reported
+    as a chain: the cyclic name first, then one "could not load dependency." per level above it.
+    The port used to walk the finished graph and blame the outermost service, printing one line.
+    A "before" link is not a dependency edge, so the pseudo-cycle (a before b, b depends a) still
+    starts."""
+    proc = "type = process\ncommand = /bin/sleep 30\nrestart = false\n"
+    d.service("sa", proc + "depends-on = sa\n")
+    d.service("p1", proc + "depends-on = p2\n")
+    d.service("p2", proc + "depends-on = p1\n")
+    d.service("r1", proc + "depends-on = r2\n")
+    d.service("r2", proc + "after = r1\n")
+
+    before = d.log_text()
+    for svc in ("sa", "p1", "r1"):
+        rc, out = d.ctl_cmd("start", svc, timeout=10)
+        expect(rc != 0, "%s must not load: it takes part in a cycle" % svc)
+    time.sleep(0.3)
+    added = [l.strip() for l in d.log_text()[len(before):].splitlines() if l.strip()]
+    print("  daemon log:")
+    for line in added:
+        print("   ", line)
+    wanted = [
+        "Could not load service sa: has cyclic dependency.",
+        "Could not load service sa: could not load dependency.",
+        "Could not load service p1: has cyclic dependency.",
+        "Could not load service p2: could not load dependency.",
+        "Could not load service p1: could not load dependency.",
+        "Could not load service r2: has cyclic dependency.",
+        "Could not load service r1: could not load dependency.",
+    ]
+    for line in wanted:
+        expect(any(line in l for l in added), "missing log line: %r (got %r)" % (line, added))
+
+    # The pseudo-cycle: "service before = boot" while boot depends (transitively) on service.
+    d.service("boot", "type = internal\ndepends-on = middle\n")
+    d.service("middle", "type = internal\ndepends-on = service\n")
+    d.service("service", proc + "before = boot\n")
+    rc, out = d.ctl_cmd("start", "service", timeout=15)
+    print("  pseudo-cycle start rc:", rc)
+    state, _ = d.status("service")
+    print("  pseudo-cycle state:", state)
+    expect(rc == 0, "a 'before' link must not be treated as a dependency cycle: %r" % (out,))
+
+
 TESTS = [
     ("ready-pipevar", test_ready_pipevar),
     ("ready-pipefd", test_ready_pipefd),
@@ -501,6 +546,7 @@ TESTS = [
     ("load-error-classification", test_load_error_classification),
     ("finalise-first-error-wins", test_finalise_first_error_wins),
     ("reload-finalise-refused", test_reload_finalise_refused),
+    ("cycle-load-chains", test_cycle_load_chains),
     ("stop-timeout", test_stop_timeout_kills),
     ("restart-on-failure-ignores-success", test_restart_on_failure_ignores_success),
     ("restart-on-failure-restarts-failure", test_restart_on_failure_restarts_failure),

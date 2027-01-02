@@ -4032,55 +4032,63 @@ static bool report_finalise_error(const char *msg)
  * first failure is reported, so a description that is wrong twice must fail the same way as
  * upstream: 'command' first, then the two bgprocess checks, then kill-all-on-stop, then
  * consumer-of. */
-static bool finalise_settings_for_load(daemon_settings_t *settings)
+/* Returns the first problem finalise() would report, or nullptr. Pure: the caller decides
+ * *when* to report it, because a fresh load resolves dependencies first and only reports the
+ * finalise problem when they are fine (upstream's order), while a reload reports it at once. */
+static const char *finalise_settings_problem(const daemon_settings_t *settings)
 {
     bool proc_type = settings->service_type == ST_PROCESS
             || settings->service_type == ST_BGPROCESS
             || settings->service_type == ST_SCRIPTED;
 
     if (proc_type && settings->command.str_len == 0) {
-        return report_finalise_error("'command' setting not specified.");
+        return "'command' setting not specified.";
     }
 
     if (settings->service_type == ST_BGPROCESS) {
         if (settings->pid_file == nullptr || settings->pid_file[0] == '\0') {
-            return report_finalise_error("process ID file ('pid-file') not specified for "
-                    "bgprocess service.");
+            return "process ID file ('pid-file') not specified for bgprocess service.";
         }
         if (settings->readiness_fd != -1
                 || (settings->readiness_var != nullptr && settings->readiness_var[0] != '\0')) {
-            return report_finalise_error("readiness notification ('ready-notification') "
-                    "is not supported for bgprocess services.");
+            return "readiness notification ('ready-notification') is not supported for"
+                    " bgprocess services.";
         }
     }
 
     if (settings->onstart_flags.kill_all_on_stop
             && settings->service_type != ST_INTERNAL
             && settings->service_type != ST_SCRIPTED) {
-        return report_finalise_error(
-                "kill-all-on-stop can only be set on scripted or internal services.");
+        return "kill-all-on-stop can only be set on scripted or internal services.";
     }
 
     /* Only a service that produces output can consume another's. The port accepted the setting
      * on every type and then quietly did nothing with it; upstream refuses the description. */
     if (settings->service_type != ST_PROCESS && settings->service_type != ST_BGPROCESS
             && settings->consumer_of_name != nullptr && settings->consumer_of_name[0] != '\0') {
-        return report_finalise_error("only a process or bgprocess service can be a log consumer "
-                "('consumer-of') another service.");
+        return "only a process or bgprocess service can be a log consumer ('consumer-of')"
+                " another service.";
     }
 
-    return true;
+    return nullptr;
 }
 
 static service_record_t *create_service_from_settings(dirload_service_set_t *sset,
-        daemon_settings_t *settings, [[maybe_unused]] const char *service_arg)
+        daemon_settings_t *settings, [[maybe_unused]] const char *service_arg,
+        const char **finalise_problem_out)
 {
     service_record_t *rval = nullptr;
 
-    in_finalise_checks = true;
-    bool finalise_ok = finalise_settings_for_load(settings);
-    in_finalise_checks = false;
-    if (!finalise_ok) return nullptr;
+    /* finalise() is not *reported* here, but it is evaluated: creating the record consumes the
+     * command, so the check cannot be deferred to after it. Upstream validates after the
+     * dependencies have been loaded (dependencies are loaded while the description is parsed,
+     * finalise() is called at load-service.cc:586), so a description that is wrong twice reports
+     * the dependency failure first; the caller holds this answer and reports it once the
+     * dependencies are in place. */
+    const char *finalise_problem = finalise_settings_problem(settings);
+    if (finalise_problem_out != nullptr) {
+        *finalise_problem_out = finalise_problem;
+    }
 
     if (settings->service_type == ST_PROCESS || settings->service_type == ST_BGPROCESS
             || settings->service_type == ST_SCRIPTED) {
@@ -4778,6 +4786,26 @@ static service_record_t *ordering_target(dirload_service_set_t *sset, const char
     return rec;
 }
 
+/* An ordering constraint ("before"/"after") that points back at a service still being loaded
+ * closes a cycle. Upstream throws it while parsing the constraint, against the service whose
+ * description carries it (load-service.cc:670/674: `after_ent == name` or
+ * `after_svc->check_is_loading()`), which is why the cycle is reported on the inner service and
+ * its loader re-wraps it as "could not load dependency."; detecting it later by walking the graph
+ * would blame the outer service instead. */
+static bool report_ordering_cycle(const char *svc_name)
+{
+    if (load_first_error == nullptr) {
+        load_first_error = strdup("has cyclic dependency.");
+    }
+    load_service_exc_seen = true;
+    free(load_service_exc_msg);
+    load_service_exc_msg = strdup("has cyclic dependency.");
+    load_error_external = true;
+    load_description_errors++;
+    (void)svc_name;
+    return false;
+}
+
 static bool update_depenencies(service_record_t *service, daemon_settings_t *settings,
         dinit_vector_t *before_deps)
 {
@@ -4853,6 +4881,17 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
                 free(before_list);
                 return false;
             }
+            /* Only a "before" link that names the service itself is a cycle here. A target that
+             * is still loading is *not*: "service before = boot" while boot (transitively) loads
+             * service is the pseudo-cycle upstream keeps working (igr-tests/pseudo-cycle), because
+             * "before" constrains the start order rather than adding a dependency edge. Upstream
+             * checks that direction by walking this service's own dependencies instead
+             * (check_cycle(settings.depends, before_svc, name)), which the graph walk below still
+             * does. */
+            if (bs == service) {
+                free(before_list);
+                return report_ordering_cycle(svc_name);
+            }
             before_list[before_n++] = bs;
         }
     }
@@ -4873,6 +4912,11 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
                 free(before_list);
                 free(after_list);
                 return false;
+            }
+            if (as == service || as->load_in_progress) {
+                free(before_list);
+                free(after_list);
+                return report_ordering_cycle(svc_name);
             }
             after_list[after_n++] = as;
         }
@@ -6135,7 +6179,10 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
     bool finalise_ok = true;
     if (reload_svc != nullptr) {
         in_finalise_checks = true;
-        finalise_ok = finalise_settings_for_load(&settings);
+        const char *problem = finalise_settings_problem(&settings);
+        if (problem != nullptr) {
+            finalise_ok = report_finalise_error(problem);
+        }
         in_finalise_checks = false;
     }
     if (!finalise_ok) {
@@ -6321,7 +6368,8 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
         service_load_error_free(&err);
     }
     else {
-        rval = create_service_from_settings(sset, &settings, argval);
+        const char *finalise_problem = nullptr;
+        rval = create_service_from_settings(sset, &settings, argval, &finalise_problem);
         if (rval != nullptr) {
             if (!service_set_add_service(&sset->base, rval)) {
                 /* The record never entered the set: nothing links to it yet, so it is
@@ -6338,6 +6386,8 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 free(argval);
                 return nullptr;
             }
+            rval->load_in_progress = true;
+
             if (!update_depenencies(rval, &settings, nullptr)
                     && load_description_errors == errs_before) {
                 /* update_depenencies() reports "did not apply" for both allocation failure and
@@ -6354,6 +6404,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 load_description_errors++;
                 load_error_external = false;
                 if (load_first_error == nullptr) load_first_error = strdup("out of memory");
+                rval->load_in_progress = false;
                 service_set_remove_service(&sset->base, rval);
                 /* update_depenencies() rolled back the links it had added, so the record is out
                  * of the graph; what is left is a complete concrete object to destruct. */
@@ -6363,10 +6414,24 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                 return nullptr;
             }
 
+            /* The settings are validated only now, with the record and its dependencies in
+             * place: upstream loads dependencies while parsing and calls finalise() afterwards,
+             * so "a dependency is missing" is reported before "'command' setting not
+             * specified." for a description that has both problems. */
+            if (load_description_errors == errs_before && finalise_problem != nullptr) {
+                /* Recorded, not returned here: the common failure block below unloads the record
+                 * and hands the message to the front end, which is what makes the daemon print
+                 * "<svc>: error loading: <message>" for it. */
+                in_finalise_checks = true;
+                report_finalise_error(finalise_problem);
+                in_finalise_checks = false;
+            }
+
             /* Refuse to keep a service whose dependencies (including ordering constraints)
              * form a cycle; upstream detects this while adding dependencies. */
             /* Only the service just added can have introduced a cycle; scanning the whole
              * service set would blame an unrelated earlier cycle on this description. */
+            rval->load_in_progress = false;
             if (load_description_errors == errs_before) {
                 bool unchecked = false;
                 bool cycle = dirload_cycle_check(rval, &unchecked);
@@ -6399,6 +6464,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
                  * carry the matching back-references. Destroying it without unlinking leaves
                  * those targets holding a pointer into freed memory, which the next depth
                  * update or dependent walk dereferences. */
+                rval->load_in_progress = false;
                 service_record_prepare_for_unload(rval);
                 service_set_remove_service(&sset->base, rval);
                 /* Links detached first, then the record is destructed by its own type. */
@@ -6713,7 +6779,25 @@ service_record_t *dirload_service_set_load_service(dirload_service_set_t *sset, 
 
     service_record_t *existing = service_set_find_service(&sset->base, name, false);
     if (existing != nullptr) {
-        if (existing == avoid_circular) return nullptr;
+        if (existing == avoid_circular || existing->load_in_progress) {
+            /* Two edges close a cycle here, and upstream raises both in the same place
+             * (load-service.cc:363, `existing == avoid_circular || existing->check_is_loading()`):
+             * the dependency is the very service being loaded, or the dependency is a service
+             * that is still being loaded - which is what upstream finds, the LOADING placeholder
+             * it put in the set before parsing. Detecting it here rather than by walking the
+             * graph afterwards is what makes the failure reported against *this* name and then
+             * re-wrapped as "could not load dependency." by each level above. */
+            if (load_service_exc_msg == nullptr) {
+                load_service_exc_msg = strdup("has cyclic dependency.");
+            }
+            load_service_exc_seen = true;
+            load_error_external = true;
+            if (load_first_error == nullptr) {
+                load_first_error = strdup("has cyclic dependency.");
+            }
+            load_description_errors++;
+            return nullptr;
+        }
         return existing;
     }
 

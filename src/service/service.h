@@ -191,6 +191,13 @@ struct service_record {
     bool pinned_started : 1;
     bool dept_pinned_started : 1;
 
+    /* The record exists but its dependencies are still being resolved. Upstream has a LOADING
+     * placeholder in the service set for exactly this window, and treats any edge back into it
+     * as a dependency cycle (load-service.cc:363). The record is added before its dependencies
+     * are resolved for the same reason upstream adds the placeholder first: it is what stops a
+     * cycle from recursing forever. */
+    bool load_in_progress : 1;
+
     bool waiting_for_deps : 1;
     bool waiting_for_console : 1;
     bool have_console : 1;

@@ -536,6 +536,34 @@ def test_cycle_load_chains(d):
     expect(rc == 0, "a 'before' link must not be treated as a dependency cycle: %r" % (out,))
 
 
+def test_env_file_missing(d):
+    """An env-file that cannot be read fails the load, with upstream's wording and path; it is not
+    deferred to start time. A readable env-file next to the description still loads."""
+    d.service("envmiss", "type = process\ncommand = /bin/sleep 30\nrestart = false\n"
+                         "env-file = missing.txt\n")
+    d.service("envok", "type = process\ncommand = /bin/sleep 30\nrestart = false\n"
+                       "env-file = env.txt\n")
+    with open(os.path.join(d.svc_dir, "env.txt"), "w") as f:
+        f.write("E1=hello\n")
+
+    before = d.log_text()
+    rc, out = d.ctl_cmd("start", "envmiss", timeout=10)
+    time.sleep(0.3)
+    added = d.log_text()[len(before):]
+    print("  dinitctl start rc:", rc)
+    print("  daemon log:", " / ".join(l.strip() for l in added.splitlines() if l.strip()))
+    expect(rc != 0, "an unreadable env-file must fail the load")
+    expect("Could not load service envmiss: could not load environment file: missing.txt: "
+           "No such file or directory" in added,
+           "the env-file failure should carry upstream's wording and path, got: %r" % added)
+
+    rc, out = d.ctl_cmd("start", "envok", timeout=10)
+    state, _ = d.status("envok")
+    print("  readable env-file: rc", rc, "state", state)
+    expect(rc == 0, "a readable env-file must load: %r" % (out,))
+    expect_state(state, "STARTED", "with a readable env-file")
+
+
 TESTS = [
     ("ready-pipevar", test_ready_pipevar),
     ("ready-pipefd", test_ready_pipefd),
@@ -547,6 +575,7 @@ TESTS = [
     ("finalise-first-error-wins", test_finalise_first_error_wins),
     ("reload-finalise-refused", test_reload_finalise_refused),
     ("cycle-load-chains", test_cycle_load_chains),
+    ("env-file-missing", test_env_file_missing),
     ("stop-timeout", test_stop_timeout_kills),
     ("restart-on-failure-ignores-success", test_restart_on_failure_ignores_success),
     ("restart-on-failure-restarts-failure", test_restart_on_failure_restarts_failure),

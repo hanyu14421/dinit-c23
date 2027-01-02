@@ -4617,6 +4617,20 @@ dinit: Could not reload service svc: 'command' setting not specified.
 新增用例 `cycle-load-chains`（自环 / 二元环 / `after` 环的整条链 + pseudo-cycle 必须仍能启动），
 port 与 reference 两侧均通过且 transcripts identical。
 
+### 5. 扫到的下一处：env-file 读不出来是"加载失败"，而且文案要带路径
+
+上游在 `finalise()` 里读 env-file（`load-service.cc:571`），读不出就抛 `service_load_exc`：
+
+```
+dinit: Could not load service envmiss: could not load environment file: missing.txt: No such file or directory
+```
+
+移植版把读 env-file 留到进程启动时，于是这类描述**加载"成功"**、直到 start 才失败，`dinitctl` 侧只
+剩一句 `error in service description`，daemon 日志里一个字都没有——用户看到的就是"默默不干活"。
+现在把这条失败放回加载期：沿用已有的 `settings.env_file_error`（读取时记录的 errno），消息补上路径，
+并按加载失败（`load_error_external`）上报，前端的 `Could not load service <svc>: <msg>` 才会打出来。
+可读的 env-file（相对路径按描述文件所在目录解析）行为不变。
+
 ### 本轮回归数据
 
 | 套件 | 结果 |
@@ -4625,5 +4639,5 @@ port 与 reference 两侧均通过且 transcripts identical。
 | `load-tests` | **620 checks, 0 failures** |
 | `tests/diff/settings-matrix.py` | **1046 例，0 意外差异，0 unused**（1044 + 本轮 2 场景） |
 | 上游 `igr-tests`（`DINIT_BINDIR=build/bnew`） | **30/30** |
-| `tests/runtime-tests.py` | **15/15**，port 与 reference 各 15/15，归一化后 transcripts identical |
+| `tests/runtime-tests.py` | **16/16**，port 与 reference 各 16/16，归一化后 transcripts identical |
 | gcc-16（trunk）构建 | 无告警 |

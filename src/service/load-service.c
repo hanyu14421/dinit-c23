@@ -6034,8 +6034,17 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
      * process_settings_line()). The load fails as upstream's does; the diagnostics above survive,
      * which is the point: a mistyped env-file used to hide every problem below that line. */
     if (settings.env_file_error != 0) {
-        report_service_error(name, "could not load environment file: %s",
+        /* Upstream's wording carries the path, and the failure is a load failure (the
+         * exception is a service_load_exc), so the front end prints it as
+         * "Could not load service <svc>: could not load environment file: <path>: <errno text>"
+         * instead of a positioned description error that nothing prints. */
+        char env_msg[PATH_MAX + 128];
+        snprintf(env_msg, sizeof(env_msg), "could not load environment file: %s: %s",
+                settings.env_file != nullptr ? settings.env_file : "",
                 strerror(settings.env_file_error));
+        in_finalise_checks = true;
+        report_finalise_error(env_msg);
+        in_finalise_checks = false;
         free(take_load_first_error());
         daemon_settings_free(&settings);
         free(argval);
@@ -6418,6 +6427,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
              * place: upstream loads dependencies while parsing and calls finalise() afterwards,
              * so "a dependency is missing" is reported before "'command' setting not
              * specified." for a description that has both problems. */
+
             if (load_description_errors == errs_before && finalise_problem != nullptr) {
                 /* Recorded, not returned here: the common failure block below unloads the record
                  * and hands the message to the front end, which is what makes the daemon print

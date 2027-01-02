@@ -4052,12 +4052,38 @@ $ new/dinit-check -d svc x        # No problems found
 - 空的 `depends-on.d`/`depends-ms.d`/`waits-for.d` = "没有这个目录"，什么都不加。上游把父目录
   与 `""` 拼起来，然后把这行描述旁边的每个服务都当依赖读进来，在它自己的 checker 里表现为
   `Found dependency cycle: t2 -> t2 -> t2.` —— 这条实测对拍写在测试注释里；
-- 空的 `run-in-cgroup` 与指向根的值拒绝，两个半边判决一致。
+- 空的 `run-in-cgroup` 是 **no-op**（服务在 daemon 自己的 cgroup 里启动），与上游一致；
+  指向根的值（`/`、`///`）仍然拒绝 —— 上游那条也起不来（`openat("")` = `ENOENT`），
+  差别只在于我们把这个原因在加载期说清楚，两个半边的判决一致。
 
 ### 4. 顺带修掉的一处不一致
 
-`SERVICE_LOAD` 阶段对 `run-in-cgroup` 只检查"非空 + 无 `..`"，所以 `/` 能过 checker 却在
+`SERVICE_LOAD` 阶段对 `run-in-cgroup` 的检查曾与子进程的实际能力不一致：`/` 能过 checker 却在
 启动时失败。现在同一条规则（`cgroup_rel_path_resolve` 的"不能指向根"）在解析期也生效。
+`..` 后来按上游放行（上游把值原样交给 `openat()`，内核自己解析），消解放在
+`path_append()` 里，入口路径与清理路径因此仍是同一个目录 —— 细节见"第三轮"第 9 节。
+
+### 5. `socket-permissions` / `logfile-permissions`：上游把两个参数传反了
+
+上游这两处的异常构造把 **setting 名和消息写反**（`service_description_exc(name, msg, setting_name,
+input_pos)` 的实参顺序错位），于是同一条错误读作
+
+```
+dinit: Error in service description for 'e2': setting 'badly-formed or out-of-range numeric value'
+       (file sd/e2, line 4): socket-permissions
+```
+
+判定没问题（值确实被拒），但两段文本的位置是拧的：本该是 setting 名的地方印着消息。这里按"上游
+确凿缺陷"处理 —— **修好**，输出正确顺序：
+
+```
+dinit: Error in service description for 'e2': setting 'socket-permissions'
+       (file sd/e2, line 4): badly-formed or out-of-range numeric value
+```
+
+这是移植版唯一一处故意不复刻上游输出的地方，矩阵里由
+`tests/diff/known-divergences.txt` 的两条 `text` 条目（`socket-permissions`、`logfile-permissions`）
+显式登记，理由写在那两条的注释里；除此之外矩阵 1048 例零差异。
 
 ---
 

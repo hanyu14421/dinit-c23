@@ -4269,7 +4269,12 @@ chain 段落在 `if (will_restart) … else …` **之后**（`src/service.cc` 1
 | 有差异 | 3（`device`、`zram-device`、`single`，原因见下） |
 | 语法/语义上被本移植拒绝的设置 | 0 |
 
-54 个文件全部通过解析；剩下的诊断都是在这次临时目录里执行文件与 `.d` 目录不存在造成的（
+把 54 个文件引用的 36 个绝对路径（`/usr/libexec/dinit-chimera/scripts/*.sh`、`/usr/bin/sulogin`、
+`/usr/sbin/dinit` 等）建成可执行的桩、补上 `/etc/dinit.d/boot.d` 与 `/usr/lib/dinit.d/boot.d` 两个空目录之后
+重跑：**52 个报 `No problems found`**（上游同样是 52 个），剩下两个是 `device` 与 `zram-device`——它们的
+`command` 里用了 `$1`，而 `dinit-check` 不提供服务参数，上游对这些文件也报同一类失败，所以不是移植的问题。
+
+第一次跑的诊断都是在临时目录里执行文件与 `.d` 目录不存在造成的（
 `could not stat command executable ...`、`error reading dependencies from directory ...`），上游同样报，
 且逐字节相同。三处差异都不是缺陷：
 

@@ -1511,6 +1511,30 @@ static void case_include_snapshot_same_basename(void)
     check_str("working dir from the two same-named fragments", "/", bps->working_dir);
 }
 
+/* "extra": an optional include that has no file is recorded as "absent" for the real pass rather
+ * than looked up again (issue #190), and the directive is still ignored, as '@include-opt' asks. */
+static void case_include_opt_missing_two_pass(void)
+{
+    current_case = "include-opt-missing-two-pass";
+    char env_path[1024];
+    snprintf(env_path, sizeof(env_path), "%s/opt-env", svc_dir);
+    write_service("opt-env", "UNUSED=1\n");
+    write_service("opt1",
+            "type = process\n"
+            "command = /bin/true\n"
+            "env-file = %s\n"
+            "@include-opt no-such-fragment\n"
+            "depends-on = boot\n", env_path);
+    write_service("boot", "type = internal\n");
+
+    base_process_service_t *bps = load_proc("opt1");
+    CHECK(bps != nullptr);
+    if (bps == nullptr) return;
+    /* The description after the missing include is still parsed: the settings that follow it are
+     * the ones that prove the directive neither failed the load nor swallowed the rest. */
+    check_str("arg1 after a missing optional include", "/bin/true", arg_at(bps, 0));
+}
+
 /* "extra": socket-listen stores the path and does not attempt to bind yet. */
 static void case_socket_listen(void)
 {
@@ -2756,6 +2780,7 @@ int main(void)
     case_nonexistent();
     case_env_prepass_failure_no_fd_leak();
     case_include_snapshot_same_basename();
+    case_include_opt_missing_two_pass();
     case_socket_listen();
     case_env_file();
     case_continuation();

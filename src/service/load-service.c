@@ -1368,6 +1368,7 @@ typedef struct input_cache_entry {
     char *data;
     size_t len;
     int parent_dir_fd;              /* the fragment's real parent directory, or -1 */
+    bool absent;                    /* '@include-opt' found no file here (issue #190) */
     bool taken;
     struct input_cache_entry *next;
 } input_cache_entry_t;
@@ -1460,6 +1461,26 @@ static input_cache_entry_t *input_cache_record(input_cache_t *c, int fd, int par
     else c->head = e;
     c->tail = e;
     return e;
+}
+
+/* Record that an '@include-opt' lookup found nothing: the real pass must reach the same verdict
+ * instead of looking again and possibly finding a file that appeared in between (issue #190). The
+ * entry carries no content and no directory; the replay turns it back into ENOENT. */
+static void input_cache_record_absent(input_cache_t *c, const char *key)
+{
+    input_cache_entry_t *e = calloc(1, sizeof(*e));
+    if (e == nullptr) return;
+    e->key = strdup(key);
+    if (e->key == nullptr) {
+        free(e);
+        return;
+    }
+    e->parent_dir_fd = -1;
+    e->absent = true;
+    e->next = nullptr;
+    if (c->tail != nullptr) c->tail->next = e;
+    else c->head = e;
+    c->tail = e;
 }
 
 /* Drop an entry that the pre-pass could not be served from, so the real pass reopens the fragment
@@ -1692,7 +1713,14 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                     bool from_cache = false;
                     if (cache_key != nullptr && current_input_cache->replay) {
                         input_cache_entry_t *hit = input_cache_take(current_input_cache, cache_key);
-                        if (hit != nullptr) {
+                        if (hit != nullptr && hit->absent) {
+                            /* Nothing was there during the pre-pass; say the same now instead of
+                             * looking again (issue #190). */
+                            fds.file_fd = -ENOENT;
+                            fds.parent_fd = -1;
+                            from_cache = true;
+                        }
+                        else if (hit != nullptr) {
                             int mfd = input_cache_stream_fd(hit);
                             int pdfd = -1;
                             bool dir_ok = true;
@@ -1738,7 +1766,6 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                             }
                         }
                     }
-                    free(cache_key);
 
                     if (nul_pos != (size_t)-1) {
                         include_name[nul_pos] = '/';
@@ -1746,6 +1773,12 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
 
                     if (fds.file_fd < 0) {
                         int err = -fds.file_fd;
+                        if (is_include_opt && err == ENOENT && cache_key != nullptr
+                                && !current_input_cache->replay) {
+                            /* Remember the absence so the real pass makes the same decision
+                             * (issue #190). */
+                            input_cache_record_absent(current_input_cache, cache_key);
+                        }
                         if (!is_include_opt || err != ENOENT) {
                             /* This used to be a log line and nothing else, so a description whose
                              * '@include' could not be opened was loaded as if the directive were
@@ -1771,6 +1804,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                              * exactly this with unix.Malloc). */
                             free(meta_cmd);
                             free(include_name);
+                            free(cache_key);
                             break;
                         }
                     }
@@ -1797,6 +1831,7 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                             bp_close(fds.parent_fd);
                         }
                     }
+                    free(cache_key);
                 }
                 free(meta_cmd);
                 free(include_name);

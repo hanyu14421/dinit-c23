@@ -1,0 +1,114 @@
+### cc
+cc (Alpine 16.2.0) 16.2.0
+Copyright (C) 2026 Free Software Foundation, Inc.
+### our build
+Program bash found: YES (/bin/bash)
+Program bash found: YES (/bin/bash)
+Build targets in project: 22
+
+Found ninja-1.9.0 at /usr/bin/ninja
+[364/366] Compiling C object dinit.p/src_core_dinit-util.c.o
+[365/366] Linking target dinitctl
+[366/366] Linking target dinit
+### dynamic?
+    b/dinit: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-musl-x86_64.so.1, BuildID[sha1]=1a86aa9bdda9d20b7b65d6a9e24d09e2771e9e17, with debug_info, not stripped
+### upstream reference (C++, musl dynamic)
+upstream build rc=0
+    clone tail:
+    configure tail:
+      ... Yes.
+    Checking whether "-fno-plt" is accepted by the compiler...
+      ... Yes.
+    Checking whether "-fno-rtti" is accepted by the compiler...
+      ... Yes.
+    Checking whether "-fno-rtti" breaks exceptions...
+      ... No.
+    Checking whether "-flto" is accepted as an option for both compiling and linking...
+      ... Yes.
+    Checking whether linking with librt is required...
+      ... No.
+    Looking for "libcap" via pkg-config...
+      ... Found.
+    Checking whether header "linux/ioprio.h" is available...
+      ... Yes.
+    Checking whether "-fsanitize=address,undefined" is accepted as an option for both compiling and linking...
+      ... Yes.
+    Creating mconfig...
+      ... done.
+    Done!
+    make tail:
+    make: Entering directory '/tmp/up/src'
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit.cc -o dinit.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c load-service.cc -o load-service.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c service.cc -o service.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c proc-service.cc -o proc-service.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c baseproc-service.cc -o baseproc-service.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c control.cc -o control.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-log.cc -o dinit-log.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-main.cc -o dinit-main.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c run-child-proc.cc -o run-child-proc.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c options-processing.cc -o options-processing.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-env.cc -o dinit-env.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c settings.cc -o settings.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-iostream.cc -o dinit-iostream.o
+    g++ -o dinit dinit.o load-service.o service.o proc-service.o baseproc-service.o control.o dinit-log.o dinit-main.o run-child-proc.o options-processing.o dinit-env.o settings.o dinit-iostream.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto  -lcap
+    lto-wrapper: warning: using serial compilation of 4 LTRANS jobs
+    lto-wrapper: note: see the '-flto' option documentation for more information
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinitctl.cc -o dinitctl.o
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-client.cc -o dinit-client.o
+    g++ -o dinitctl dinitctl.o options-processing.o settings.o dinit-iostream.o dinit-client.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto 
+    lto-wrapper: warning: using serial compilation of 2 LTRANS jobs
+    lto-wrapper: note: see the '-flto' option documentation for more information
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-check.cc -o dinit-check.o
+    g++ -o dinit-check dinit-check.o options-processing.o settings.o dinit-iostream.o dinit-client.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto  -lcap
+    lto-wrapper: warning: using serial compilation of 2 LTRANS jobs
+    lto-wrapper: note: see the '-flto' option documentation for more information
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c dinit-monitor.cc -o dinit-monitor.o
+    g++ -o dinit-monitor dinit-monitor.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto 
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto   -MMD -MP -Iincludes -I../dasynq/include -I../build/includes -c shutdown.cc -o shutdown.o
+    g++ -o shutdown shutdown.o  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto 
+    make: Leaving directory '/tmp/up/src'
+    igr-runner build tail:
+    make: Entering directory '/tmp/up/src/igr-tests'
+    g++  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto  -I../../dasynq/include -I../../build/includes  -std=c++11 -Wall -Os -fno-plt -fno-rtti -flto  igr-runner.cc -o igr-runner
+    lto-wrapper: warning: using serial compilation of 2 LTRANS jobs
+    lto-wrapper: note: see the '-flto' option documentation for more information
+    make: Leaving directory '/tmp/up/src/igr-tests'
+    /tmp/up/src/igr-tests/igr-runner: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-musl-x86_64.so.1, BuildID[sha1]=9644e15206456b23dc3ec126e8a674a799bc3b6b, with debug_info, not stripped
+### igr
+============== INTEGRATION TESTS =====================
+basic.............. PASSED
+environ............ PASSED
+environ2........... PASSED
+ps-environ......... PASSED
+chain-to........... PASSED
+force-stop......... PASSED
+restart............ PASSED
+check-basic........ PASSED
+check-cycle........ PASSED
+check-cycle2....... PASSED
+check-lint......... PASSED
+check-consumer-of.. PASSED
+reload1............ PASSED
+reload2............ PASSED
+no-command-error... PASSED
+add-rm-dep......... PASSED
+var-subst.......... PASSED
+svc-start-fail..... PASSED
+dep-not-found...... PASSED
+pseudo-cycle....... PASSED
+before-after....... PASSED
+before-after2...... PASSED
+log-via-pipe....... PASSED
+catlog............. PASSED
+offline-enable..... PASSED
+xdg-config......... PASSED
+cycles............. PASSED
+svc-arg............ PASSED
+svc-arg-consumer... PASSED
+svc-arg-enable..... PASSED
+======================================================
+Test run finished.
+Passed: 30
+Failed: 0
+igr rc=0

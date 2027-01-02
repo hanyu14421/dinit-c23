@@ -1,0 +1,475 @@
+### compiler
+cc (Debian 16.2.0-9) 16.2.0
+Copyright (C) 2026 Free Software Foundation, Inc.
+
+### meson setup -Dc_std=c23 -Dwerror=true
+The Meson build system
+Version: 1.12.1
+Source dir: /__w/dinit-c23/dinit-c23
+Build dir: /__w/dinit-c23/dinit-c23/b
+Build type: native build
+Project name: dinit-c23
+Project version: 0.23.1
+C compiler for the host machine: cc (gcc 16.2.0 "cc (Debian 16.2.0-9) 16.2.0")
+C linker for the host machine: cc ld.bfd 2.47.50.20261212
+Host machine cpu family: x86_64
+Host machine cpu: x86_64
+Header "utmpx.h" has symbol "_PATH_UTMPX" : YES 
+Has header "sys/capability.h" : YES 
+Library cap found: YES
+Message: capabilities: enabled
+Configuring dinit-paths.h using configuration
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Program python3 found: YES (/usr/bin/python3)
+Program bash found: YES (/usr/bin/bash)
+Program bash found: YES (/usr/bin/bash)
+Build targets in project: 22
+
+dinit-c23 0.23.1
+
+  User defined options
+    c_std : c23
+    werror: true
+
+Found ninja-1.13.2 at /usr/bin/ninja
+setup rc=0
+### ninja
+ninja: Entering directory `b'
+[1/366] Compiling C object dinit.p/src_core_signal-map.c.o
+[2/366] Compiling C object dinit.p/src_core_dinit-util.c.o
+[3/366] Compiling C object dinit.p/src_core_dinit-log.c.o
+[4/366] Compiling C object dinit.p/src_core_dinit-iostream.c.o
+[5/366] Compiling C object dinit.p/src_service_baseproc-sys.c.o
+[6/366] Compiling C object dinit.p/src_core_event-loop.c.o
+[7/366] Compiling C object dinit.p/src_service_settings.c.o
+[8/366] Compiling C object dinit.p/src_service_cgroups-state.c.o
+[9/366] Compiling C object dinit.p/src_daemon_dinit-main.c.o
+[10/366] Compiling C object dinit.p/src_env_dinit-env.c.o
+[11/366] Compiling C object dinit.p/src_daemon_options-processing.c.o
+[12/366] Compiling C object dinit.p/src_daemon_dinit.c.o
+[13/366] Compiling C object dinit.p/src_service_service.c.o
+[14/366] Compiling C object dinitctl.p/src_tools_dinit-check-stubs.c.o
+[15/366] Compiling C object dinitctl.p/src_control_dinit-client-io.c.o
+[16/366] Compiling C object dinit.p/src_service_proc-service.c.o
+[17/366] Compiling C object dinit.p/src_control_control.c.o
+[18/366] Compiling C object dinitctl.p/src_core_dinit-util.c.o
+[19/366] Compiling C object dinitctl.p/src_core_signal-map.c.o
+[20/366] Compiling C object dinitctl.p/src_control_dinit-client.c.o
+[21/366] Compiling C object dinitctl.p/src_core_dinit-iostream.c.o
+[22/366] Compiling C object dinitctl.p/src_core_dinit-log.c.o
+[23/366] Compiling C object dinitctl.p/src_core_event-loop.c.o
+[24/366] Compiling C object dinitctl.p/src_env_dinit-env.c.o
+[25/366] Compiling C object dinitctl.p/src_service_baseproc-sys.c.o
+[26/366] Compiling C object dinitctl.p/src_tools_dinitctl.c.o
+[27/366] Compiling C object dinitctl.p/src_service_settings.c.o
+[28/366] Compiling C object dinitctl.p/src_service_service.c.o
+[29/366] Compiling C object dinitctl.p/src_daemon_options-processing.c.o
+[30/366] Compiling C object dinitctl.p/src_service_cgroups-state.c.o
+[31/366] Compiling C object dinit-check.p/src_tools_dinit-check-stubs.c.o
+[32/366] Compiling C object dinit-check.p/src_control_dinit-client.c.o
+[33/366] Compiling C object dinitctl.p/src_service_proc-service.c.o
+[34/366] Compiling C object dinit-check.p/src_core_dinit-util.c.o
+[35/366] Compiling C object dinit.p/src_service_load-service.c.o
+[36/366] Compiling C object dinit-check.p/src_control_dinit-client-io.c.o
+[37/366] Compiling C object dinit-check.p/src_core_signal-map.c.o
+[38/366] Compiling C object dinit-check.p/src_core_dinit-iostream.c.o
+[39/366] Compiling C object dinit-check.p/src_core_dinit-log.c.o
+[40/366] Compiling C object dinit-check.p/src_tools_dinit-check.c.o
+[41/366] Compiling C object dinit-check.p/src_core_event-loop.c.o
+[42/366] Compiling C object dinit-check.p/src_service_baseproc-sys.c.o
+[43/366] Compiling C object dinit-check.p/src_service_cgroups-state.c.o
+[44/366] Compiling C object dinit-check.p/src_service_settings.c.o
+[45/366] Compiling C object dinit-check.p/src_env_dinit-env.c.o
+[46/366] Compiling C object dinit-check.p/src_daemon_options-processing.c.o
+[47/366] Compiling C object dinit-monitor.p/src_control_dinit-client-io.c.o
+[48/366] Compiling C object dinit-check.p/src_service_service.c.o
+[49/366] Compiling C object dinit-monitor.p/src_control_dinit-client.c.o
+[50/366] Compiling C object dinit-monitor.p/src_core_dinit-util.c.o
+[51/366] Compiling C object dinit-monitor.p/src_tools_dinit-monitor.c.o
+[52/366] Compiling C object dinit-monitor.p/src_core_signal-map.c.o
+[53/366] Compiling C object dinit-check.p/src_service_proc-service.c.o
+[54/366] Compiling C object dinit-monitor.p/src_core_dinit-log.c.o
+[55/366] Compiling C object dinit-monitor.p/src_service_baseproc-sys.c.o
+[56/366] Compiling C object dinit-monitor.p/src_core_dinit-iostream.c.o
+[57/366] Compiling C object shutdown.p/src_daemon_shutdown.c.o
+[58/366] Compiling C object shutdown.p/src_daemon_subproc-buffer.c.o
+[59/366] Compiling C object dinit-monitor.p/src_core_event-loop.c.o
+[60/366] Compiling C object shutdown.p/src_core_dinit-util.c.o
+[61/366] Compiling C object shutdown.p/src_control_dinit-client-io.c.o
+[62/366] Compiling C object shutdown.p/src_core_signal-map.c.o
+[63/366] Compiling C object shutdown.p/src_core_dinit-log.c.o
+[64/366] Compiling C object dinitctl.p/src_service_load-service.c.o
+[65/366] Compiling C object shutdown.p/src_service_baseproc-sys.c.o
+[66/366] Compiling C object shutdown.p/src_core_dinit-iostream.c.o
+[67/366] Compiling C object load-tests.p/src_tools_dinit-check-stubs.c.o
+[68/366] Compiling C object load-tests.p/src_control_dinit-client-io.c.o
+[69/366] Compiling C object load-tests.p/src_core_dinit-util.c.o
+[70/366] Compiling C object load-tests.p/src_core_dinit-log.c.o
+[71/366] Compiling C object load-tests.p/src_control_dinit-client.c.o
+[72/366] Compiling C object load-tests.p/src_core_signal-map.c.o
+[73/366] Compiling C object load-tests.p/src_core_dinit-iostream.c.o
+[74/366] Compiling C object dinit-monitor.p/src_env_dinit-env.c.o
+[75/366] Compiling C object shutdown.p/src_core_event-loop.c.o
+[76/366] Compiling C object dinit-check.p/src_service_load-service.c.o
+[77/366] Compiling C object load-tests.p/src_service_baseproc-sys.c.o
+[78/366] Compiling C object load-tests.p/src_core_event-loop.c.o
+[79/366] Compiling C object load-tests.p/src_service_settings.c.o
+[80/366] Compiling C object load-tests.p/src_service_cgroups-state.c.o
+[81/366] Compiling C object load-tests.p/src_daemon_options-processing.c.o
+[82/366] Compiling C object settings-tests.p/src_tools_dinit-check-stubs.c.o
+[83/366] Compiling C object load-tests.p/src_env_dinit-env.c.o
+[84/366] Compiling C object settings-tests.p/src_control_dinit-client-io.c.o
+[85/366] Compiling C object settings-tests.p/src_control_dinit-client.c.o
+[86/366] Compiling C object settings-tests.p/src_core_dinit-util.c.o
+[87/366] Compiling C object settings-tests.p/src_core_dinit-log.c.o
+[88/366] Compiling C object settings-tests.p/src_core_signal-map.c.o
+[89/366] Compiling C object load-tests.p/src_service_service.c.o
+[90/366] Compiling C object settings-tests.p/src_core_dinit-iostream.c.o
+[91/366] Compiling C object load-tests.p/src_service_proc-service.c.o
+[92/366] Compiling C object settings-tests.p/src_core_event-loop.c.o
+[93/366] Compiling C object load-tests.p/tests_unit_load-tests.c.o
+[94/366] Compiling C object settings-tests.p/src_env_dinit-env.c.o
+[95/366] Compiling C object settings-tests.p/src_service_baseproc-sys.c.o
+[96/366] Compiling C object settings-tests.p/src_service_settings.c.o
+[97/366] Compiling C object settings-tests.p/src_service_cgroups-state.c.o
+[98/366] Compiling C object settings-tests.p/src_daemon_options-processing.c.o
+[99/366] Compiling C object state-tests.p/src_tools_dinit-check-stubs.c.o
+[100/366] Compiling C object load-tests.p/src_service_load-service.c.o
+[101/366] Compiling C object settings-tests.p/tests_unit_settings-tests.c.o
+[102/366] Compiling C object state-tests.p/src_control_dinit-client-io.c.o
+[103/366] Compiling C object state-tests.p/src_control_dinit-client.c.o
+[104/366] Compiling C object settings-tests.p/src_service_service.c.o
+[105/366] Compiling C object state-tests.p/src_core_dinit-util.c.o
+[106/366] Compiling C object settings-tests.p/src_service_proc-service.c.o
+[107/366] Compiling C object state-tests.p/src_core_signal-map.c.o
+[108/366] Compiling C object state-tests.p/src_core_dinit-log.c.o
+[109/366] Compiling C object state-tests.p/src_core_dinit-iostream.c.o
+[110/366] Compiling C object state-tests.p/src_core_event-loop.c.o
+[111/366] Compiling C object state-tests.p/src_service_baseproc-sys.c.o
+[112/366] Compiling C object state-tests.p/src_env_dinit-env.c.o
+[113/366] Compiling C object state-tests.p/src_service_cgroups-state.c.o
+[114/366] Compiling C object state-tests.p/src_service_settings.c.o
+[115/366] Compiling C object state-tests.p/src_daemon_options-processing.c.o
+[116/366] Compiling C object envtests.p/src_tools_dinit-check-stubs.c.o
+[117/366] Compiling C object state-tests.p/src_service_service.c.o
+[118/366] Compiling C object envtests.p/src_control_dinit-client.c.o
+[119/366] Compiling C object envtests.p/src_control_dinit-client-io.c.o
+[120/366] Compiling C object state-tests.p/src_service_proc-service.c.o
+[121/366] Compiling C object envtests.p/src_core_dinit-util.c.o
+[122/366] Compiling C object envtests.p/src_core_dinit-log.c.o
+[123/366] Compiling C object envtests.p/src_core_signal-map.c.o
+[124/366] Compiling C object state-tests.p/tests_unit_state-tests.c.o
+[125/366] Compiling C object envtests.p/src_core_dinit-iostream.c.o
+[126/366] Compiling C object envtests.p/src_core_event-loop.c.o
+[127/366] Compiling C object settings-tests.p/src_service_load-service.c.o
+[128/366] Compiling C object envtests.p/src_service_baseproc-sys.c.o
+[129/366] Compiling C object envtests.p/src_env_dinit-env.c.o
+[130/366] Compiling C object envtests.p/src_service_settings.c.o
+[131/366] Compiling C object envtests.p/src_daemon_options-processing.c.o
+[132/366] Compiling C object envtests.p/tests_unit_envtests.c.o
+[133/366] Compiling C object envtests.p/src_service_cgroups-state.c.o
+[134/366] Compiling C object iostreamtests.p/src_tools_dinit-check-stubs.c.o
+[135/366] Compiling C object envtests.p/src_service_service.c.o
+[136/366] Compiling C object iostreamtests.p/src_control_dinit-client.c.o
+[137/366] Compiling C object state-tests.p/src_service_load-service.c.o
+[138/366] Compiling C object iostreamtests.p/src_core_dinit-util.c.o
+[139/366] Compiling C object iostreamtests.p/src_core_signal-map.c.o
+[140/366] Compiling C object iostreamtests.p/src_control_dinit-client-io.c.o
+[141/366] Compiling C object envtests.p/src_service_proc-service.c.o
+[142/366] Compiling C object iostreamtests.p/src_core_dinit-iostream.c.o
+[143/366] Compiling C object iostreamtests.p/src_core_dinit-log.c.o
+[144/366] Compiling C object iostreamtests.p/src_core_event-loop.c.o
+[145/366] Compiling C object iostreamtests.p/src_service_baseproc-sys.c.o
+[146/366] Compiling C object iostreamtests.p/src_env_dinit-env.c.o
+[147/366] Compiling C object iostreamtests.p/src_service_cgroups-state.c.o
+[148/366] Compiling C object iostreamtests.p/src_service_settings.c.o
+[149/366] Compiling C object iostreamtests.p/src_daemon_options-processing.c.o
+[150/366] Compiling C object iostreamtests.p/tests_unit_iostreamtests.c.o
+[151/366] Compiling C object timer-heap-tests.p/src_tools_dinit-check-stubs.c.o
+[152/366] Compiling C object timer-heap-tests.p/src_control_dinit-client.c.o
+[153/366] Compiling C object timer-heap-tests.p/src_control_dinit-client-io.c.o
+[154/366] Compiling C object iostreamtests.p/src_service_service.c.o
+[155/366] Compiling C object timer-heap-tests.p/src_core_dinit-util.c.o
+[156/366] Compiling C object timer-heap-tests.p/src_core_signal-map.c.o
+[157/366] Compiling C object timer-heap-tests.p/src_core_dinit-iostream.c.o
+[158/366] Compiling C object timer-heap-tests.p/src_core_dinit-log.c.o
+[159/366] Compiling C object iostreamtests.p/src_service_proc-service.c.o
+[160/366] Compiling C object envtests.p/src_service_load-service.c.o
+[161/366] Compiling C object timer-heap-tests.p/src_core_event-loop.c.o
+[162/366] Compiling C object timer-heap-tests.p/src_service_baseproc-sys.c.o
+[163/366] Compiling C object timer-heap-tests.p/src_env_dinit-env.c.o
+[164/366] Compiling C object timer-heap-tests.p/src_service_cgroups-state.c.o
+[165/366] Compiling C object timer-heap-tests.p/src_service_settings.c.o
+[166/366] Compiling C object timer-heap-tests.p/tests_unit_timer-heap-tests.c.o
+[167/366] Compiling C object timer-heap-tests.p/src_daemon_options-processing.c.o
+[168/366] Compiling C object event-loop-tests.p/src_tools_dinit-check-stubs.c.o
+[169/366] Compiling C object timer-heap-tests.p/src_service_service.c.o
+[170/366] Compiling C object event-loop-tests.p/src_control_dinit-client-io.c.o
+[171/366] Compiling C object event-loop-tests.p/src_control_dinit-client.c.o
+[172/366] Compiling C object event-loop-tests.p/src_core_dinit-util.c.o
+[173/366] Compiling C object event-loop-tests.p/src_core_signal-map.c.o
+[174/366] Compiling C object timer-heap-tests.p/src_service_proc-service.c.o
+[175/366] Compiling C object event-loop-tests.p/src_core_dinit-log.c.o
+[176/366] Compiling C object event-loop-tests.p/src_core_dinit-iostream.c.o
+[177/366] Compiling C object iostreamtests.p/src_service_load-service.c.o
+[178/366] Compiling C object event-loop-tests.p/src_core_event-loop.c.o
+[179/366] Compiling C object event-loop-tests.p/src_service_baseproc-sys.c.o
+[180/366] Compiling C object event-loop-tests.p/src_service_cgroups-state.c.o
+[181/366] Compiling C object event-loop-tests.p/src_service_settings.c.o
+[182/366] Compiling C object event-loop-tests.p/src_daemon_options-processing.c.o
+[183/366] Compiling C object event-loop-tests.p/src_env_dinit-env.c.o
+[184/366] Compiling C object system-timer-tests.p/src_tools_dinit-check-stubs.c.o
+[185/366] Compiling C object event-loop-tests.p/src_service_service.c.o
+[186/366] Compiling C object system-timer-tests.p/src_control_dinit-client-io.c.o
+[187/366] Compiling C object event-loop-tests.p/src_service_proc-service.c.o
+[188/366] Compiling C object system-timer-tests.p/src_control_dinit-client.c.o
+[189/366] Compiling C object event-loop-tests.p/tests_unit_event-loop-tests.c.o
+[190/366] Compiling C object system-timer-tests.p/src_core_dinit-util.c.o
+[191/366] Compiling C object system-timer-tests.p/src_core_signal-map.c.o
+[192/366] Compiling C object system-timer-tests.p/src_core_dinit-iostream.c.o
+[193/366] Compiling C object system-timer-tests.p/src_core_dinit-log.c.o
+[194/366] Compiling C object timer-heap-tests.p/src_service_load-service.c.o
+[195/366] Compiling C object system-timer-tests.p/src_core_event-loop.c.o
+[196/366] Compiling C object system-timer-tests.p/src_service_baseproc-sys.c.o
+[197/366] Compiling C object system-timer-tests.p/src_service_cgroups-state.c.o
+[198/366] Compiling C object system-timer-tests.p/src_service_settings.c.o
+[199/366] Compiling C object system-timer-tests.p/src_env_dinit-env.c.o
+[200/366] Compiling C object system-timer-tests.p/src_daemon_options-processing.c.o
+[201/366] Compiling C object system-timer-tests.p/tests_unit_system-timer-tests.c.o
+[202/366] Compiling C object subproc-buffer-tests.p/src_tools_dinit-check-stubs.c.o
+[203/366] Compiling C object system-timer-tests.p/src_service_service.c.o
+[204/366] Compiling C object system-timer-tests.p/src_service_proc-service.c.o
+[205/366] Compiling C object subproc-buffer-tests.p/src_control_dinit-client-io.c.o
+[206/366] Compiling C object event-loop-tests.p/src_service_load-service.c.o
+[207/366] Compiling C object subproc-buffer-tests.p/src_control_dinit-client.c.o
+[208/366] Compiling C object subproc-buffer-tests.p/src_core_dinit-util.c.o
+[209/366] Compiling C object subproc-buffer-tests.p/src_core_signal-map.c.o
+[210/366] Compiling C object subproc-buffer-tests.p/src_core_dinit-log.c.o
+[211/366] Compiling C object subproc-buffer-tests.p/src_core_dinit-iostream.c.o
+[212/366] Compiling C object subproc-buffer-tests.p/src_core_event-loop.c.o
+[213/366] Compiling C object subproc-buffer-tests.p/src_env_dinit-env.c.o
+[214/366] Compiling C object subproc-buffer-tests.p/src_service_baseproc-sys.c.o
+[215/366] Compiling C object subproc-buffer-tests.p/src_service_settings.c.o
+[216/366] Compiling C object subproc-buffer-tests.p/src_daemon_options-processing.c.o
+[217/366] Compiling C object subproc-buffer-tests.p/src_service_cgroups-state.c.o
+[218/366] Compiling C object subproc-buffer-tests.p/tests_unit_subproc-buffer-tests.c.o
+[219/366] Compiling C object subproc-buffer-tests.p/src_service_service.c.o
+[220/366] Compiling C object subproc-buffer-tests.p/src_daemon_subproc-buffer.c.o
+[221/366] Compiling C object proctests.p/src_tools_dinit-check-stubs.c.o
+[222/366] Compiling C object system-timer-tests.p/src_service_load-service.c.o
+[223/366] Compiling C object proctests.p/src_control_dinit-client-io.c.o
+[224/366] Compiling C object proctests.p/src_core_dinit-util.c.o
+[225/366] Compiling C object subproc-buffer-tests.p/src_service_proc-service.c.o
+[226/366] Compiling C object proctests.p/src_core_dinit-log.c.o
+[227/366] Compiling C object proctests.p/src_core_signal-map.c.o
+[228/366] Compiling C object proctests.p/src_control_dinit-client.c.o
+[229/366] Compiling C object proctests.p/src_core_dinit-iostream.c.o
+[230/366] Compiling C object proctests.p/src_service_baseproc-sys.c.o
+[231/366] Compiling C object proctests.p/src_service_cgroups-state.c.o
+[232/366] Compiling C object proctests.p/src_service_settings.c.o
+[233/366] Compiling C object proctests.p/src_daemon_options-processing.c.o
+[234/366] Compiling C object proctests.p/src_env_dinit-env.c.o
+[235/366] Compiling C object proctests.p/tests_unit_test-loop.c.o
+[236/366] Compiling C object cptests.p/src_tools_dinit-check-stubs.c.o
+[237/366] Compiling C object proctests.p/src_service_proc-service.c.o
+[238/366] Compiling C object cptests.p/src_control_dinit-client.c.o
+[239/366] Compiling C object proctests.p/src_service_service.c.o
+[240/366] Compiling C object cptests.p/src_control_dinit-client-io.c.o
+[241/366] Compiling C object cptests.p/src_core_dinit-util.c.o
+[242/366] Compiling C object cptests.p/src_core_signal-map.c.o
+[243/366] Compiling C object cptests.p/src_core_dinit-iostream.c.o
+[244/366] Compiling C object cptests.p/src_core_dinit-log.c.o
+[245/366] Compiling C object proctests.p/tests_unit_proctests.c.o
+[246/366] Compiling C object subproc-buffer-tests.p/src_service_load-service.c.o
+[247/366] Compiling C object cptests.p/src_env_dinit-env.c.o
+[248/366] Compiling C object cptests.p/src_service_baseproc-sys.c.o
+[249/366] Compiling C object cptests.p/src_service_settings.c.o
+[250/366] Compiling C object cptests.p/src_service_service.c.o
+[251/366] Compiling C object cptests.p/src_daemon_options-processing.c.o
+[252/366] Compiling C object cptests.p/src_service_cgroups-state.c.o
+[253/366] Compiling C object cptests.p/tests_unit_test-loop.c.o
+[254/366] Compiling C object cptests.p/src_service_proc-service.c.o
+[255/366] Compiling C object client-io-tests.p/src_tools_dinit-check-stubs.c.o
+[256/366] Compiling C object proctests.p/src_service_load-service.c.o
+[257/366] Compiling C object client-io-tests.p/src_core_dinit-util.c.o
+[258/366] Compiling C object client-io-tests.p/src_control_dinit-client.c.o
+[259/366] Compiling C object client-io-tests.p/src_control_dinit-client-io.c.o
+[260/366] Compiling C object client-io-tests.p/src_core_signal-map.c.o
+[261/366] Compiling C object client-io-tests.p/src_core_dinit-iostream.c.o
+[262/366] Compiling C object client-io-tests.p/src_core_dinit-log.c.o
+[263/366] Compiling C object cptests.p/src_control_control.c.o
+[264/366] Compiling C object client-io-tests.p/src_core_event-loop.c.o
+[265/366] Compiling C object cptests.p/tests_unit_cptests.c.o
+[266/366] Compiling C object client-io-tests.p/src_service_baseproc-sys.c.o
+[267/366] Compiling C object client-io-tests.p/src_env_dinit-env.c.o
+[268/366] Compiling C object client-io-tests.p/src_service_settings.c.o
+[269/366] Compiling C object client-io-tests.p/src_service_cgroups-state.c.o
+[270/366] Compiling C object client-io-tests.p/src_daemon_options-processing.c.o
+[271/366] Compiling C object client-io-tests.p/tests_unit_client-io-tests.c.o
+[272/366] Compiling C object cgroup-path-tests.p/src_tools_dinit-check-stubs.c.o
+[273/366] Compiling C object cgroup-path-tests.p/src_control_dinit-client-io.c.o
+[274/366] Compiling C object cgroup-path-tests.p/src_control_dinit-client.c.o
+[275/366] Compiling C object cgroup-path-tests.p/src_core_dinit-util.c.o
+[276/366] Compiling C object cptests.p/src_service_load-service.c.o
+[277/366] Compiling C object client-io-tests.p/src_service_service.c.o
+[278/366] Compiling C object cgroup-path-tests.p/src_core_signal-map.c.o
+[279/366] Compiling C object cgroup-path-tests.p/src_core_dinit-iostream.c.o
+[280/366] Compiling C object cgroup-path-tests.p/src_core_dinit-log.c.o
+[281/366] Compiling C object client-io-tests.p/src_service_proc-service.c.o
+[282/366] Compiling C object cgroup-path-tests.p/src_core_event-loop.c.o
+[283/366] Compiling C object cgroup-path-tests.p/src_service_baseproc-sys.c.o
+[284/366] Compiling C object cgroup-path-tests.p/src_service_cgroups-state.c.o
+[285/366] Compiling C object cgroup-path-tests.p/src_service_settings.c.o
+[286/366] Compiling C object cgroup-path-tests.p/src_daemon_options-processing.c.o
+[287/366] Compiling C object cgroup-path-tests.p/src_env_dinit-env.c.o
+[288/366] Compiling C object cgroup-path-tests.p/src_service_service.c.o
+[289/366] Compiling C object client-loadmech-tests.p/src_tools_dinit-check-stubs.c.o
+[290/366] Compiling C object cgroup-path-tests.p/tests_unit_cgroup-path-tests.c.o
+[291/366] Compiling C object client-loadmech-tests.p/src_control_dinit-client-io.c.o
+[292/366] Compiling C object cgroup-path-tests.p/src_service_proc-service.c.o
+[293/366] Compiling C object client-loadmech-tests.p/src_control_dinit-client.c.o
+[294/366] Compiling C object client-loadmech-tests.p/src_core_dinit-util.c.o
+[295/366] Compiling C object client-loadmech-tests.p/src_core_dinit-log.c.o
+[296/366] Compiling C object client-loadmech-tests.p/src_core_signal-map.c.o
+[297/366] Compiling C object client-loadmech-tests.p/src_core_dinit-iostream.c.o
+[298/366] Compiling C object client-io-tests.p/src_service_load-service.c.o
+[299/366] Compiling C object client-loadmech-tests.p/src_core_event-loop.c.o
+[300/366] Compiling C object client-loadmech-tests.p/src_service_baseproc-sys.c.o
+[301/366] Compiling C object client-loadmech-tests.p/src_env_dinit-env.c.o
+[302/366] Compiling C object client-loadmech-tests.p/src_service_cgroups-state.c.o
+[303/366] Compiling C object client-loadmech-tests.p/src_service_settings.c.o
+[304/366] Compiling C object client-loadmech-tests.p/tests_unit_client-loadmech-tests.c.o
+[305/366] Compiling C object client-loadmech-tests.p/src_daemon_options-processing.c.o
+[306/366] Compiling C object oom-tests.p/src_tools_dinit-check-stubs.c.o
+[307/366] Compiling C object libfailalloc.so.p/tests_unit_failalloc.c.o
+[308/366] Compiling C object client-loadmech-tests.p/src_service_service.c.o
+[309/366] Compiling C object oom-tests.p/src_control_dinit-client-io.c.o
+[310/366] Compiling C object oom-tests.p/src_control_dinit-client.c.o
+[311/366] Compiling C object client-loadmech-tests.p/src_service_proc-service.c.o
+[312/366] Compiling C object oom-tests.p/src_core_dinit-util.c.o
+[313/366] Compiling C object oom-tests.p/src_core_signal-map.c.o
+[314/366] Compiling C object oom-tests.p/src_core_dinit-iostream.c.o
+[315/366] Compiling C object oom-tests.p/src_core_dinit-log.c.o
+[316/366] Compiling C object cgroup-path-tests.p/src_service_load-service.c.o
+[317/366] Compiling C object oom-tests.p/src_core_event-loop.c.o
+[318/366] Compiling C object oom-tests.p/src_service_baseproc-sys.c.o
+[319/366] Compiling C object oom-tests.p/src_service_cgroups-state.c.o
+[320/366] Compiling C object oom-tests.p/src_service_settings.c.o
+[321/366] Compiling C object oom-tests.p/src_env_dinit-env.c.o
+[322/366] Compiling C object oom-tests.p/src_daemon_options-processing.c.o
+[323/366] Compiling C object env-oom-tests.p/src_tools_dinit-check-stubs.c.o
+[324/366] Compiling C object env-oom-tests.p/src_control_dinit-client-io.c.o
+[325/366] Compiling C object oom-tests.p/tests_unit_oom-tests.c.o
+[326/366] Compiling C object oom-tests.p/src_service_service.c.o
+[327/366] Compiling C object env-oom-tests.p/src_control_dinit-client.c.o
+[328/366] Compiling C object oom-tests.p/src_service_proc-service.c.o
+[329/366] Compiling C object env-oom-tests.p/src_core_dinit-util.c.o
+[330/366] Compiling C object env-oom-tests.p/src_core_signal-map.c.o
+[331/366] Compiling C object env-oom-tests.p/src_core_dinit-log.c.o
+[332/366] Compiling C object env-oom-tests.p/src_core_dinit-iostream.c.o
+[333/366] Compiling C object client-loadmech-tests.p/src_service_load-service.c.o
+[334/366] Compiling C object env-oom-tests.p/src_core_event-loop.c.o
+[335/366] Compiling C object env-oom-tests.p/src_service_baseproc-sys.c.o
+[336/366] Compiling C object env-oom-tests.p/src_env_dinit-env.c.o
+[337/366] Compiling C object env-oom-tests.p/src_service_settings.c.o
+[338/366] Compiling C object env-oom-tests.p/src_service_cgroups-state.c.o
+[339/366] Compiling C object env-oom-tests.p/src_daemon_options-processing.c.o
+[340/366] Linking target dinit
+[341/366] Linking target dinitctl
+[342/366] Linking target dinit-check
+[343/366] Linking target dinit-monitor
+[344/366] Compiling C object env-oom-tests.p/src_service_service.c.o
+[345/366] Compiling C object env-oom-tests.p/src_service_proc-service.c.o
+[346/366] Linking target shutdown
+[347/366] Linking target settings-tests
+[348/366] Linking target load-tests
+[349/366] Linking target envtests
+[350/366] Linking target state-tests
+[351/366] Linking target iostreamtests
+[352/366] Linking target timer-heap-tests
+[353/366] Compiling C object oom-tests.p/src_service_load-service.c.o
+[354/366] Linking target subproc-buffer-tests
+[355/366] Linking target event-loop-tests
+[356/366] Linking target proctests
+[357/366] Linking target system-timer-tests
+[358/366] Linking target client-io-tests
+[359/366] Linking target cptests
+[360/366] Linking target client-loadmech-tests
+[361/366] Linking target libfailalloc.so
+[362/366] Linking target cgroup-path-tests
+[363/366] Compiling C object env-oom-tests.p/tests_unit_env-oom-tests.c.o
+[364/366] Linking target oom-tests
+[365/366] Compiling C object env-oom-tests.p/src_service_load-service.c.o
+[366/366] Linking target env-oom-tests
+build rc=0
+### meson test
+ninja: Entering directory `/__w/dinit-c23/dinit-c23/b'
+ninja: no work to do.
+ 1/34 dinit-c23:settings-tests          OK               0.01s
+ 2/34 dinit-c23:state-tests             OK               0.01s
+ 3/34 dinit-c23:install-path-tests      OK               0.02s
+ 4/34 dinit-c23:envtests                OK               0.01s
+ 5/34 dinit-c23:iostreamtests           OK               0.01s
+ 6/34 dinit-c23:load-tests              OK               0.07s
+ 7/34 dinit-c23:subproc-buffer-tests    OK               0.00s
+ 8/34 dinit-c23:proctests               OK               0.01s
+ 9/34 dinit-c23:timer-heap-tests        OK               0.11s
+10/34 dinit-c23:client-io-tests         OK               0.00s
+11/34 dinit-c23:cptests                 OK               0.05s
+12/34 dinit-c23:client-loadmech-tests   OK               0.00s
+13/34 dinit-c23:cgroup-path-tests       OK               0.01s
+14/34 dinit-c23:oom-proctests           OK               0.00s
+15/34 dinit-c23:oom-cptests             OK               0.05s
+16/34 dinit-c23:env-oom-tests           OK               0.03s
+17/34 dinit-c23:event-loop-tests        OK               0.21s
+18/34 dinit-c23:system-timer-tests      OK               0.23s
+19/34 dinit-c23:oom-tests               OK               1.70s
+20/34 dinit-c23:env-file-tests          OK               1.71s
+21/34 dinit-c23:dinitctl-enable-tests   OK               2.13s
+22/34 dinit-c23:cgroup-config-tests     FAIL             0.68s   exit status 1
+>>> DINIT_NEW=/__w/dinit-c23/dinit-c23/b MSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 ASAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1 MALLOC_PERTURB_=249 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_summary=1:print_stacktrace=1 MESON_TEST_ITERATION=1 /usr/bin/bash /__w/dinit-c23/dinit-c23/b/../tests/cgroup-config-tests.sh
+――――――――――――――――――――――――――――――――――――― ✀  ―――――――――――――――――――――――――――――――――――――
+FAIL  dotdot-refused (a '..' value was not refused: Checking service: bad...
+Performing secondary checks...
+Secondary checks complete.
+No problems found.)
+PASS  cgroup-reload
+
+1 passed, 1 failed
+――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――――
+
+23/34 dinit-c23:empty-value-tests       OK               0.10s
+24/34 dinit-c23:prepared-by-check-tests OK               5.04s
+25/34 dinit-c23:check-chain-tests       OK               2.26s
+26/34 dinit-c23:analyzer-gate-tests     OK               0.15s
+27/34 dinit-c23:param-absorb-tests      OK               0.13s
+28/34 dinit-c23:consumer-tests          OK               0.50s
+29/34 dinit-c23:service-lookup-tests    OK               0.56s
+30/34 dinit-c23:dinitctl-event-tests    OK               0.05s
+31/34 dinit-c23:reload-dep-tests        OK               6.64s
+32/34 dinit-c23:orphan-reap-tests       OK               2.42s
+33/34 dinit-c23:runtime-tests           OK              10.15s
+34/34 dinit-c23:instant-exit-tests      OK              42.43s
+
+Summary of Failures:
+
+22/34 dinit-c23:cgroup-config-tests     FAIL             0.68s   exit status 1
+
+Ok:                33  
+Fail:              1   
+
+Full log written to /__w/dinit-c23/dinit-c23/b/meson-logs/testlog.txt
+test rc=1

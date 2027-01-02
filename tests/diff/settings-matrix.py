@@ -131,6 +131,28 @@ SCENARIOS = [
       "d2/beta": "type = process\ncommand = /bin/true\n",
       "mid": "type = process\ncommand = /bin/true\n"}, {}),
 
+    # The two dependency kinds interleaved. The loader keeps them in separate lists but upstream
+    # appends both to one preliminary list as it reads the file, so the checked order (and the
+    # order the record's dependency list comes out in) is the file's, not "all depends-on, then
+    # all waits-for".
+    ("dep-order-cross-kind", "p1",
+     {"p1": "type = internal\nwaits-for = ocw1\ndepends-on = ocd1\nwaits-for = ocw2\n"
+            "depends-on = ocd2\n",
+      "ocw1": "type = internal\n",
+      "ocd1": "type = internal\n",
+      "ocw2": "type = internal\n",
+      "ocd2": "type = internal\n"}, {}),
+
+    # Same rule for a dependency directory: its entries sit where the setting stood, including
+    # relative to the other kind's inline names (the directory only names them; the descriptions
+    # are resolved against the service directory).
+    ("depdir-cross-kind-order", "p1",
+     {"p1": "type = internal\nwaits-for = odw1\ndepends-on.d = odw.d\nwaits-for = odw2\n",
+      "odw1": "type = internal\n",
+      "odw2": "type = internal\n",
+      "odwd": "type = internal\n",
+      "odw.d/odwd": "type = internal\n"}, {}),
+
     # A '$' in a setting the reference implementation does not substitute. Only six settings are
     # resolved (the five paths it opens or chdir's to, plus command and stop-command); everywhere
     # else the character is ordinary text. Resolving all of them turned each of these into a

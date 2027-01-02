@@ -780,6 +780,67 @@ static void case_service_arg_deps(void)
     }
 }
 
+
+/* Dependency order across kinds.
+ *
+ * The loader keeps depends-on and waits-for in separate lists, but upstream appends them to one
+ * list as it reads the file, and the record's dependency list is what the start sequence walks.
+ * Building it kind by kind put every depends-on ahead of every waits-for, which is an order the
+ * description never asked for (Artix's random-seed, "waits-for early-modules.target / waits-for
+ * early-fs-local.target / depends-on early-devices.target", walked its dependencies in a different
+ * sequence from the reference checker and started them differently). The order here is the file's. */
+static void case_dep_order_cross_kind(void)
+{
+    current_case = "dep-order-cross-kind";
+    write_service("ordo", "type = internal\nwaits-for = orw1\ndepends-on = ord1\n"
+            "waits-for = orw2\ndepends-on = ord2\n");
+    write_service("orw1", "type = internal\n");
+    write_service("ord1", "type = internal\n");
+    write_service("orw2", "type = internal\n");
+    write_service("ord2", "type = internal\n");
+    service_record_t *r = load("ordo");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        service_dep_t **deps = NULL;
+        size_t ndeps = 0;
+        service_record_get_dependencies(r, &deps, &ndeps);
+        CHECK(ndeps == 4);
+        if (ndeps == 4) {
+            check_str("order 0", "orw1", service_record_get_name(deps[0]->to));
+            check_str("order 1", "ord1", service_record_get_name(deps[1]->to));
+            check_str("order 2", "orw2", service_record_get_name(deps[2]->to));
+            check_str("order 3", "ord2", service_record_get_name(deps[3]->to));
+            CHECK(deps[0]->dep_type == DT_WAITS_FOR);
+            CHECK(deps[1]->dep_type == DT_REGULAR);
+        }
+    }
+
+    /* A dependency directory sits where its setting stood, including relative to the other
+     * kind's inline names. */
+    current_case = "dep-order-dir-between-kinds";
+    write_service("ordd", "type = internal\nwaits-for = ordw1\ndepends-on.d = orde.d\n"
+            "waits-for = ordw2\n");
+    write_service("ordw1", "type = internal\n");
+    write_service("ordw2", "type = internal\n");
+    /* The directory only names the dependency; the description itself lives in the service
+     * directory it is resolved against, as it does for a real depends-on.d tree. */
+    write_service("ordx", "type = internal\n");
+    write_service("orde.d/ordx", "type = internal\n");
+    r = load("ordd");
+    CHECK(r != NULL);
+    if (r != NULL) {
+        service_dep_t **deps = NULL;
+        size_t ndeps = 0;
+        service_record_get_dependencies(r, &deps, &ndeps);
+        CHECK(ndeps == 3);
+        if (ndeps == 3) {
+            check_str("dir order 0", "ordw1", service_record_get_name(deps[0]->to));
+            check_str("dir order 1", "ordx", service_record_get_name(deps[1]->to));
+            check_str("dir order 2", "ordw2", service_record_get_name(deps[2]->to));
+        }
+    }
+}
+
 /* Settings added later (logfile ownership/permissions, log buffer size, failure
  * conditions, ioprio/oom-score-adj, prepared-by, ready-notification, restart=on-failure). */
 static void case_extra_settings(void)
@@ -2770,6 +2831,7 @@ int main(void)
     case_extra_settings();
     case_console_options();
     case_service_arg_deps();
+    case_dep_order_cross_kind();
     case_dep_types();
     case_placeholder_migration();
     case_unload_invariants_by_type();

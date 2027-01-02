@@ -4290,3 +4290,50 @@ chain 段落在 `if (will_restart) … else …` **之后**（`src/service.cc` 1
 本移植原来一律用冒号，导致 `boot`、`system` 两个真实服务文件逐字节对不上。现在 `load_report_fn` 多带一个
 `comma_after_name` 参数，这两类消息按上游的逗号形式输出，`known-divergences.txt` 里对应的三条白名单条目
 随之删除。
+
+## 外部服务树实测：Artix dinit-rc 0.6.6-2
+
+第二份真实语料来自 Artix Linux 的 `dinit-rc`/`dinit-base`/`artix-cgroups`（全部为 aarch64 包，本机 x86_64
+不能执行包内二进制，所以只用上游 `dinit-master` 的 checker 做对拍）：50 个文件在 `/usr/lib/dinit.d`，6 个
+`getty@tty*` 在 `/etc/dinit.d`，共 55 个服务描述。这套文件用的是 Tab 风格的 `=` 对齐语法、`termsignal`、
+`smooth-recovery`、`inittab-id`/`inittab-line`、`chain-to`，并且**大量用绝对路径写依赖**
+（`waits-for.d = /usr/lib/dinit.d/boot.d`、`@include /usr/lib/dinit.d/getty`），所以对拍时把服务集装到真实路径
+再逐个 `dinit-check -d /usr/lib/dinit.d -d /etc/dinit.d <name>`。
+
+| | 个数 |
+|---|---|
+| 描述文件总数 | 55（`/usr/lib/dinit.d` 49 + `/etc/dinit.d/getty@tty1..6`） |
+| 与上游输出逐字节一致 | 53 |
+| 有差异 | 2（`getty`、`single`，都是已登记的差异，见下） |
+| 打桩后报 `No problems found` | 52（上游同样是 52） |
+
+打桩的被引用命令：`/usr/lib/dinit/*`（包内自带）、`/usr/lib/artix/*`（包内自带），另外补了 `/bin/sulogin`、
+`/usr/bin/{esysusers,kmod,sysctl,udevadm,udevd}` 六个空的桩（这些路径在本机不存在；打完桩这些服务都干净）。
+
+剩下 3 个报错的服务，上游报的是同一条消息，都不是移植的差异：
+
+- `getty`：`command = /usr/lib/dinit/agetty-default $1`，`dinit-check` 不提供服务参数。上游抛服务级异常整份
+  中止（`Unable to load service 'getty': missing value in argument substitution`），本移植按设置报错并继续；
+  真实的 `getty@tty*` 走 `@include` + `inittab-id`/`inittab-line`，参数由实例给出，检查通过。
+- `network` → `mount`、`network-pre`/`network` → `rclocal`：这两个服务描述不在 `dinit-rc` 包里（`network`
+  第 10 行 `after = mount`、`network-pre` 第 7 行 `depends-on = rclocal`），上游同样报
+  `Unable to load service 'mount': service description not found.`。属于包的划分，不是解析问题。
+
+### 由此查出并修掉的一处真差异：依赖的**跨种类**顺序
+
+第一轮对拍时 `random-seed` 的输出顺序和上游不同——上游先走 `early-modules.target`、`early-fs-local.target`
+（两条 `waits-for`），再走 `early-devices.target`（`depends-on`），本移植是把 `depends-on` 全排在
+`waits-for` 前面。根因不是依赖集合算错，而是**存法**：上游把 `depends-on`/`waits-for` 追加进同一个
+`prelim_dep` 表，顺序就是文件里的顺序；本移植分成两个向量，落成记录的依赖链时先做 `depends` 再做
+`waits_for`，于是"种类"把"文件顺序"盖掉了。这不只是打印顺序：`service_record` 的依赖链正是启动序列要走的
+顺序，`random-seed` 在真实系统上会按一个描述里从没写过的顺序去拉依赖。
+
+改法：`prelim_dep_t` 加 `order`（跨两种类共用计数器 `daemon_settings.dep_order_next`，每次解析重置），
+依赖目录的条目继承"命名它的那条设置"的位置（`dep_dir_named_t.order`），新增 `dep_cursor_t` /
+`dep_next_in_order()` 对两个列表按 `order` 做二路归并，建链、解析、以及 checker 的依赖导出都改走它。
+每个列表内部对 `order` 是非降序的（目录条目是按 `insert_at` 插回原位的，天然保持），所以归并即可还原
+文件顺序。回归：`meson test` 33/33、`load-tests` 从 607 增到 620 checks 全过（新增
+`dep-order-cross-kind`、`dep-order-dir-between-kinds`，前者验四种交替、后者验目录条目落在两种内联依赖
+之间）、`settings-matrix.py` 从 1040 增到 1042 例 0 差异（新增 `dep-order-cross-kind`、
+`depdir-cross-kind-order`）。两个新场景对着改动前的 checker 跑会红（`ocd1 ocd2 ocw1 ocw2` /
+`odwd odw1 odw2`），改后与上游逐字节一致。

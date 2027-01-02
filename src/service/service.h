@@ -98,6 +98,12 @@ static inline service_dep_t *service_dep_new(struct service_record *from,
 typedef struct prelim_dep {
     struct service_record *to;
     dependency_type_t dep_type;
+    /* Where this dependency stood in the description, counted across both kinds. The loader keeps
+     * depends-on and waits-for in separate lists, but upstream appends them to a single list as it
+     * reads the file, so this is what re-creates that order in the service record (and in the
+     * checker's walk). Entries yielded by a dependency directory inherit the position of the
+     * setting that named the directory. */
+    size_t order;
 } prelim_dep_t;
 
 /* Forward declarations. */

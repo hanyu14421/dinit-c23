@@ -2285,6 +2285,10 @@ typedef struct dep_dir_named {
      * there in the list; the deferred scan uses this index to put them back in that place instead
      * of after every inline name (which would change the start order). */
     size_t insert_at;
+    /* The same position, counted across both kinds (see prelim_dep_t::order): every dependency the
+     * directory yields is stamped with it, so the entries land where the setting stood in the file
+     * even relative to the other kind's inline dependencies. */
+    size_t order;
 } dep_dir_named_t;
 
 typedef struct daemon_settings {
@@ -2306,6 +2310,9 @@ typedef struct daemon_settings {
 
     dinit_vector_t depends;      /* prelim_dep_t */
     dinit_vector_t waits_for;    /* prelim_dep_t */
+    /* The next value handed out for prelim_dep_t::order / dep_dir_named_t::order. Reset with the
+     * rest of the settings, so a second parse pass numbers the description the same way again. */
+    size_t dep_order_next;
     dinit_vector_t before_svcs;  /* char * */
     dinit_vector_t after_svcs;   /* char * */
 
@@ -2459,6 +2466,7 @@ static bool daemon_settings_init(daemon_settings_t *s, const char *name)
     ha_string_init(&s->stop_command);
     dvec_init(&s->depends, sizeof(prelim_dep_t));
     dvec_init(&s->waits_for, sizeof(prelim_dep_t));
+    s->dep_order_next = 0;
     dvec_init(&s->before_svcs, sizeof(char *));
     dvec_init(&s->after_svcs, sizeof(char *));
     dvec_init(&s->rlimits, sizeof(service_rlimits_t));
@@ -2534,11 +2542,12 @@ c23_always_inline void c23_daemon_settings_cleanup(void *p)
 }
 #define _cleanup_daemon_settings_ c23_cleanup(c23_daemon_settings_cleanup) __attribute__((unused))
 
-static bool add_prelim_dep(dinit_vector_t *vec, char *name, dependency_type_t type)
+static bool add_prelim_dep(dinit_vector_t *vec, char *name, dependency_type_t type, size_t order)
 {
     prelim_dep_t dep;
     dep.to = (service_record_t *)name; /* initially holds the name string */
     dep.dep_type = type;
+    dep.order = order;
     prelim_dep_t *p = (prelim_dep_t *)dvec_push_back(vec);
     if (p == nullptr) return false;
     *p = dep;
@@ -2554,10 +2563,42 @@ static bool dep_name_is_valid(const char *name)
 
 static bool daemon_settings_add_dep(daemon_settings_t *s, char *name, dependency_type_t type)
 {
+    size_t order = s->dep_order_next;
     if (type == DT_WAITS_FOR) {
-        return add_prelim_dep(&s->waits_for, name, type);
+        if (!add_prelim_dep(&s->waits_for, name, type, order)) return false;
     }
-    return add_prelim_dep(&s->depends, name, type);
+    else if (!add_prelim_dep(&s->depends, name, type, order)) {
+        return false;
+    }
+    s->dep_order_next++;
+    return true;
+}
+
+/* Walk the two dependency lists in the order the settings actually appeared in the description,
+ * which is the order upstream keeps them in its single preliminary list. Each list is non-
+ * decreasing in prelim_dep_t::order (dependency-directory entries inherit the position of the
+ * setting that named the directory and are spliced back in there), so a two-way merge restores the
+ * original sequence. Callers that build or report the dependency list must use this rather than
+ * iterating one list and then the other: doing the latter groups every depends-on ahead of every
+ * waits-for, which changes the order the record's dependencies - and therefore the start order -
+ * come out in. */
+typedef struct dep_cursor {
+    daemon_settings_t *s;
+    size_t i;
+    size_t j;
+} dep_cursor_t;
+
+static prelim_dep_t *dep_next_in_order(dep_cursor_t *c)
+{
+    prelim_dep_t *a = c->i < c->s->depends.count ? (prelim_dep_t *)dvec_get(&c->s->depends, c->i) : nullptr;
+    prelim_dep_t *b = c->j < c->s->waits_for.count
+            ? (prelim_dep_t *)dvec_get(&c->s->waits_for, c->j) : nullptr;
+    if (a == nullptr && b == nullptr) return nullptr;
+    if (b == nullptr) { c->i++; return a; }
+    if (a == nullptr) { c->j++; return b; }
+    if (a->order <= b->order) { c->i++; return a; }
+    c->j++;
+    return b;
 }
 
 /* Variable resolver for the real parse pass. Which map a reference is resolved against
@@ -2827,6 +2868,7 @@ static bool dep_dir_named_add(daemon_settings_t *s, const char *path, dep_dir_ki
     s->dep_dirs[s->dep_dirs_count].kind = kind;
     s->dep_dirs[s->dep_dirs_count].insert_at = kind == DEP_DIR_WAITS_FOR
             ? s->waits_for.count : s->depends.count;
+    s->dep_dirs[s->dep_dirs_count].order = s->dep_order_next++;
     s->dep_dirs_count++;
     (void)errs_before;
     return true;
@@ -4180,7 +4222,7 @@ static bool dvec_merge_dep_blocks(dinit_vector_t *dest, size_t inline_count,
  * failed load (std::list::emplace_back throws), and so does this. */
 static bool process_named_dep_dir(dirload_service_set_t *sset, const char *service_name,
         int base_dir_fd, const char *service_filename, const char *dirpath,
-        dinit_vector_t *deplist, dependency_type_t dep_type)
+        dinit_vector_t *deplist, dependency_type_t dep_type, size_t order)
 {
     if (dirpath == nullptr || dirpath[0] == '\0') return true;
 
@@ -4321,6 +4363,7 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
         }
         pd->to = (service_record_t *)dep_name;
         pd->dep_type = dep_type;
+        pd->order = order;
     }
     int read_errno = errno;
     closedir(dir);
@@ -4345,7 +4388,7 @@ static bool process_named_dep_dir(dirload_service_set_t *sset, const char *servi
  * empty means "no directory", not "the directory this file lives in". */
 static void check_expand_dep_dir(const char *service_name, int base_dir_fd,
         const char *service_filename, const char *dirpath, dinit_vector_t *deplist,
-        dependency_type_t dep_type)
+        dependency_type_t dep_type, size_t order)
 {
     if (dirpath == nullptr || dirpath[0] == '\0') return;
 
@@ -4420,6 +4463,7 @@ static void check_expand_dep_dir(const char *service_name, int base_dir_fd,
         }
         pd->to = (service_record_t *)dep_name;
         pd->dep_type = dep_type;
+        pd->order = order;
     }
     int read_errno = errno;
     closedir(dir);
@@ -4652,31 +4696,11 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
 
     /* ---- Phase 1: everything that can fail, done before any link is changed ---- */
 
-    /* Resolve depends-on / waits-for. */
-    for (size_t i = 0; i < settings->depends.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->depends, i);
-        if (pd->to == nullptr) continue;
-        if (!resolve_prelim_dep(sset, pd, service)) {
-            /* A missing dependency makes the whole description unloadable (upstream throws);
-             * clear the entry so that it can't be mistaken for a resolved dependency. */
-            if (load_first_error == nullptr) {
-                char msg[300];
-                snprintf(msg, sizeof(msg), "couldn't load dependency '%s'", (const char *)pd->to);
-                load_first_error = strdup(msg);
-            }
-            /* Unconditionally: a dependency that failed to load makes *this* service's load
-             * a load error (upstream rethrows every dependency failure as service_load_exc),
-             * no matter what the dependency's own failure was classified as. Leaving the flag
-             * alone when a message already existed reported the dependent as a description
-             * error instead. */
-            clear_nested_service_exc();
-            load_error_was_dep = true;
-            load_description_errors++;
-            pd->to = nullptr;
-        }
-    }
-    for (size_t i = 0; i < settings->waits_for.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->waits_for, i);
+    /* Resolve depends-on / waits-for, in the order the description listed them: which missing
+     * dependency is reported first is the file's order, as it is upstream. */
+    dep_cursor_t cur = { .s = settings, .i = 0, .j = 0 };
+    for (prelim_dep_t *pd = dep_next_in_order(&cur); pd != nullptr;
+            pd = dep_next_in_order(&cur)) {
         if (pd->to == nullptr) continue;
         if (!resolve_prelim_dep(sset, pd, service)) {
             /* A missing dependency makes the whole description unloadable (upstream throws);
@@ -4794,23 +4818,15 @@ static bool update_depenencies(service_record_t *service, daemon_settings_t *set
     size_t added_n = 0;
     bool add_ok = true;
 
-    for (size_t i = 0; add_ok && i < settings->depends.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->depends, i);
+    /* Links are added in the description's own order (see dep_cursor_t): the record's dependency
+     * list is what the start sequence walks, so appending every depends-on before every waits-for
+     * would start them in an order upstream never uses. */
+    dep_cursor_t add_cur = { .s = settings, .i = 0, .j = 0 };
+    for (prelim_dep_t *pd = dep_next_in_order(&add_cur); add_ok && pd != nullptr;
+            pd = dep_next_in_order(&add_cur)) {
         if (pd->to == nullptr) continue;
         if (service_has_dependency(service, pd->to, pd->dep_type)) continue;
         service_dep_t *nd = service_record_add_dep(service, pd->to, pd->dep_type);
-        if (nd == nullptr) {
-            add_ok = false;
-        }
-        else {
-            added[added_n++] = nd;
-        }
-    }
-    for (size_t i = 0; add_ok && i < settings->waits_for.count; i++) {
-        prelim_dep_t *pd = (prelim_dep_t *)dvec_get(&settings->waits_for, i);
-        if (pd->to == nullptr) continue;
-        if (service_has_dependency(service, pd->to, DT_WAITS_FOR)) continue;
-        service_dep_t *nd = service_record_add_dep(service, pd->to, DT_WAITS_FOR);
         if (nd == nullptr) {
             add_ok = false;
         }
@@ -5925,7 +5941,7 @@ static service_record_t *load_reload_inner(dirload_service_set_t *sset,
             dvec_init(&blocks[i].deps, inline_list->elem_size);
             blocks[i].at = dd->insert_at;
             if (!process_named_dep_dir(sset, name, dd->dir_fd, full_path, dd->path,
-                    &blocks[i].deps, type)) {
+                    &blocks[i].deps, type, dd->order)) {
                 dep_dirs_ok = false;
                 break;
             }
@@ -7245,7 +7261,8 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
                     : dd->kind == DEP_DIR_DEPENDS_MS ? DT_MILESTONE : DT_REGULAR;
             dvec_init(&blocks[i].deps, list->elem_size);
             blocks[i].at = dd->insert_at;
-            check_expand_dep_dir(fullname, dd->dir_fd, full_path, dd->path, &blocks[i].deps, type);
+            check_expand_dep_dir(fullname, dd->dir_fd, full_path, dd->path, &blocks[i].deps, type,
+                    dd->order);
             if (dd->kind == DEP_DIR_WAITS_FOR) {
                 wait_blocks[nwait++] = blocks[i];
             }
@@ -7267,23 +7284,23 @@ int load_service_for_check_res(const service_dir_pathlist_t *dirs, const char *f
     size_t ndeps = settings.depends.count + settings.waits_for.count;
     out->deps = ndeps ? calloc(ndeps, sizeof(check_dep_info_t)) : nullptr;
     size_t k = 0;
-    for (int pass = 0; ndeps != 0 && out->deps != nullptr && pass < 2; pass++) {
-        dinit_vector_t *vec = pass == 0 ? &settings.depends : &settings.waits_for;
-        for (size_t i = 0; i < vec->count; i++) {
-            prelim_dep_t *pd = (prelim_dep_t *)dvec_get(vec, i);
-            const char *dep_name = (const char *)pd->to;
-            if (dep_name == nullptr) continue;
-            out->deps[k].name = strdup(dep_name);
-            if (out->deps[k].name == nullptr) {
-                /* Leave the entry unnamed and stop: the caller frees what is there and the
-                 * load is reported as out of memory rather than as a good description. */
-                out->deps[k].dep_type = pd->dep_type;
-                out->deps_count = k + 1;
-                return CHECK_LOAD_OUT_OF_MEMORY;
-            }
+    /* In description order, so the checker walks the dependencies in the sequence upstream walks
+     * them (see dep_cursor_t). */
+    dep_cursor_t cur = { .s = &settings, .i = 0, .j = 0 };
+    for (prelim_dep_t *pd = (ndeps != 0 && out->deps != nullptr) ? dep_next_in_order(&cur) : nullptr;
+            pd != nullptr; pd = dep_next_in_order(&cur)) {
+        const char *dep_name = (const char *)pd->to;
+        if (dep_name == nullptr) continue;
+        out->deps[k].name = strdup(dep_name);
+        if (out->deps[k].name == nullptr) {
+            /* Leave the entry unnamed and stop: the caller frees what is there and the
+             * load is reported as out of memory rather than as a good description. */
             out->deps[k].dep_type = pd->dep_type;
-            k++;
+            out->deps_count = k + 1;
+            return CHECK_LOAD_OUT_OF_MEMORY;
         }
+        out->deps[k].dep_type = pd->dep_type;
+        k++;
     }
     out->deps_count = k;
 

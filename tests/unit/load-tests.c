@@ -1648,13 +1648,14 @@ static unsigned last_error_line;
 static char last_error_msg[512];
 static char last_error_setting[128];
 
-static void capture_report(const char *service_name, const char *file, unsigned line,
-        const char *msg, bool warning, bool comma_after_name, void *ctx)
+static void capture_report(const char *service_name, const char *setting_name, const char *file,
+        unsigned line, const char *msg, bool warning, bool comma_after_name, void *ctx)
 {
     (void)service_name; (void)file; (void)warning; (void)comma_after_name; (void)ctx;
     last_error_line = line;
     snprintf(last_error_msg, sizeof(last_error_msg), "%s", msg);
-    (void)last_error_setting;
+    snprintf(last_error_setting, sizeof(last_error_setting), "%s",
+            setting_name != nullptr ? setting_name : "");
 }
 
 /* Ported from loadtests.cc test_newline: a backslash at the end of a line continues the
@@ -2002,12 +2003,14 @@ static void case_subst_error(void)
             "env-file = $ \n");
 
     (void)load("se1");
-    CHECK(last_error_line == 3);
-    /* The setting name in the exception is the interned spelling from
-     * its all_settings table; here the equivalent invariant is that the message names the
-     * setting and carries no stale pointer. */
-    CHECK(strstr(last_error_msg, "env-file") != NULL
-            || strstr(last_error_msg, "substitution") != NULL);
+    /* A substitution error carries no position upstream (service_description_exc(setting_name, msg)
+     * -> log_service_load_failure() shape 3), so no line is reported. */
+    CHECK(last_error_line == 0);
+    /* The setting name travels in its own field upstream (rendered as "setting 'env-file'"),
+     * so the hook sees only the message; what matters is that the diagnostic itself is there. */
+    CHECK(strstr(last_error_msg, "variable name") != NULL);
+    /* The setting name travels in its own field, as it does upstream. */
+    CHECK(strcmp(last_error_setting, "env-file") == 0);
 
     load_set_report_hook(NULL, NULL);
 }
@@ -2240,7 +2243,9 @@ static void case_include_subst_position(void)
             "command = /bin/echo $nosuchvar\n"
             "@include $\n");
     (void)load("incpos-a");
-    CHECK(last_error_line == 3);
+    /* Substitution errors have no position upstream, so neither of these cases can report the
+     * include's line: the invariant these cases protect is that no stale position leaks in. */
+    CHECK(last_error_line == 0);
     CHECK(strstr(last_error_msg, "variable name") != NULL);
 
     /* The same error with no setting before it: the include is line 2 and the position must
@@ -2251,7 +2256,9 @@ static void case_include_subst_position(void)
             "type = process\n"
             "@include $\n");
     (void)load("incpos-b");
-    CHECK(last_error_line == 2);
+    CHECK(last_error_line == 0);
+    /* The include pseudo-setting has no name upstream: "setting ''". */
+    CHECK(strcmp(last_error_setting, "") == 0);
 
     load_set_report_hook(NULL, NULL);
 }

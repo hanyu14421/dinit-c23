@@ -3107,6 +3107,10 @@ void process_service_handle_stop_exit(process_service_t *ps)
 
     if (!proc_status_did_exit_clean(&ps->stop_status)) {
         if (ps->stop_status.did_exit) {
+            /* Upstream is split here: the base/process path says ERROR "terminated with exit
+             * code" (includes/proc-service.h:678) while the scripted and bgproc paths say WARN
+             * "failed with exit code" (proc-service.cc:716, 3625-equivalent) -- so this site
+             * keeps "terminated" at ERROR. */
             log_msg_begin_multi(DLOG_ERROR, (const char *const[]){ "Service ", service_record_get_name(&bps->base), " stop command terminated with exit code ", nullptr });
             log_msg_end_int(ps->stop_status.exit_status);
         }

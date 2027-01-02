@@ -330,12 +330,18 @@ static void report_lint(const char *service_name, const char *what)
     errors_found = true;
 }
 
-static void report_parser_problem(const char *service_name, const char *file, unsigned line,
-        const char *msg, [[maybe_unused]] bool warning, bool comma_after_name,
-        [[maybe_unused]] void *ctx)
+static void report_parser_problem(const char *service_name, const char *setting_name,
+        const char *file, unsigned line, const char *msg, [[maybe_unused]] bool warning,
+        bool comma_after_name, [[maybe_unused]] void *ctx)
 {
     if (line != 0 && line != (unsigned)-1) {
+        /* Upstream drops the setting name once a position is available (dinit-check.cc:575:
+         * the position overload does not print it), so only the position form is used here. */
         fprintf(stderr, "Service '%s' (%s:%u): %s\n", service_name, file, line, msg);
+    }
+    else if (setting_name != nullptr) {
+        /* No position: upstream prints the setting name instead (dinit-check.cc:561). */
+        fprintf(stderr, "Service '%s' setting '%s': %s\n", service_name, setting_name, msg);
     }
     else if (comma_after_name) {
         /* Upstream's checker writes these load-level problems with a comma, not a colon. */

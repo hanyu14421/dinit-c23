@@ -112,6 +112,21 @@ SCENARIOS = [
     ("var-lone-dollar", "p1",
      {"p1": "type = process\ncommand = /bin/true\ndepends-on = $\n"}, {}),
 
+    # Settings-level diagnostics that upstream carries the setting name *in a field of their
+    # own*: rendered as `... for 'p1': setting '<name>' (file ..., line N): <msg>`. Gluing the
+    # name onto the message (the old shape) sorted the same but did not read the same, so the
+    # per-line text is what this case locks.
+    ("setting-error-shape", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nlog-type = bogus\nrestart = bogus\n"
+            "smooth-recovery = bogus\nterm-signal = 999\nload-options = bogus\n"
+            "ready-notification = bogus\nioprio = 99\noptions = bogus\n"}, {}),
+
+    # Substitution errors carry *no* position upstream (shape 3) and the include pseudo-setting
+    # has an empty name, so the two lines differ only in that field.
+    ("subst-error-shape", "p1",
+     {"p1": "type = process\ncommand = /bin/true\nenv-file = $\n",
+      "p2": "type = process\ncommand = /bin/true\n@include $\n"}, {}),
+
     # The same dependency-directory setting twice. Upstream resolves each occurrence while the
     # line is read, so both directories contribute; storing one path per setting meant the second
     # silently replaced the first, and the dependencies in "base.d" were never seen (issue #183).

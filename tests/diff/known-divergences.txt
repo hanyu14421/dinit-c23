@@ -24,11 +24,6 @@
 # upstream reports those names as unknown, and so does this port now.
 
 # ---- whole-file scenarios -------------------------------------------------------------
-# Substitution errors carry the file and line here ("Service 'p1' (<dir>/p1:3): depends-on:
-# invalid/missing variable name after '$'"); upstream drops the position and writes
-# "setting 'depends-on'". The port keeps the position on purpose: without it a `$` typo in
-# a 400-line description is a hunt. Message text only -- the verdict is the same.
-text  scenario.var-lone-dollar  <empty>  port includes file:line, upstream omits the position
 # A broken env-file with a substituted path below it. The port substitutes values as it reads each
 # line (which is what keeps the file:line position on a substitution error); upstream collects raw
 # values and substitutes them in finalise(), after it has read - and failed on - the env-file. So
@@ -78,7 +73,12 @@ both  chain-to                *  upstream's checker drops chain-to entirely
 # ---- message wording -----------------------------------------------------------------
 # Upstream passes a message without a format specifier, so the line prints the setting
 # name and nothing else; the value on the same line is what tells you the rest.
-text  socket-permissions      *  we append ": badly-formed or out-of-range numeric value"
-text  logfile-permissions     *  we append ": badly-formed or out-of-range numeric value"
+# A bad value here: upstream passes the message and the setting name to the exception in the
+# wrong order, so it prints "setting 'badly-formed or out-of-range numeric value' (file, line N):
+# socket-permissions". The check is the same (the value is rejected); the port prints the two
+# fields the right way round, the one place it deliberately does not reproduce the output.
+text  socket-permissions      *  upstream swaps the setting name and the message
+text  logfile-permissions     *  upstream swaps the setting name and the message
 # Every description-level diagnostic here is `Service 'x': <msg>`; upstream uses a comma
 # for this one message ("Service 'x', error reading dependencies from directory ...").
+

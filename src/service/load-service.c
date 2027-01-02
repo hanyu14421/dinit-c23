@@ -199,8 +199,8 @@ static void report_parse_error(file_pos_ref_t input_pos, const char *service_nam
     va_end(ap);
 
     if (report_hook != nullptr) {
-        report_hook(service_name, input_pos.file_name, input_pos.line_num, msg, false, false,
-                report_hook_ctx);
+        report_hook(service_name, nullptr, input_pos.file_name, input_pos.line_num, msg, false,
+                false, report_hook_ctx);
     }
 
     load_error_external = false;
@@ -217,6 +217,82 @@ static void report_parse_error(file_pos_ref_t input_pos, const char *service_nam
         snprintf(full, sizeof(full), "Error in service description for '%s' (file %s, line %u): %s",
                 service_name != nullptr ? service_name : "<unknown>",
                 input_pos.file_name ? input_pos.file_name : "<unknown>", input_pos.line_num, msg);
+        load_first_error = strdup(full);
+    }
+}
+
+/* A failure that belongs to a setting *and* has a position. Upstream builds these with
+ * service_description_exc(name, msg, details->setting_str, input_pos) -- the four-argument
+ * constructor that carries the setting name -- and log_service_load_failure() renders them as
+ *   Error in service description for '<svc>': setting '<setting>' (file <path>, line <n>): <msg>
+ * (service.h:233). Gluing the setting name onto the front of the message instead produced a
+ * different line for the same failure. */
+static void report_setting_error_pos(file_pos_ref_t input_pos, const char *setting_name,
+        const char *fmt, ...);
+
+/* A failure that belongs to a *setting* but has no position: upstream raises these out of the
+ * value-substitution pass (read_setting_value, includes/load-service.h:1386 onwards) with
+ * service_description_exc(setting_name, ...), a constructor that leaves the position unset, and
+ * log_service_load_failure() then renders them as
+ *   Error in service description for '<svc>' setting '<setting>': <message>
+ * with no file and no line (service.h:240). Reporting them with the directive's position and the
+ * setting name glued to the front of the message produced a different string for the same
+ * failure. */
+static void report_setting_error(const char *setting_name, const char *fmt, ...)
+{
+    load_description_errors++;
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    if (report_hook != nullptr) {
+        report_hook(current_service_name, setting_name, nullptr, 0, msg, false, false,
+                report_hook_ctx);
+    }
+
+    load_error_external = false;
+    if (load_first_error_plain == nullptr) {
+        load_first_error_plain = strdup(msg);
+    }
+    if (load_first_error == nullptr) {
+        char full[700];
+        snprintf(full, sizeof(full),
+                "Error in service description for '%s' setting '%s': %s",
+                current_service_name != nullptr ? current_service_name : "<unknown>",
+                setting_name != nullptr ? setting_name : "<unknown>", msg);
+        load_first_error = strdup(full);
+    }
+}
+
+static void report_setting_error_pos(file_pos_ref_t input_pos, const char *setting_name,
+        const char *fmt, ...)
+{
+    load_description_errors++;
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    if (report_hook != nullptr) {
+        report_hook(current_service_name, nullptr, input_pos.file_name, input_pos.line_num, msg,
+                false, false, report_hook_ctx);
+    }
+
+    load_error_external = false;
+    if (load_first_error_plain == nullptr) {
+        load_first_error_plain = strdup(msg);
+    }
+    if (load_first_error == nullptr) {
+        char full[800];
+        snprintf(full, sizeof(full),
+                "Error in service description for '%s': setting '%s' (file %s, line %u): %s",
+                current_service_name != nullptr ? current_service_name : "<unknown>",
+                setting_name != nullptr ? setting_name : "<unknown>",
+                input_pos.file_name ? input_pos.file_name : "<unknown>",
+                input_pos.line_num, msg);
         load_first_error = strdup(full);
     }
 }
@@ -250,7 +326,8 @@ static void report_service_error_ex(const char *service_name, bool comma_after_n
     vsnprintf(msg, sizeof(msg), fmt, ap);
 
     if (report_hook != nullptr) {
-        report_hook(service_name, "", 0, msg, false, comma_after_name, report_hook_ctx);
+        report_hook(service_name, nullptr, "", 0, msg, false, comma_after_name,
+                report_hook_ctx);
     }
 
     load_error_external = false;
@@ -956,7 +1033,7 @@ gid_t parse_gid_param(file_pos_ref_t input_pos, const char *param, const char *s
     return gr->gr_gid;
 }
 
-int parse_perms(file_pos_ref_t input_pos, const char *paramval, const char *service_name,
+int parse_perms(file_pos_ref_t input_pos, const char *paramval, [[maybe_unused]] const char *service_name,
         const char *setting_name)
 {
     if (setting_name == nullptr) setting_name = "permissions";
@@ -975,8 +1052,8 @@ int parse_perms(file_pos_ref_t input_pos, const char *paramval, const char *serv
         /* Upstream prints only the setting name here because the message it passes has no
          * format specifier (a bug in the message, not in the check); the setting name is
          * kept, the missing explanation is added. */
-        report_parse_error(input_pos, service_name,
-                "%s: badly-formed or out-of-range numeric value", setting_name);
+        report_setting_error_pos(input_pos, setting_name,
+                "badly-formed or out-of-range numeric value");
         return -1;
     }
     return (int)v;
@@ -1398,7 +1475,10 @@ static char *read_include_path(file_pos_ref_t input_pos, char **i, const char *e
      * whatever setting was expanded last, or against an unset position if the @include comes
      * first. */
     load_set_value_pos(input_pos);
-    value_var_subst(directive_name, &rval, &offsets, resolve_var, resolve_var_ctx, argval);
+    /* The directive is not a setting, and upstream's include path has no setting name to carry:
+     * its substitution errors therefore render as "setting ''" (service.h:240). Passing the
+     * directive name here printed 'include' where upstream prints nothing. */
+    value_var_subst("", &rval, &offsets, resolve_var, resolve_var_ctx, argval);
 
     char *result = strdup(ha_string_cstr(&rval));
     if (result == nullptr) {
@@ -2049,7 +2129,7 @@ void load_set_value_pos(file_pos_ref_t pos)
  * above, failure paths need no `goto subst_cleanup` ladder. */
 static void value_var_subst_oom(const char *setting_name)
 {
-    report_parse_error(current_value_pos, nullptr, "%s: out of memory", setting_name);
+    report_setting_error(setting_name, "out of memory");
 }
 
 void value_var_subst(const char *setting_name, ha_string_t *line,
@@ -2061,8 +2141,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
     if (find_dollar(orig, 0, orig_len) == (size_t)-1) return;
 
     if (orig_len > INT_MAX) {
-        report_parse_error(current_value_pos, nullptr,
-                "%s: value too long", setting_name);
+        report_setting_error(setting_name, "value too long");
         return;
     }
 
@@ -2070,7 +2149,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
      * service would then run as an argument. Report it instead: the description fails to parse. */
     _cleanup_part_positions_ setting_part_position_t *offs = offsets_clone(*offsets);
     if (offs == nullptr) {
-        report_parse_error(current_value_pos, nullptr, "%s: out of memory", setting_name);
+        report_setting_error(setting_name, "out of memory");
         return;
     }
 
@@ -2112,8 +2191,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
             size_t vpos = dindx + 1;
             if (vpos < tok_orig_end && orig[vpos] == '$') {
                 if (!ha_string_append_char(&r_line, '$')) {
-                    report_parse_error(current_value_pos, nullptr, "%s: out of memory",
-                            setting_name);
+                    report_setting_error(setting_name, "out of memory");
                     return;
                 }
                 src_pos = vpos + 1;
@@ -2138,13 +2216,11 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
             bool is_arg = false;
             _cleanup_free_ char *name = read_config_name(&name_i, name_end, true, &is_arg);
             if (name == nullptr || name[0] == '\0') {
-                report_parse_error(current_value_pos, nullptr,
-                        "%s: invalid/missing variable name after '$'", setting_name);
+                report_setting_error(setting_name, "invalid/missing variable name after '$'");
                 return;
             }
             if (is_arg && strcmp(name, "1") != 0) {
-                report_parse_error(current_value_pos, nullptr,
-                        "%s: only one service argument may be present", setting_name);
+                report_setting_error(setting_name, "only one service argument may be present");
                 return;
             }
 
@@ -2162,8 +2238,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                      * plain reference, so a typo intended as a conditional expansion loaded
                      * and ran with the unmodified value instead of failing. */
                     if (name_i == name_end || (*name_i != '+' && *name_i != '-')) {
-                        report_parse_error(current_value_pos, nullptr,
-                                "%s: invalid syntax in variable substitution", setting_name);
+                        report_setting_error(setting_name, "invalid syntax in variable substitution");
                         return;
                     }
                 }
@@ -2174,8 +2249,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                     altend = name_i;
                 }
                 if (name_i == name_end || *name_i != '}') {
-                    report_parse_error(current_value_pos, nullptr,
-                            "%s: unmatched '{' in variable substitution", setting_name);
+                    report_setting_error(setting_name, "unmatched '{' in variable substitution");
                     return;
                 }
                 name_i++;
@@ -2200,8 +2274,7 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                 }
             }
             else if (is_arg && argval == nullptr) {
-                report_parse_error(current_value_pos, nullptr,
-                        "%s: missing value in argument substitution", setting_name);
+                report_setting_error(setting_name, "missing value in argument substitution");
                 return;
             }
 
@@ -2242,14 +2315,12 @@ void value_var_subst(const char *setting_name, ha_string_t *line,
                     cur->start = (unsigned)new_start;
                     cur->end = (unsigned)line_len_after;
                     if (!ha_string_append_char(&r_line, ' ')) {
-                        report_parse_error(current_value_pos, nullptr, "%s: out of memory",
-                                setting_name);
+                        report_setting_error(setting_name, "out of memory");
                         return;
                     }
                     line_len_after++;
                     if (line_len_after > INT_MAX) {
-                        report_parse_error(current_value_pos, nullptr,
-                                "%s: value too long (after substitution)", setting_name);
+                        report_setting_error(setting_name, "value too long (after substitution)");
                         return;
                     }
 
@@ -2760,7 +2831,7 @@ static void handle_log_type(daemon_settings_t *s, const char *val, file_pos_ref_
     else if (strcmp(val, "buffer") == 0) s->log_type = LT_BUFFER;
     else if (strcmp(val, "file") == 0) s->log_type = LT_LOGFILE;
     else if (strcmp(val, "pipe") == 0) s->log_type = LT_PIPE;
-    else report_parse_error(position, s->name, "log type must be one of: \"file\", \"buffer\","
+    else report_setting_error_pos(position, "log-type", "log type must be one of: \"file\", \"buffer\","
             " \"pipe\", or \"none\"");
 }
 
@@ -2771,7 +2842,7 @@ static void handle_service_type(daemon_settings_t *s, const char *val, file_pos_
     else if (strcmp(val, "scripted") == 0) s->service_type = ST_SCRIPTED;
     else if (strcmp(val, "internal") == 0) s->service_type = ST_INTERNAL;
     else if (strcmp(val, "triggered") == 0) s->service_type = ST_TRIGGERED;
-    else report_parse_error(position, s->name, "service type must be one of: \"scripted\","
+    else report_setting_error_pos(position, "type", "service type must be one of: \"scripted\","
             " \"process\", \"bgprocess\", \"internal\" or \"triggered\"");
 }
 
@@ -2843,7 +2914,8 @@ static bool apply_onstart_flag(service_flags_t *flags, const char *word)
 }
 
 static void handle_onstart_flags(daemon_settings_t *s, const char *val,
-        [[maybe_unused]] setting_op_t op, const char *service_name, file_pos_ref_t position)
+        [[maybe_unused]] setting_op_t op, [[maybe_unused]] const char *service_name,
+        file_pos_ref_t position)
 {
     /* Upstream writes each word straight into the record's flags, so 'options' accumulates
      * across lines for both '=' and '+=' and the console exclusivity is decided by the order
@@ -2869,7 +2941,7 @@ static void handle_onstart_flags(daemon_settings_t *s, const char *val,
         if (!apply_onstart_flag(&flags, buf)) {
             /* Unknown words are a typo, not a hint to ignore: upstream rejects the line
              * with exactly this text and no setting prefix, and stops at the first one. */
-            report_parse_error(position, service_name, "unknown option: %s", buf);
+            report_setting_error_pos(position, "options", "unknown option: %s", buf);
             return;
         }
     }
@@ -3133,7 +3205,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
                 size_t n = len < sizeof(optbuf) - 1 ? len : sizeof(optbuf) - 1;
                 memcpy(optbuf, opt, n);
                 optbuf[n] = '\0';
-                report_parse_error(position, service_name, "unknown load option: %s", optbuf);
+                report_setting_error_pos(position, "load-options", "unknown load option: %s", optbuf);
                 return;
             }
         }
@@ -3338,7 +3410,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         else if (strcmp(v, "on-failure") == 0 || strcmp(v, "failure") == 0)
             s->auto_restart = ARM_ON_FAILURE;
         else
-            report_parse_error(position, service_name,
+            report_setting_error_pos(position, setting,
                     "restart must be one of: \"yes\", \"true\", \"no\", \"false\" or \"on-failure\"");
     } break;
     case SETTING_SMOOTH_RECOVERY: {
@@ -3352,7 +3424,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
             s->smooth_recovery = false;
         }
         else {
-            report_parse_error(position, service_name,
+            report_setting_error_pos(position, setting,
                     "smooth-recovery must be one of: \"yes\", \"true\", \"no\" or \"false\"");
         }
     } break;
@@ -3364,7 +3436,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         /* "termsignal" is the pre-0.16 spelling, still accepted by upstream. */
         int sn = signal_name_to_number(ha_string_cstr(&val));
         if (sn >= 0) s->term_signal = sn;
-        else report_parse_error(position, service_name,
+        else report_setting_error_pos(position, setting,
                 "unknown/unsupported termination signal: %s", ha_string_cstr(&val));
     } break;
     case SETTING_FAILURE_CONDITIONS: {
@@ -3434,7 +3506,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
             }
         }
         else {
-            report_parse_error(position, service_name, "unrecognised setting: %s", v);
+            report_setting_error_pos(position, "ready-notification", "unrecognised setting: %s", v);
         }
     } break;
 #if SUPPORT_CGROUPS
@@ -3486,7 +3558,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
                 report_oom_in_description(position, service_name);
             }
             else {
-                report_parse_error(position, service_name, "invalid capabilities: %s", list);
+                report_setting_error_pos(position, "capabilities", "invalid capabilities: %s", list);
             }
         }
     } break;
@@ -3508,7 +3580,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
                 bit = SECBIT_NOROOT_LOCKED;
             else {
                 _cleanup_free_ char *tmp = strndup(ptxt, plen);
-                report_parse_error(position, service_name, "unknown securebits flag: %s",
+                report_setting_error_pos(position, "securebits", "unknown securebits flag: %s",
                         tmp != nullptr ? tmp : "?");
                 /* Upstream throws service_description_exc at the first unknown flag, which
                  * abandons the rest of this setting's word list. Keep the bits accepted so
@@ -3539,7 +3611,7 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
             s->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
         }
         else {
-            report_parse_error(position, service_name, "invalid value for ioprio: %s", v);
+            report_setting_error_pos(position, "ioprio", "invalid value for ioprio: %s", v);
         }
     } break;
 #endif

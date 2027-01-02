@@ -281,12 +281,16 @@ const char *load_service_peek_plain_error(void);
 
 /* Callback receiving each problem found while parsing a service description.
  *
+ * `setting_name` is the setting the diagnostic belongs to when the failure carries no position
+ * (upstream renders those as "Service 'x' setting 's': <msg>"), and nullptr otherwise.
+ *
  * `comma_after_name` selects the form the message takes when it carries no position: upstream's
  * checker writes "Service 'x', <msg>" for the few problems it raises from the loader itself
  * (unreadable description, unreadable dependency directory) and "Service 'x': <msg>" for
  * everything else, including every parser diagnostic. */
-typedef void (*load_report_fn)(const char *service_name, const char *file, unsigned line,
-        const char *msg, bool warning, bool comma_after_name, void *ctx);
+typedef void (*load_report_fn)(const char *service_name, const char *setting_name,
+        const char *file, unsigned line, const char *msg, bool warning, bool comma_after_name,
+        void *ctx);
 
 void load_set_report_hook(load_report_fn fn, void *ctx);
 

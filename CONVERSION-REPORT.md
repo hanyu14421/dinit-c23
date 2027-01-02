@@ -4631,13 +4631,55 @@ dinit: Could not load service envmiss: could not load environment file: missing.
 并按加载失败（`load_error_external`）上报，前端的 `Could not load service <svc>: <msg>` 才会打出来。
 可读的 env-file（相对路径按描述文件所在目录解析）行为不变。
 
+### 6. 加载期报错的三种渲染形状：setting 名是"字段"，不是消息前缀
+
+上游 `log_service_load_failure()`（`includes/service.h:222-245`）只有三种写法：
+
+| 有位置 | 有 setting 名 | 渲染 |
+|---|---|---|
+| 是 | 否 | `Error in service description for '<svc>' (file <p>, line <n>): <msg>` |
+| 是 | 是 | `Error in service description for '<svc>': setting '<s>' (file <p>, line <n>): <msg>` |
+| 否 | 是 | `Error in service description for '<svc>' setting '<s>': <msg>` |
+
+setting 名是异常里的独立字段，由 `service_description_exc(setting_name, ...)`（无位置，
+`includes/load-service.h:1386-1508` 的变量代换族）或四参数构造
+`service_description_exc(name, msg, details->setting_str, input_pos)`（`load-service.h:1994/2038/2074/2111/2132/2138/2145/2209/2220`）带上。
+移植版原来把 setting 名拼进消息前缀（`"%s: ..."`），于是同一个失败打印成
+
+```
+port: ... for 'e8' (file sd/e8, line 3): options: unknown option: nosuchopt
+上游: ... for 'e8': setting 'options' (file sd/e8, line 3): unknown option: nosuchopt
+```
+
+现在改成两个上报函数：`report_setting_error()`（无位置，shape 3）与
+`report_setting_error_pos()`（有位置，shape 2），站点逐个按上游的构造参数改造——
+变量代换 11 处、`type`/`log-type`/`restart`/`smooth-recovery`/`term-signal`/`options`/
+`load-options`/`ready-notification`/`ioprio`/`capabilities`/`securebits`/perms。
+
+顺带两处只有对拍才看得见的细节：
+
+- `run`/`run-as`/`socket-uid`/`socket-gid` 这类上游**把 setting 名拼进消息**（
+  `load-service.h:767/785`），所以它们仍是 shape 1——不能一刀切。
+- `@include` 不是 setting，上游那里 setting 名是空串，渲染成 `setting ''`；移植版原来传
+  `"include"`。代换错误本身**没有位置**，所以 `load-tests` 里断言 `last_error_line`
+  的两条用例也跟着改成 0。
+
+`dinit-check` 侧的钩子多了 `setting_name` 字段：有位置时上游丢掉 setting 名
+（`dinit-check.cc:575`），无位置时改为打印 `Service 'x' setting 's': <msg>`
+（`dinit-check.cc:561`），两条路径现在都对上。
+
+`stop` 命令失败的文案上游其实是**分叉**的：base/process 路径 `ERROR "terminated with exit code"`
+（`includes/proc-service.h:678`），scripted/bgproc 路径 `WARN "failed with exit code"`
+（`proc-service.cc:716`）。移植版两侧本来就对，这一条只补了注释，没有改代码——之前按单一
+"上游是 WARN" 的记忆去改反而改错了，是对拍把它拦下来的。
+
 ### 本轮回归数据
 
 | 套件 | 结果 |
 |---|---|
 | `meson test --no-suite long --exclude qemu-pid1-tests` | **38/38** |
-| `load-tests` | **620 checks, 0 failures** |
-| `tests/diff/settings-matrix.py` | **1046 例，0 意外差异，0 unused**（1044 + 本轮 2 场景） |
+| `load-tests` | **622 checks, 0 failures** |
+| `tests/diff/settings-matrix.py` | **1048 例，0 意外差异，0 unused**（1046 + 本轮 2 场景） |
 | 上游 `igr-tests`（`DINIT_BINDIR=build/bnew`） | **30/30** |
 | `tests/runtime-tests.py` | **16/16**，port 与 reference 各 16/16，归一化后 transcripts identical |
 | gcc-16（trunk）构建 | 无告警 |

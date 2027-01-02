@@ -1484,6 +1484,33 @@ static void case_env_prepass_failure_no_fd_leak(void)
             before, after);
 }
 
+/* "extra": two included fragments with the same basename in different subdirectories must not be
+ * confused for each other in the include snapshot (issue #187). Both set 'working-dir', so a swap
+ * of their recorded contents shows up in the final value. The '@include' also forces the two-pass
+ * (env pre-pass) path, which is what keeps the snapshot in play. */
+static void case_include_snapshot_same_basename(void)
+{
+    current_case = "include-snapshot-same-basename";
+    char env_path[1024];
+    snprintf(env_path, sizeof(env_path), "%s/snapshot-env", svc_dir);
+    write_service("snapshot-env", "UNUSED=1\n");
+
+    write_service("snap187/a/frag", "working-dir = /tmp\n");
+    write_service("snap187/b/frag", "working-dir = /\n");
+    write_service("snap187/p1",
+            "type = process\n"
+            "command = /bin/true\n"
+            "env-file = %s\n"
+            "@include snap187/a/frag\n"
+            "@include snap187/b/frag\n", env_path);
+
+    base_process_service_t *bps = load_proc("snap187/p1");
+    CHECK(bps != nullptr);
+    if (bps == nullptr) return;
+    /* a/frag then b/frag: the later fragment wins. */
+    check_str("working dir from the two same-named fragments", "/", bps->working_dir);
+}
+
 /* "extra": socket-listen stores the path and does not attempt to bind yet. */
 static void case_socket_listen(void)
 {
@@ -2728,6 +2755,7 @@ int main(void)
     case_dep_depth();
     case_nonexistent();
     case_env_prepass_failure_no_fd_leak();
+    case_include_snapshot_same_basename();
     case_socket_listen();
     case_env_file();
     case_continuation();

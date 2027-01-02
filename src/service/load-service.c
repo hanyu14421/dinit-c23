@@ -1361,9 +1361,11 @@ typedef struct input_cache {
 
 static input_cache_t *current_input_cache = nullptr;
 
-/* Identity of a fragment as the parser reaches it: the directory it was resolved against plus its
- * name. Keying on the directory's device/inode rather than its path keeps a fragment that is
- * reached through a different spelling the same entry. */
+/* Identity of a fragment as the parser reaches it: the directory it was resolved against plus the
+ * name it was looked up under, exactly as written (including any relative subdirectory, so that
+ * '@include a/fragment' and '@include b/fragment' are different entries - issue #187). Keying on
+ * the directory's device/inode rather than its path keeps a fragment reached through a different
+ * spelling of the *same* directory (a symlink, a bind mount) the same entry. */
 static char *input_cache_key(int dir_fd, const char *name)
 {
     char buf[PATH_MAX + 64];
@@ -1411,9 +1413,22 @@ static void input_cache_record(input_cache_t *c, int fd, int parent_dir_fd, cons
         free(data);
         return;
     }
+    /* The fragment's real parent directory is part of what the replay needs: a nested relative
+     * '@include' inside the fragment resolves against it. An entry that cannot carry the
+     * directory is not recorded at all, and the real pass reopens the fragment by path
+     * (issue #186). */
+    e->parent_dir_fd = -1;
+    if (parent_dir_fd >= 0) {
+        e->parent_dir_fd = bp_dup(parent_dir_fd);
+        if (e->parent_dir_fd < 0) {
+            free(e->key);
+            free(e);
+            free(data);
+            return;
+        }
+    }
     e->data = data;
     e->len = got;
-    e->parent_dir_fd = parent_dir_fd >= 0 ? bp_dup(parent_dir_fd) : -1;
     e->next = c->head;
     c->head = e;
 }
@@ -1602,6 +1617,12 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                         resolve_var, resolve_var_ctx);
                 subst_pre_load_phase = false;
                 if (include_name != nullptr) {
+                    /* Keyed on the path as written, before it is split into directory and
+                     * basename: the subdirectory is part of the fragment's identity (#187). */
+                    char *cache_key = current_input_cache != nullptr
+                            ? input_cache_key(file_input_stack_current_resolve_dir(service_input),
+                                    include_name)
+                            : nullptr;
                     const char *include_name_base = base_name(include_name);
                     const char *include_name_dir;
                     size_t nul_pos = (size_t)-1;
@@ -1618,8 +1639,6 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                     }
 
                     int include_resolve_fd = file_input_stack_current_resolve_dir(service_input);
-                    char *cache_key = current_input_cache != nullptr
-                            ? input_cache_key(include_resolve_fd, include_name_base) : nullptr;
                     open_with_dir_result_t fds;
                     fds.parent_fd = -1;
                     fds.file_fd = -1;
@@ -1628,11 +1647,22 @@ void process_service_file(const char *name, file_input_stack_t *service_input,
                         input_cache_entry_t *hit = input_cache_take(current_input_cache, cache_key);
                         if (hit != nullptr) {
                             int mfd = input_cache_stream_fd(hit);
-                            if (mfd >= 0) {
+                            int pdfd = -1;
+                            bool dir_ok = true;
+                            if (hit->parent_dir_fd >= 0) {
+                                pdfd = bp_dup(hit->parent_dir_fd);
+                                /* A hit that cannot carry the fragment's directory is not usable:
+                                 * the fragment's nested relative includes would resolve against
+                                 * the wrong place (issue #186). Reopen by path instead. */
+                                if (pdfd < 0) dir_ok = false;
+                            }
+                            if (mfd >= 0 && dir_ok) {
                                 fds.file_fd = mfd;
-                                fds.parent_fd = hit->parent_dir_fd >= 0
-                                        ? bp_dup(hit->parent_dir_fd) : -1;
+                                fds.parent_fd = pdfd;
                                 from_cache = true;
+                            }
+                            else if (mfd >= 0) {
+                                bp_close(mfd);
                             }
                         }
                     }

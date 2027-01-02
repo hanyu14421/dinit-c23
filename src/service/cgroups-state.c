@@ -55,8 +55,14 @@ bool cgroup_path_valid(const char *p)
 }
 
 /* Append the components of src to out (which already holds *len characters and is
- * NUL-terminated). Empty components and "." are dropped and ".." is refused, so the result is the
- * canonical form of the path. Returns false if it does not fit or contains "..". */
+ * NUL-terminated). Empty components and "." are dropped, and ".." drops the component before it,
+ * so the result is the canonical form of the path. Returns false if it does not fit or if ".."
+ * would climb above the root.
+ *
+ * ".." is resolved here rather than refused: the entry path used to hand the value to openat() --
+ * which is what upstream still does, so `run-in-cgroup = a/../b` starts a service there -- and
+ * the cleanup path needs the same directory the entry used. Lexical resolution and the kernel's
+ * own differ only through symlinks, and cgroupfs has none. */
 static bool path_append(const char *src, char *out, size_t out_size, size_t *len, bool *have)
 {
     while (*src != '\0') {
@@ -65,7 +71,14 @@ static bool path_append(const char *src, char *out, size_t out_size, size_t *len
         while (*src != '\0' && *src != '/') src++;
         size_t comp_len = (size_t)(src - start);
         if (comp_len == 0) continue;
-        if (comp_len == 2 && start[0] == '.' && start[1] == '.') return false;
+        if (comp_len == 2 && start[0] == '.' && start[1] == '.') {
+            if (!*have) return false;
+            while (*len > 0 && out[*len - 1] != '/') (*len)--;
+            if (*len > 0) (*len)--;
+            out[*len] = '\0';
+            *have = *len > 0;
+            continue;
+        }
         if (comp_len == 1 && start[0] == '.') continue;
 
         size_t need = (*have ? 1 : 0) + comp_len;

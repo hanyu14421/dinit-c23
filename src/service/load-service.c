@@ -3551,12 +3551,11 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
          * (proc-service.cc: `if (!run_in_cgroup.empty())`), so `run-in-cgroup =` starts the
          * service in the daemon's own cgroup. Refusing here failed a description the daemon
          * runs, which is the one thing a checker must not do. */
-        /* The remaining checks are this port's own hardening, and they do reject values upstream
-         * accepts verbatim: "/" (or any run of slashes) names the cgroup root, where a
-         * cgroup.kill cleanup reaches every process on the system, and a ".." component names a
-         * cgroup outside the tree the rest of the code assumes. Both would fail to start at
-         * entry time anyway - every start, with the reason visible only in the child's exit
-         * status - so the description is rejected as a whole instead. */
+        /* "/" names the cgroup root and is refused, which is this port's own hardening: upstream
+         * accepts the value but cannot start it (run-child-proc.cc:387 skips the leading slash,
+         * leaving an empty path, and openat() on "" fails with ENOENT), so the service never runs
+         * there either -- the difference is only that the reason is readable here instead of
+         * appearing as a child exit status. A ".." component is accepted like upstream. */
         if (ha_string_cstr(&val)[0] == '\0') {
             s->run_in_cgroup = nullptr;
             break;
@@ -3571,11 +3570,6 @@ static void process_service_line(void *ctx, [[maybe_unused]] const char *line,
         if (*cg_p == '\0') {
             report_parse_error(position, service_name,
                     "run-in-cgroup cannot name the cgroup root");
-            return;
-        }
-        if (!cgroup_path_valid(ha_string_cstr(&val))) {
-            report_parse_error(position, service_name,
-                    "invalid path '%s' (a '..' component is not allowed)", ha_string_cstr(&val));
             return;
         }
         if (!replace_strdup(&s->run_in_cgroup, ha_string_cstr(&val), position, service_name))

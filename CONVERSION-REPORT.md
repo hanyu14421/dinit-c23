@@ -4716,6 +4716,25 @@ cgroup）——两者在子进程入口/清理路径本来也会失败，只是�
 "No problems found."，daemon 侧那条由 `daemon-refuses-empty-cgroup` 改成
 `daemon-accepts-empty-cgroup`（启动成功且日志里没有 run-in-cgroup 相关行）。
 
+### 9. `run-in-cgroup` 里的 `..` 改为按上游放行
+
+上游把值原样交给 `openat()`（`run-child-proc.cc:377` 起），内核自己解析 `..`，所以
+`run-in-cgroup = a/../b` 只要两级目录存在就能跑。移植版在加载期拒了它，等于拒绝一条 daemon 能跑的
+描述；而且子进程侧的 `cgroup_rel_path_resolve()` 也拒，所以这条描述在本实现里永远起不来。
+
+现在两处一起改：
+
+- 加载期不再拦 `..`；
+- `cgroup_rel_path_resolve()` 的 `path_append()` 遇到 `..` 就**弹出前一个分量**（词法消解），
+  于是入口路径和 `cgroup.kill` / 删除组用的路径仍然是同一个目录。词法消解与内核解析只在符号链接
+  上有差别，而 cgroupfs 没有符号链接。
+
+仍然拒的是"爬出根"（`..`、`../x`、`a/../..` 在没有上级分量时）与最终落在 cgroup 根的情形 ——
+和 `/` 同一条硬化，理由见上一节（上游那条路径也起不来，只是原因埋在子进程退出码里）。
+
+`tests/unit/cgroup-path-tests.c` 的 `test_dotdot` 相应改成"消解而不是拒绝"，
+`cgroup_path_valid()` 现在只用于已经消解过的目标路径，注释里说清了它在那里是防御性检查。
+
 ### 本轮回归数据
 
 | 套件 | 结果 |

@@ -78,12 +78,17 @@ static void test_relative()
 
 static void test_dotdot()
 {
-    /* The value the entry used to accept and the cleanup used to refuse. Both refuse it now. */
+    /* ".." is resolved, not refused: upstream hands the value to openat(), so `run-in-cgroup =
+     * a/../b` really does start a service there, and the cleanup path has to reach the same
+     * directory the entry used. What is still refused is climbing above the root. */
+    resolve_and_equal("a/../b", "", "b");
+    resolve_and_equal("../x", "parent/dinit", "parent/x");
+    resolve_and_equal("a/..", "parent", "parent");
+    resolve_and_equal("..", "parent/dinit", "parent");
+    resolve_and_equal("a/b/../../c", "", "c");
     resolve_and_equal("..", "", NULL);
     resolve_and_equal("../x", "", NULL);
-    resolve_and_equal("a/../b", "", NULL);
-    resolve_and_equal("../x", "parent/dinit", NULL);
-    resolve_and_equal("a/..", "parent", NULL);
+    resolve_and_equal("a/../..", "", NULL);
     /* A name that merely contains dots is not a ".." component. */
     resolve_and_equal("a..b", "", "a..b");
     resolve_and_equal("..a", "", "..a");
@@ -92,8 +97,10 @@ static void test_dotdot()
     resolve_and_equal("./a/./b", "", "a/b");
     resolve_and_equal("a/b", "", "a/b");
 
-    CHECK(!cgroup_path_valid(".."), "\"..\" must be refused at load time too");
-    CHECK(!cgroup_path_valid("a/../b"), "\"a/../b\" must be refused at load time too");
+    /* cgroup_path_valid() now only ever sees an already-resolved target path, so the ".." cases
+     * there are a defensive check rather than a load-time verdict; the loader accepts them. */
+    CHECK(!cgroup_path_valid(".."), "a resolved target never contains \"..\"; refuse it if it does");
+    CHECK(!cgroup_path_valid("a/../b"), "a resolved target never contains \"..\"; refuse it if it does");
     CHECK(cgroup_path_valid("a..b"), "\"a..b\" is an ordinary name");
     CHECK(cgroup_path_valid("work"), "'work' is valid");
     CHECK(!cgroup_path_valid(""), "an empty value is not a path");
